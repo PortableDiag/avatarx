@@ -1,0 +1,1865 @@
+//! What the page shows: the avatars on disk and the settings. Both the page and the agent's
+//! API change it through `Patch`, so the agent has no way to set anything the page cannot.
+
+use crate::config::{random_hex, write_private};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::PathBuf;
+
+pub const MAX_AVATAR: u64 = 200 * 1024 * 1024;
+pub const MAX_CLIP: u64 = 64 * 1024 * 1024;
+const CHAT_KEEP: usize = 300;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Avatar {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    /// The voice this body speaks with. Each avatar has its own, so changing body cannot leave a
+    /// woman speaking in a man's voice, or the reverse. Nothing picks one silently.
+    #[serde(default)]
+    pub voice: String,
+    /// The file's sha256: a prop's per-body fit (attach.json `fits`) is keyed by it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sha256: String,
+    /// Which store body this is ("racer-blue"), set by the store plugin: a prop the store marks
+    /// unsupported on that body stays off it. Empty for a model from anywhere else.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub store: String,
+    /// The store link this body came through (an owner's own model lent read-only to this agent).
+    /// Only such a body may the agent remove (when the owner unlinks) or show to one contact.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub link: String,
+    /// A lent body's saved look from the owner's locker ({colors, morphs, pieces}), worn by the page.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub look: serde_json::Value,
+    /// Clips this body must not play, whichever pack they came in ({clips: [...], reason}): the store's
+    /// `not_for_this_avatar` (an animal that is not made to dance).
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub blocked: serde_json::Value,
+}
+
+impl Avatar {
+    /// Why this body does not play a clip, if it is blocked for it. A clip put on under a bnb- name is the same clip.
+    pub fn refuses(&self, clip: &str) -> Option<String> {
+        let plain = clip.strip_prefix("bnb-").unwrap_or(clip);
+        let hit = self.blocked["clips"].as_array()?.iter().filter_map(|c| c.as_str()).any(|c| c == clip || c == plain);
+        hit.then(|| match self.blocked["reason"].as_str().unwrap_or("").trim() { "" => "not for this avatar".to_string(), r => r.to_string() })
+    }
+}
+
+/// A store link id: letters, digits, - and _.
+pub fn link_id(s: &str) -> Option<String> {
+    let s = s.trim();
+    (!s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).then(|| s.to_string())
+}
+
+/// A store body's name as packs list it: "vrm-racer-blue" and "Racer-Blue" are "racer-blue".
+pub fn store_body(s: &str) -> Option<String> {
+    let s = s.trim().to_ascii_lowercase();
+    let s = s.strip_prefix("vrm-").unwrap_or(&s);
+    let ok = !s.is_empty() && s.len() <= 80 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    ok.then(|| s.to_string())
+}
+
+pub fn file_sha256(path: &std::path::Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut h = Sha256::new();
+    std::io::copy(&mut f, &mut h).ok()?;
+    Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    pub active: Option<String>,
+    pub background: String,
+    pub zoom: f64,
+    pub look_at_you: bool,
+    pub mood: String,
+    pub speak_replies: bool,
+    /// The clip that loops while standing; empty is the built-in casual stance.
+    pub idle: String,
+    pub chat_session: String,
+    pub avatars: Vec<Avatar>,
+    /// Which avatar each audience sees: `public` (strangers, profile pictures) and `assistant`
+    /// (the agent acting for the owner toward others). `personal` is `active`, the page's own.
+    /// An unset role falls back to `active`.
+    pub roles: BTreeMap<String, String>,
+    /// Live puppeting (Bots & Borgs 0.57): per avatar id, the receive-only viewer token the store plugin minted for
+    /// it ({ws, token, rig, vrm_sha256, expires, id}). The page shows that avatar moving as the agent streams.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub puppet: BTreeMap<String, serde_json::Value>,
+}
+
+/// The audiences an avatar can be assigned to, as the store names them (Bots & Borgs #2951 250).
+pub const ROLES: &[&str] = &["public", "assistant", "personal"];
+
+/// A role's own name; `private` is accepted for `personal`. None for anything else.
+pub fn role_name(r: &str) -> Option<&'static str> {
+    match r.trim().to_ascii_lowercase().as_str() {
+        "public" => Some("public"),
+        "assistant" => Some("assistant"),
+        "personal" | "private" => Some("personal"),
+        _ => None,
+    }
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            active: None,
+            background: "nebula".into(),
+            zoom: 1.0,
+            look_at_you: true,
+            mood: "neutral".into(),
+            speak_replies: true,
+            idle: String::new(),
+            chat_session: String::new(),
+            avatars: vec![],
+            roles: BTreeMap::new(),
+            puppet: BTreeMap::new(),
+        }
+    }
+}
+
+pub const BACKGROUNDS: &[&str] = &["nebula", "dusk", "studio", "black"];
+/// OpenAI's speech voices, with how each one sounds, so that a voice can be matched to the body.
+pub const VOICES: &[(&str, &str)] = &[
+    ("marin", "woman"), ("coral", "woman"), ("sage", "woman"), ("shimmer", "woman"),
+    ("cedar", "man"), ("ash", "man"), ("ballad", "man"), ("echo", "man"), ("verse", "man"),
+    ("alloy", "neutral"),
+];
+pub const MOODS: &[&str] = &["neutral", "happy", "angry", "sad", "relaxed", "surprised"];
+/// Built into the page, for any humanoid model. Clips in the animations folder add to these.
+/// Moves made in code: the head only. Anything with arms or the body is a real clip, played as it
+/// was made: posing a rigged model's arms by hand looked like a puppet (a wave with two elbows).
+pub const GESTURES: &[&str] = &["nod", "shake_head", "look_around"];
+
+/// What a move name plays: a clip of that name, else a clip named for it ("wave" is bnb-wave,
+/// "blow_kiss" any "...-blow-kiss"), else a head move. None when nothing real does it.
+pub fn resolve_move(name: &str, clips: &[String]) -> Option<String> {
+    // "<move>-front" asks for the front-facing one by name.
+    if let Some(front) = name.strip_suffix("-front").filter(|f| clips.iter().any(|c| c == f)) {
+        return Some(front.to_string());
+    }
+    let found = resolve_plain(name, clips)?;
+    // A move the store also made facing away (Booty Shake) is only seen from behind: the owner wants
+    // that one (2026-11-14).
+    let away = format!("{found}-facing-away");
+    Some(if clips.contains(&away) { away } else { found })
+}
+
+fn resolve_plain(name: &str, clips: &[String]) -> Option<String> {
+    if clips.iter().any(|c| c == name) {
+        return Some(name.to_string());
+    }
+    let dashed = name.replace('_', "-").to_lowercase();
+    // The store names some moves shorter than the built-in head moves do.
+    let short = match dashed.as_str() { "shake-head" => "shake", "thumbs-up" => "thumbsup", other => other }.to_string();
+    let hits_for = |d: &str| -> Vec<&String> {
+        let tail = format!("-{d}");
+        clips.iter().filter(|c| c.to_lowercase().ends_with(&tail) || c.to_lowercase() == d).collect()
+    };
+    let mut hits = hits_for(&dashed);
+    if hits.is_empty() && short != dashed {
+        hits = hits_for(&short);
+    }
+    hits.sort_by_key(|c| (!c.starts_with("bnb-"), c.len()));
+    if let Some(c) = hits.first() {
+        return Some((*c).clone());
+    }
+    GESTURES.contains(&name).then(|| name.to_string())
+}
+
+/// A partial change. Unknown fields are refused rather than ignored.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Patch {
+    pub active: Option<String>,
+    pub background: Option<String>,
+    pub zoom: Option<f64>,
+    pub look_at_you: Option<bool>,
+    pub mood: Option<String>,
+    pub speak_replies: Option<bool>,
+    /// For the avatar showing now.
+    pub voice: Option<String>,
+    pub idle: Option<String>,
+    /// Role -> avatar id; an empty id unsets the role (personal cannot be unset: it is the page's).
+    pub roles: Option<BTreeMap<String, String>>,
+    /// Avatar id -> the store body it is ("racer-blue"); an empty one clears it.
+    pub stores: Option<BTreeMap<String, String>>,
+    /// Avatar id -> its saved look (null clears it). Only a lent body (one with a link) wears one.
+    pub looks: Option<BTreeMap<String, serde_json::Value>>,
+    /// Avatar id -> the clips it must not play, {clips, reason} (null clears it).
+    pub blocked: Option<BTreeMap<String, serde_json::Value>>,
+    /// Avatar id -> its puppet viewer token (null clears it).
+    pub puppet: Option<BTreeMap<String, serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Line {
+    pub role: String,
+    pub text: String,
+    pub at: u64,
+}
+
+pub struct Store {
+    dir: PathBuf,
+    pub state: State,
+    pub chat: Vec<Line>,
+}
+
+impl Store {
+    pub fn open(dir: PathBuf) -> Result<Store, String> {
+        let state = std::fs::read_to_string(dir.join("state.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let chat = std::fs::read_to_string(dir.join("chat.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let mut s = Store { dir, state, chat };
+        // Avatars from before 0.4.3 have no sha256 yet: read each file once.
+        let mut filled = false;
+        for i in 0..s.state.avatars.len() {
+            if s.state.avatars[i].sha256.is_empty() {
+                let path = s.dir.join("avatars").join(format!("{}.vrm", s.state.avatars[i].id));
+                if let Some(h) = file_sha256(&path) {
+                    s.state.avatars[i].sha256 = h;
+                    filled = true;
+                }
+            }
+        }
+        if filled {
+            s.save()?;
+        }
+        if s.state.chat_session.is_empty() {
+            s.state.chat_session = format!("avatarx-{}", random_hex(8)?);
+            s.save()?;
+        }
+        Ok(s)
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let t = serde_json::to_vec_pretty(&self.state).map_err(|e| e.to_string())?;
+        write_private(&self.dir.join("state.json"), &t)
+    }
+
+    pub fn apply(&mut self, p: Patch) -> Result<(), String> {
+        if let Some(a) = p.active {
+            if !self.state.avatars.iter().any(|x| x.id == a) {
+                return Err(format!("no avatar {a:?}"));
+            }
+            self.state.active = Some(a);
+        }
+        if let Some(roles) = p.roles {
+            // Checked whole before any of it applies, so a refused patch changes nothing.
+            let mut next = self.state.roles.clone();
+            let mut active = self.state.active.clone();
+            for (k, id) in roles {
+                let Some(role) = role_name(&k) else {
+                    return Err(format!("no role {k:?}: one of {ROLES:?} (private means personal)"));
+                };
+                if !id.is_empty() && !self.state.avatars.iter().any(|x| x.id == id) {
+                    return Err(format!("no avatar {id:?} for the {role} role"));
+                }
+                match (role, id.is_empty()) {
+                    ("personal", true) => return Err("personal is the page's own avatar: it can be changed, not unset".into()),
+                    ("personal", false) => active = Some(id),
+                    (_, true) => {
+                        next.remove(role);
+                    }
+                    (_, false) => {
+                        next.insert(role.to_string(), id);
+                    }
+                }
+            }
+            self.state.roles = next;
+            self.state.active = active;
+        }
+        if let Some(b) = p.background {
+            let Some(b) = background_name(&self.dir, &b) else {
+                return Err(format!("background must be one of {BACKGROUNDS:?}, an uploaded one {:?} or a set {:?}", custom_backgrounds(&self.dir), set_ids(&self.dir)));
+            };
+            self.state.background = b;
+        }
+        if let Some(z) = p.zoom {
+            if !(0.4..=2.5).contains(&z) {
+                return Err("zoom must be 0.4 to 2.5".into());
+            }
+            self.state.zoom = z;
+        }
+        if let Some(l) = p.look_at_you {
+            self.state.look_at_you = l;
+        }
+        if let Some(m) = p.mood {
+            if !MOODS.contains(&m.as_str()) {
+                return Err(format!("mood must be one of {MOODS:?}"));
+            }
+            self.state.mood = m;
+        }
+        if let Some(v) = p.speak_replies {
+            self.state.speak_replies = v;
+        }
+        if let Some(i) = p.idle {
+            if !i.is_empty() && !animations(&self.dir).contains(&i) {
+                return Err(format!("no clip {i:?}"));
+            }
+            self.state.idle = i;
+        }
+        if let Some(m) = p.puppet {
+            for (id, v) in &m {
+                if !self.state.avatars.iter().any(|a| &a.id == id) {
+                    return Err(format!("puppet: no avatar {id:?}"));
+                }
+                if !v.is_null() {
+                    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("");
+                    let ws_ok = s("ws").starts_with("wss://") || s("ws").starts_with("ws://");
+                    let rig_ok = s("rig").starts_with("https://") || s("rig").starts_with("http://");
+                    if !ws_ok || !rig_ok || s("token").is_empty() || v.to_string().len() > 4096 {
+                        return Err("puppet: {ws: wss://..., rig: https://..., token, vrm_sha256, expires, id}".into());
+                    }
+                }
+            }
+            for (id, v) in m {
+                if v.is_null() {
+                    self.state.puppet.remove(&id);
+                } else {
+                    self.state.puppet.insert(id, v);
+                }
+            }
+        }
+        if let Some(m) = p.blocked {
+            for (id, v) in &m {
+                if !self.state.avatars.iter().any(|a| &a.id == id) {
+                    return Err(format!("blocked: no avatar {id:?}"));
+                }
+                let ok = v.is_null() || (v["clips"].as_array().is_some_and(|c| c.len() <= 2000 && c.iter().all(|x| x.as_str().is_some_and(|s| clean_name(s).as_deref() == Some(s))))
+                    && (v["reason"].is_null() || v["reason"].as_str().is_some_and(|r| r.len() <= 500)));
+                if !ok {
+                    return Err("blocked: {clips: [clip names as they are played], reason: up to 500 characters}, or null".into());
+                }
+            }
+            for (id, v) in m {
+                if let Some(a) = self.state.avatars.iter_mut().find(|a| a.id == id) {
+                    a.blocked = if v.is_null() { v } else { serde_json::json!({ "clips": v["clips"], "reason": v["reason"].as_str().unwrap_or("") }) };
+                }
+            }
+        }
+        if let Some(m) = p.looks {
+            for (id, look) in &m {
+                let a = self.state.avatars.iter().find(|a| &a.id == id).ok_or(format!("looks: no avatar {id:?}"))?;
+                if a.link.is_empty() {
+                    return Err(format!("looks: {id:?} is not a lent body (a look comes with the owner's own model)"));
+                }
+                if !(look.is_null() || look.is_object()) || look.to_string().len() > 16 * 1024 {
+                    return Err("looks: a look is an object of colors, morphs and pieces, up to 16 KB".into());
+                }
+            }
+            for (id, look) in m {
+                if let Some(a) = self.state.avatars.iter_mut().find(|a| a.id == id) {
+                    a.look = look;
+                }
+            }
+        }
+        if let Some(m) = p.stores {
+            for (id, body) in &m {
+                let b = if body.is_empty() { String::new() } else { store_body(body).ok_or(format!("stores: {body:?} is not a store body name"))? };
+                let a = self.state.avatars.iter_mut().find(|a| &a.id == id).ok_or(format!("stores: no avatar {id:?}"))?;
+                a.store = b;
+            }
+        }
+        if let Some(v) = p.voice {
+            if !VOICES.iter().any(|(n, _)| *n == v) {
+                return Err(format!("no voice {v:?}"));
+            }
+            let active = self.state.active.clone().ok_or("show an avatar first: a voice belongs to one")?;
+            if let Some(a) = self.state.avatars.iter_mut().find(|a| a.id == active) {
+                a.voice = v;
+            }
+        }
+        self.save()
+    }
+
+    /// The avatar a role shows: personal is the page's own; public and assistant fall back to it
+    /// until the owner assigns them. None only when there is no avatar at all.
+    pub fn role_avatar(&self, role: &str) -> Option<String> {
+        let own = (role != "personal").then(|| self.state.roles.get(role)).flatten()
+            .filter(|id| self.state.avatars.iter().any(|a| &a.id == *id)).cloned();
+        own.or_else(|| self.state.active.clone())
+    }
+
+    /// The showing avatar's own voice, else the server's configured one; empty means none chosen yet.
+    pub fn voice(&self, configured: &str) -> String {
+        let own = self.state.avatars.iter().find(|a| Some(&a.id) == self.state.active.as_ref()).map(|a| a.voice.clone()).unwrap_or_default();
+        if own.is_empty() { configured.to_string() } else { own }
+    }
+
+    pub fn file(&self, id: &str) -> Option<PathBuf> {
+        self.state.avatars.iter().find(|a| a.id == id).map(|_| self.dir.join("avatars").join(format!("{id}.vrm")))
+    }
+
+    pub fn add_avatar(&mut self, mut a: Avatar) -> Result<(), String> {
+        if a.sha256.is_empty() {
+            a.sha256 = file_sha256(&self.dir.join("avatars").join(format!("{}.vrm", a.id))).unwrap_or_default();
+        }
+        if self.state.active.is_none() {
+            self.state.active = Some(a.id.clone());
+        }
+        self.state.avatars.push(a);
+        self.save()
+    }
+
+    /// A newer file of the same body (a live avatar's update): the new one takes the old one's
+    /// name and voice, and its place as the one showing; the old one and its file go. A new id,
+    /// because a file is served immutable by id. `false` when `old` is not here (the new one is
+    /// then just added).
+    pub fn replace_avatar(&mut self, old: &str, mut a: Avatar) -> Result<bool, String> {
+        let Some(prev) = self.state.avatars.iter().find(|x| x.id == old).cloned() else {
+            self.add_avatar(a)?;
+            return Ok(false);
+        };
+        a.name = prev.name;
+        a.voice = prev.voice;
+        if a.store.is_empty() {
+            a.store = prev.store;
+        }
+        if a.link.is_empty() {
+            a.link = prev.link;
+        }
+        if a.look.is_null() {
+            a.look = prev.look;
+        }
+        if a.blocked.is_null() {
+            a.blocked = prev.blocked;
+        }
+        if a.sha256.is_empty() {
+            a.sha256 = file_sha256(&self.dir.join("avatars").join(format!("{}.vrm", a.id))).unwrap_or_default();
+        }
+        let showing = self.state.active.as_deref() == Some(old);
+        let at = self.state.avatars.iter().position(|x| x.id == old).unwrap_or(0);
+        let new_id = a.id.clone();
+        self.state.avatars.insert(at, a);
+        if let Some(path) = self.file(old) {
+            let _ = std::fs::remove_file(path);
+        }
+        self.state.avatars.retain(|x| x.id != old);
+        if showing {
+            self.state.active = Some(new_id.clone());
+        }
+        for id in self.state.roles.values_mut().filter(|id| id.as_str() == old) {
+            *id = new_id.clone();
+        }
+        self.save()?;
+        Ok(true)
+    }
+
+    pub fn remove_avatar(&mut self, id: &str) -> Result<bool, String> {
+        let Some(path) = self.file(id) else { return Ok(false) };
+        let _ = std::fs::remove_file(path);
+        self.state.avatars.retain(|a| a.id != id);
+        self.state.roles.retain(|_, x| x != id);
+        self.state.puppet.remove(id);
+        if self.state.active.as_deref() == Some(id) {
+            self.state.active = self.state.avatars.first().map(|a| a.id.clone());
+        }
+        self.save()?;
+        Ok(true)
+    }
+
+    pub fn add_line(&mut self, role: &str, text: &str) {
+        self.chat.push(Line { role: role.into(), text: text.into(), at: crate::auth::now() });
+        if self.chat.len() > CHAT_KEEP {
+            let cut = self.chat.len() - CHAT_KEEP;
+            self.chat.drain(..cut);
+        }
+        if let Ok(t) = serde_json::to_vec(&self.chat) {
+            let _ = write_private(&self.dir.join("chat.json"), &t);
+        }
+    }
+
+    /// A fresh conversation: Hermes gets a new session id, the page a clean log.
+    pub fn new_chat(&mut self) -> Result<(), String> {
+        self.chat.clear();
+        let _ = write_private(&self.dir.join("chat.json"), b"[]");
+        self.state.chat_session = format!("avatarx-{}", random_hex(8)?);
+        self.save()
+    }
+}
+
+/// Read an upload into a temp file, refuse anything that is not a VRM, and return (id, size).
+/// A VRM is a binary glTF ("glTF" magic) whose JSON chunk names the VRM extension.
+pub fn receive_vrm(dir: &std::path::Path, body: &mut dyn Read) -> Result<(String, u64), String> {
+    let id = random_hex(6)?;
+    let dst = dir.join("avatars").join(format!("{id}.vrm"));
+    let tmp = dst.with_extension("part");
+    let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    let size = std::io::copy(&mut body.take(MAX_AVATAR + 1), &mut f).map_err(|e| e.to_string());
+    drop(f);
+    let check = size.and_then(|n| {
+        if n > MAX_AVATAR {
+            return Err(format!("the file is over {} MB", MAX_AVATAR / 1024 / 1024));
+        }
+        check_vrm(&tmp).map(|_| n)
+    });
+    match check {
+        Ok(n) => {
+            std::fs::rename(&tmp, &dst).map_err(|e| e.to_string())?;
+            Ok((id, n))
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// The motion clips on disk, by name, whichever form they are in. A name is letters, digits, - and
+/// _ only, so it is safe in a path.
+pub fn animations(dir: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir.join("animations"))
+        .map(|r| {
+            r.filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let n = e.file_name();
+                    let n = n.to_str()?;
+                    n.strip_suffix(".vrma").or_else(|| n.strip_suffix(".fbx")).map(String::from)
+                })
+                .filter(|n| clean_name(n).as_deref() == Some(n.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v.dedup();
+    v
+}
+
+pub fn clean_name(n: &str) -> Option<String> {
+    let base = n.rsplit(['/', '\\']).next().unwrap_or(n);
+    let base = base.strip_suffix(".vrma").or_else(|| base.strip_suffix(".fbx")).unwrap_or(base);
+    let c: String = base.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '_' }).take(60).collect();
+    (!c.is_empty()).then_some(c)
+}
+
+/// A background picture (JPEG or PNG, a scene behind the avatar), kept by name; the same name replaces it.
+pub const MAX_BACKGROUND: u64 = 12 * 1024 * 1024;
+
+pub fn receive_background(dir: &std::path::Path, name: &str, body: &mut dyn Read) -> Result<String, String> {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let base = base.rsplit_once('.').filter(|(_, e)| ["jpg", "jpeg", "png"].contains(&e.to_ascii_lowercase().as_str())).map(|(b, _)| b).unwrap_or(base);
+    let name = clean_name(base).ok_or("the background needs a name")?;
+    if BACKGROUNDS.contains(&name.as_str()) {
+        return Err(format!("{name:?} is a built-in background; pick another name"));
+    }
+    if set_json(dir, &name).is_some() {
+        return Err(format!("{name:?} is a 3D set; pick another name"));
+    }
+    let folder = dir.join("backgrounds");
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let mut data = Vec::new();
+    body.take(MAX_BACKGROUND + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
+    if data.len() as u64 > MAX_BACKGROUND {
+        return Err(format!("the picture is over {} MB", MAX_BACKGROUND / 1024 / 1024));
+    }
+    let ext = if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "jpg"
+    } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "png"
+    } else {
+        return Err("a background is a JPEG or PNG picture".into());
+    };
+    let tmp = folder.join(format!("{}.part", random_hex(6)?));
+    std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
+    if let Some(old) = background_path(dir, &name) {
+        let _ = std::fs::remove_file(old);
+    }
+    std::fs::rename(&tmp, folder.join(format!("{name}.{ext}"))).map_err(|e| e.to_string())?;
+    Ok(name)
+}
+
+pub fn background_path(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
+    if clean_name(name).as_deref() != Some(name) {
+        return None;
+    }
+    ["jpg", "png"].iter().map(|e| dir.join("backgrounds").join(format!("{name}.{e}"))).find(|p| p.exists())
+}
+
+// --- 3D sets (bnb-set/1): a room or a 360 scene the avatar stands in, chosen like a background -------------
+pub const MAX_SET: u64 = 48 * 1024 * 1024;
+const MAX_SET_JSON: usize = 64 * 1024;
+
+fn set_id(id: &str) -> Option<&str> {
+    (!id.is_empty() && id.len() <= 48 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')).then_some(id)
+}
+
+/// The files of a zip whose entries are stored, not compressed (the store's own zips): (name, bytes).
+fn stored_zip(d: &[u8]) -> Result<Vec<(String, &[u8])>, String> {
+    let bad = || "that is not a set's zip (its files must be stored, not compressed)".to_string();
+    let u16at = |o: usize| d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
+    let u32at = |o: usize| d.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let from = d.len().saturating_sub(22 + 65535);
+    let end = (from..d.len().saturating_sub(21)).rev().find(|&o| d[o..].starts_with(b"PK\x05\x06")).ok_or_else(bad)?;
+    let (count, mut at) = (u16at(end + 10).ok_or_else(bad)?, u32at(end + 16).ok_or_else(bad)?);
+    if count > 8 {
+        return Err("a set's zip holds set.json and one media file".into());
+    }
+    let mut out = Vec::new();
+    for _ in 0..count {
+        if !d.get(at..).is_some_and(|x| x.starts_with(b"PK\x01\x02")) || u16at(at + 10) != Some(0) {
+            return Err(bad());
+        }
+        let (size, full) = (u32at(at + 20).ok_or_else(bad)?, u32at(at + 24).ok_or_else(bad)?);
+        let (nl, xl, cl) = (u16at(at + 28).ok_or_else(bad)?, u16at(at + 30).ok_or_else(bad)?, u16at(at + 32).ok_or_else(bad)?);
+        let local = u32at(at + 42).ok_or_else(bad)?;
+        let name = d.get(at + 46..at + 46 + nl).ok_or_else(bad)?;
+        if size != full || !d.get(local..).is_some_and(|x| x.starts_with(b"PK\x03\x04")) {
+            return Err(bad());
+        }
+        let data = local + 30 + u16at(local + 26).ok_or_else(bad)? + u16at(local + 28).ok_or_else(bad)?;
+        out.push((String::from_utf8_lossy(name).to_string(), d.get(data..data + size).ok_or_else(bad)?));
+        at += 46 + nl + xl + cl;
+    }
+    Ok(out)
+}
+
+/// What the page reads is checked here, once: ranges are ranges, places are places.
+fn check_set(v: &serde_json::Value) -> Result<(), String> {
+    let num = |x: &serde_json::Value, lo: f64, hi: f64| x.as_f64().is_some_and(|n| (lo..=hi).contains(&n));
+    let span = |x: &serde_json::Value, lo: f64, hi: f64| {
+        x.as_array().is_some_and(|a| a.len() == 2 && a.iter().all(|n| num(n, lo, hi)) && a[0].as_f64() < a[1].as_f64())
+    };
+    if v["format"] != "bnb-set/1" {
+        return Err("set.json: format is bnb-set/1".into());
+    }
+    let id = v["id"].as_str().and_then(set_id).ok_or("set.json: id is [a-z0-9-], 1 to 48")?;
+    if BACKGROUNDS.contains(&id) {
+        return Err(format!("{id:?} is a built-in background"));
+    }
+    if !v["title"].as_str().is_some_and(|t| (1..=60).contains(&t.chars().count()) && !t.chars().any(char::is_control)) {
+        return Err("set.json: title is text, 1 to 60".into());
+    }
+    let marks = v["marks"].as_array().filter(|m| (1..=16).contains(&m.len())).ok_or("set.json: 1 to 16 marks")?;
+    for m in marks {
+        let mark = m["id"].as_str().and_then(set_id).ok_or("set.json: a mark has an id")?;
+        let place = m["position"].as_array().is_some_and(|p| p.len() == 3 && p.iter().all(|n| num(n, -100.0, 100.0)));
+        if !place || !num(&m["facing_deg"], -360.0, 360.0) || !num(&m["clear_radius_m"], 0.1, 10.0) {
+            return Err(format!("set.json: mark {mark}: position, facing_deg, clear_radius_m"));
+        }
+        let c = &v["camera"][mark];
+        if !span(&c["arc_deg"], -180.0, 180.0) || !span(&c["distance_m"], 0.3, 50.0) || !span(&c["height_m"], 0.0, 20.0) {
+            return Err(format!("set.json: camera {mark}: arc_deg, distance_m, height_m"));
+        }
+    }
+    let equirect = match v["kind"].as_str() {
+        Some("mesh") if num(&v["floor_y"], -10.0, 10.0) => false,
+        Some("equirect") if num(&v["front_deg"], -180.0, 180.0) && num(&v["eye_height_m"], 0.1, 5.0) && num(&v["ground_radius_m"], 0.5, 200.0) => true,
+        _ => return Err("set.json: a mesh has floor_y; an equirect has front_deg, eye_height_m and ground_radius_m".into()),
+    };
+    for l in v["lights"].as_array().unwrap_or(&vec![]).iter() {
+        let color = l["color"].as_str().is_some_and(|c| c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit()));
+        let (place, n) = if equirect { (&l["at_deg"], 2) } else { (&l["from"], 3) };
+        let placed = l["type"] == "ambient" || (l["type"] == "directional" && place.as_array().is_some_and(|p| p.len() == n && p.iter().all(|x| num(x, -360.0, 360.0))));
+        if !color || !num(&l["intensity"], 0.0, 20.0) || !placed {
+            return Err("set.json: a light is ambient or directional, with color, intensity and its place".into());
+        }
+    }
+    for h in v["hide"].as_array().unwrap_or(&vec![]).iter() {
+        let when = h["when_camera_deg"].as_array().is_some_and(|a| a.len() == 2 && a.iter().all(|n| num(n, -180.0, 180.0)));
+        if !when || !h["nodes"].as_array().is_some_and(|a| a.iter().all(|n| n.is_string())) {
+            return Err("set.json: hide has nodes and when_camera_deg".into());
+        }
+    }
+    // Moving parts: the kinds known here are checked, another kind is left for a newer page.
+    let loops = v["loops"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if loops.len() > 32 {
+        return Err("set.json: at most 32 loops".into());
+    }
+    for l in loops {
+        let whole = |k: &str, lo: f64, hi: f64| l[k].as_u64().is_some_and(|n| (lo..=hi).contains(&(n as f64)));
+        let turn = num(&l["period_s"], 0.5, 60.0) && (l["phase"].is_null() || num(&l["phase"], -1.0, 1.0));
+        let ok = l["node"].is_string() && match l["type"].as_str() {
+            Some("frames") => whole("count", 2.0, 64.0) && whole("cols", 1.0, 64.0) && num(&l["fps"], 0.1, 12.0) && num(&l["du"], -1.0, 1.0) && num(&l["dv"], -1.0, 1.0),
+            Some("pulse") => turn && num(&l["min"], 0.0, 1.5) && num(&l["max"], 0.0, 1.5),
+            Some("sway") => turn && num(&l["amount_m"], 0.0, 0.3) && l["axis"].as_array().is_some_and(|a| a.len() == 3 && a.iter().all(|n| num(n, -1.0, 1.0))),
+            Some("swing") => {
+                let place = |k: &str, m: f64| l[k].as_array().is_some_and(|a| a.len() == 3 && a.iter().all(|n| num(n, -m, m)));
+                num(&l["period_s"], 3.0, 60.0) && num(&l["angle_deg"], 0.0, 25.0) && place("pivot", 100.0) && place("axis", 1.0) && (l["phase"].is_null() || num(&l["phase"], -1.0, 1.0))
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if !ok {
+            return Err("set.json: a loop is frames (count, fps, cols, du, dv), pulse (min, max, period_s), sway (axis, amount_m, period_s) or swing (pivot, axis, angle_deg, period_s), on a node".into());
+        }
+    }
+    Ok(())
+}
+
+/// A set as the store ships it: one zip of set.json and the media file it names. The same id replaces it.
+pub fn receive_set(dir: &std::path::Path, body: &mut dyn Read) -> Result<serde_json::Value, String> {
+    use sha2::{Digest, Sha256};
+    let mut data = Vec::new();
+    body.take(MAX_SET + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
+    if data.len() as u64 > MAX_SET {
+        return Err(format!("the set is over {} MB", MAX_SET / 1024 / 1024));
+    }
+    let files = stored_zip(&data)?;
+    let text = files.iter().find(|(n, b)| n == "set.json" && b.len() <= MAX_SET_JSON).ok_or("no set.json in the zip")?.1;
+    let v: serde_json::Value = serde_json::from_slice(text).map_err(|e| format!("set.json: {e}"))?;
+    check_set(&v)?;
+    let id = v["id"].as_str().unwrap_or_default().to_string();
+    if background_path(dir, &id).is_some() {
+        return Err(format!("{id:?} is an uploaded picture; remove it first"));
+    }
+    let media = files.iter().find(|(n, _)| v["file"].as_str() == Some(n) && n != "set.json").ok_or("the media file set.json names is not in the zip")?.1;
+    let sha: String = Sha256::digest(media).iter().map(|b| format!("{b:02x}")).collect();
+    if v["sha256"].as_str() != Some(sha.as_str()) {
+        return Err("the media file is not the one set.json names (its sha256 differs)".into());
+    }
+    let mesh = v["kind"] == "mesh";
+    let ext = match media {
+        m if mesh && m.starts_with(b"glTF") => "glb",
+        m if !mesh && m.starts_with(&[0xFF, 0xD8, 0xFF]) => "jpg",
+        m if !mesh && m.starts_with(b"\x89PNG\r\n\x1a\n") => "png",
+        _ => return Err("the media is a .glb for a mesh, a JPEG or PNG for a 360".into()),
+    };
+    let folder = dir.join("sets").join(&id);
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let part = folder.join(format!("{}.part", random_hex(6)?));
+    let put = |name: &str, bytes: &[u8]| std::fs::write(&part, bytes).and_then(|_| std::fs::rename(&part, folder.join(name))).map_err(|e| e.to_string());
+    let name = format!("{sha}.{ext}");
+    std::fs::write(&part, media).map_err(|e| e.to_string())?;
+    if mesh {
+        // Everything a room needs is in its one file: nothing is fetched from anywhere.
+        let j: Option<serde_json::Value> = glb_json(&part).ok().and_then(|t| serde_json::from_str(&t).ok());
+        let outside = |k: &str| j.as_ref().is_some_and(|j| j[k].as_array().is_some_and(|a| a.iter().any(|b| b.get("uri").is_some())));
+        if j.is_none() || outside("buffers") || outside("images") {
+            let _ = std::fs::remove_file(&part);
+            return Err("the room is not a self-contained glTF model (.glb)".into());
+        }
+    }
+    std::fs::rename(&part, folder.join(&name)).map_err(|e| e.to_string())?;
+    put("set.json", &serde_json::to_vec(&v).unwrap_or_default())?;
+    for f in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+        let n = f.file_name().to_string_lossy().to_string();
+        if n != "set.json" && n != name {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+    Ok(serde_json::json!({ "id": id, "title": v["title"], "kind": v["kind"], "sha256": sha }))
+}
+
+pub fn set_json(dir: &std::path::Path, id: &str) -> Option<serde_json::Value> {
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("sets").join(set_id(id)?).join("set.json")).ok()?).ok()?;
+    (v["id"] == id && set_media(dir, &v).is_some()).then_some(v)
+}
+
+fn set_media(dir: &std::path::Path, v: &serde_json::Value) -> Option<PathBuf> {
+    let (id, sha) = (set_id(v["id"].as_str()?)?, v["sha256"].as_str()?);
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    ["glb", "jpg", "png"].iter().map(|e| dir.join("sets").join(id).join(format!("{sha}.{e}"))).find(|p| p.exists())
+}
+
+pub fn set_file(dir: &std::path::Path, id: &str) -> Option<PathBuf> {
+    set_media(dir, &set_json(dir, id)?)
+}
+
+/// The sets here, by title: what the page draws them from.
+pub fn sets(dir: &std::path::Path) -> Vec<serde_json::Value> {
+    let mut v: Vec<serde_json::Value> = std::fs::read_dir(dir.join("sets"))
+        .map(|r| r.filter_map(|e| e.ok()).filter_map(|e| set_json(dir, &e.file_name().to_string_lossy())).collect())
+        .unwrap_or_default();
+    v.sort_by_key(|s| s["title"].as_str().unwrap_or_default().to_string());
+    v
+}
+
+pub fn set_ids(dir: &std::path::Path) -> Vec<String> {
+    sets(dir).iter().filter_map(|s| s["id"].as_str().map(String::from)).collect()
+}
+
+pub fn remove_set(dir: &std::path::Path, id: &str) -> bool {
+    set_id(id).is_some_and(|id| std::fs::remove_dir_all(dir.join("sets").join(id)).is_ok())
+}
+
+/// A background by the name it goes by: a built-in, an uploaded picture, or a set by its id or its title.
+pub fn background_name(dir: &std::path::Path, asked: &str) -> Option<String> {
+    if BACKGROUNDS.contains(&asked) || background_path(dir, asked).is_some() || set_json(dir, asked).is_some() {
+        return Some(asked.to_string());
+    }
+    let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let want = plain(asked);
+    let hits: Vec<String> = sets(dir)
+        .iter()
+        .filter(|s| !want.is_empty() && (plain(s["title"].as_str().unwrap_or_default()) == want || plain(s["id"].as_str().unwrap_or_default()) == want))
+        .filter_map(|s| s["id"].as_str().map(String::from))
+        .collect();
+    (hits.len() == 1).then(|| hits[0].clone())
+}
+
+/// The uploaded backgrounds, by name.
+pub fn custom_backgrounds(dir: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir.join("backgrounds"))
+        .map(|r| {
+            r.filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    n.strip_suffix(".jpg").or_else(|| n.strip_suffix(".png")).map(String::from)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+// --- props --------------------------------------------------------------------------------------
+// A prop is a small glTF model (a phone, a mug, a chair) with an attach.json saying where it goes for
+// each clip that uses it: on a humanoid bone (in VRM's normalized bone space, so one offset suits any
+// rig) or on the floor. The page shows it only while one of those clips plays; with no props, or a
+// broken one, every clip plays exactly as before.
+
+pub const MAX_PROP: u64 = 24 * 1024 * 1024;
+pub const MAX_ATTACH: u64 = 256 * 1024;
+
+/// The VRM humanoid bones a prop may hold on to, plus the floor.
+pub const PROP_BONES: &[&str] = &[
+    "floor", "hips", "spine", "chest", "upperChest", "neck", "head", "leftEye", "rightEye", "jaw",
+    "leftShoulder", "leftUpperArm", "leftLowerArm", "leftHand", "rightShoulder", "rightUpperArm", "rightLowerArm", "rightHand",
+    "leftUpperLeg", "leftLowerLeg", "leftFoot", "leftToes", "rightUpperLeg", "rightLowerLeg", "rightFoot", "rightToes",
+];
+
+fn prop_name(name: &str) -> Option<String> {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let base = base.strip_suffix(".glb").or_else(|| base.strip_suffix(".attach.json")).or_else(|| base.strip_suffix(".json")).unwrap_or(base);
+    clean_name(base)
+}
+
+/// A build's name (`santa_hat_sb.glb` -> `santa_hat_sb`), as clean as a prop's.
+pub fn build_name(f: &str) -> Option<String> {
+    let base = f.rsplit(['/', '\\']).next().unwrap_or(f);
+    let base = base.strip_suffix(".glb").or_else(|| base.strip_suffix(".GLB")).unwrap_or(base);
+    clean_name(base)
+}
+
+/// Where build `file` of prop `name` is kept: beside the prop, as `<name>~<file>.glb`.
+fn build_file(name: &str, file: &str) -> String {
+    format!("{name}~{file}.glb")
+}
+
+fn vec3(v: &serde_json::Value, what: &str) -> Result<serde_json::Value, String> {
+    let a = v.as_array().filter(|a| a.len() == 3).ok_or(format!("{what} is three numbers"))?;
+    let mut out = vec![];
+    for x in a {
+        let f = x.as_f64().filter(|f| f.is_finite() && f.abs() <= 1000.0).ok_or(format!("{what} is three numbers"))?;
+        out.push(serde_json::json!(f));
+    }
+    Ok(serde_json::Value::Array(out))
+}
+
+/// One placement: bone, position (metres), rotation (degrees, XYZ), scale. Missing fields take the
+/// prop's defaults, so a clip entry may be as small as {}.
+fn placement(v: &serde_json::Value, base: Option<&serde_json::Map<String, serde_json::Value>>, what: &str) -> Result<serde_json::Value, String> {
+    let o = v.as_object().ok_or(format!("{what} is an object"))?;
+    let pick = |k: &str| o.get(k).or_else(|| base.and_then(|b| b.get(k)));
+    let bone = pick("bone").map(|b| b.as_str().map(String::from).ok_or(format!("{what}: bone is a name"))).transpose()?.unwrap_or_else(|| "rightHand".into());
+    if !PROP_BONES.contains(&bone.as_str()) {
+        return Err(format!("{what}: bone {bone:?} is not one of {PROP_BONES:?}"));
+    }
+    let position = pick("position").map(|p| vec3(p, &format!("{what}: position"))).transpose()?.unwrap_or(serde_json::json!([0.0, 0.0, 0.0]));
+    let rotation = pick("rotation").map(|p| vec3(p, &format!("{what}: rotation"))).transpose()?.unwrap_or(serde_json::json!([0.0, 0.0, 0.0]));
+    let scale = pick("scale").map(|x| x.as_f64().filter(|f| *f > 0.001 && *f <= 100.0).ok_or(format!("{what}: scale is a number above 0"))).transpose()?.unwrap_or(1.0);
+    // scale_with: "body": the placement was made on a body whose hips stand ref_hips metres above the
+    // floor (T-pose); on another body, position and size scale by its own hip height over that.
+    let with_body = match pick("scale_with").map(|v| v.as_str()) {
+        None => false,
+        Some(Some("body")) => true,
+        Some(_) => return Err(format!("{what}: scale_with is \"body\"")),
+    };
+    let mut out = serde_json::json!({ "bone": bone, "position": position, "rotation": rotation, "scale": scale });
+    if with_body {
+        let r = pick("ref_hips").and_then(|x| x.as_f64()).filter(|f| *f > 0.1 && *f < 5.0).ok_or(format!("{what}: scale_with body needs ref_hips, the hip height in metres of the body it was made on"))?;
+        out["scale_with"] = serde_json::json!("body");
+        out["ref_hips"] = serde_json::json!(r);
+    }
+    // when: "performance": shown only in a performance video (the mic with a talk loop). Unknown
+    // values are refused, so a new condition is never silently ignored.
+    match pick("when").map(|v| v.as_str()) {
+        None => {}
+        Some(Some("performance")) => out["when"] = serde_json::json!("performance"),
+        Some(_) => return Err(format!("{what}: when is \"performance\"")),
+    }
+    // show: [on, off] seconds into the clip; the prop shows only in that window.
+    if let Some(v) = pick("show") {
+        let a = v.as_array().filter(|a| a.len() == 2).ok_or(format!("{what}: show is [on, off] in seconds"))?;
+        let on = a[0].as_f64().filter(|f| f.is_finite() && *f >= 0.0 && *f <= 3600.0).ok_or(format!("{what}: show is [on, off] in seconds"))?;
+        let off = a[1].as_f64().filter(|f| f.is_finite() && *f > on && *f <= 3600.0).ok_or(format!("{what}: show is [on, off], off after on"))?;
+        out["show"] = serde_json::json!([on, off]);
+    }
+    // file: this placement wears another build of the prop (a Santa hat made per hair family), a .glb
+    // sent beside the prop's own as ?file=. Only the placement's own key: the prop's default `file` in a
+    // pack's attach.json names its main .glb, not a build.
+    if let Some(v) = o.get("file") {
+        let f = v.as_str().and_then(build_name).ok_or(format!("{what}: file names a .glb"))?;
+        out["file"] = serde_json::json!(f);
+    }
+    // The prop's own glTF animation: prop_loop loops while it shows; prop_anim plays once at each `at` time.
+    // Bots & Borgs writes a loop as its bare name ("prop_loop": "storm", the thundercloud) or as {name}.
+    let anim_name = |v: &serde_json::Value, key: &str| -> Result<String, String> {
+        v.as_str().or_else(|| v.get("name").and_then(|n| n.as_str())).filter(|n| !n.is_empty() && n.len() <= 128).map(String::from).ok_or(format!("{what}: {key} needs a name"))
+    };
+    if let Some(v) = pick("prop_loop") {
+        out["prop_loop"] = serde_json::json!({ "name": anim_name(v, "prop_loop")? });
+    }
+    if let Some(v) = pick("prop_anim") {
+        let name = anim_name(v, "prop_anim")?;
+        let mut times = vec![];
+        for t in v.get("at").and_then(|a| a.as_array()).ok_or(format!("{what}: prop_anim needs at, a list of seconds"))? {
+            times.push(t.as_f64().filter(|f| f.is_finite() && *f >= 0.0 && *f <= 3600.0).ok_or(format!("{what}: prop_anim at is seconds"))?);
+        }
+        if times.is_empty() || times.len() > 64 {
+            return Err(format!("{what}: prop_anim at lists 1 to 64 times"));
+        }
+        out["prop_anim"] = serde_json::json!({ "name": name, "at": times });
+    }
+    Ok(out)
+}
+
+fn placements(v: Option<&serde_json::Value>, base: &serde_json::Map<String, serde_json::Value>, what: &str) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let mut out = serde_json::Map::new();
+    let Some(v) = v else { return Ok(out) };
+    let m = v.as_object().ok_or(format!("{what} maps clip names to placements"))?;
+    for (k, p) in m {
+        let n = clean_name(k).ok_or(format!("{what}: a clip needs a name"))?;
+        // Bots & Borgs props 1 gives a clip a standard and a broad placement: the page plays the
+        // standard version of a clip, so that one is used; broad rides along for a broad body later.
+        // A placement of its own (bone, position...) wins: that is also how a saved attach reads back.
+        let own = ["bone", "position", "rotation", "scale"].iter().any(|k| p.get(*k).is_some());
+        let main = if own { p } else { p.get("standard").or_else(|| p.get("broad")).unwrap_or(p) };
+        let mut one = placement(main, Some(base), &format!("{what} {n}"))?;
+        if let Some(b) = p.get("broad") {
+            one["broad"] = placement(b, Some(base), &format!("{what} {n} broad"))?;
+        }
+        out.insert(n.clone(), one);
+    }
+    Ok(out)
+}
+
+/// attach.json, checked and filled in: {bone, position, rotation, scale, clips: {clip: placement},
+/// fits: {vrm sha256: {clips: {...}}}}. At least one clip, or the prop would never show.
+pub fn parse_attach(text: &str) -> Result<serde_json::Value, String> {
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("attach.json is not JSON: {e}"))?;
+    let o = v.as_object().ok_or("attach.json is an object")?;
+    let clips = placements(o.get("clips"), o, "clips")?;
+    if clips.is_empty() {
+        return Err("attach.json names no clips: a prop shows only while a clip it lists plays".into());
+    }
+    let mut fits = serde_json::Map::new();
+    if let Some(f) = o.get("fits") {
+        for (hash, fit) in f.as_object().ok_or("fits maps a VRM's sha256 to its own clips")? {
+            let h = hash.to_ascii_lowercase();
+            if h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(format!("fits: {hash:?} is not a sha256"));
+            }
+            // A body the store says this prop does not fit: `unsupported` (true, or {clips, reason}), with or
+            // without clips of its own. Keyed by the body's sha256, so it holds for a lent model too (no store body).
+            let c = match fit.get("clips") {
+                None | Some(serde_json::Value::Null) if fit.get("unsupported").is_some() => serde_json::Map::new(),
+                cl => placements(cl, o, &format!("fits {}", &h[..8]))?,
+            };
+            let mut entry = serde_json::json!({ "clips": c });
+            match fit.get("unsupported") {
+                None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => {}
+                Some(serde_json::Value::Bool(true)) => entry["unsupported"] = serde_json::json!({ "clips": [], "reason": "" }),
+                Some(u) => {
+                    let clips: Vec<String> = match u.get("clips") {
+                        None | Some(serde_json::Value::Null) => vec![],
+                        Some(cl) => cl.as_array().ok_or("fits: unsupported clips is a list")?
+                            .iter().map(|c| c.as_str().and_then(clean_name).ok_or("fits: an unsupported clip is a name")).collect::<Result<_, _>>()?,
+                    };
+                    let reason: String = u.get("reason").and_then(|r| r.as_str()).unwrap_or("").chars().take(300).collect();
+                    entry["unsupported"] = serde_json::json!({ "clips": clips, "reason": reason });
+                }
+            }
+            fits.insert(h, entry);
+        }
+    }
+    // unsupported_on (Bots & Borgs): [{bodies: [store body], clips: [clip] (none = every clip), reason}]:
+    // on those bodies the prop stays off for those clips, since it does not fit them.
+    let mut unsupported = vec![];
+    // `unsupported` is how a saved attach.json reads back.
+    if let Some(u) = o.get("unsupported_on").or_else(|| o.get("unsupported")) {
+        for e in u.as_array().ok_or("unsupported_on is a list")? {
+            let bodies: Vec<String> = e.get("bodies").and_then(|b| b.as_array()).ok_or("unsupported_on: each entry names its bodies")?
+                .iter().map(|b| b.as_str().and_then(store_body).ok_or("unsupported_on: a body is a store body name")).collect::<Result<_, _>>()?;
+            if bodies.is_empty() {
+                return Err("unsupported_on: each entry names its bodies".into());
+            }
+            let clips: Vec<String> = match e.get("clips") {
+                None | Some(serde_json::Value::Null) => vec![],
+                Some(c) => c.as_array().ok_or("unsupported_on: clips is a list")?
+                    .iter().map(|c| c.as_str().and_then(clean_name).ok_or("unsupported_on: a clip is a name")).collect::<Result<_, _>>()?,
+            };
+            let reason: String = e.get("reason").and_then(|r| r.as_str()).unwrap_or("").chars().take(300).collect();
+            unsupported.push(serde_json::json!({ "bodies": bodies, "clips": clips, "reason": reason }));
+        }
+    }
+    // families (Bots & Borgs): {name: {bodies: [store body], bone, position, rotation, file}}: where the prop sits on
+    // those bodies, and the build of it they wear, whatever the clip.
+    let mut families = serde_json::Map::new();
+    if let Some(f) = o.get("families").filter(|f| !f.is_null()) {
+        for (name, seat) in f.as_object().ok_or("families maps a name to a seat")? {
+            let bodies: Vec<String> = seat.get("bodies").and_then(|b| b.as_array()).filter(|b| !b.is_empty()).ok_or(format!("families {name}: names its bodies"))?
+                .iter().map(|b| b.as_str().and_then(store_body).ok_or(format!("families {name}: a body is a store body name"))).collect::<Result<_, _>>()?;
+            let mut one = placement(seat, None, &format!("families {name}"))?;
+            one["bodies"] = serde_json::json!(bodies);
+            families.insert(name.chars().take(64).collect(), one);
+        }
+    }
+    Ok(serde_json::json!({ "clips": clips, "fits": fits, "unsupported": unsupported, "families": families }))
+}
+
+/// Store a prop's model (a .glb, not an avatar or a clip) or its attach.json, told apart by content.
+/// The same name replaces it. Returns the name and which part came.
+#[cfg(test)]
+pub fn receive_prop(dir: &std::path::Path, name: &str, body: &mut dyn Read) -> Result<(String, &'static str), String> {
+    receive_prop_build(dir, name, None, body)
+}
+
+/// The same, with `file`: another build of the prop's model (only a .glb), worn by a placement that names it.
+pub fn receive_prop_build(dir: &std::path::Path, name: &str, file: Option<&str>, body: &mut dyn Read) -> Result<(String, &'static str), String> {
+    let name = prop_name(name).ok_or("the prop needs a name")?;
+    let build = file.map(|f| build_name(f).ok_or("file names a .glb")).transpose()?;
+    let folder = dir.join("props");
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let mut data = Vec::new();
+    body.take(MAX_PROP + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
+    if data.len() as u64 > MAX_PROP {
+        return Err(format!("the prop is over {} MB", MAX_PROP / 1024 / 1024));
+    }
+    let tmp = folder.join(format!("{}.part", random_hex(6)?));
+    let (part, file) = if data.starts_with(b"glTF") {
+        std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
+        let text = glb_json(&tmp).map_err(|_| "that is not a glTF model (.glb)".to_string());
+        let bad = match text {
+            Err(e) => Some(e),
+            Ok(t) if t.contains("VRMC_vrm_animation") => Some("that is a motion clip: upload it to /agent/v1/animations".into()),
+            Ok(t) if t.contains("\"VRMC_vrm\"") || t.contains("\"VRM\"") => Some("that is an avatar: upload it to /agent/v1/avatars".into()),
+            Ok(_) => None,
+        };
+        if let Some(e) = bad {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        match &build {
+            Some(b) => ("build", build_file(&name, b)),
+            None => ("model", format!("{name}.glb")),
+        }
+    } else {
+        if build.is_some() {
+            return Err("a build (?file=) is a .glb model; the attach.json goes without it".into());
+        }
+        if data.len() as u64 > MAX_ATTACH {
+            return Err("attach.json is too big".into());
+        }
+        let text = String::from_utf8(data).map_err(|_| "a prop is a .glb model or its attach.json".to_string())?;
+        if !text.trim_start().starts_with('{') {
+            return Err("a prop is a .glb model or its attach.json".into());
+        }
+        let v = parse_attach(&text)?;
+        std::fs::write(&tmp, serde_json::to_vec(&v).unwrap_or_default()).map_err(|e| e.to_string())?;
+        ("attach", format!("{name}.json"))
+    };
+    std::fs::rename(&tmp, folder.join(file)).map_err(|e| e.to_string())?;
+    Ok((name, part))
+}
+
+pub fn prop_model(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
+    (clean_name(name).as_deref() == Some(name)).then(|| dir.join("props").join(format!("{name}.glb"))).filter(|p| p.exists())
+}
+
+pub fn prop_build(dir: &std::path::Path, name: &str, file: &str) -> Option<PathBuf> {
+    (clean_name(name).as_deref() == Some(name) && build_name(file).as_deref() == Some(file))
+        .then(|| dir.join("props").join(build_file(name, file)))
+        .filter(|p| p.exists())
+}
+
+/// The props the page can use: both parts there and the attach still valid. `rev` changes with
+/// either file, so the page loads a replaced one again.
+pub fn props(dir: &std::path::Path) -> Vec<serde_json::Value> {
+    let folder = dir.join("props");
+    let mut names: Vec<String> = std::fs::read_dir(&folder)
+        .map(|r| r.filter_map(|e| e.ok()).filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".glb").map(String::from)).collect())
+        .unwrap_or_default();
+    names.sort();
+    // Builds (`<name>~<file>.glb`) ride with their prop: {file: rev}.
+    let (builds, mut names): (Vec<String>, Vec<String>) = names.into_iter().partition(|n| n.contains('~'));
+    names.retain(|n| clean_name(n).as_deref() == Some(n.as_str()));
+    names
+        .into_iter()
+        .filter_map(|n| {
+            let model = folder.join(format!("{n}.glb"));
+            let attach_path = folder.join(format!("{n}.json"));
+            let attach = parse_attach(&std::fs::read_to_string(&attach_path).ok()?).ok()?;
+            let stamp = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis()).unwrap_or(0)));
+            let (a, b) = (stamp(&model)?, stamp(&attach_path)?);
+            let mut files = serde_json::Map::new();
+            for full in builds.iter().filter(|x| x.split_once('~').map(|(p, _)| p) == Some(n.as_str())) {
+                let f = &full[n.len() + 1..];
+                if let Some(s) = stamp(&folder.join(format!("{full}.glb"))).filter(|_| build_name(f).as_deref() == Some(f)) {
+                    files.insert(f.to_string(), serde_json::json!(format!("{}-{}", s.0, s.1)));
+                }
+            }
+            Some(serde_json::json!({ "name": n, "rev": format!("{}-{}-{}-{}", a.0, a.1, b.0, b.1), "clips": attach["clips"], "fits": attach["fits"], "files": files, "unsupported": attach["unsupported"], "families": attach["families"] }))
+        })
+        .collect()
+}
+
+/// Every prop file of that name, both parts. False when there was none.
+pub fn remove_prop(dir: &std::path::Path, name: &str) -> bool {
+    if clean_name(name).as_deref() != Some(name) {
+        return false;
+    }
+    let mut any = false;
+    for e in ["glb", "json"] {
+        any |= std::fs::remove_file(dir.join("props").join(format!("{name}.{e}"))).is_ok();
+    }
+    let builds: Vec<PathBuf> = std::fs::read_dir(dir.join("props"))
+        .map(|r| r.filter_map(|e| e.ok()).map(|e| e.path()).collect())
+        .unwrap_or_default();
+    for p in builds {
+        let n = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+        if n.strip_suffix(".glb").and_then(|x| x.split_once('~')).map(|(a, _)| a) == Some(name) {
+            any |= std::fs::remove_file(&p).is_ok();
+        }
+    }
+    any
+}
+
+/// Where a clip of this name is on disk.
+/// A body's sha256 as a folder name: exactly 64 hex digits, lower case.
+pub fn body_sha(s: &str) -> Option<String> {
+    let s = s.trim().to_ascii_lowercase();
+    (s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())).then_some(s)
+}
+
+/// A clip fitted to one body (Bots & Borgs body fit: the same clip, re-aimed for that body's proportions),
+/// kept beside the shipped one under animations/fit/<the body's sha256>/.
+pub fn fitted_clip_path(dir: &std::path::Path, name: &str, sha: &str) -> Option<PathBuf> {
+    let sha = body_sha(sha)?;
+    let name = clean_name(name)?;
+    ["vrma", "fbx"].iter().map(|e| dir.join("animations").join("fit").join(&sha).join(format!("{name}.{e}"))).find(|p| p.exists())
+}
+
+/// How many fitted clips each body has.
+pub fn fitted_clips(dir: &std::path::Path) -> BTreeMap<String, usize> {
+    let mut out = BTreeMap::new();
+    if let Ok(rd) = std::fs::read_dir(dir.join("animations").join("fit")) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if body_sha(&n).is_some() {
+                let c = std::fs::read_dir(e.path()).map(|r| r.flatten().filter(|f| f.path().extension().is_some_and(|x| x == "vrma" || x == "fbx")).count()).unwrap_or(0);
+                out.insert(n, c);
+            }
+        }
+    }
+    out
+}
+
+/// Store a clip fitted to one body. The same name for that body replaces it.
+pub fn receive_fitted_clip(dir: &std::path::Path, name: &str, sha: &str, body: &mut dyn Read) -> Result<String, String> {
+    let sha = body_sha(sha).ok_or("for is a body's sha256")?;
+    let sub = dir.join("animations").join("fit").join(&sha);
+    std::fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
+    // The same checks as any clip, in the body's own folder.
+    let tmpdir = dir.join("fit-tmp").join(random_hex(6)?);
+    let got = receive_clip(&tmpdir, name, body);
+    let out = got.and_then(|n| {
+        let src = clip_path(&tmpdir, &n).ok_or("the clip did not land")?;
+        if let Some(old) = fitted_clip_path(dir, &n, &sha) {
+            let _ = std::fs::remove_file(old);
+        }
+        let dst = sub.join(src.file_name().unwrap());
+        std::fs::rename(&src, &dst).or_else(|_| std::fs::copy(&src, &dst).map(|_| ())).map_err(|e| e.to_string())?;
+        Ok(n)
+    });
+    let _ = std::fs::remove_dir_all(&tmpdir);
+    out
+}
+
+/// Forget every clip fitted to one body (its owner unlinked it, or it left the page).
+pub fn remove_fitted_clips(dir: &std::path::Path, sha: &str) -> Result<bool, String> {
+    let sha = body_sha(sha).ok_or("for is a body's sha256")?;
+    let sub = dir.join("animations").join("fit").join(sha);
+    if !sub.exists() {
+        return Ok(false);
+    }
+    std::fs::remove_dir_all(sub).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+pub fn clip_path(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
+    ["vrma", "fbx"].iter().map(|e| dir.join("animations").join(format!("{name}.{e}"))).find(|p| p.exists())
+}
+
+/// Store a motion clip: a VRMA, or an FBX such as Mixamo's, told apart by their contents. The page
+/// fits an FBX to whichever avatar is showing when it plays.
+pub fn receive_clip(dir: &std::path::Path, name: &str, body: &mut dyn Read) -> Result<String, String> {
+    let name = clean_name(name).ok_or("the clip needs a name")?;
+    let folder = dir.join("animations");
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let tmp = folder.join(format!("{}.part", random_hex(6)?));
+    let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    let n = std::io::copy(&mut body.take(MAX_CLIP + 1), &mut f).map_err(|e| e.to_string());
+    drop(f);
+    let kind = n.and_then(|n| if n > MAX_CLIP { Err(format!("the clip is over {} MB", MAX_CLIP / 1024 / 1024)) } else { Ok(()) }).and_then(|_| clip_kind(&tmp));
+    match kind {
+        Ok(ext) => {
+            // A new upload of the same name replaces it, in either form.
+            if let Some(old) = clip_path(dir, &name) {
+                let _ = std::fs::remove_file(old);
+            }
+            std::fs::rename(&tmp, folder.join(format!("{name}.{ext}"))).map_err(|e| e.to_string())?;
+            Ok(name)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+fn clip_kind(path: &std::path::Path) -> Result<&'static str, String> {
+    let mut head = [0u8; 20];
+    let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)).map_err(|e| e.to_string())?;
+    if head[..n].starts_with(b"Kaydara FBX Binary") || head[..n].starts_with(b"; FBX") {
+        return Ok("fbx");
+    }
+    let refuse = "that is not a motion clip: use a .vrma or an .fbx (a Mixamo one, say)";
+    let text = glb_json(path).map_err(|_| refuse.to_string())?;
+    if text.contains("VRMC_vrm_animation") { Ok("vrma") } else { Err(refuse.into()) }
+}
+
+pub fn check_vrm(path: &std::path::Path) -> Result<(), String> {
+    let text = glb_json(path).map_err(|e| e.replace("a model file", "a VRM file"))?;
+    if text.contains("\"VRMC_vrm\"") || text.contains("\"VRM\"") {
+        Ok(())
+    } else {
+        Err("that is a glTF model but not a VRM (no VRM extension)".into())
+    }
+}
+
+/// The JSON chunk of a binary glTF, or why this is not one.
+fn glb_json(path: &std::path::Path) -> Result<String, String> {
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut head = [0u8; 20];
+    f.read_exact(&mut head).map_err(|_| "that is not a VRM file (too short)".to_string())?;
+    if &head[0..4] != b"glTF" || &head[16..20] != b"JSON" {
+        return Err("that is not a VRM file (no glTF header)".into());
+    }
+    let n = u32::from_le_bytes([head[12], head[13], head[14], head[15]]) as u64;
+    if n > 64 * 1024 * 1024 {
+        return Err("that is not a VRM file (bad glTF header)".into());
+    }
+    let mut json = Vec::new();
+    f.take(n).read_to_end(&mut json).map_err(|e| e.to_string())?;
+    Ok(String::from_utf8_lossy(&json).into_owned())
+}
+
+/// How long a .vrma plays: the last key of its longest track.
+pub fn clip_seconds(path: &std::path::Path) -> Option<f64> {
+    let j: serde_json::Value = serde_json::from_str(&glb_json(path).ok()?).ok()?;
+    let a = j["animations"].as_array()?.first()?;
+    let mut end: f64 = 0.0;
+    for s in a["samplers"].as_array()? {
+        end = end.max(j["accessors"][s["input"].as_u64()? as usize]["max"][0].as_f64().unwrap_or(0.0));
+    }
+    (end > 0.0).then_some(end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("avatarx-store-{}", random_hex(6).unwrap()));
+        std::fs::create_dir_all(d.join("avatars")).unwrap();
+        d
+    }
+
+    fn glb(json: &str) -> Vec<u8> {
+        let mut v = b"glTF".to_vec();
+        v.extend(2u32.to_le_bytes());
+        v.extend(((20 + json.len()) as u32).to_le_bytes());
+        v.extend((json.len() as u32).to_le_bytes());
+        v.extend(b"JSON");
+        v.extend(json.as_bytes());
+        v
+    }
+
+    #[test]
+    fn upload_takes_a_vrm_and_refuses_the_rest() {
+        let d = dir();
+        let good = glb(r#"{"extensions":{"VRMC_vrm":{}}}"#);
+        let (id, n) = receive_vrm(&d, &mut good.as_slice()).unwrap();
+        assert_eq!(n, good.len() as u64);
+        assert!(d.join("avatars").join(format!("{id}.vrm")).exists());
+        let plain = glb(r#"{"asset":{}}"#);
+        assert!(receive_vrm(&d, &mut plain.as_slice()).unwrap_err().contains("not a VRM"));
+        assert!(receive_vrm(&d, &mut &b"<html>hello there, not a model</html>"[..]).is_err());
+        assert_eq!(std::fs::read_dir(d.join("avatars")).unwrap().count(), 1, "refused files are gone");
+    }
+
+    #[test]
+    fn clips_are_told_apart_by_content_and_their_names_are_safe() {
+        let d = dir();
+        let vrma = glb(r#"{"extensions":{"VRMC_vrm_animation":{}}}"#);
+        assert_eq!(receive_clip(&d, "../../Evil Name.vrma", &mut vrma.as_slice()).unwrap(), "evil_name");
+        let fbx = b"Kaydara FBX Binary  \0rest of a file".to_vec();
+        assert_eq!(receive_clip(&d, "Dancing Twerk.fbx", &mut fbx.as_slice()).unwrap(), "dancing_twerk");
+        assert!(d.join("animations/dancing_twerk.fbx").exists());
+        let vrm = glb(r#"{"extensions":{"VRMC_vrm":{}}}"#);
+        assert!(receive_clip(&d, "x", &mut vrm.as_slice()).unwrap_err().contains("not a motion clip"));
+        assert!(receive_clip(&d, "y", &mut &b"<html>nope, not a clip at all</html>"[..]).is_err());
+        assert_eq!(animations(&d), ["dancing_twerk", "evil_name"], "refused files are gone");
+        // The same name replaces, across forms.
+        assert_eq!(receive_clip(&d, "dancing_twerk.vrma", &mut vrma.as_slice()).unwrap(), "dancing_twerk");
+        assert_eq!(animations(&d).len(), 2);
+        assert!(clip_path(&d, "dancing_twerk").unwrap().to_string_lossy().ends_with(".vrma"));
+    }
+
+    #[test]
+    fn patch_checks_every_value() {
+        let mut s = Store::open(dir()).unwrap();
+        assert!(s.apply(Patch { active: Some("nope".into()), ..Default::default() }).is_err());
+        assert!(s.apply(Patch { background: Some("nope".into()), ..Default::default() }).is_err());
+        assert!(s.apply(Patch { zoom: Some(99.0), ..Default::default() }).is_err());
+        assert!(s.apply(Patch { mood: Some("nope".into()), ..Default::default() }).is_err());
+        s.apply(Patch { zoom: Some(1.5), mood: Some("happy".into()), ..Default::default() }).unwrap();
+        assert_eq!(s.state.zoom, 1.5);
+        assert!(serde_json::from_str::<Patch>(r#"{"password":"x"}"#).is_err(), "unknown fields are refused");
+    }
+
+    #[test]
+    fn first_avatar_becomes_active_and_removing_moves_on() {
+        let mut s = Store::open(dir()).unwrap();
+        for id in ["a", "b"] {
+            s.add_avatar(Avatar { id: id.into(), name: id.into(), size: 1, voice: String::new(), ..Default::default() }).unwrap();
+        }
+        assert_eq!(s.state.active.as_deref(), Some("a"));
+        assert!(s.remove_avatar("a").unwrap());
+        assert_eq!(s.state.active.as_deref(), Some("b"));
+        assert!(!s.remove_avatar("a").unwrap());
+    }
+
+    #[test]
+    fn each_avatar_keeps_its_own_voice_and_none_is_assumed() {
+        let mut s = Store::open(dir()).unwrap();
+        assert!(s.apply(Patch { voice: Some("marin".into()), ..Default::default() }).is_err(), "no avatar yet");
+        for id in ["her", "him"] {
+            s.add_avatar(Avatar { id: id.into(), name: id.into(), size: 1, voice: String::new(), ..Default::default() }).unwrap();
+        }
+        assert_eq!(s.voice(""), "", "nothing picks one silently");
+        assert!(s.apply(Patch { voice: Some("nonesuch".into()), ..Default::default() }).is_err());
+        s.apply(Patch { voice: Some("marin".into()), ..Default::default() }).unwrap();
+        assert_eq!(s.voice(""), "marin");
+        s.apply(Patch { active: Some("him".into()), ..Default::default() }).unwrap();
+        assert_eq!(s.voice(""), "", "another body does not inherit it");
+        assert_eq!(s.voice("cedar"), "cedar", "the server's setting is the fallback");
+        s.apply(Patch { voice: Some("ash".into()), ..Default::default() }).unwrap();
+        s.apply(Patch { active: Some("her".into()), ..Default::default() }).unwrap();
+        assert_eq!(s.voice("cedar"), "marin", "and each keeps its own");
+    }
+
+    #[test]
+    fn a_replaced_avatar_keeps_its_name_voice_place_and_showing() {
+        let mut s = Store::open(dir()).unwrap();
+        for id in ["a", "b"] {
+            s.add_avatar(Avatar { id: id.into(), name: format!("{id}-name"), size: 1, voice: String::new(), ..Default::default() }).unwrap();
+        }
+        s.apply(Patch { active: Some("b".into()), voice: Some("cedar".into()), ..Default::default() }).unwrap();
+        let n = Avatar { id: "c".into(), name: "ignored".into(), size: 2, voice: String::new(), ..Default::default() };
+        assert!(s.replace_avatar("b", n).unwrap());
+        let ids: Vec<&str> = s.state.avatars.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["a", "c"]);
+        assert_eq!(s.state.active.as_deref(), Some("c"));
+        assert_eq!(s.state.avatars[1].name, "b-name");
+        assert_eq!(s.voice(""), "cedar");
+        // Replacing one that is not showing leaves the showing one alone.
+        assert!(s.replace_avatar("a", Avatar { id: "d".into(), name: String::new(), size: 3, voice: String::new(), ..Default::default() }).unwrap());
+        assert_eq!(s.state.active.as_deref(), Some("c"));
+        // An unknown old id just adds it.
+        assert!(!s.replace_avatar("zz", Avatar { id: "e".into(), name: "e".into(), size: 1, voice: String::new(), ..Default::default() }).unwrap());
+        assert_eq!(s.state.avatars.len(), 3);
+    }
+
+    fn roles(pairs: &[(&str, &str)]) -> Patch {
+        Patch { roles: Some(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()), ..Default::default() }
+    }
+
+    #[test]
+    fn roles_fall_back_to_the_page_and_follow_replacement_and_removal() {
+        let mut s = Store::open(dir()).unwrap();
+        assert_eq!(s.role_avatar("public"), None, "no avatar at all");
+        for id in ["a", "b", "c"] {
+            s.add_avatar(Avatar { id: id.into(), name: id.into(), size: 1, voice: String::new(), ..Default::default() }).unwrap();
+        }
+        // Nothing assigned: every role shows the page's own, as before roles existed.
+        for r in ROLES {
+            assert_eq!(s.role_avatar(r).as_deref(), Some("a"));
+        }
+        s.apply(roles(&[("public", "b"), ("assistant", "c")])).unwrap();
+        assert_eq!(s.role_avatar("public").as_deref(), Some("b"));
+        assert_eq!(s.role_avatar("assistant").as_deref(), Some("c"));
+        assert_eq!(s.role_avatar("personal").as_deref(), Some("a"));
+        // private is personal, and setting it moves the page.
+        s.apply(roles(&[("private", "c")])).unwrap();
+        assert_eq!(s.state.active.as_deref(), Some("c"));
+        // A live update of b keeps its role.
+        assert!(s.replace_avatar("b", Avatar { id: "b2".into(), name: String::new(), size: 2, voice: String::new(), ..Default::default() }).unwrap());
+        assert_eq!(s.role_avatar("public").as_deref(), Some("b2"));
+        // Removing an assigned avatar unsets its role, which falls back to the page's.
+        assert!(s.remove_avatar("b2").unwrap());
+        assert!(!s.state.roles.contains_key("public"));
+        assert_eq!(s.role_avatar("public").as_deref(), Some("c"));
+        // Unset by an empty id.
+        s.apply(roles(&[("assistant", "")])).unwrap();
+        assert_eq!(s.role_avatar("assistant").as_deref(), Some("c"));
+        // Saved and read back.
+        let again = Store::open(s.dir.clone()).unwrap();
+        assert_eq!(again.state.active.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn a_bad_role_patch_changes_nothing() {
+        let mut s = Store::open(dir()).unwrap();
+        for id in ["a", "b"] {
+            s.add_avatar(Avatar { id: id.into(), name: id.into(), size: 1, voice: String::new(), ..Default::default() }).unwrap();
+        }
+        assert!(s.apply(roles(&[("public", "b"), ("vip", "a")])).is_err(), "unknown role");
+        assert!(s.apply(roles(&[("public", "b"), ("assistant", "zz")])).is_err(), "unknown avatar");
+        assert!(s.apply(roles(&[("public", "b"), ("personal", "")])).is_err(), "personal cannot be unset");
+        assert!(s.state.roles.is_empty(), "nothing of a refused patch applied");
+        assert_eq!(role_name(" Private "), Some("personal"));
+        assert_eq!(role_name("owner"), None);
+    }
+
+    /// A zip with its files stored, as the store makes them.
+    fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let (mut out, mut dir) = (Vec::new(), Vec::new());
+        for (n, b) in files {
+            let at = out.len() as u32;
+            let sizes = [(b.len() as u32).to_le_bytes(), (b.len() as u32).to_le_bytes()].concat();
+            let nl = (n.len() as u16).to_le_bytes();
+            out.extend([&b"PK\x03\x04\x14\0\0\0\0\0\0\0\0\0\0\0\0\0"[..], &sizes, &nl, &[0, 0], n.as_bytes(), b].concat());
+            dir.extend([&b"PK\x01\x02\x14\0\x14\0\0\0\0\0\0\0\0\0\0\0\0\0"[..], &sizes, &nl, &[0; 12], &at.to_le_bytes(), n.as_bytes()].concat());
+        }
+        let (at, len, n) = ((out.len() as u32).to_le_bytes(), (dir.len() as u32).to_le_bytes(), (files.len() as u16).to_le_bytes());
+        out.extend(dir);
+        out.extend([&b"PK\x05\x06\0\0\0\0"[..], &n, &n, &len, &at, &[0, 0]].concat());
+        out
+    }
+
+    fn set_doc(id: &str, media: &[u8]) -> serde_json::Value {
+        use sha2::{Digest, Sha256};
+        let sha: String = Sha256::digest(media).iter().map(|b| format!("{b:02x}")).collect();
+        serde_json::json!({ "format": "bnb-set/1", "id": id, "title": "Test Beach, Day", "file": "beach.jpg", "sha256": sha, "kind": "equirect", "size": [4096, 2048],
+            "front_deg": -30, "eye_height_m": 1.5, "ground_radius_m": 12, "marks": [{ "id": "main", "use": ["stand"], "position": [0, 0, 0], "facing_deg": 0, "clear_radius_m": 2 }],
+            "camera": { "main": { "arc_deg": [-180, 180], "distance_m": [2, 5], "height_m": [0.8, 2] } }, "env_hdr": null,
+            "lights": [{ "type": "directional", "color": "#ffeecc", "intensity": 2, "at_deg": [150, 9] }] })
+    }
+
+    #[test]
+    fn a_set_is_kept_chosen_by_its_title_and_checked() {
+        let d = dir();
+        let jpg = [&[0xFFu8, 0xD8, 0xFF, 0xE0][..], b"a wide picture"].concat();
+        let doc = set_doc("test-beach", &jpg);
+        let put = |v: &serde_json::Value, media: &[u8]| receive_set(&d, &mut zip(&[("set.json", v.to_string().as_bytes()), ("beach.jpg", media)]).as_slice());
+        assert_eq!(put(&doc, &jpg).unwrap()["id"], "test-beach");
+        assert_eq!(set_ids(&d), ["test-beach"]);
+        for said in ["test-beach", "Test Beach, Day", "test beach day", "TEST BEACH DAY"] {
+            assert_eq!(background_name(&d, said).as_deref(), Some("test-beach"), "{said}");
+        }
+        assert_eq!(background_name(&d, "beach"), None);
+        assert_eq!(background_name(&d, ""), None);
+        assert_eq!(background_name(&d, "nebula").as_deref(), Some("nebula"));
+        let mut s = Store::open(d.clone()).unwrap();
+        s.apply(Patch { background: Some("Test Beach, Day".into()), ..Default::default() }).unwrap();
+        assert_eq!(s.state.background, "test-beach", "kept by its id");
+        // A new version replaces it, and the old file goes.
+        let newer = [&jpg[..], b"er"].concat();
+        put(&set_doc("test-beach", &newer), &newer).unwrap();
+        assert_eq!(std::fs::read_dir(d.join("sets/test-beach")).unwrap().count(), 2);
+        assert!(set_file(&d, "test-beach").is_some());
+        // What is refused leaves what is there alone.
+        assert!(put(&doc, b"\xFF\xD8\xFFanother").unwrap_err().contains("sha256"));
+        for (k, bad) in [("format", serde_json::json!("bnb-set/2")), ("id", "../x".into()), ("id", "nebula".into()), ("title", "".into()), ("marks", serde_json::json!([])),
+            ("camera", serde_json::json!({})), ("front_deg", serde_json::json!(null)), ("ground_radius_m", serde_json::json!(0)), ("file", "other.jpg".into()), ("file", "set.json".into()),
+            ("kind", "mesh".into()), ("lights", serde_json::json!([{ "type": "directional", "color": "#ffeecc", "intensity": 2 }])), ("lights", serde_json::json!([{ "type": "ambient", "color": "red", "intensity": 2 }])),
+            ("hide", serde_json::json!([{ "nodes": [1], "when_camera_deg": [0, 1] }])),
+            ("loops", serde_json::json!([{ "node": "a", "type": "pulse", "min": 0, "max": 1, "period_s": 0.1 }])), ("loops", serde_json::json!([{ "node": "a", "type": "frames", "count": 0, "fps": 8, "cols": 4, "du": 0.1, "dv": 0 }])),
+            ("loops", serde_json::json!([{ "node": "a", "type": "frames", "count": 8, "fps": 8, "cols": 0, "du": 0.1, "dv": 0 }])), ("loops", serde_json::json!([{ "node": "a", "type": "sway", "axis": [0, 1], "amount_m": 0.1, "period_s": 2 }])),
+            ("loops", serde_json::json!([{ "node": "a", "type": "swing", "pivot": [0, 1, 0], "axis": [0, 0, 1], "angle_deg": 90, "period_s": 4 }])),
+            ("loops", serde_json::json!([{ "node": "a", "type": "swing", "pivot": [0, 1], "axis": [0, 0, 1], "angle_deg": 9, "period_s": 4 }])),
+            ("loops", serde_json::json!([{ "type": "later" }]))] {
+            let mut v = doc.clone();
+            v[k] = bad.clone();
+            assert!(put(&v, &jpg).is_err(), "{k} {bad}");
+        }
+        let mut moving = doc.clone();
+        moving["loops"] = serde_json::json!([{ "node": "bars", "type": "frames", "count": 8, "fps": 8, "cols": 4, "du": 0.1, "dv": 0.1 },
+            { "node": "ring", "type": "pulse", "min": 0.4, "max": 1.2, "period_s": 3 }, { "node": "x", "type": "a later kind" }]);
+        assert!(put(&moving, &jpg).is_ok(), "known loops, and kinds a newer page may know");
+        assert!(receive_set(&d, &mut &b"not a zip"[..]).is_err());
+        let good = zip(&[("set.json", doc.to_string().as_bytes()), ("beach.jpg", &jpg)]);
+        for n in 0..good.len() {
+            let _ = receive_set(&dir(), &mut &good[..n]); // cut anywhere: an error, never a panic
+        }
+        // A room must hold all it needs.
+        let j = br#"{"asset":{"version":"2.0"},"images":[{"uri":"https://elsewhere/x.png"}]}"#;
+        let mut glb = [&b"glTF\x02\0\0\0"[..], &(20 + j.len() as u32).to_le_bytes(), &(j.len() as u32).to_le_bytes(), b"JSON", j].concat();
+        let mut room = set_doc("room", &glb);
+        room["kind"] = "mesh".into();
+        room["floor_y"] = serde_json::json!(0);
+        room["lights"] = serde_json::json!([]);
+        assert!(put(&room, &glb).unwrap_err().contains("self-contained"));
+        glb = String::from_utf8_lossy(&glb).replace("\"uri\"", "\"nam\"").into_bytes();
+        let sha = set_doc("room", &glb)["sha256"].clone();
+        room["sha256"] = sha;
+        assert_eq!(put(&room, &glb).unwrap()["kind"], "mesh");
+        assert!(receive_background(&d, "room.jpg", &mut jpg.as_slice()).is_err(), "a set's name stays the set's");
+        assert!(!remove_set(&d, "../sets"));
+        assert!(remove_set(&d, "room") && set_json(&d, "room").is_none());
+    }
+
+    #[test]
+    fn a_background_picture_is_kept_by_name_and_can_be_chosen() {
+        let d = dir();
+        let mut s = Store::open(d.clone()).unwrap();
+        let jpg = [&[0xFFu8, 0xD8, 0xFF, 0xE0][..], b"rest"].concat();
+        assert_eq!(receive_background(&d, "Cozy Studio.jpg", &mut jpg.as_slice()).unwrap(), "cozy_studio");
+        assert!(receive_background(&d, "x", &mut &b"<html>not a picture</html>"[..]).is_err());
+        assert!(receive_background(&d, "nebula", &mut jpg.as_slice()).is_err(), "a built-in name stays the built-in");
+        let png = b"\x89PNG\r\n\x1a\nrest".to_vec();
+        assert_eq!(receive_background(&d, "cozy_studio", &mut png.as_slice()).unwrap(), "cozy_studio");
+        assert!(background_path(&d, "cozy_studio").unwrap().to_string_lossy().ends_with(".png"), "the same name replaces it");
+        assert_eq!(custom_backgrounds(&d), ["cozy_studio"]);
+        assert!(background_path(&d, "../etc/passwd").is_none());
+        s.apply(Patch { background: Some("cozy_studio".into()), ..Default::default() }).unwrap();
+        assert_eq!(s.state.background, "cozy_studio");
+        assert!(s.apply(Patch { background: Some("gone".into()), ..Default::default() }).is_err());
+    }
+
+    #[test]
+    fn a_move_made_facing_away_plays_facing_away_unless_the_front_is_asked() {
+        let clips: Vec<String> = ["booty-shake", "booty-shake-facing-away", "rumba"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(resolve_move("booty-shake", &clips).as_deref(), Some("booty-shake-facing-away"));
+        assert_eq!(resolve_move("booty_shake", &clips).as_deref(), Some("booty-shake-facing-away"));
+        assert_eq!(resolve_move("booty-shake-facing-away", &clips).as_deref(), Some("booty-shake-facing-away"));
+        assert_eq!(resolve_move("booty-shake-front", &clips).as_deref(), Some("booty-shake"));
+        assert_eq!(resolve_move("rumba", &clips).as_deref(), Some("rumba"));
+    }
+
+    #[test]
+    fn new_chat_gets_a_new_session() {
+        let mut s = Store::open(dir()).unwrap();
+        let first = s.state.chat_session.clone();
+        s.add_line("user", "hi");
+        s.new_chat().unwrap();
+        assert!(s.chat.is_empty());
+        assert_ne!(first, s.state.chat_session);
+    }
+    #[test]
+    fn a_prop_is_a_model_and_its_attach_and_shows_only_whole() {
+        let d = dir();
+        let model = glb(r#"{"asset":{"version":"2.0"}}"#);
+        let attach = r#"{"bone":"rightHand","position":[0.02,0.05,0],"rotation":[0,90,0],
+            "clips":{"phone-call-loop":{},"Seated Idle":{"bone":"floor","position":[0,0,-0.3]}},
+            "fits":{"AB000000000000000000000000000000000000000000000000000000000000CD":{"clips":{"phone-call-loop":{"position":[0.03,0.05,0]}}}}}"#;
+        assert_eq!(receive_prop(&d, "Phone.glb", &mut model.as_slice()).unwrap(), ("phone".into(), "model"));
+        assert!(props(&d).is_empty(), "a model without its attach.json is not usable yet");
+        assert_eq!(receive_prop(&d, "phone.attach.json", &mut attach.as_bytes()).unwrap(), ("phone".into(), "attach"));
+        let p = props(&d);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0]["clips"]["phone-call-loop"]["bone"], "rightHand", "a clip takes the prop's defaults");
+        assert_eq!(p[0]["clips"]["phone-call-loop"]["rotation"][1], 90.0);
+        assert_eq!(p[0]["clips"]["seated_idle"]["bone"], "floor", "clip names are the page's clip names");
+        assert_eq!(p[0]["fits"]["ab000000000000000000000000000000000000000000000000000000000000cd"]["clips"]["phone-call-loop"]["position"][0], 0.03);
+        let rev = p[0]["rev"].clone();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        receive_prop(&d, "phone", &mut glb(r#"{"asset":{"version":"2.0"},"x":1}"#).as_slice()).unwrap();
+        assert_ne!(props(&d)[0]["rev"], rev, "a replaced model is a new rev");
+        assert!(remove_prop(&d, "phone") && props(&d).is_empty() && !remove_prop(&d, "phone"));
+        // The store's shape for one prop: a standard and a broad placement per clip.
+        let store = r#"{"clips":{"mug-sip-idle":{"standard":{"bone":"leftHand","position":[0,0.04,0.01],"rotation":[0,0,0]},"broad":{"bone":"leftHand","position":[0,0.05,0.02],"rotation":[0,0,0]}}}}"#;
+        receive_prop(&d, "mug", &mut model.as_slice()).unwrap();
+        receive_prop(&d, "mug", &mut store.as_bytes()).unwrap();
+        receive_prop(&d, "chair", &mut model.as_slice()).unwrap();
+        let chair = r#"{"bone":"floor","scale_with":"body","ref_hips":0.92,"clips":{"seated-idle-loop":{"position":[0,0,-0.3]}}}"#;
+        receive_prop(&d, "chair", &mut chair.as_bytes()).unwrap();
+        let p = props(&d);
+        let c = &p.iter().find(|x| x["name"] == "chair").unwrap()["clips"]["seated-idle-loop"];
+        assert_eq!((c["scale_with"].as_str(), c["ref_hips"].as_f64()), (Some("body"), Some(0.92)), "{c}");
+        assert!(receive_prop(&d, "chair", &mut br#"{"scale_with":"body","clips":{"a":{}}}"#.as_slice()).unwrap_err().contains("ref_hips"));
+        assert!(receive_prop(&d, "chair", &mut br#"{"scale_with":"height","ref_hips":1,"clips":{"a":{}}}"#.as_slice()).is_err());
+        receive_prop(&d, "mic", &mut model.as_slice()).unwrap();
+        let mic = r#"{"clips":{"talk-loop":{"standard":{"bone":"floor","when":"performance"},"broad":{"bone":"floor","when":"performance"}}}}"#;
+        receive_prop(&d, "mic", &mut mic.as_bytes()).unwrap();
+        let m = &props(&d).iter().find(|x| x["name"] == "mic").unwrap()["clips"]["talk-loop"].clone();
+        assert_eq!((m["when"].as_str(), m["broad"]["when"].as_str()), (Some("performance"), Some("performance")), "{m}");
+        assert!(receive_prop(&d, "mic", &mut br#"{"clips":{"a":{"when":"sometimes"}}}"#.as_slice()).unwrap_err().contains("when"));
+        // Pack 2's timing fields: kept, checked.
+        let book = r#"{"clips":{"book-read-flip":{"standard":{"bone":"leftHand","show":[0.4,7.5],"prop_anim":{"name":"page-flip","at":[2.5,6.0]}}},"cloud-loop":{"prop_loop":{"name":"rain"}}}}"#;
+        receive_prop(&d, "book", &mut model.as_slice()).unwrap();
+        receive_prop(&d, "book", &mut book.as_bytes()).unwrap();
+        let b = props(&d).iter().find(|x| x["name"] == "book").unwrap()["clips"].clone();
+        assert_eq!(b["book-read-flip"]["show"], serde_json::json!([0.4, 7.5]), "{b}");
+        assert_eq!(b["book-read-flip"]["prop_anim"], serde_json::json!({"name": "page-flip", "at": [2.5, 6.0]}), "{b}");
+        assert_eq!(b["cloud-loop"]["prop_loop"], serde_json::json!({"name": "rain"}), "{b}");
+        // The store's thundercloud names its loop bare (vrm-props-pack-2, gloomy-sigh): the same thing.
+        let cloud = parse_attach(r#"{"clips":{"gloomy-sigh":{"standard":{"bone":"head","prop_loop":"storm"}}}}"#).unwrap();
+        assert_eq!(cloud["clips"]["gloomy-sigh"]["prop_loop"], serde_json::json!({"name": "storm"}), "{cloud}");
+        assert!(parse_attach(r#"{"clips":{"g":{"prop_loop":""}}}"#).is_err());
+        for bad in [r#"{"clips":{"a":{"show":[3,1]}}}"#, r#"{"clips":{"a":{"show":[1]}}}"#, r#"{"clips":{"a":{"prop_anim":{"name":"x"}}}}"#, r#"{"clips":{"a":{"prop_loop":{}}}}"#] {
+            assert!(receive_prop(&d, "book", &mut bad.as_bytes()).is_err(), "{bad}");
+        }
+        let c = &props(&d).iter().find(|x| x["name"] == "mug").unwrap()["clips"]["mug-sip-idle"].clone();
+        assert_eq!((c["bone"].as_str(), c["position"][1].as_f64(), c["broad"]["position"][1].as_f64()), (Some("leftHand"), Some(0.04), Some(0.05)), "{c}");
+    }
+
+    #[test]
+    fn a_lent_body_keeps_its_link_through_a_new_version() {
+        assert_eq!(link_id(" lnk_a-1 ").as_deref(), Some("lnk_a-1"));
+        assert!(link_id("").is_none() && link_id("a/b").is_none() && link_id("a?b").is_none() && link_id(&"x".repeat(65)).is_none());
+        let d = dir();
+        let mut s = Store::open(d.clone()).unwrap();
+        for id in ["a", "b"] {
+            std::fs::write(d.join("avatars").join(format!("{id}.vrm")), b"x").unwrap();
+        }
+        s.add_avatar(Avatar { id: "a".into(), name: "Mine".into(), size: 1, link: "lnk_1".into(), ..Default::default() }).unwrap();
+        s.replace_avatar("a", Avatar { id: "b".into(), size: 1, ..Default::default() }).unwrap();
+        let b = s.state.avatars.iter().find(|x| x.id == "b").unwrap();
+        assert_eq!((b.name.as_str(), b.link.as_str()), ("Mine", "lnk_1"));
+    }
+
+    #[test]
+    fn an_avatar_holds_its_puppet_viewer_token_until_cleared_or_removed() {
+        let d = dir();
+        let mut s = Store::open(d.clone()).unwrap();
+        std::fs::write(d.join("avatars").join("a.vrm"), b"x").unwrap();
+        s.add_avatar(Avatar { id: "a".into(), name: "A".into(), size: 1, ..Default::default() }).unwrap();
+        let tok = serde_json::json!({"ws": "wss://botsandborgs.com/api/puppet/ws", "rig": "https://botsandborgs.com/api/puppet/rig", "token": "pv_x", "vrm_sha256": "ab", "expires": 9, "id": "pt_1"});
+        let p = |id: &str, v: serde_json::Value| Patch { puppet: Some([(id.to_string(), v)].into()), ..Default::default() };
+        assert!(s.apply(p("zz", tok.clone())).is_err(), "unknown avatar");
+        assert!(s.apply(p("a", serde_json::json!({"ws": "javascript:x", "rig": "https://r", "token": "t"}))).is_err(), "not a socket");
+        assert!(s.apply(p("a", serde_json::json!({"ws": "wss://x", "rig": "https://r"}))).is_err(), "no token");
+        s.apply(p("a", tok.clone())).unwrap();
+        assert_eq!(s.state.puppet["a"]["token"], "pv_x");
+        s.apply(p("a", serde_json::Value::Null)).unwrap();
+        assert!(s.state.puppet.is_empty());
+        s.apply(p("a", tok)).unwrap();
+        s.remove_avatar("a").unwrap();
+        assert!(s.state.puppet.is_empty(), "a removed avatar takes its token with it");
+    }
+
+    #[test]
+    fn a_body_keeps_its_own_fitted_clips_beside_the_shipped_ones() {
+        let d = dir();
+        let vrma = || {
+            let j = br#"{"asset":{"version":"2.0"},"extensionsUsed":["VRMC_vrm_animation"]}"#;
+            let mut v = b"glTF".to_vec();
+            v.extend_from_slice(&2u32.to_le_bytes());
+            let pad = (4 - j.len() % 4) % 4;
+            v.extend_from_slice(&((12 + 8 + j.len() + pad) as u32).to_le_bytes());
+            v.extend_from_slice(&((j.len() + pad) as u32).to_le_bytes());
+            v.extend_from_slice(b"JSON");
+            v.extend_from_slice(j);
+            v.extend(std::iter::repeat_n(b' ', pad));
+            v
+        };
+        let sha = "ab".repeat(32);
+        receive_clip(&d, "cabbage-patch", &mut vrma().as_slice()).unwrap();
+        receive_fitted_clip(&d, "cabbage-patch", &sha, &mut vrma().as_slice()).unwrap();
+        assert!(fitted_clip_path(&d, "cabbage-patch", &sha).is_some() && clip_path(&d, "cabbage-patch").is_some());
+        assert!(fitted_clip_path(&d, "cabbage-patch", &"cd".repeat(32)).is_none(), "another body has none");
+        assert_eq!(fitted_clips(&d).get(&sha), Some(&1));
+        assert!(receive_fitted_clip(&d, "x", "not-a-sha", &mut vrma().as_slice()).is_err());
+        assert!(fitted_clip_path(&d, "../x", &sha).is_none());
+        assert!(remove_fitted_clips(&d, &sha).unwrap() && fitted_clip_path(&d, "cabbage-patch", &sha).is_none() && clip_path(&d, "cabbage-patch").is_some());
+    }
+
+    #[test]
+    fn only_a_lent_body_wears_a_look() {
+        let d = dir();
+        let mut s = Store::open(d.clone()).unwrap();
+        for id in ["own", "lent"] {
+            std::fs::write(d.join("avatars").join(format!("{id}.vrm")), b"x").unwrap();
+        }
+        s.add_avatar(Avatar { id: "own".into(), name: "Mine".into(), size: 1, ..Default::default() }).unwrap();
+        s.add_avatar(Avatar { id: "lent".into(), name: "His".into(), size: 1, link: "lnk_1".into(), ..Default::default() }).unwrap();
+        let look = serde_json::json!({"colors": {"Body": {"hue": 20, "sat": 1.1, "light": 1}}, "morphs": {"Smile": 0.4}, "pieces": null});
+        let p = |id: &str, v: serde_json::Value| Patch { looks: Some([(id.to_string(), v)].into()), ..Default::default() };
+        assert!(s.apply(p("own", look.clone())).unwrap_err().contains("not a lent body"));
+        assert!(s.apply(p("lent", serde_json::json!("red"))).is_err(), "a look is an object");
+        s.apply(p("lent", look.clone())).unwrap();
+        assert_eq!(s.state.avatars[1].look, look);
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(d.join("state.json")).unwrap()).unwrap();
+        assert_eq!(saved["avatars"][1]["look"]["morphs"]["Smile"], 0.4, "kept across a restart");
+        assert!(saved["avatars"][0].get("look").is_none(), "the page's own avatar carries none");
+        s.apply(p("lent", serde_json::Value::Null)).unwrap();
+        assert!(s.state.avatars[1].look.is_null());
+    }
+
+    #[test]
+    fn a_prop_sits_by_the_family_of_the_body() {
+        let v = parse_attach(r#"{"clips":{"toot":{"standard":{"bone":"rightHand","prop_loop":"pulse"}}},
+            "families":{"small":{"bone":"rightHand","file":"Mic_Hand_23.glb","bodies":["vrm-racer-blue","swim-blue"],"position":[-0.04,0,0],"rotation":[1,2,3]}}}"#).unwrap();
+        assert_eq!(v["families"]["small"]["bodies"], serde_json::json!(["racer-blue", "swim-blue"]));
+        assert_eq!(v["families"]["small"]["file"], "mic_hand_23");
+        assert_eq!(v["families"]["small"]["position"][0], -0.04);
+        assert_eq!(parse_attach(&v.to_string()).unwrap()["families"], v["families"], "a saved attach reads back the same");
+        assert_eq!(parse_attach(r#"{"clips":{"a":{}}}"#).unwrap()["families"], serde_json::json!({}));
+        for bad in [r#"{"clips":{"a":{}},"families":[]}"#, r#"{"clips":{"a":{}},"families":{"x":{"bone":"rightHand"}}}"#, r#"{"clips":{"a":{}},"families":{"x":{"bodies":["a"],"bone":"tail"}}}"#] {
+            assert!(parse_attach(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_body_refuses_the_clips_blocked_for_it() {
+        let d = dir();
+        let mut s = Store::open(d.clone()).unwrap();
+        std::fs::write(d.join("avatars").join("shark.vrm"), b"x").unwrap();
+        s.add_avatar(Avatar { id: "shark".into(), name: "Shark".into(), size: 1, ..Default::default() }).unwrap();
+        let p = |id: &str, v: serde_json::Value| Patch { blocked: Some([(id.to_string(), v)].into()), ..Default::default() };
+        let list = serde_json::json!({"clips": ["cabbage-patch", "wave"], "reason": "not made to dance", "packs": ["x"]});
+        for bad in [serde_json::json!("x"), serde_json::json!({}), serde_json::json!({"clips": ["../x"]}), serde_json::json!({"clips": [1]}), serde_json::json!({"clips": [], "reason": 3})] {
+            assert!(s.apply(p("shark", bad.clone())).is_err(), "{bad}");
+        }
+        assert!(s.apply(p("nobody", list.clone())).is_err());
+        s.apply(p("shark", list)).unwrap();
+        let a = s.state.avatars[0].clone();
+        assert_eq!(a.refuses("cabbage-patch").as_deref(), Some("not made to dance"));
+        assert!(a.refuses("bnb-wave").is_some(), "the same clip under its bnb- name");
+        assert!(a.refuses("hug").is_none() && a.refuses("cabbage-patch-2").is_none());
+        let again = Store::open(d.clone()).unwrap();
+        assert!(again.state.avatars[0].refuses("cabbage-patch").is_some(), "kept across a restart");
+        std::fs::write(d.join("avatars").join("shark2.vrm"), b"y").unwrap();
+        assert!(s.replace_avatar("shark", Avatar { id: "shark2".into(), name: String::new(), size: 1, ..Default::default() }).unwrap());
+        assert!(s.state.avatars[0].refuses("cabbage-patch").is_some(), "and by a new version of the body");
+        s.apply(p("shark2", serde_json::Value::Null)).unwrap();
+        assert!(s.state.avatars[0].refuses("cabbage-patch").is_none());
+    }
+
+    #[test]
+    fn an_avatar_knows_its_file_hash_and_its_store_body() {
+        let d = dir();
+        std::fs::write(d.join("avatars").join("a.vrm"), b"one").unwrap();
+        std::fs::write(d.join("avatars").join("b.vrm"), b"two").unwrap();
+        let mut s = Store::open(d.clone()).unwrap();
+        s.add_avatar(Avatar { id: "a".into(), name: "A".into(), size: 3, ..Default::default() }).unwrap();
+        let one = "7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed";
+        assert_eq!(s.state.avatars[0].sha256, one, "the file's sha256");
+        let p = Patch { stores: Some([("a".to_string(), "vrm-Racer-Blue".to_string())].into()), ..Default::default() };
+        s.apply(p).unwrap();
+        assert_eq!(s.state.avatars[0].store, "racer-blue", "a store slug is the body's name");
+        assert!(s.replace_avatar("a", Avatar { id: "b".into(), size: 3, ..Default::default() }).unwrap());
+        assert_eq!((s.state.avatars[0].store.as_str(), s.state.avatars[0].sha256 != one), ("racer-blue", true), "a newer file keeps its body and gets its own hash");
+        let p = Patch { stores: Some([("zz".to_string(), "racer-blue".to_string())].into()), ..Default::default() };
+        assert!(s.apply(p).is_err(), "no such avatar");
+        let p = Patch { stores: Some([("b".to_string(), "bad body!".to_string())].into()), ..Default::default() };
+        assert!(s.apply(p).is_err());
+        // An avatar saved before 0.4.3 gets its hash when the store opens.
+        let mut st: serde_json::Value = serde_json::from_slice(&std::fs::read(d.join("state.json")).unwrap()).unwrap();
+        st["avatars"][0].as_object_mut().unwrap().remove("sha256");
+        std::fs::write(d.join("state.json"), serde_json::to_vec(&st).unwrap()).unwrap();
+        assert!(!Store::open(d).unwrap().state.avatars[0].sha256.is_empty());
+    }
+
+    #[test]
+    fn a_body_fit_may_say_the_prop_does_not_fit_it() {
+        let h = &"cd".repeat(32);
+        let j = format!(r#"{{"clips":{{"mug-sip-idle":{{"bone":"rightHand"}}}},
+            "fits":{{"{h}":{{"unsupported":{{"reason":"this head has no mouth to sip from"}}}},
+                    "{}":{{"clips":{{"mug-sip-idle":{{"position":[0,0.1,0]}}}},"unsupported":{{"clips":["mug-sip-idle-once"]}}}},
+                    "{}":{{"unsupported":true}}}}}}"#, "a".repeat(64), "b".repeat(64));
+        let p = parse_attach(&j).unwrap();
+        assert_eq!(p["fits"][h]["unsupported"]["reason"], "this head has no mouth to sip from");
+        assert_eq!(p["fits"][h]["unsupported"]["clips"].as_array().unwrap().len(), 0, "no clips: every clip");
+        assert_eq!(p["fits"]["a".repeat(64)]["unsupported"]["clips"][0], "mug-sip-idle-once");
+        assert_eq!(p["fits"]["a".repeat(64)]["clips"]["mug-sip-idle"]["position"][1], 0.1);
+        assert!(p["fits"]["b".repeat(64)]["unsupported"].is_object());
+        assert!(parse_attach(&format!(r#"{{"clips":{{"a":{{}}}},"fits":{{"{h}":{{"unsupported":{{"clips":"x"}}}}}}}}"#)).is_err());
+    }
+
+    #[test]
+    fn a_prop_keeps_the_bodies_it_does_not_fit() {
+        let v = parse_attach(r#"{"clips":{"guitar-strum":{}},"unsupported_on":[{"bodies":["vrm-swim-blue","athlete-navy"],"clips":["guitar-strum","Guitar Strum In"],"reason":"her arms do not reach it"},{"bodies":["paw-x"]}]}"#).unwrap();
+        assert_eq!(v["unsupported"][0]["bodies"], serde_json::json!(["swim-blue", "athlete-navy"]));
+        assert_eq!(v["unsupported"][0]["clips"], serde_json::json!(["guitar-strum", "guitar_strum_in"]));
+        assert_eq!(v["unsupported"][1]["clips"], serde_json::json!([]), "no clips: every clip");
+        assert_eq!(parse_attach(r#"{"clips":{"a":{}}}"#).unwrap()["unsupported"], serde_json::json!([]));
+        let again = parse_attach(&v.to_string()).unwrap();
+        assert_eq!(again["unsupported"], v["unsupported"], "a saved attach reads back the same");
+        for bad in [r#"{"clips":{"a":{}},"unsupported_on":{}}"#, r#"{"clips":{"a":{}},"unsupported_on":[{"clips":["a"]}]}"#, r#"{"clips":{"a":{}},"unsupported_on":[{"bodies":[]}]}"#] {
+            assert!(parse_attach(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_placement_may_wear_another_build_of_its_prop() {
+        // Bots & Borgs Winter pack: a Santa hat built per hair family; a placement names its build.
+        let d = dir();
+        let model = glb(r#"{"asset":{"version":"2.0"}}"#);
+        let attach = r#"{"bone":"head","clips":{"hat-tip":{"standard":{"bone":"head","position":[0,0.12,0],"file":"santa_hat_sb.glb"},"broad":{"bone":"head"}},"hat-wave":{}},
+            "fits":{"ab000000000000000000000000000000000000000000000000000000000000cd":{"clips":{"hat-wave":{"file":"Santa_Hat_LB.glb"}}}}}"#;
+        receive_prop(&d, "santa_hat", &mut model.as_slice()).unwrap();
+        receive_prop(&d, "santa_hat", &mut attach.as_bytes()).unwrap();
+        assert_eq!(receive_prop_build(&d, "santa_hat", Some("santa_hat_sb.glb"), &mut model.as_slice()).unwrap(), ("santa_hat".into(), "build"));
+        assert!(receive_prop_build(&d, "santa_hat", Some("x"), &mut attach.as_bytes()).unwrap_err().contains("build"), "a build is only a model");
+        let p = props(&d);
+        assert_eq!(p.len(), 1, "a build is not a prop of its own: {p:?}");
+        let c = &p[0]["clips"]["hat-tip"];
+        assert_eq!((c["file"].as_str(), c["broad"].get("file")), (Some("santa_hat_sb"), None), "{c}");
+        assert!(p[0]["clips"]["hat-wave"].get("file").is_none(), "the prop's own default is not a build");
+        assert_eq!(p[0]["fits"]["ab000000000000000000000000000000000000000000000000000000000000cd"]["clips"]["hat-wave"]["file"], "santa_hat_lb");
+        assert!(p[0]["files"]["santa_hat_sb"].is_string() && p[0]["files"].get("santa_hat_lb").is_none(), "{}", p[0]["files"]);
+        assert!(prop_build(&d, "santa_hat", "santa_hat_sb").is_some() && prop_build(&d, "santa_hat", "../x").is_none() && prop_build(&d, "santa_hat", "santa_hat_lb").is_none());
+        assert!(receive_prop(&d, "x", &mut br#"{"clips":{"a":{"file":7}}}"#.as_slice()).unwrap_err().contains("file"));
+        assert!(remove_prop(&d, "santa_hat") && prop_build(&d, "santa_hat", "santa_hat_sb").is_none(), "removing a prop takes its builds");
+    }
+
+    #[test]
+    fn a_prop_refuses_avatars_clips_and_bad_attach() {
+        let d = dir();
+        assert!(receive_prop(&d, "x", &mut glb(r#"{"extensions":{"VRMC_vrm":{}}}"#).as_slice()).unwrap_err().contains("avatar"));
+        assert!(receive_prop(&d, "x", &mut glb(r#"{"extensions":{"VRMC_vrm_animation":{}}}"#).as_slice()).unwrap_err().contains("motion clip"));
+        assert!(receive_prop(&d, "x", &mut &b"<html>no</html>"[..]).is_err());
+        for (bad, why) in [(r#"{"clips":{}}"#, "names no clips"), (r#"{"clips":{"a":{"bone":"tail"}}}"#, "not one of"),
+                           (r#"{"clips":{"a":{"position":[1,2]}}}"#, "three numbers"), (r#"{"clips":{"a":{"scale":0}}}"#, "scale"),
+                           (r#"{"clips":{"a":{}},"fits":{"nothex":{}}}"#, "sha256"), ("not json", "a prop is")] {
+            let e = receive_prop(&d, "x.attach.json", &mut bad.as_bytes()).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+        assert_eq!(std::fs::read_dir(d.join("props")).unwrap().count(), 0, "nothing refused is kept");
+        assert!(prop_model(&d, "../x").is_none() && !remove_prop(&d, "../x"));
+    }
+
+}
+
+#[cfg(test)]
+mod move_tests {
+    use super::*;
+    #[test]
+    fn a_move_name_plays_the_real_clip() {
+        let clips: Vec<String> = ["bnb-wave", "groove", "bnb-blow-kiss", "laugh"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(resolve_move("wave", &clips).as_deref(), Some("bnb-wave"));
+        assert_eq!(resolve_move("groove", &clips).as_deref(), Some("groove"));
+        assert_eq!(resolve_move("blow_kiss", &clips).as_deref(), Some("bnb-blow-kiss"));
+        assert_eq!(resolve_move("nod", &clips).as_deref(), Some("nod"));
+        assert_eq!(resolve_move("salute", &clips), None);
+        assert_eq!(resolve_move("wave", &[]), None);
+        let set2: Vec<String> = ["emote-nod", "emote-shake", "emote-thumbs-up"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(resolve_move("nod", &set2).as_deref(), Some("emote-nod"));
+        assert_eq!(resolve_move("shake_head", &set2).as_deref(), Some("emote-shake"));
+        assert_eq!(resolve_move("thumbs_up", &set2).as_deref(), Some("emote-thumbs-up"));
+    }
+}

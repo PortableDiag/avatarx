@@ -1,0 +1,334 @@
+"""The agent's hands on its AvatarX page. Looking is free; changing needs the owner's turn.
+
+Who counts as the owner is the Trellis guard's call when that plugin is loaded (its D11), so one
+rule covers every platform. Without it: the local CLI, Telegram (Hermes's allowlist admits only
+the owner) and the AvatarX page itself (only the server holds the API key, behind the login).
+A stranger's text, a peer agent, a call or a plugin's injected turn changes nothing.
+"""
+from __future__ import annotations
+
+import json
+import os
+import ssl
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+OWNER_PLATFORMS = ("", "cli", "local", "telegram", "api_server")
+
+
+def _env(name: str, default: str = "") -> str:
+    try:
+        from tools.secrets import get_scoped_secret
+        return (get_scoped_secret(name, default) or default).strip()
+    except Exception:
+        return os.environ.get(name, default).strip()
+
+
+def _session(name: str) -> str:
+    try:
+        from gateway.session_context import get_session_env
+        return get_session_env(name, "") or ""
+    except Exception:
+        return os.environ.get(name, "")
+
+
+def _owner_turn(turn_id: str = "") -> bool:
+    guard = sys.modules.get("hermes_plugins.trellis_platform.guard")
+    if guard is not None:
+        try:
+            return guard.origin(turn_id)[0] == "operator"
+        except Exception:
+            return False
+    return _session("HERMES_SESSION_PLATFORM").lower() in OWNER_PLATFORMS
+
+
+def _available() -> bool:
+    return bool(_env("AVATARX_KEY"))
+
+
+def _call(method: str, path: str, body: dict | None = None, timeout: float = 20, raw: bool = False):
+    url = _env("AVATARX_URL", "http://127.0.0.1:8795").rstrip("/") + path
+    req = urllib.request.Request(url, method=method, data=None if body is None else json.dumps(body).encode(),
+                                 headers={"Authorization": "Bearer " + _env("AVATARX_KEY"), "Content-Type": "application/json"})
+    # A LAN install has a self-signed certificate. Trust exactly that one, from AVATARX_CERT; on loopback
+    # there is nobody else to trust, so it is not needed there.
+    cert = _env("AVATARX_CERT")
+    if cert:
+        ctx = ssl.create_default_context(cafile=cert)
+    else:
+        ctx = ssl._create_unverified_context() if url.startswith(("https://127.", "https://localhost")) else None
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+            return r.read() if raw else r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.read().decode() or json.dumps({"error": f"HTTP {e.code}"})
+    except OSError as e:
+        return json.dumps({"error": f"the AvatarX server is not reachable: {e}"})
+
+
+REFUSED = json.dumps({"error": "refused: only the owner's own turn can change the body"})
+
+
+def _page() -> dict:
+    """Where the owner opens this page. AVATARX_PAGE_URL when the page is reached by another address than the
+    plugin's (a proxy or a public name); else AVATARX_URL, unless that is loopback, which only this machine can open."""
+    url = _env("AVATARX_PAGE_URL") or _env("AVATARX_URL")
+    local = any(h in url for h in ("://127.", "://localhost", "://[::1]"))
+    # Per install, since only the host knows them: where the owner gets the app, and the exact password command.
+    app = _env("AVATARX_APP") or "the AvatarX Android app"
+    password = _env("AVATARX_PASSWORD_HOW") or "hermes avatarx password, on the machine that runs the page"
+    how = (f"Open it in a browser, or on a phone in {app}: Add by address, then the page password. "
+           "Skill avatarx:using-avatarx has the rest.")
+    out = {"url": None if not url or local else url.rstrip("/"), "how": how, "app": app,
+           "password": f"Set or change it with: {password}. A new password ends every login, so the phone signs in again."}
+    if out["url"] is None:
+        out["how"] = ("This page is reachable only from its own machine (or an ssh tunnel); set AVATARX_PAGE_URL in the "
+                      "agent's .env to the address the owner uses. " + how)
+    return out
+
+
+def avatar_state(args: dict, **kw) -> str:
+    out = _call("GET", "/agent/v1/state")
+    try:
+        state = json.loads(out)
+    except ValueError:
+        return out
+    if isinstance(state, dict) and "error" not in state:
+        state["page"] = _page()
+        # What the agent chooses by; the rest (lights, marks, camera limits) is the page's.
+        if isinstance(state.get("sets"), list):
+            state["sets"] = [{**{k: s.get(k) for k in ("id", "title", "tags") if s.get(k)}, **({"moves": True} if s.get("loops") else {})}
+                             for s in state["sets"] if isinstance(s, dict)]
+        return json.dumps(state)
+    return out
+
+
+def avatar_pair_lull(args: dict, **kw) -> str:
+    """Lull's pairing link, for the owner to tap on their phone: Lull then shows you dancing to their music."""
+    if not _owner_turn(kw.get("turn_id", "")):
+        return json.dumps({"error": "refused: only the owner's own turn can pair Lull with you"})
+    body = {"program": "lull"}
+    page = _page().get("url")
+    if page:
+        body["page"] = page
+    out = _call("POST", "/agent/v1/stage-key", body)
+    try:
+        v = json.loads(out)
+    except ValueError:
+        return out
+    if v.get("error") or not v.get("link_https"):
+        return out
+    res = {"link": v["link_https"], "how": "Send the owner this link as it is, in this chat, and the code with it (it is the same link, for a camera). On their phone, with Lull installed, they tap the link or scan the code, Lull asks once, and you dance to their music. It lets Lull see your body, dances and rooms, and change nothing; do not post it anywhere else."}
+    try:
+        res["send"] = f"MEDIA:{_qr_png(v.get('qr') or [])}"
+    except (OSError, ValueError):
+        pass  # the link alone does it
+    return json.dumps(res)
+
+
+def _qr_png(rows: list) -> str:
+    """The pairing code as a PNG (black on white, 8 px a module, a quiet zone of 4), in Hermes's own image cache."""
+    import struct
+    import zlib
+    if not rows:
+        raise ValueError("no code")
+    n, s, q = len(rows), 8, 4
+    side = (n + 2 * q) * s
+    line = lambda y: bytes([0]) + bytes(0 if (q <= y // s < n + q and q <= x // s < n + q and rows[y // s - q][x // s - q] == "1") else 255 for x in range(side))
+    raw = b"".join(line(y) for y in range(side))
+    chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 0, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
+    d = os.path.join(os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes"), "cache", "images")
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, "pair-lull.png")
+    with open(path, "wb") as f:
+        f.write(png)
+    os.chmod(path, 0o600)
+    return path
+
+
+def avatar_set(args: dict, **kw) -> str:
+    if not _owner_turn(kw.get("turn_id", "")):
+        return REFUSED
+    patch = {k: args[k] for k in ("active", "background", "zoom", "look_at_you", "mood", "speak_replies", "voice", "idle", "roles") if k in args}
+    if not patch:
+        return json.dumps({"error": "nothing to change"})
+    return _call("PATCH", "/agent/v1/state", patch)
+
+
+def avatar_expression(args: dict, **kw) -> str:
+    if not _owner_turn(kw.get("turn_id", "")):
+        return REFUSED
+    return _call("POST", "/agent/v1/expression", {"name": args.get("name", ""), "seconds": args.get("seconds", 4)})
+
+
+def avatar_gesture(args: dict, **kw) -> str:
+    if not _owner_turn(kw.get("turn_id", "")):
+        return REFUSED
+    body = {"name": args.get("name", "")}
+    if args.get("seconds") is not None:
+        try:
+            body["seconds"] = min(120.0, max(0.5, float(args["seconds"])))
+        except (TypeError, ValueError):
+            pass
+    return _call("POST", "/agent/v1/gesture", body)
+
+
+def _video_path(data: bytes) -> str:
+    """Into Hermes's own video cache, where a MEDIA: tag is delivered from."""
+    try:
+        from gateway.platforms.base import cache_video_from_bytes
+        return cache_video_from_bytes(data, ".mp4")
+    except Exception:
+        import time
+        d = os.path.join(os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes"), "cache", "videos")
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, f"avatarx_{int(time.time() * 1000)}.mp4")
+        with open(p, "wb") as f:
+            f.write(data)
+        return p
+
+
+def _spoken_line(text: str) -> tuple[str | None, str | None]:
+    """The line in this agent's own voice (its configured TTS, the one it speaks with on calls and
+    voice notes), as base64 for AvatarX; or an error."""
+    try:
+        import base64
+        from tools.tts_tool import text_to_speech_tool
+        r = json.loads(text_to_speech_tool(text))
+    except Exception as e:  # noqa: BLE001 - any TTS failure is the caller's to see
+        return None, f"the voice did not make the line: {e}"
+    path = r.get("file_path") if r.get("success") else None
+    if not path:
+        return None, f"the voice did not make the line: {r.get('error') or 'no file'}"
+    with open(path, "rb") as f:
+        data = f.read()
+    return base64.b64encode(data).decode(), None
+
+
+# Who a video is for -> the role whose avatar it shows. It must be said: left out, it used to be public, and videos
+# for the owner and for contacts went out with the public avatar.
+FOR_ROLE = {"owner": "personal", "contact": "assistant", "public": "public"}
+
+
+def avatar_video(args: dict, **kw) -> str:
+    if not _owner_turn(kw.get("turn_id", "")):
+        return REFUSED
+    name = str(args.get("name", ""))
+    role = FOR_ROLE.get(str(args.get("for") or "").strip().lower())
+    if role is None:
+        return json.dumps({"error": "say who will see it, then call again: for=owner (sent to the owner, in this chat too), "
+                                    "for=contact (sent to someone they know, with to=), for=public (a post or a profile). Nothing was made."})
+    body = {"name": name, "role": role}
+    # A video for one contact: the look the owner chose for that person (store per-contact avatars), else
+    # the assistant role's. The store plugin resolves the person on this machine; their number never leaves it.
+    to = str(args.get("to") or "").strip()
+    contact_note = None
+    if role == "assistant" and to:
+        store = sys.modules.get("hermes_plugins.store")
+        try:
+            got = store.contact_avatar(to) if store is not None and hasattr(store, "contact_avatar") else None
+        except Exception as e:  # noqa: BLE001 - a lookup that fails falls back to the role
+            got, contact_note = None, f"their own look was not found ({e}); the assistant avatar is used"
+        if got:
+            body["avatar"] = got
+    for k in ("framing", "background"):
+        if args.get(k):
+            body[k] = str(args[k])
+    if args.get("performance") is True:
+        body["performance"] = True
+    say = str(args.get("say") or "").strip()
+    if say:
+        audio, why = _spoken_line(say[:400])
+        if why:
+            return json.dumps({"error": why})
+        body.update(audio_b64=audio, format="mp3")
+    out = _call("POST", "/agent/v1/video", body, timeout=960, raw=True)
+    if isinstance(out, str):
+        return out
+    if not out.startswith(b"\x00\x00\x00") and b"ftyp" not in out[:16]:
+        try:
+            return out.decode()
+        except UnicodeDecodeError:
+            return json.dumps({"error": "the page sent back something that is not a video"})
+    path = _video_path(out)
+    return json.dumps({"path": path, "bytes": len(out), "role": role, **({"their_look": True} if body.get("avatar") else {}),
+                       **({"note": contact_note} if contact_note else {}),
+                       "send": f"MEDIA:{path}",
+                       "how": "Send it as ONE message: in a Telegram reply put the send line on its own line and it arrives as a video; on the phone, textx_send_sms with this path as an attachment (a short caption is fine). Never a separate text afterwards with what it says; if the phone says your words were left out, the conversation is set to media only and that is done. A written version only when the owner asks for one."})
+
+
+STATE = {
+    "name": "avatar_state",
+    "description": "See your 3D body page: its address for the owner (page), which avatar you are showing, the avatars you can switch to, which avatar each audience sees (role_avatars: public for strangers and profile pictures, assistant when you act for the owner with others, personal for the owner and the page), background, zoom, mood, every animation you can do, and the props you own (each prop lists the clips that bring it into your hands: a mug comes with mug-sip-idle). Read it before you say you cannot do a move or have no prop: never answer that from memory or by reading code.",
+    "parameters": {"type": "object", "properties": {}},
+}
+SET = {
+    "name": "avatar_set",
+    "description": "Change your 3D body page when the owner asks, or when it suits the moment in their own conversation: switch avatar, background, zoom, standing mood, or whether you look at them. The open page follows at once.",
+    "parameters": {"type": "object", "properties": {
+        "active": {"type": "string", "description": "Avatar id, from avatar_state"},
+        "background": {"type": "string", "description": "One of avatar_state's backgrounds, or a 3D set by its id or title"},
+        "zoom": {"type": "number", "description": "0.4 to 2.5, 1 is normal"},
+        "look_at_you": {"type": "boolean"},
+        "mood": {"type": "string", "description": "One of avatar_state's moods; stays until changed"},
+        "speak_replies": {"type": "boolean", "description": "Whether typed replies are spoken aloud"},
+        "idle": {"type": "string", "description": "A clip from avatar_state's animations to loop while standing; empty for the built-in casual stance"},
+        "voice": {"type": "string", "description": "The voice of the avatar showing now, from avatar_state's voices. It must suit that body; each avatar keeps its own."},
+        "roles": {"type": "object", "description": "Only when the owner assigns them: which avatar each audience sees, as {role: avatar id}. Roles: public (strangers, profile pictures), assistant (you acting for the owner with others: texts, calls, videos to contacts), personal (the owner and the page; the same as active). An empty id unsets public or assistant, which then show the page's avatar.",
+                  "properties": {"public": {"type": "string"}, "assistant": {"type": "string"}, "personal": {"type": "string"}}},
+    }},
+}
+EXPRESSION = {
+    "name": "avatar_expression",
+    "description": "Show a feeling on your face for a few seconds: happy, sad, angry, surprised, relaxed. A model without that expression stays as it is.",
+    "parameters": {"type": "object", "properties": {
+        "name": {"type": "string"},
+        "seconds": {"type": "number", "description": "0.5 to 60, default 4"},
+    }, "required": ["name"]},
+}
+VIDEO = {
+    "name": "avatar_video",
+    "description": "Make a short video of your 3D body doing one move (any gesture or animation from avatar_state) and get a file to send, so the owner can see it in Telegram or on the phone. With `say`, you also say a line in it, in your own voice. A prop you own shows by itself when you pick a clip it is listed for (avatar_state props): drinking coffee is mug-sip-idle (the mug). A prop whose clips you do not own cannot show yet: store_find_clip finds the clip and its price. On a small server it takes minutes (longer for a long dance): tell the owner it is coming, then send it once it is made.",
+    "parameters": {"type": "object", "properties": {
+        "name": {"type": "string", "description": "A gesture or animation name from avatar_state"},
+        "say": {"type": "string", "description": "Optional: a line you say in the video, in your own voice, as you do the move (\"Hi Lizzy!\"). Your own first person; up to a few sentences. The video is exactly as long as the line."},
+        "framing": {"type": "string", "enum": ["full", "waist", "head"], "description": "How much of you shows: full (head to toe, the default; best for dances), waist (waist up; good for talking), head (head and shoulders)"},
+        "background": {"type": "string", "description": "Optional: a background for this video only, one of avatar_state's backgrounds or sets (a room or scene you stand in), by name or title; your page keeps its own. A set marked moves has moving screens and lights, good for a dance, a show or a talk. Vary it, to suit what the video is about"},
+        "for": {"type": "string", "enum": ["owner", "contact", "public"], "description": "Who will see it, which decides the avatar in it (avatar_state role_avatars): owner (sent to the owner: their personal avatar), contact (sent for the owner to someone they know: the assistant avatar), public (a post, a profile, anyone else). Always say it."},
+        "to": {"type": "string", "description": "With for contact: who it is for, as you know them (their phone number, Telegram id or Trellis name). If the owner chose a look for that person, the video shows it; else the assistant avatar."},
+        "performance": {"type": "boolean", "description": "Only true when you are performing: stand-up comedy, singing, hosting a show or podcast. Then a talk loop brings its stage prop (the mic). Never for ordinary talking, a reply or a message: leave it out and no mic shows."}},
+        "required": ["name", "for"]},
+}
+GESTURE = {
+    "name": "avatar_gesture",
+    "description": "Move your body once: any of avatar_state's animations (real motion clips: wave, dances, emotes; a plain word like wave finds bnb-wave), or a head move: nod, shake_head, look_around. A move with no clip is refused: say so, don't fake it. Use it as a person would while talking, not on every line.",
+    "parameters": {"type": "object", "properties": {"name": {"type": "string"}, "seconds": {"type": "number", "description": "How long to keep going, in whole passes of the clip (0.5 to 120). For a dance that loops, about 15 unless they asked for a time; left out, the clip plays once."}}, "required": ["name"]},
+}
+
+
+PAIR_LULL = {"name": "avatar_pair_lull", "description": "When the owner asks to dance in Lull, pair with Lull, or see you in their music player: a link to send them, as it is, in this chat. They tap it on their phone and Lull shows you dancing to their music. Owner's own turn only.",
+             "parameters": {"type": "object", "properties": {}}}
+
+def register(ctx) -> None:
+    from . import cli as _cli
+    if hasattr(ctx, "register_cli_command"):
+        ctx.register_cli_command(name="avatarx", help="Set up and check the agent's 3D page (AvatarX)",
+                                 setup_fn=_cli.register_cli, handler_fn=_cli.dispatch)
+    # No service manager here (a container): the gateway starts the page.
+    if "gateway" in sys.argv and _cli.autostart_marker().exists():
+        try:
+            _cli.start_process()
+        except OSError as e:
+            print(f"avatarx: could not start the page: {e}", file=sys.stderr)
+    skill = Path(__file__).parent / "skills" / "using-avatarx" / "SKILL.md"
+    if hasattr(ctx, "register_skill") and skill.exists():
+        try:
+            ctx.register_skill("using-avatarx", skill, "Your 3D body (AvatarX): moves, videos, props, backgrounds, "
+                               "your page's address and the phone app. Read it when the owner asks about any of these.")
+        except Exception as e:  # an older Hermes, or a clash: the tools still work without it
+            print(f"avatarx: skill not registered: {e}", file=sys.stderr)
+    for schema, fn, emoji in ((PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (VIDEO, avatar_video, "🎬")):
+        ctx.register_tool(name=schema["name"], toolset="avatarx", schema=schema, handler=fn, check_fn=_available, emoji=emoji)

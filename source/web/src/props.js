@@ -1,0 +1,284 @@
+// Props: small glTF models (a phone, a mug, a chair) that a clip holds or stands beside. Each comes with
+// placements per clip (store.rs parse_attach): a VRM humanoid bone, in VRM 1.0's normalized bone space
+// (+Y up, +Z the model's forward), or "floor", in the avatar's own space; position in metres, rotation
+// in degrees (XYZ), the .glb's origin at its grip or contact point. A prop shows only while a clip it
+// names plays. No props, or one that fails to load, and every clip plays exactly as before.
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+
+const DEG = Math.PI / 180;
+const cache = new Map();  // "name@rev" -> Promise<{root, animations}>
+
+function loadModel(name, rev, file = null) {
+  const key = `${name}~${file || ''}@${rev}`;
+  const q = file ? `?file=${encodeURIComponent(file)}` : '';
+  if (!cache.has(key)) {
+    cache.set(key, fetch(`/api/props/${encodeURIComponent(name)}/file${q}`).then(async (r) => {
+      if (!r.ok) throw new Error(`the server answered ${r.status}`);
+      const g = await new GLTFLoader().parseAsync(await r.arrayBuffer(), '');
+      const root = g.scene || g.scenes?.[0];
+      if (!root) throw new Error('no scene in the model');
+      root.traverse((o) => { o.frustumCulled = false; });
+      return { root, animations: g.animations || [] };
+    }).catch((err) => { cache.delete(key); throw err; }));
+  }
+  return cache.get(key);
+}
+
+// A talk loop (talk-loop, talk-loop-2, store-talk-loop...): ordinary talking. It never brings a prop
+// unless the move is a performance (owner, 2026-11-15: no mic for normal talking).
+export const TALK_LOOP = /(^|[-_])talk[-_]loop([-_]\d+)?$/;
+export function isTalk(name) { return clipKeys(name).some((k) => TALK_LOOP.test(k)); }
+
+// A clip's name as a prop lists it: the page may hold it as bnb-<name> (named after a built-in), and
+// a broad version as <name>-broad.
+export function clipKeys(name) {
+  if (!name) return [];
+  const keys = [name];
+  const bare = name.replace(/^bnb-/, '');
+  if (bare !== name) keys.push(bare);
+  for (const k of [...keys]) if (k.endsWith('-broad')) keys.push(k.slice(0, -6));
+  return keys;
+}
+
+// A prop's slots: its own model, and each other build (a Santa hat per hair family) a placement may name
+// with `file`, kept as <name>~<file>. Only one slot of a prop shows at a time.
+function slots(p) {
+  const out = [{ key: p.name, file: null, rev: p.rev }];
+  for (const [f, r] of Object.entries(p.files || {})) out.push({ key: `${p.name}~${f}`, file: f, rev: `${p.rev}/${r}` });
+  return out;
+}
+
+// Does this body have an arm on that side: any part of it moved by the arm's own bones (or hung on them)? A body without
+// one (a monolith) still has the bones a VRM must have, so a prop in its hand would hang in the air.
+function hasArm(vrm, side) {
+  const root = vrm.humanoid?.getRawBoneNode(`${side}UpperArm`) || vrm.humanoid?.getRawBoneNode(`${side}Hand`);
+  if (!root) return false;
+  const arm = new Set();
+  root.traverse((o) => arm.add(o));
+  let found = false;
+  root.traverse((o) => { if (o.isMesh && !o.isSkinnedMesh && !o.name.startsWith('avatarx-')) found = true; });
+  if (!found) vrm.scene.traverse((o) => {
+    if (found || !o.isSkinnedMesh) return;
+    const mine = o.skeleton.bones.map((b) => arm.has(b));
+    const ix = o.geometry.attributes.skinIndex;
+    const w = o.geometry.attributes.skinWeight;
+    if (!mine.includes(true) || !ix || !w) return;
+    for (let i = 0; i < ix.count && !found; i++) for (let k = 0; k < 4; k++) if (mine[ix.getComponent(i, k)] && w.getComponent(i, k) > 0.1) { found = true; break; }
+  });
+  return found;
+}
+const ARM_BONE = /^(left|right)(Hand|Thumb|Index|Middle|Ring|Little|LowerArm|UpperArm)/;
+
+export class Props {
+  constructor(vrm, report = () => {}) {
+    this.vrm = vrm;
+    this.report = report;
+    this.list = [];       // [{name, rev, clips, fits, files}]
+    this.held = new Map(); // slot key (name, or name~build) -> { rev, obj, holder, at }
+    this.arms = { left: hasArm(vrm, 'left'), right: hasArm(vrm, 'right') };
+    this.seated = new WeakMap(); // a clip's placement -> the family seat made from it
+    this.hash = null;     // the worn VRM's sha256, for per-body fits
+    this.store = null;    // the worn body's store name ("racer-blue"), for props the store says do not fit it
+    this.performance = false;  // a performance video: talk loops may bring their props
+    // A VRM 0.x model faces -Z in its own (and its normalized bones') space; VRM 1.0 faces +Z. Placements
+    // are written for 1.0, so on a 0.x model a bone prop's frame turns half a circle first.
+    this.flip = vrm.meta?.metaVersion === '0';
+    // This body's standing hip height (rest pose, metres above its feet), for placements made to scale.
+    this.hips = (() => {
+      try {
+        vrm.scene.updateMatrixWorld(true);
+        const h = vrm.humanoid?.getNormalizedBoneNode('hips')?.getWorldPosition(new THREE.Vector3());
+        const root = vrm.scene.getWorldPosition(new THREE.Vector3());
+        return h ? h.y - root.y : null;
+      } catch { return null; }
+    })();
+    // Floor props stand in the avatar's space as the viewer sees it (+Z forward), whatever the file's.
+    this.floor = new THREE.Group();
+    this.floor.name = 'avatarx-props-floor';
+    this.floor.userData.notBody = true;
+    vrm.scene.add(this.floor);
+    this.floor.quaternion.copy(vrm.scene.quaternion).invert();
+    // For tests on a real page: each prop, whether it shows, where it is and where its bone is.
+    window.__propsBody = () => ({ hash: this.hash, store: this.store });
+    window.__props = () => [...this.held].map(([n, h]) => {
+      const w = (o) => (o ? o.getWorldPosition(new THREE.Vector3()).toArray().map((v) => +v.toFixed(4)) : null);
+      return { name: n, loaded: !!h.frame, visible: !!h.frame?.visible, bone: h.at?.bone || null,
+        parent: h.frame?.parent?.name || null, at: w(h.holder), boneAt: w(h.frame?.parent), rev: h.rev, scale: +h.holder?.scale.x.toFixed(4), hips: this.hips,
+        anims: h.anims.map((c) => c.name), looping: h.loop?.getClip().name || null,
+        playing: h.mixer ? h.anims.filter((c) => h.mixer.existingAction(c)?.isRunning()).map((c) => c.name) : [] };
+    });
+  }
+
+  // The props in the state: new ones load, gone ones go. Loading never blocks a clip.
+  sync(list) {
+    this.list = Array.isArray(list) ? list : [];
+    const want = new Map(this.list.flatMap((p) => slots(p).map((s) => [s.key, s.rev])));
+    for (const [n, h] of this.held) {
+      if (want.get(n) !== h.rev) this.drop(n);
+    }
+    return Promise.all(this.list.flatMap((p) => slots(p).filter((s) => !this.held.has(s.key)).map((s) => this.load(p, s))));
+  }
+
+  async load(p, s = slots(p)[0]) {
+    const slot = { rev: s.rev, file: s.file, obj: null, frame: null, holder: null, at: null, mixer: null, anims: [], loop: null, lastT: null };
+    this.held.set(s.key, slot);
+    try {
+      const model = await loadModel(p.name, p.rev, s.file);
+      if (this.held.get(s.key) !== slot) return;
+      const obj = model.root.clone(true);
+      // The prop's own glTF animations (a page that flips, rain from a cloud), played by name from its placement.
+      if (model.animations.length) { slot.mixer = new THREE.AnimationMixer(obj); slot.anims = model.animations; }
+      // frame: the bone's (or the floor's) space turned to VRM 1.0's; holder: the placement in it.
+      const frame = new THREE.Group();
+      frame.name = `avatarx-prop-${s.key}`;
+      frame.userData.notBody = true;
+      frame.visible = false;
+      const holder = new THREE.Group();
+      holder.add(obj);
+      frame.add(holder);
+      slot.obj = obj;
+      slot.frame = frame;
+      slot.holder = holder;
+    } catch (err) {
+      this.report('prop_failed', `${s.key}: ${err.message}`);
+    }
+  }
+
+  drop(name) {
+    const h = this.held.get(name);
+    h?.frame?.parent?.remove(h.frame);
+    this.held.delete(name);
+  }
+
+  // Wait for the props these clips use (a video's first frame must have its phone in hand).
+  async ready(names, ms = 15000) {
+    const keys = new Set(names.flatMap(clipKeys));
+    const pending = this.list.filter((p) => Object.keys(p.clips || {}).some((c) => keys.has(c)));
+    const until = performance.now() + ms;
+    const keys2 = pending.flatMap((p) => slots(p).map((s) => s.key));
+    while (keys2.some((k) => !this.held.get(k)?.frame) && performance.now() < until) {
+      if (keys2.every((k) => !this.held.has(k))) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+
+  // The worn avatar (from the state): its file's sha256 picks a per-body fit, its store body name the
+  // props the store marks unsupported on it.
+  setBody(a) { this.hash = a?.sha256 || null; this.store = a?.store || null; }
+
+  // Does the store say this prop does not fit the worn body for this clip?
+  unsupported(p, clip) {
+    const keys = clipKeys(clip);
+    // This very body (by its sha256): the store fitted it and says the prop does not fit (a mug on a head with no mouth).
+    const own = this.hash && p.fits?.[this.hash]?.unsupported;
+    if (own && (!own.clips?.length || own.clips.some((c) => keys.includes(c)))) return true;
+    // A placement solved on this very body says it does fit: the store's fit comes before the pack's list.
+    if (this.hash && keys.some((k) => p.fits?.[this.hash]?.clips?.[k])) return false;
+    if (!this.store || !Array.isArray(p.unsupported)) return false;
+    return p.unsupported.some((u) => u.bodies?.includes(this.store) && (!u.clips?.length || u.clips.some((c) => keys.includes(c))));
+  }
+
+  // The prop's placement for a clip: the worn body's own fit, else its family's seat (hand size, hair: the
+  // clip's own timing and animation stay), else the pack's. None where it does not fit this body.
+  placementFor(p, clip) {
+    if (this.unsupported(p, clip)) return null;
+    for (const k of clipKeys(clip)) {
+      const fit = this.hash && p.fits?.[this.hash]?.clips?.[k];
+      if (fit) return fit;
+      const at = p.clips?.[k];
+      if (!at) continue;
+      const side = ARM_BONE.exec(at.bone)?.[1];
+      if (side && !this.arms[side]) return null;
+      const seat = this.store && Object.values(p.families || {}).find((f) => f.bodies?.includes(this.store));
+      if (!seat) return at;
+      // Made once per clip placement and seat: update() moves the prop only when its placement is another one.
+      const had = this.seated.get(at);
+      if (had?.seat === seat) return had.at;
+      const { bodies, ...own } = seat;
+      const { when, show, prop_loop, prop_anim } = at;
+      const made = { ...(when && { when }), ...(show && { show }), ...(prop_loop && { prop_loop }), ...(prop_anim && { prop_anim }), ...own };
+      this.seated.set(at, { seat, at: made });
+      return made;
+    }
+    return null;
+  }
+
+  // Does a prop take this clip's place for the built-in pole?
+  replacesPole(clip) {
+    const p = this.list.find((x) => x.name === 'pole');
+    return !!(p && this.placementFor(p, clip) && this.held.get('pole')?.frame);
+  }
+
+  // active: the clips driving the body now, the one that shows most first ([{name, weight}]).
+  update(active, dt = 0) {
+    for (const p of this.list) {
+      const base = this.held.get(p.name);
+      if (!base?.frame) continue;
+      const mine = slots(p).map((s) => this.held.get(s.key)).filter((x) => x?.frame);
+      const shown = mine.some((x) => x.frame.visible);
+      let at = null;
+      let by = null;
+      for (const a of active) {
+        if (isTalk(a.name) && !this.performance) continue;
+        // Shown from a quarter in and kept to a tenth out, so a weight hovering near one line never flickers.
+        if (a.weight < (shown ? 0.1 : 0.25)) continue;
+        at = this.placementFor(p, a.name);
+        // The pack's own rule: a placement marked when "performance" shows only in a performance video.
+        if (at && at.when === 'performance' && !this.performance) at = null;
+        // show: [on, off] seconds into the clip: only then (a hand closing on it in an -in clip, opening in -out).
+        if (at && Array.isArray(at.show) && typeof a.t === 'number' && (a.t < at.show[0] || a.t > at.show[1])) at = null;
+        if (at) { by = a; break; }
+      }
+      // The build this placement names, when it is here; else the prop's own model.
+      const h = (at?.file && mine.find((x) => x.file === at.file)) || base;
+      for (const x of mine) if (x !== h || !at) { x.frame.visible = false; this.animate(x, null, null, dt); }
+      if (!at) continue;
+      const floor = at.bone === 'floor';
+      const parent = floor ? this.floor : this.vrm.humanoid?.getNormalizedBoneNode(at.bone);
+      if (!parent) { h.frame.visible = false; continue; }
+      if (h.frame.parent !== parent) {
+        parent.add(h.frame);
+        h.frame.rotation.set(0, this.flip && !floor ? Math.PI : 0, 0);
+      }
+      if (h.at !== at) {
+        const k = at.scale_with === 'body' && at.ref_hips > 0 && this.hips > 0.1 ? this.hips / at.ref_hips : 1;
+        const [x, y, z] = at.position || [0, 0, 0];
+        const [rx, ry, rz] = at.rotation || [0, 0, 0];
+        h.holder.position.set(x * k, y * k, z * k);
+        h.holder.rotation.set(rx * DEG, ry * DEG, rz * DEG, 'XYZ');
+        h.holder.scale.setScalar((at.scale || 1) * k);
+        h.at = at;
+      }
+      h.frame.visible = true;
+      this.animate(h, at, by, dt);
+    }
+  }
+
+  // The prop's own animations while it shows: prop_loop loops for as long as it shows; prop_anim plays once
+  // each time the clip passes one of its `at` times (a page flipping at 2.5 s and 6 s).
+  animate(h, at, by, dt) {
+    if (!h.mixer) return;
+    const clip = (name) => h.anims.find((c) => c.name === name);
+    const want = at?.prop_loop?.name || null;
+    if (h.loop && h.loop.getClip().name !== want) { h.loop.stop(); h.loop = null; }
+    if (want && !h.loop && clip(want)) { h.loop = h.mixer.clipAction(clip(want)); h.loop.setLoop(THREE.LoopRepeat, Infinity).play(); }
+    const t = typeof by?.t === 'number' ? by.t : null;
+    if (at?.prop_anim?.name && Array.isArray(at.prop_anim.at) && t !== null && clip(at.prop_anim.name)) {
+      const prev = h.lastT;
+      // Crossed since the last frame (a looping clip that wrapped counts from 0 again).
+      const crossed = at.prop_anim.at.some((x) => (prev === null || prev > t) ? (x <= t && x > t - Math.max(dt, 1e-3)) : (x > prev && x <= t));
+      if (crossed) {
+        const act = h.mixer.clipAction(clip(at.prop_anim.name));
+        act.setLoop(THREE.LoopOnce, 1); act.clampWhenFinished = true; act.reset().play();
+      }
+    }
+    h.lastT = at ? t : null;
+    if (at) h.mixer.update(dt);
+  }
+
+  dispose() {
+    for (const n of [...this.held.keys()]) this.drop(n);
+    this.floor.parent?.remove(this.floor);
+  }
+}

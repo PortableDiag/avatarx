@@ -1,0 +1,28 @@
+name: avatarx
+label: AvatarX (the agent's 3D body)
+kind: standalone
+version: 0.2.15
+description: >
+  avatar_state, avatar_set, avatar_expression and avatar_gesture: the agent looks at and changes its AvatarX page:
+  its avatar, mood, background and zoom. Only in a turn the owner started; never the password or
+  the login sessions, which the agent's key cannot reach.
+author: AvatarX
+provides_tools:
+  - avatar_state
+  - avatar_set
+  - avatar_expression
+  - avatar_gesture
+optional_env:
+  - name: AVATARX_URL
+    description: "The AvatarX server, default http://127.0.0.1:8795"
+    prompt: "AvatarX URL"
+    password: false
+  - name: AVATARX_CERT
+    description: "The server's certificate file, to trust a self-signed LAN install"
+    prompt: "AvatarX certificate file"
+    password: false
+  - name: AVATARX_KEY
+    description: "The key from: avatarx agent-key"
+    prompt: "AvatarX agent key"
+    password: true
+    secret: true

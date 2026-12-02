@@ -1,0 +1,1706 @@
+//! The HTTP side. Three kinds of route, decided by `access`, one pure function so a test can
+//! check every route: public, a logged-in page session, or the agent's own key. The agent's key
+//! opens only /agent/v1/*, which has no route to the password or the sessions.
+//!
+//! Every request gets its own thread: a chat or event stream stays open for minutes.
+
+use crate::agent;
+use crate::auth::{self, Auth};
+use crate::config::{random_hex, read_key, write_private, Config};
+use crate::store::{self, Avatar, Patch, Store};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+const COOKIE: &str = "avatarx_session";
+const MAX_JSON: u64 = 256 * 1024;
+const MAX_TEXT: usize = 32 * 1024;
+const MOODS_SECONDS_MAX: f64 = 60.0;
+const NO_VOICE: &str = "this avatar has no voice yet: choose one in Settings";
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Access {
+    Public,
+    Session,
+    AgentKey,
+    /// The read-only key of src/stage.rs: GET, and only what it lists.
+    StageKey,
+}
+
+/// Who may call this route. Anything not named here needs a session, so a new route is closed
+/// until someone opens it on purpose.
+pub fn access(method: &str, path: &str) -> Access {
+    match (method, path) {
+        ("GET", "/" | "/app.js" | "/style.css" | "/favicon.svg") => Access::Public,
+        ("GET", "/api/health" | "/api/status") => Access::Public,
+        ("POST", "/api/login" | "/api/setup") => Access::Public,
+        // The render browser's one-time link: it carries its own token, checked in render_link.
+        ("GET", p) if p.starts_with("/render/") => Access::Public,
+        _ if path.starts_with("/agent/v1/") => Access::AgentKey,
+        ("GET", p) if p.starts_with("/stage/v1/") => Access::StageKey,
+        _ => Access::Session,
+    }
+}
+
+struct App {
+    cfg: Config,
+    data: PathBuf,
+    auth: Mutex<Auth>,
+    store: Mutex<Store>,
+    agent_key: String,
+    subs: Mutex<Vec<Sender<String>>>,
+    render: Mutex<Option<crate::render::Job>>,
+    render_busy: Mutex<()>,
+}
+
+pub fn agent_key(data: &Path) -> Result<String, String> {
+    let p = data.join("agent-key");
+    if let Ok(k) = std::fs::read_to_string(&p) {
+        if !k.trim().is_empty() {
+            return Ok(k.trim().to_string());
+        }
+    }
+    let k = random_hex(32)?;
+    write_private(&p, k.as_bytes())?;
+    Ok(k)
+}
+
+pub fn serve(cfg: Config) -> Result<(), String> {
+    let _ = CSP.set(crate::config::csp(&cfg.puppet_origin));
+    agent::kind(&cfg)?;
+    let data = cfg.data()?;
+    let app = Arc::new(App {
+        auth: Mutex::new(Auth::open(data.clone(), cfg.session_days)?),
+        store: Mutex::new(Store::open(data.clone())?),
+        agent_key: agent_key(&data)?,
+        subs: Mutex::new(vec![]),
+        render: Mutex::new(None),
+        render_busy: Mutex::new(()),
+        data,
+        cfg,
+    });
+    let server = if app.cfg.tls {
+        let (certificate, private_key) = tls_files(&app.data, &app.cfg)?;
+        tiny_http::Server::https(&app.cfg.bind, tiny_http::SslConfig { certificate, private_key })
+    } else {
+        if !is_loopback_bind(&app.cfg.bind) {
+            return Err(format!("{} is not loopback: set tls = true (the password crosses the network, and a browser refuses the microphone on plain http)", app.cfg.bind));
+        }
+        tiny_http::Server::http(&app.cfg.bind)
+    }
+    .map_err(|e| format!("{}: {e}", app.cfg.bind))?;
+    let scheme = if app.cfg.tls { "https" } else { "http" };
+    println!("avatarx {VERSION} on {scheme}://{}", app.cfg.bind);
+    if !app.cfg.relay.is_empty() {
+        if !app.cfg.tls {
+            return Err("relay needs tls = true".into());
+        }
+        let port = app.cfg.bind.rsplit(':').next().unwrap_or("8795");
+        crate::relay::tunnel_forever(app.cfg.relay.clone(), app.cfg.relay_name.clone(), app.cfg.relay_secret_file.clone(), format!("127.0.0.1:{port}"));
+    }
+    for req in server.incoming_requests() {
+        let app = app.clone();
+        std::thread::spawn(move || handle(&app, req));
+    }
+    Ok(())
+}
+
+fn is_loopback_bind(bind: &str) -> bool {
+    bind.starts_with("127.") || bind.starts_with("localhost:") || bind.starts_with("[::1]")
+}
+
+/// A self-signed certificate, made once. The browser warns once; the traffic is encrypted.
+fn tls_files(data: &Path, cfg: &Config) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let (c, k) = (data.join("tls-cert.pem"), data.join("tls-key.pem"));
+    if !c.exists() || !k.exists() {
+        let mut names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+        names.extend(cfg.tls_names.iter().cloned());
+        let made = rcgen::generate_simple_self_signed(names).map_err(|e| e.to_string())?;
+        write_private(&c, made.cert.pem().as_bytes())?;
+        write_private(&k, made.key_pair.serialize_pem().as_bytes())?;
+    }
+    Ok((std::fs::read(&c).map_err(|e| e.to_string())?, std::fs::read(&k).map_err(|e| e.to_string())?))
+}
+
+// --- what it logs -----------------------------------------------------------
+
+/// One line for the system journal, which already rotates and caps its size. Events, timings and
+/// status codes only: never a password, a token, a key, or anything anyone said.
+fn log(event: &str, detail: &str) {
+    eprintln!("avatarx: {event}{}{detail}", if detail.is_empty() { "" } else { " " });
+}
+
+// --- request helpers -------------------------------------------------------
+
+fn header(req: &tiny_http::Request, name: &str) -> Option<String> {
+    req.headers().iter().find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name)).map(|h| h.value.as_str().to_string())
+}
+
+fn cookie_token(req: &tiny_http::Request) -> Option<String> {
+    let c = header(req, "cookie")?;
+    c.split(';').filter_map(|p| p.trim().strip_prefix(&format!("{COOKIE}="))).next().map(String::from)
+}
+
+fn ip(app: &App, req: &tiny_http::Request) -> String {
+    let peer = req.remote_addr().map(|a| a.ip());
+    // Behind a reverse proxy on this machine (a Caddy in front) every visitor arrives from loopback, so
+    // the proxy's X-Forwarded-For names them; its last entry is the one the proxy itself wrote. Only
+    // from loopback: a LAN caller could write the header itself. (With a relay, visitors also arrive
+    // from loopback but their own headers pass through untouched, so relay setups never read it.)
+    if app.cfg.relay.is_empty() && peer.map(|p| p.is_loopback()).unwrap_or(false) {
+        if let Some(v) = header(req, "x-forwarded-for").and_then(|h| forwarded_last(&h)) {
+            return v;
+        }
+    }
+    peer.map(|p| p.to_string()).unwrap_or_default()
+}
+
+fn forwarded_last(h: &str) -> Option<String> {
+    h.rsplit(',').next().map(str::trim).filter(|v| v.parse::<std::net::IpAddr>().is_ok()).map(String::from)
+}
+
+/// Sitting at this machine. With a relay, visitors from anywhere arrive through a local connection,
+/// so nothing may ever count as local: the first password is set with `avatarx password` instead.
+fn is_local(app: &App, req: &tiny_http::Request) -> bool {
+    app.cfg.relay.is_empty()
+        && req.remote_addr().map(|a| a.ip().is_loopback()).unwrap_or(false)
+        && header(req, "x-forwarded-for").is_none()
+}
+
+/// A browser sends Origin on any write from a page; it must be this very host. With the
+/// SameSite=Strict cookie this closes cross-site writes.
+fn same_origin(req: &tiny_http::Request) -> bool {
+    let Some(origin) = header(req, "origin") else { return true };
+    let Some(host) = header(req, "host") else { return false };
+    origin.split_once("://").map(|(_, h)| h == host).unwrap_or(false)
+}
+
+pub fn eq_ct(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+fn read_json(req: &mut tiny_http::Request) -> Result<Value, String> {
+    let mut s = String::new();
+    req.as_reader().take(MAX_JSON).read_to_string(&mut s).map_err(|e| e.to_string())?;
+    if s.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(&s).map_err(|e| format!("bad JSON: {e}"))
+}
+
+fn h(k: &str, v: &str) -> tiny_http::Header {
+    tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).expect("valid header")
+}
+
+/// Set once at start from the config (the puppet store's origin): see config::csp.
+pub static CSP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn with_security<R: Read>(r: tiny_http::Response<R>) -> tiny_http::Response<R> {
+    r.with_header(h("Content-Security-Policy", CSP.get_or_init(|| crate::config::csp("https://botsandborgs.com"))))
+        .with_header(h("X-Content-Type-Options", "nosniff"))
+        .with_header(h("Referrer-Policy", "no-referrer"))
+        .with_header(h("Permissions-Policy", "microphone=(self)"))
+}
+
+fn send_bytes(req: tiny_http::Request, status: u16, body: Vec<u8>, ct: &str) {
+    let r = with_security(tiny_http::Response::from_data(body)).with_status_code(status).with_header(h("Content-Type", ct)).with_header(h("Cache-Control", "no-store"));
+    let _ = req.respond(r);
+}
+
+fn send(req: tiny_http::Request, status: u16, body: Value) {
+    send_with(req, status, body, None)
+}
+
+fn send_with(req: tiny_http::Request, status: u16, body: Value, cookie: Option<String>) {
+    let mut r = with_security(tiny_http::Response::from_string(body.to_string()))
+        .with_status_code(status)
+        .with_header(h("Content-Type", "application/json"))
+        .with_header(h("Cache-Control", "no-store"));
+    if let Some(c) = cookie {
+        r = r.with_header(h("Set-Cookie", &c));
+    }
+    let _ = req.respond(r);
+}
+
+fn err(req: tiny_http::Request, status: u16, msg: &str) {
+    send(req, status, json!({ "error": msg }))
+}
+
+fn session_cookie(cfg: &Config, token: &str, max_age: u64) -> String {
+    let secure = if cfg.tls { "; Secure" } else { "" };
+    format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}")
+}
+
+fn broadcast(app: &App, event: Value) {
+    let line = event.to_string();
+    app.subs.lock().unwrap().retain(|s| s.send(line.clone()).is_ok());
+}
+
+fn public_state(app: &App) -> Value {
+    let st = app.store.lock().unwrap();
+    let mut v = serde_json::to_value(&st.state).unwrap_or_default();
+    v["voice"] = json!(st.voice(&app.cfg.realtime_voice));
+    v["voices"] = json!(store::VOICES.iter().map(|(n, g)| json!({ "name": n, "sounds": g })).collect::<Vec<_>>());
+    v.as_object_mut().map(|o| o.remove("chat_session"));
+    let mut bgs: Vec<String> = store::BACKGROUNDS.iter().map(|b| b.to_string()).collect();
+    let custom = store::custom_backgrounds(&app.data);
+    bgs.extend(custom.iter().cloned());
+    let sets = store::sets(&app.data);
+    bgs.extend(sets.iter().filter_map(|s| s["id"].as_str().map(String::from)));
+    v["sets"] = json!(sets);
+    v["backgrounds"] = json!(bgs);
+    v["custom_backgrounds"] = json!(custom);
+    v["moods"] = json!(store::MOODS);
+    v["gestures"] = json!(store::GESTURES);
+    v["animations"] = json!(store::animations(&app.data));
+    v["fitted_animations"] = json!(store::fitted_clips(&app.data));
+    v["props"] = json!(store::props(&app.data));
+    // What each audience sees now, with the fallbacks applied (roles holds only what is assigned).
+    v["role_avatars"] = json!(store::ROLES.iter().map(|r| (r.to_string(), json!(st.role_avatar(r)))).collect::<serde_json::Map<_, _>>());
+    v
+}
+
+// --- routing ---------------------------------------------------------------
+
+fn handle(app: &App, req: tiny_http::Request) {
+    app.auth.lock().unwrap().refresh();
+    let url = req.url().to_string();
+    let path = url.split('?').next().unwrap_or("").to_string();
+    let method = req.method().as_str().to_string();
+    let mut session_id = None;
+    let mut stage_for = String::new();
+    match access(&method, &path) {
+        Access::Public => {}
+        Access::Session => {
+            session_id = cookie_token(&req).and_then(|t| app.auth.lock().unwrap().check(&t));
+            if session_id.is_none() {
+                return err(req, 401, "log in first");
+            }
+            if method != "GET" && !same_origin(&req) {
+                return err(req, 403, "that came from another site");
+            }
+        }
+        Access::AgentKey => {
+            let ok = header(&req, "authorization")
+                .and_then(|a| a.strip_prefix("Bearer ").map(String::from))
+                .map(|k| eq_ct(&k, &app.agent_key))
+                .unwrap_or(false);
+            if !ok {
+                return err(req, 401, "missing or invalid agent key");
+            }
+        }
+        Access::StageKey => {
+            if crate::stage::keys(&app.data).is_empty() {
+                return err(req, 404, "the stage is closed here (avatarx stage-key opens it)");
+            }
+            match header(&req, "authorization").and_then(|a| a.strip_prefix("Bearer ").map(String::from)).and_then(|k| crate::stage::who(&app.data, &k)) {
+                Some(n) => stage_for = n,
+                None => return err(req, 401, "missing or invalid stage key"),
+            }
+        }
+    }
+    match (method.as_str(), path.as_str()) {
+        ("GET", "/") => asset(req, include_bytes!("../web/index.html"), "text/html; charset=utf-8"),
+        ("GET", "/app.js") => asset(req, include_bytes!("../web/app.js"), "text/javascript; charset=utf-8"),
+        ("GET", "/style.css") => asset(req, include_bytes!("../web/style.css"), "text/css; charset=utf-8"),
+        ("GET", "/favicon.svg") => asset(req, include_bytes!("../web/favicon.svg"), "image/svg+xml"),
+        ("GET", "/api/health") => send(req, 200, json!({ "status": "ok", "version": VERSION })),
+        ("GET", "/api/status") => status(app, req),
+        ("POST", "/api/setup") => setup(app, req),
+        ("POST", "/api/login") => login(app, req),
+        ("POST", "/api/logout") => {
+            if let Some(id) = &session_id {
+                let _ = app.auth.lock().unwrap().revoke(id);
+            }
+            let c = session_cookie(&app.cfg, "", 0);
+            send_with(req, 200, json!({ "ok": true }), Some(c));
+        }
+        ("GET", "/api/sessions") => {
+            let me = session_id.unwrap_or_default();
+            let list: Vec<Value> = app.auth.lock().unwrap().list().iter()
+                .map(|s| json!({ "id": s.id, "created": s.created, "last_seen": s.last_seen, "ip": s.ip, "agent": s.agent, "this": s.id == me }))
+                .collect();
+            send(req, 200, json!({ "sessions": list }));
+        }
+        ("DELETE", "/api/sessions") => {
+            let r = app.auth.lock().unwrap().revoke_all();
+            match r {
+                Ok(n) => send_with(req, 200, json!({ "ended": n }), Some(session_cookie(&app.cfg, "", 0))),
+                Err(e) => err(req, 500, &e),
+            }
+        }
+        ("DELETE", p) if p.starts_with("/api/sessions/") => {
+            let id = p.trim_start_matches("/api/sessions/").to_string();
+            let r = app.auth.lock().unwrap().revoke(&id);
+            match r {
+                Ok(true) => send(req, 200, json!({ "ok": true })),
+                Ok(false) => err(req, 404, "no such session"),
+                Err(e) => err(req, 500, &e),
+            }
+        }
+        ("POST", "/api/password") => change_password(app, req),
+        ("GET", "/api/state") | ("GET", "/agent/v1/state") => {
+            let v = public_state(app);
+            send(req, 200, v)
+        }
+        ("PATCH", "/api/state") | ("PATCH", "/agent/v1/state") => patch_state(app, req),
+        ("POST", "/agent/v1/expression") => expression(app, req),
+        ("POST", "/agent/v1/gesture") | ("POST", "/api/gesture") => gesture(app, req),
+        ("POST", "/agent/v1/video") => video(app, req),
+        ("GET", p) if p.starts_with("/render/") => render_link(app, req, p),
+        ("GET", p) if p.starts_with("/api/render/") && p.ends_with("/audio") => render_audio(app, req, p),
+        ("GET", p) if p.starts_with("/api/render/") => render_job(app, req, p),
+        ("POST", p) if p.starts_with("/api/render/") && p.ends_with("/frame") => render_frame(app, req, p),
+        ("POST", p) if p.starts_with("/api/render/") && p.ends_with("/done") => render_done(app, req, p),
+        ("POST", "/agent/v1/animations") | ("POST", "/api/animations") => upload_clip(app, req, &url),
+        // A body's whole fitted set goes (its owner unlinked it): only by the body's sha256, never a shipped clip.
+        ("DELETE", "/agent/v1/animations/fit") => match query_param(&url, "for").map(|sha| store::remove_fitted_clips(&app.data, &sha)) {
+            Some(Ok(gone)) => {
+                broadcast(app, json!({ "type": "clip" })); // any of them
+                broadcast(app, json!({ "type": "state" }));
+                send(req, 200, json!({ "removed": gone }))
+            }
+            Some(Err(e)) => err(req, 400, &e),
+            None => err(req, 400, "for is a body's sha256"),
+        },
+        ("GET", p) if p.starts_with("/api/animations/") && p.ends_with("/file") => clip_file(app, req, p),
+        ("DELETE", p) if p.starts_with("/api/animations/") => {
+            let n = p.trim_start_matches("/api/animations/");
+            let known = store::animations(&app.data).iter().any(|x| x == n);
+            let Some(path) = store::clip_path(&app.data, n).filter(|_| known) else {
+                return err(req, 404, "no such clip");
+            };
+            let _ = std::fs::remove_file(path);
+            broadcast(app, json!({ "type": "clip", "name": n }));
+            broadcast(app, json!({ "type": "state" }));
+            send(req, 200, json!({ "ok": true }))
+        }
+        ("POST", "/agent/v1/props") | ("POST", "/api/props") => upload_prop(app, req, &url),
+        ("GET", p) if p.starts_with("/api/props/") && p.ends_with("/file") => {
+            let n = p.trim_start_matches("/api/props/").trim_end_matches("/file");
+            // ?file=<build>: another build of this prop, worn by the placements that name it.
+            let model = match query_file(&url) {
+                Some(f) => store::prop_build(&app.data, n, &f),
+                None => store::prop_model(&app.data, n),
+            };
+            match model.and_then(|p| std::fs::File::open(p).ok()) {
+                Some(f) => {
+                    let r = with_security(tiny_http::Response::from_file(f))
+                        .with_header(h("Content-Type", "model/gltf-binary"))
+                        .with_header(h("Cache-Control", "no-cache"));
+                    let _ = req.respond(r);
+                }
+                None => err(req, 404, "no such prop"),
+            }
+        }
+        ("DELETE", p) if p.starts_with("/api/props/") || p.starts_with("/agent/v1/props/") => {
+            let n = p.trim_start_matches("/api/props/").trim_start_matches("/agent/v1/props/");
+            if !store::remove_prop(&app.data, n) {
+                return err(req, 404, "no such prop");
+            }
+            log("prop removed", n);
+            broadcast(app, json!({ "type": "state" }));
+            send(req, 200, json!({ "ok": true }))
+        }
+        ("POST", "/api/tts") => tts(app, req),
+        ("POST", "/api/client-log") => client_log(req),
+        ("POST", "/api/avatars") | ("POST", "/agent/v1/avatars") => upload(app, req, &url),
+        ("POST", "/api/backgrounds") | ("POST", "/agent/v1/backgrounds") => upload_background(app, req, &url),
+        ("GET", p) if p.starts_with("/api/backgrounds/") && p.ends_with("/file") => {
+            let n = p.trim_start_matches("/api/backgrounds/").trim_end_matches("/file");
+            match store::background_path(&app.data, n).and_then(|p| std::fs::File::open(&p).ok().map(|f| (p, f))) {
+                Some((p, f)) => {
+                    let ct = if p.extension().is_some_and(|e| e == "png") { "image/png" } else { "image/jpeg" };
+                    let r = with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", ct)).with_header(h("Cache-Control", "no-cache"));
+                    let _ = req.respond(r);
+                }
+                None => err(req, 404, "no such background"),
+            }
+        }
+        ("DELETE", p) if p.starts_with("/api/backgrounds/") => {
+            let n = p.trim_start_matches("/api/backgrounds/");
+            match store::background_path(&app.data, n) {
+                Some(f) => {
+                    let _ = std::fs::remove_file(f);
+                    {
+                        let mut st = app.store.lock().unwrap();
+                        if st.state.background == n {
+                            let _ = st.apply(store::Patch { background: Some("nebula".into()), ..Default::default() });
+                        }
+                    }
+                    broadcast(app, json!({ "type": "state" }));
+                    send(req, 200, json!({ "ok": true }))
+                }
+                None => err(req, 404, "no such background"),
+            }
+        }
+        ("GET", p) if p.starts_with("/stage/v1/") => stage(app, req, p, &url, crate::stage::lent_ok(&stage_for, app.cfg.stage_lent)),
+        // The owner pairs another program (Lull) from the page or the phone app: its key's pairing link and QR.
+        ("POST", "/api/stage-key") => {
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            let program = v["program"].as_str().unwrap_or("lull").to_string();
+            let page = crate::stage::pair_page(&app.cfg, &app.data, v["page"].as_str(), header(&req, "origin").as_deref(), header(&req, "x-forwarded-host").as_deref(), header(&req, "host").as_deref());
+            let Some((page, pin)) = page else { return err(req, 400, "no address to pair with") };
+            match crate::stage::pairing(&app.cfg, &app.data, &program, &page, pin.as_deref()) {
+                Ok(v) => { log("stage key shown", &program); send(req, 200, v) }
+                Err(e) => err(req, 400, &e),
+            }
+        }
+        // The agent hands its owner the link in their own chat (the plugin lets only the owner's turn ask).
+        ("POST", "/agent/v1/stage-key") => {
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            let program = v["program"].as_str().unwrap_or("lull").to_string();
+            let page = crate::stage::pair_page(&app.cfg, &app.data, v["page"].as_str(), None, None, None).or_else(|| {
+                let port = app.cfg.bind.rsplit(':').next().unwrap_or("8795");
+                let host = app.cfg.tls_names.first().cloned().unwrap_or_else(|| app.cfg.bind.rsplit_once(':').map(|(h, _)| h.to_string()).unwrap_or_default());
+                crate::stage::pair_page(&app.cfg, &app.data, None, None, None, Some(&format!("{host}:{port}")))
+            });
+            let Some((page, pin)) = page else { return err(req, 400, "no address to pair with") };
+            match crate::stage::pairing(&app.cfg, &app.data, &program, &page, pin.as_deref()) {
+                Ok(v) => { log("stage key given to the agent", &program); send(req, 200, v) }
+                Err(e) => err(req, 400, &e),
+            }
+        }
+        ("DELETE", "/api/stage-key") => {
+            let program = query_param(&url, "program").unwrap_or_else(|| "lull".into());
+            match crate::stage::drop_key(&app.data, &program) {
+                Ok(()) => { log("stage key removed", &program); send(req, 200, json!({ "ok": true })) }
+                Err(e) => err(req, 400, &e),
+            }
+        }
+        ("POST", "/agent/v1/clip-info") => {
+            let mut req = req;
+            let mut text = String::new();
+            let got = req.as_reader().take(1024 * 1024).read_to_string(&mut text).map_err(|e| e.to_string())
+                .and_then(|_| serde_json::from_str(&text).map_err(|e| format!("bad JSON: {e}")))
+                .and_then(|v| crate::stage::receive_info(&app.data, &v));
+            match got {
+                Ok(n) => send(req, 200, json!({ "clips": n })),
+                Err(e) => err(req, 400, &e),
+            }
+        }
+        ("POST", "/agent/v1/sets") | ("POST", "/api/sets") => {
+            let mut req = req;
+            match store::receive_set(&app.data, &mut req.as_reader()) {
+                Ok(v) => {
+                    log("set added", v["id"].as_str().unwrap_or_default());
+                    broadcast(app, json!({ "type": "state" }));
+                    send(req, 200, v)
+                }
+                Err(e) => err(req, 400, &e),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/sets/") && p.ends_with("/file") => {
+            let n = p.trim_start_matches("/api/sets/").trim_end_matches("/file");
+            match store::set_file(&app.data, n).and_then(|p| std::fs::File::open(&p).ok().map(|f| (p, f))) {
+                Some((p, f)) => {
+                    let ct = match p.extension().and_then(|e| e.to_str()) { Some("glb") => "model/gltf-binary", Some("png") => "image/png", _ => "image/jpeg" };
+                    let r = with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", ct)).with_header(h("Cache-Control", "no-cache"));
+                    let _ = req.respond(r);
+                }
+                None => err(req, 404, "no such set"),
+            }
+        }
+        ("DELETE", p) if p.starts_with("/api/sets/") || p.starts_with("/agent/v1/sets/") => {
+            let n = p.trim_start_matches("/api/sets/").trim_start_matches("/agent/v1/sets/");
+            if !store::remove_set(&app.data, n) {
+                return err(req, 404, "no such set");
+            }
+            log("set removed", n);
+            {
+                let mut st = app.store.lock().unwrap();
+                if st.state.background == n {
+                    let _ = st.apply(store::Patch { background: Some("nebula".into()), ..Default::default() });
+                }
+            }
+            broadcast(app, json!({ "type": "state" }));
+            send(req, 200, json!({ "ok": true }))
+        }
+        ("GET", p) if p.starts_with("/api/avatars/") && p.ends_with("/file") => avatar_file(app, req, p),
+        ("DELETE", p) if p.starts_with("/api/avatars/") || p.starts_with("/agent/v1/avatars/") => {
+            let agent = p.starts_with("/agent/v1/");
+            let id = p.trim_start_matches("/api/avatars/").trim_start_matches("/agent/v1/avatars/").to_string();
+            // The agent may remove only a body lent through a store link (the owner unlinked it); every
+            // other avatar is the owner's to remove, from a signed-in page.
+            if agent && !app.store.lock().unwrap().state.avatars.iter().any(|a| a.id == id && !a.link.is_empty()) {
+                return err(req, 403, "the agent removes only a body lent through a store link");
+            }
+            let r = app.store.lock().unwrap().remove_avatar(&id);
+            match r {
+                Ok(true) => {
+                    broadcast(app, json!({ "type": "state" }));
+                    send(req, 200, json!({ "ok": true }))
+                }
+                Ok(false) => err(req, 404, "no such avatar"),
+                Err(e) => err(req, 500, &e),
+            }
+        }
+        ("GET", "/api/events") => events(app, req, session_id.unwrap_or_default()),
+        ("GET", p) if p.starts_with("/api/puppet/rig/") => puppet_rig(app, req, p.trim_start_matches("/api/puppet/rig/")),
+        ("GET", "/api/chat") => {
+            let lines = app.store.lock().unwrap().chat.clone();
+            send(req, 200, json!({ "lines": lines }))
+        }
+        ("DELETE", "/api/chat") => {
+            let r = app.store.lock().unwrap().new_chat();
+            match r {
+                Ok(()) => send(req, 200, json!({ "ok": true })),
+                Err(e) => err(req, 500, &e),
+            }
+        }
+        ("POST", "/api/chat") => chat(app, req),
+        ("POST", "/api/ask") => ask(app, req),
+        ("POST", "/api/voice/session") => voice_session(app, req),
+        _ => err(req, 404, "no such route"),
+    }
+}
+
+fn asset(req: tiny_http::Request, bytes: &'static [u8], kind: &str) {
+    let r = with_security(tiny_http::Response::from_data(bytes))
+        .with_header(h("Content-Type", kind))
+        .with_header(h("Cache-Control", "no-cache"));
+    let _ = req.respond(r);
+}
+
+fn status(app: &App, req: tiny_http::Request) {
+    let has = app.auth.lock().unwrap().has_password();
+    let logged_in = cookie_token(&req).and_then(|t| app.auth.lock().unwrap().check(&t)).is_some();
+    let body = json!({
+        "agent": app.cfg.agent_name,
+        "version": VERSION,
+        "has_password": has,
+        "can_setup": !has && is_local(app, &req),
+        "logged_in": logged_in,
+        "voice": !app.cfg.openai_key_file.is_empty(),
+        "min_password": auth::MIN_PASSWORD,
+    });
+    send(req, 200, body)
+}
+
+/// The first password may be chosen in the page only from this machine itself. From anywhere
+/// else, or once one is set, it is `avatarx password`.
+fn setup(app: &App, mut req: tiny_http::Request) {
+    if !is_local(app, &req) {
+        return err(req, 403, "no password yet: on the agent's machine run hermes avatarx password (or avatarx password)");
+    }
+    if !same_origin(&req) {
+        return err(req, 403, "that came from another site");
+    }
+    let v = match read_json(&mut req) {
+        Ok(v) => v,
+        Err(e) => return err(req, 400, &e),
+    };
+    let pw = v["password"].as_str().unwrap_or("").to_string();
+    let who = header(&req, "user-agent").unwrap_or_default();
+    let cookie = {
+        let mut a = app.auth.lock().unwrap();
+        if a.has_password() {
+            drop(a);
+            return err(req, 409, "a password is already set");
+        }
+        if let Err(e) = a.set_password(&pw) {
+            drop(a);
+            return err(req, 400, &e);
+        }
+        a.new_session(&ip(app, &req), &who)
+    };
+    match cookie {
+        Ok(token) => {
+            let days = app.cfg.session_days * 86400;
+            let c = session_cookie(&app.cfg, &token, days);
+            send_with(req, 200, json!({ "ok": true }), Some(c))
+        }
+        Err(e) => err(req, 500, &e),
+    }
+}
+
+fn login(app: &App, mut req: tiny_http::Request) {
+    if !same_origin(&req) {
+        return err(req, 403, "that came from another site");
+    }
+    let v = match read_json(&mut req) {
+        Ok(v) => v,
+        Err(e) => return err(req, 400, &e),
+    };
+    let peer = ip(app, &req);
+    let hash = {
+        let mut a = app.auth.lock().unwrap();
+        if let Err(wait) = a.begin_try(&peer) {
+            drop(a);
+            log("login locked out", &format!("wait={wait}s"));
+            let msg = format!("too many tries: wait {wait} s");
+            return send(req, 429, json!({ "error": msg, "retry_after": wait }));
+        }
+        a.hash()
+    };
+    let Some(hash) = hash else { return err(req, 409, "no password yet: on the agent's machine run hermes avatarx password (or avatarx password)") };
+    let pw = v["password"].as_str().unwrap_or("").to_string();
+    if !auth::verify_password(&pw, &hash) {
+        log("login refused", &format!("from={peer}"));
+        return err(req, 401, "wrong password");
+    }
+    log("login", &format!("from={peer} device={}", v["device"].is_string()));
+    // The phone app names its device and keeps the token; a browser only ever gets the cookie.
+    let device = v["device"].as_str().map(|d| d.chars().take(80).collect::<String>()).filter(|d| !d.is_empty());
+    let who = device.clone().unwrap_or_else(|| header(&req, "user-agent").unwrap_or_default());
+    let token = app.auth.lock().unwrap().new_login(&peer, &who, device.is_some());
+    match token {
+        Ok(t) => {
+            let days = if device.is_some() { 365 } else { app.cfg.session_days };
+            let c = session_cookie(&app.cfg, &t, days * 86400);
+            let body = if device.is_some() { json!({ "ok": true, "token": t }) } else { json!({ "ok": true }) };
+            send_with(req, 200, body, Some(c))
+        }
+        Err(e) => err(req, 500, &e),
+    }
+}
+
+fn change_password(app: &App, mut req: tiny_http::Request) {
+    let v = match read_json(&mut req) {
+        Ok(v) => v,
+        Err(e) => return err(req, 400, &e),
+    };
+    let hash = app.auth.lock().unwrap().hash().unwrap_or_default();
+    if !auth::verify_password(v["current"].as_str().unwrap_or(""), &hash) {
+        return err(req, 401, "the current password is wrong");
+    }
+    let mut a = app.auth.lock().unwrap();
+    let new = v["new"].as_str().unwrap_or("");
+    if let Err(e) = a.set_password(new) {
+        drop(a);
+        return err(req, 400, &e);
+    }
+    let who = header(&req, "user-agent").unwrap_or_default();
+    let t = a.new_session(&ip(app, &req), &who);
+    drop(a);
+    match t {
+        Ok(t) => {
+            let c = session_cookie(&app.cfg, &t, app.cfg.session_days * 86400);
+            send_with(req, 200, json!({ "ok": true }), Some(c))
+        }
+        Err(e) => err(req, 500, &e),
+    }
+}
+
+fn patch_state(app: &App, mut req: tiny_http::Request) {
+    let v = match read_json(&mut req) {
+        Ok(v) => v,
+        Err(e) => return err(req, 400, &e),
+    };
+    let fields = v.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>().join(",")).unwrap_or_default();
+    let patch: Patch = match serde_json::from_value(v) {
+        Ok(p) => p,
+        Err(e) => return err(req, 400, &format!("{e}")),
+    };
+    let r = app.store.lock().unwrap().apply(patch);
+    if let Err(e) = r {
+        log("state refused", &format!("fields={fields}"));
+        return err(req, 400, &e);
+    }
+    log("state changed", &format!("fields={fields}"));
+    broadcast(app, json!({ "type": "state" }));
+    let v = public_state(app);
+    send(req, 200, v)
+}
+
+/// The agent shows a feeling for a moment. It goes straight to whoever has the page open.
+fn expression(app: &App, mut req: tiny_http::Request) {
+    let v = match read_json(&mut req) {
+        Ok(v) => v,
+        Err(e) => return err(req, 400, &e),
+    };
+    let name = v["name"].as_str().unwrap_or("").to_string();
+    if !store::MOODS.contains(&name.as_str()) {
+        return err(req, 400, &format!("name must be one of {:?}", store::MOODS));
+    }
+    let seconds = v["seconds"].as_f64().unwrap_or(4.0).clamp(0.5, MOODS_SECONDS_MAX);
+    broadcast(app, json!({ "type": "expression", "name": name, "seconds": seconds }));
+    send(req, 200, json!({ "ok": true, "name": name, "seconds": seconds }))
+}
+
+/// A video of the avatar doing one move, as an mp4 in the reply. Blocks until it is made.
+fn video(app: &App, mut req: tiny_http::Request) {
+    use crate::render;
+    let v = match read_json(&mut req) {
+        Ok(v) => v,
+        Err(e) => return err(req, 400, &e),
+    };
+    let asked = v["name"].as_str().unwrap_or("").to_string();
+    let Some(name) = store::resolve_move(&asked, &store::animations(&app.data)) else {
+        return err(req, 400, &format!("no animation for {asked:?}: use one of the animations in the state (buy one from the store if none fits) or a head move: nod, shake_head, look_around"));
+    };
+    let performance = v["performance"].as_bool().unwrap_or(false);
+    // still: one square PNG frame instead of the video (a profile picture of the role's avatar).
+    let still = v["still"].as_bool().unwrap_or(false);
+    let still_asked = v["still"].as_bool().unwrap_or(false);
+    let framing = v["framing"].as_str().unwrap_or(if still_asked { "portrait" } else { "full" }).to_string();
+    if !render::FRAMINGS.contains(&framing.as_str()) {
+        return err(req, 400, &format!("framing must be one of {:?}", render::FRAMINGS));
+    }
+    let asked_background = v["background"].as_str().unwrap_or("");
+    let background = store::background_name(&app.data, asked_background).unwrap_or_default();
+    if background.is_empty() && !asked_background.is_empty() {
+        return err(req, 400, &format!("no background {asked_background:?}: one of {:?}, an uploaded one {:?} or a set {:?}", store::BACKGROUNDS, store::custom_backgrounds(&app.data), store::set_ids(&app.data)));
+    }
+    // Who the video is for decides which avatar it shows. Unknown or unsaid is public: only the
+    // least revealing avatar can go out by mistake.
+    let asked_role = v["role"].as_str().unwrap_or("").trim().to_string();
+    let role = if asked_role.is_empty() { "public" } else {
+        match store::role_name(&asked_role) {
+            Some(r) => r,
+            None => return err(req, 400, &format!("role must be one of {:?} (private means personal)", store::ROLES)),
+        }
+    }.to_string();
+    let Ok(_one) = app.render_busy.try_lock() else {
+        return err(req, 409, "already making a video: try again in a minute");
+    };
+    // `avatar`: the body the owner chose for this one contact (store per-contact avatars). Only a body lent
+    // through a store link: the page's own avatars go out by role alone.
+    let asked_avatar = v["avatar"].as_str().unwrap_or("").trim().to_string();
+    let avatar = if asked_avatar.is_empty() {
+        let Some(a) = app.store.lock().unwrap().role_avatar(&role) else {
+            return err(req, 409, "no avatar on the page yet");
+        };
+        a
+    } else {
+        if !app.store.lock().unwrap().state.avatars.iter().any(|a| a.id == asked_avatar && !a.link.is_empty()) {
+            return err(req, 400, "avatar names a body lent through a store link (a contact's own); otherwise say the role");
+        }
+        asked_avatar
+    };
+    let refused = app.store.lock().unwrap().state.avatars.iter().find(|a| a.id == avatar).and_then(|a| a.refuses(&name));
+    if let Some(why) = refused {
+        return err(req, 409, &format!("{name} is not for the avatar this video would show: {why}"));
+    }
+    if let Err(why) = render::gate(&app.cfg) {
+        return err(req, 409, &format!("not now: {why}"));
+    }
+    let Some(browser) = render::find_browser(&app.cfg, &app.data) else {
+        return err(req, 501, "no browser for videos on this machine: set browser in the config");
+    };
+    let dir = app.data.join("videos");
+    let _ = std::fs::create_dir_all(&dir);
+    let (id, token) = match (random_hex(6), random_hex(24)) {
+        (Ok(a), Ok(b)) => (a, b),
+        _ => return err(req, 500, "no randomness"),
+    };
+    let out = dir.join(format!("{id}.mp4"));
+    let profile = dir.join(format!("profile-{id}"));
+    // The agent's own voice saying a line over the move (its TTS, made by the plugin): optional.
+    let audio = match v["audio_b64"].as_str().filter(|a| !a.is_empty()) {
+        None => None,
+        Some(b) => {
+            use base64::Engine;
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b.trim()) else {
+                return err(req, 400, "audio_b64 is not base64");
+            };
+            if bytes.len() > render::MAX_AUDIO {
+                return err(req, 400, "the spoken line is too long (about 40 s at most)");
+            }
+            let ext = match v["format"].as_str().unwrap_or("mp3") { "wav" => "wav", "ogg" | "opus" => "ogg", _ => "mp3" };
+            let p = dir.join(format!("{id}.line.{ext}"));
+            if let Err(e) = std::fs::write(&p, &bytes) {
+                return err(req, 500, &e.to_string());
+            }
+            Some(p)
+        }
+    };
+    let mut ff = match render::ffmpeg(&app.cfg, &out) {
+        Ok(c) => c,
+        Err(e) => return err(req, 500, &e),
+    };
+    let (tx, rx) = channel();
+    *app.render.lock().unwrap() = Some(render::Job {
+        id: id.clone(), name: name.clone(), token: Some(token.clone()), session: None, ffmpeg_in: ff.stdin.take(), frames: 0, done: tx,
+        audio: audio.clone(), framing, background, performance, avatar: avatar.clone(), role: role.clone(),
+        size: if still { (render::STILL, render::STILL) } else { (render::WIDTH, render::HEIGHT) },
+    });
+    log("video start", &format!("{name} role={role} avatar={avatar}"));
+    let started = std::time::Instant::now();
+    let result = match render::browser(&browser, &profile, &render::page_url(&app.cfg, &token), &dir.join("browser.log")) {
+        Ok(mut chrome) => {
+            // A browser that dies (at launch or later) fails the video at once, with the log's last line.
+            let deadline = std::time::Instant::now() + render::TIMEOUT;
+            let r = loop {
+                match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                    Ok(r) => break r,
+                    Err(_) if std::time::Instant::now() > deadline => break Err("the page took too long".into()),
+                    Err(_) => {}
+                }
+                if let Ok(Some(status)) = chrome.try_wait() {
+                    let last = std::fs::read_to_string(dir.join("browser.log")).unwrap_or_default()
+                        .lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(200).collect::<String>();
+                    break Err(format!("the browser stopped ({status}): {last}"));
+                }
+            };
+            let _ = chrome.kill();
+            let _ = chrome.wait();
+            r
+        }
+        Err(e) => Err(e),
+    };
+    let job = app.render.lock().unwrap().take();
+    let frames = job.as_ref().map(|j| j.frames).unwrap_or(0);
+    if let Some(mut j) = job {
+        j.ffmpeg_in.take();
+        if let Some(sid) = j.session {
+            let _ = app.auth.lock().unwrap().revoke(&sid);
+        }
+    }
+    let encoded = ff.wait_with_output().map_err(|e| e.to_string()).and_then(|o| {
+        if o.status.success() { Ok(()) } else { Err(format!("ffmpeg: {}", String::from_utf8_lossy(&o.stderr).trim().chars().take(200).collect::<String>())) }
+    });
+    let _ = std::fs::remove_dir_all(&profile);
+    let result = result.and(encoded).and_then(|_| if frames == 0 { Err("no frames came".into()) } else { Ok(()) });
+    let voiced = dir.join(format!("{id}.voiced.mp4"));
+    let result = match (&result, &audio) {
+        (Ok(()), Some(a)) => render::mux(&app.cfg, &out, a, &voiced),
+        _ => result,
+    };
+    let made = if audio.is_some() { &voiced } else { &out };
+    let png = dir.join(format!("{id}.still.png"));
+    let bytes = if still {
+        result.and_then(|_| render::still(&app.cfg, &out, &png)).and_then(|_| std::fs::read(&png).map_err(|e| e.to_string()))
+    } else {
+        result.and_then(|_| std::fs::read(made).map_err(|e| e.to_string()))
+    };
+    let _ = std::fs::remove_file(&png);
+    let _ = std::fs::remove_file(&out);
+    let _ = std::fs::remove_file(&voiced);
+    if let Some(a) = &audio {
+        let _ = std::fs::remove_file(a);
+    }
+    match bytes {
+        Ok(b) => {
+            log(if still { "still made" } else { "video made" }, &format!("{name} frames={frames} bytes={} secs={}", b.len(), started.elapsed().as_secs()));
+            let r = with_security(tiny_http::Response::from_data(b))
+                .with_header(h("Content-Type", if still { "image/png" } else { "video/mp4" }))
+                .with_header(h("Cache-Control", "no-store"))
+                .with_header(h("X-Frames", &frames.to_string()))
+                .with_header(h("X-Role", &role))
+                .with_header(h("X-Avatar", &avatar))
+                .with_header(h("X-Seconds", &format!("{:.1}", frames as f64 / render::FPS as f64)));
+            let _ = req.respond(r);
+        }
+        Err(e) => {
+            log("video failed", &format!("{name} frames={frames} {e} (browser log: videos/browser.log)"));
+            err(req, 500, &format!("the video was not made: {e}"))
+        }
+    }
+}
+
+/// The rig profile for the avatar's live pose stream, fetched here with its viewer token (the page reaches only this
+/// server and the store's socket; the store's rig route needs no CORS for us). Only from the puppet store's own host,
+/// so a token entry cannot point this server anywhere else. Kept per model file (the store measures each file once).
+fn puppet_rig(app: &App, req: tiny_http::Request, id: &str) {
+    let Some(tok) = app.store.lock().unwrap().state.puppet.get(id).cloned() else {
+        return err(req, 404, "no live pose stream for this avatar");
+    };
+    let s = |k: &str| tok.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let host = |u: &str| u.split("://").nth(1).and_then(|r| r.split(['/', ':']).next()).unwrap_or("").to_ascii_lowercase();
+    let origin = app.cfg.puppet_origin.trim_end_matches('/');
+    let rig = s("rig");
+    if host(&rig).is_empty() || host(&rig) != host(origin) || !(rig.starts_with("https://") || (rig.starts_with("http://") && origin.starts_with("http://"))) {
+        return err(req, 400, "the rig is not on the puppet store");
+    }
+    let sha: String = s("vrm_sha256").chars().filter(|c| c.is_ascii_hexdigit()).take(64).collect();
+    let cache = app.data.join(format!("puppet-rig-{sha}.json"));
+    if sha.len() == 64 {
+        if let Ok(b) = std::fs::read(&cache) {
+            return send_bytes(req, 200, b, "application/json");
+        }
+    }
+    let got = ureq::get(&rig).set("Authorization", &format!("Bearer {}", s("token"))).timeout(std::time::Duration::from_secs(20)).call();
+    match got {
+        Ok(r) if r.status() == 202 => send(req, 202, json!({ "pending": true })),
+        Ok(r) => {
+            let mut b = vec![];
+            use std::io::Read as _;
+            if r.into_reader().take(4 * 1024 * 1024).read_to_end(&mut b).is_err() || serde_json::from_slice::<serde_json::Value>(&b).is_err() {
+                return err(req, 502, "the store's rig did not read");
+            }
+            if sha.len() == 64 {
+                let _ = std::fs::write(&cache, &b);
+            }
+            send_bytes(req, 200, b, "application/json")
+        }
+        Err(ureq::Error::Status(code, _)) => err(req, 502, &format!("the store answered {code} for the rig")),
+        Err(e) => err(req, 502, &format!("the store's rig: {e}")),
+    }
+}
+
+/// The render browser's one-time link: it becomes a short page session and the page in render mode.
+fn render_link(app: &App, req: tiny_http::Request, path: &str) {
+    let given = path.trim_start_matches("/render/");
+    let mut slot = app.render.lock().unwrap();
+    let Some(job) = slot.as_mut().filter(|j| j.token.as_deref().is_some_and(|t| eq_ct(t, given))) else {
+        return err(req, 404, "no such render");
+    };
+    job.token = None;
+    log("video page opened", &job.name);
+    let mut auth = app.auth.lock().unwrap();
+    let Ok(tok) = auth.new_session("render", "avatarx render") else {
+        return err(req, 500, "no session");
+    };
+    job.session = auth.check(&tok);
+    let r = tiny_http::Response::from_string("")
+        .with_status_code(303)
+        .with_header(h("Location", &format!("/?render={}", job.id)))
+        .with_header(h("Set-Cookie", &session_cookie(&app.cfg, &tok, 900)))
+        .with_header(h("Cache-Control", "no-store"));
+    let _ = req.respond(r);
+}
+
+fn render_id(path: &str) -> &str {
+    path.trim_start_matches("/api/render/").split('/').next().unwrap_or("")
+}
+
+fn render_job(app: &App, req: tiny_http::Request, path: &str) {
+    use crate::render::*;
+    let slot = app.render.lock().unwrap();
+    match slot.as_ref().filter(|j| j.id == render_id(path)) {
+        Some(j) => {
+            let v = json!({ "name": j.name, "fps": FPS, "width": j.size.0, "height": j.size.1, "max_seconds": MAX_SECONDS,
+                "audio": j.audio.is_some(), "audio_delay_ms": AUDIO_DELAY_MS, "framing": j.framing, "background": j.background, "performance": j.performance,
+                "avatar": j.avatar, "role": j.role });
+            drop(slot);
+            send(req, 200, v)
+        }
+        None => {
+            drop(slot);
+            err(req, 404, "no such render")
+        }
+    }
+}
+
+/// The spoken line, for the render page to move the mouth with (the page itself stays muted).
+fn render_audio(app: &App, req: tiny_http::Request, path: &str) {
+    let slot = app.render.lock().unwrap();
+    let Some(a) = slot.as_ref().filter(|j| j.id == render_id(path.trim_end_matches("/audio"))).and_then(|j| j.audio.clone()) else {
+        drop(slot);
+        return err(req, 404, "no spoken line for this render");
+    };
+    drop(slot);
+    match std::fs::read(&a) {
+        Ok(b) => {
+            let r = with_security(tiny_http::Response::from_data(b))
+                .with_header(h("Content-Type", "application/octet-stream"))
+                .with_header(h("Cache-Control", "no-store"));
+            let _ = req.respond(r);
+        }
+        Err(e) => err(req, 500, &e.to_string()),
+    }
+}
+
+fn render_frame(app: &App, mut req: tiny_http::Request, path: &str) {
+    let mut buf = Vec::new();
+    if req.as_reader().take(crate::render::MAX_FRAME + 1).read_to_end(&mut buf).is_err() || buf.len() as u64 > crate::render::MAX_FRAME {
+        return err(req, 400, "bad frame");
+    }
+    let mut slot = app.render.lock().unwrap();
+    let Some(job) = slot.as_mut().filter(|j| j.id == render_id(path)) else {
+        drop(slot);
+        return err(req, 404, "no such render");
+    };
+    if job.frames >= job.max_frames() {
+        drop(slot);
+        return err(req, 400, "too many frames");
+    }
+    let ok = job.ffmpeg_in.as_mut().map(|w| w.write_all(&buf).is_ok()).unwrap_or(false);
+    if ok {
+        job.frames += 1;
+        if job.frames == 1 {
+            log("video first frame", &job.name);
+        }
+    }
+    drop(slot);
+    if ok { send(req, 200, json!({ "ok": true })) } else { err(req, 500, "the encoder stopped") }
+}
+
+fn render_done(app: &App, mut req: tiny_http::Request, path: &str) {
+    let v = read_json(&mut req).unwrap_or_default();
+    let slot = app.render.lock().unwrap();
+    let Some(job) = slot.as_ref().filter(|j| j.id == render_id(path)) else {
+        drop(slot);
+        return err(req, 404, "no such render");
+    };
+    let r = match v["error"].as_str() {
+        Some(e) if !e.is_empty() => Err(format!("the page: {}", e.chars().take(200).collect::<String>())),
+        _ => Ok(()),
+    };
+    let _ = job.done.send(r);
+    drop(slot);
+    send(req, 200, json!({ "ok": true }))
+}
+
+/// The agent or the page makes the avatar move, on whichever pages are open.
+fn gesture(app: &App, mut req: tiny_http::Request) {
+    let v = match read_json(&mut req) {
+        Ok(v) => v,
+        Err(e) => return err(req, 400, &e),
+    };
+    let asked = v["name"].as_str().unwrap_or("").to_string();
+    let Some(name) = store::resolve_move(&asked, &store::animations(&app.data)) else {
+        return err(req, 400, &format!("no animation for {asked:?}: use one of the animations in the state (buy one from the store if none fits) or a head move: nod, shake_head, look_around"));
+    };
+    let worn = { let s = app.store.lock().unwrap(); s.state.active.as_ref().and_then(|id| s.state.avatars.iter().find(|a| &a.id == id)).and_then(|a| a.refuses(&name)) };
+    if let Some(why) = worn {
+        return err(req, 409, &format!("{name} is not for the avatar showing now: {why}"));
+    }
+    // seconds: a clip goes on for at least that long, in whole passes; a built-in head move plays once.
+    let seconds = match &v["seconds"] {
+        Value::Null => None,
+        x => match x.as_f64().filter(|s| s.is_finite() && (0.5..=120.0).contains(s)) {
+            Some(s) => store::clip_path(&app.data, &name).map(|_| s),
+            None => return err(req, 400, "seconds is a number from 0.5 to 120"),
+        },
+    };
+    log("gesture", &name);
+    let mut say = json!({ "type": "gesture", "name": name });
+    let mut done = json!({ "ok": true, "name": name });
+    if let Some(s) = seconds {
+        say["seconds"] = json!(s);
+        done["seconds"] = json!(s);
+    }
+    broadcast(app, say);
+    send(req, 200, done)
+}
+
+fn upload_clip(app: &App, mut req: tiny_http::Request, url: &str) {
+    let name = query_name(url).unwrap_or_default();
+    // ?for=<a body's sha256>: the clip fitted to that body (Bots & Borgs body fit), kept beside the shipped one.
+    let got = match query_param(url, "for") {
+        Some(sha) => store::receive_fitted_clip(&app.data, &name, &sha, &mut req.as_reader()),
+        None => store::receive_clip(&app.data, &name, &mut req.as_reader()),
+    };
+    match got {
+        Ok(n) => {
+            log("clip added", &n);
+            // An open page has the clip it already played in memory: it must fetch this one.
+            broadcast(app, json!({ "type": "clip", "name": n }));
+            broadcast(app, json!({ "type": "state" }));
+            send(req, 200, json!({ "animation": n }))
+        }
+        Err(e) => err(req, 400, &e),
+    }
+}
+
+fn clip_file(app: &App, req: tiny_http::Request, path: &str) {
+    let n = path.trim_start_matches("/api/animations/").trim_end_matches("/file");
+    let n = n.split('?').next().unwrap_or(n);
+    let known = store::animations(&app.data).iter().any(|x| x == n);
+    // ?for=<the worn body's sha256>: its fitted version when it has one, else the shipped clip.
+    // A clip blocked for that body is not served for it, whatever asks (a page's own idle or talk loop too).
+    let body = query_param(req.url(), "for");
+    if let Some(why) = body.as_deref().filter(|b| !b.is_empty()).and_then(|b| app.store.lock().unwrap().state.avatars.iter().filter(|a| a.sha256 == b).find_map(|a| a.refuses(n))) {
+        return err(req, 403, &format!("not for this avatar: {why}"));
+    }
+    let fitted = body.and_then(|sha| store::fitted_clip_path(&app.data, n, &sha)).filter(|_| known);
+    let Some(path) = fitted.or_else(|| store::clip_path(&app.data, n).filter(|_| known)) else {
+        return err(req, 404, "no such clip");
+    };
+    match std::fs::File::open(path) {
+        Ok(f) => {
+            let r = with_security(tiny_http::Response::from_file(f))
+                .with_header(h("Content-Type", "application/octet-stream"))
+                .with_header(h("Cache-Control", "no-cache"));
+            let _ = req.respond(r);
+        }
+        Err(e) => err(req, 500, &e.to_string()),
+    }
+}
+
+/// A typed reply, spoken. Audio comes back to the page; the OpenAI key stays here.
+fn tts(app: &App, mut req: tiny_http::Request) {
+    let text = match user_text(&mut req) {
+        Ok(t) if t.len() <= 4000 => t,
+        Ok(_) => return err(req, 400, "too long to speak at once"),
+        Err(e) => return err(req, 400, &e),
+    };
+    if app.cfg.openai_key_file.is_empty() {
+        return err(req, 409, "voice is off: no openai_key_file in the server's config");
+    }
+    let key = match read_key(&app.cfg.openai_key_file) {
+        Ok(k) => k,
+        Err(_) => return err(req, 500, "the server cannot read its OpenAI key"),
+    };
+    let voice = app.store.lock().unwrap().voice(&app.cfg.realtime_voice);
+    if voice.is_empty() {
+        return err(req, 409, NO_VOICE);
+    }
+    let r = ureq::post("https://api.openai.com/v1/audio/speech")
+        .timeout(Duration::from_secs(45))
+        .set("Authorization", &format!("Bearer {key}"))
+        .send_json(json!({ "model": app.cfg.tts_model, "voice": voice, "input": text, "response_format": "mp3" }));
+    match r {
+        Ok(resp) => {
+            let mut audio = Vec::new();
+            if let Err(e) = resp.into_reader().take(32 * 1024 * 1024).read_to_end(&mut audio) {
+                return err(req, 502, &e.to_string());
+            }
+            let r = with_security(tiny_http::Response::from_data(audio))
+                .with_header(h("Content-Type", "audio/mpeg"))
+                .with_header(h("Cache-Control", "no-store"));
+            let _ = req.respond(r);
+        }
+        Err(ureq::Error::Status(c, r)) => {
+            log("speech failed", &format!("status={c}"));
+            let b = r.into_string().unwrap_or_default();
+            err(req, 502, &format!("OpenAI answered {c}: {}", b.chars().take(300).collect::<String>()))
+        }
+        Err(_) => {
+            log("speech failed", "openai_unreachable");
+            err(req, 502, "OpenAI is not reachable")
+        }
+    }
+}
+
+/// A problem the page saw (a model that failed to load, a script error, a refused microphone). A
+/// fixed vocabulary of kinds and a short note the page composes, never chat text.
+fn client_log(mut req: tiny_http::Request) {
+    let v = read_json(&mut req).unwrap_or_default();
+    let kind: String = v["kind"].as_str().unwrap_or("?").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(30).collect();
+    let note: String = v["note"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(200).collect();
+    log("page", &format!("kind={kind} note={note}"));
+    send(req, 200, json!({ "ok": true }))
+}
+
+fn query_name(url: &str) -> Option<String> {
+    url.split('?').nth(1).and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("name="))).map(pct_decode)
+}
+
+/// `?replace=<id>`: a newer file of that avatar (a live avatar's update), which takes its name,
+/// voice and place, and shows if it showed; the old one goes.
+fn query_replace(url: &str) -> Option<String> {
+    url.split('?').nth(1).and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("replace="))).map(pct_decode).filter(|s| !s.is_empty())
+}
+
+/// A prop's .glb or its attach.json, by name (`?name=phone`); send both, in either order. The page
+/// uses it once both are there.
+fn query_param(url: &str, key: &str) -> Option<String> {
+    let k = format!("{key}=");
+    url.split('?').nth(1).and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix(k.as_str()))).map(pct_decode).filter(|s| !s.is_empty())
+}
+
+fn query_file(url: &str) -> Option<String> {
+    url.split('?').nth(1).and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("file="))).map(pct_decode).filter(|s| !s.is_empty())
+}
+
+fn upload_prop(app: &App, mut req: tiny_http::Request, url: &str) {
+    let name = query_name(url).unwrap_or_default();
+    match store::receive_prop_build(&app.data, &name, query_file(url).as_deref(), &mut req.as_reader()) {
+        Ok((n, part)) => {
+            log(&format!("prop {part} added"), &n);
+            let ready = store::props(&app.data).iter().any(|p| p["name"] == n.as_str());
+            broadcast(app, json!({ "type": "state" }));
+            send(req, 200, json!({ "prop": n, "part": part, "ready": ready }))
+        }
+        Err(e) => err(req, 400, &e),
+    }
+}
+
+fn upload_background(app: &App, mut req: tiny_http::Request, url: &str) {
+    let name = query_name(url).unwrap_or_default();
+    match store::receive_background(&app.data, &name, &mut req.as_reader()) {
+        Ok(n) => {
+            log("background added", &n);
+            broadcast(app, json!({ "type": "state" }));
+            send(req, 200, json!({ "background": n }))
+        }
+        Err(e) => err(req, 400, &e),
+    }
+}
+
+fn upload(app: &App, mut req: tiny_http::Request, url: &str) {
+    let name = query_name(url).unwrap_or_else(|| "avatar".into());
+    let name: String = name.trim_end_matches(".vrm").chars().filter(|c| !c.is_control()).take(80).collect();
+    let replace = query_replace(url);
+    let got = store::receive_vrm(&app.data, &mut req.as_reader());
+    match got {
+        Ok((id, size)) => {
+            // ?store=racer-blue: the store body this is (the store plugin says so), for props it does not fit.
+            let store = query_param(url, "store").and_then(|b| store::store_body(&b)).unwrap_or_default();
+            let link = query_param(url, "link").and_then(|l| store::link_id(&l)).unwrap_or_default();
+            let mut a = Avatar { id, name, size, voice: String::new(), sha256: String::new(), store, link, ..Default::default() };
+            let r = match &replace {
+                Some(old) => app.store.lock().unwrap().replace_avatar(old, a.clone()).map(|_| ()),
+                None => app.store.lock().unwrap().add_avatar(a.clone()),
+            };
+            if let Err(e) = r {
+                return err(req, 500, &e);
+            }
+            if let Some(old) = &replace {
+                if let Some(now) = app.store.lock().unwrap().state.avatars.iter().find(|x| x.id == a.id).cloned() {
+                    a = now;
+                }
+                log("avatar replaced", &format!("old={old} id={} bytes={size}", a.id));
+            } else {
+                log("avatar added", &format!("id={} bytes={size}", a.id));
+            }
+            broadcast(app, json!({ "type": "state" }));
+            send(req, 200, json!({ "avatar": a }))
+        }
+        Err(e) => err(req, 400, &e),
+    }
+}
+
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' if i + 2 < b.len() => {
+                let hex = std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(x) => {
+                        out.push(x);
+                        i += 3;
+                    }
+                    Err(_) => {
+                        out.push(b'%');
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            x => {
+                out.push(x);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The stage (src/stage.rs): the state, and the files it names, each by its sha256.
+fn stage(app: &App, req: tiny_http::Request, path: &str, url: &str, lent: bool) {
+    let st = app.store.lock().unwrap().state.clone();
+    let had = header(&req, "if-none-match").map(|t| t.trim().trim_matches('"').to_string());
+    if path == "/stage/v1/state" {
+        let body = crate::stage::state(&app.data, &app.cfg.agent_name, &st, lent).to_string();
+        let tag = crate::auth::sha(&body);
+        if had.as_deref() == Some(tag.as_str()) {
+            let _ = req.respond(with_security(tiny_http::Response::empty(304)).with_header(h("ETag", &format!("\"{tag}\""))));
+            return;
+        }
+        let r = with_security(tiny_http::Response::from_string(body)).with_header(h("Content-Type", "application/json")).with_header(h("Cache-Control", "no-cache")).with_header(h("ETag", &format!("\"{tag}\"")));
+        let _ = req.respond(r);
+        return;
+    }
+    let sha = query_param(url, "sha").unwrap_or_default();
+    let Some(p) = crate::stage::file(&app.data, &st, lent, path, &sha) else { return err(req, 404, "not on the stage now") };
+    let tag = h("ETag", &format!("\"{sha}\""));
+    if had.as_deref() == Some(sha.as_str()) {
+        let _ = req.respond(with_security(tiny_http::Response::empty(304)).with_header(tag));
+        return;
+    }
+    match std::fs::File::open(&p) {
+        Ok(f) => {
+            let _ = req.respond(with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", "application/octet-stream")).with_header(h("Cache-Control", "private, no-cache")).with_header(tag));
+        }
+        Err(e) => err(req, 500, &e.to_string()),
+    }
+}
+
+fn avatar_file(app: &App, req: tiny_http::Request, path: &str) {
+    let id = path.trim_start_matches("/api/avatars/").trim_end_matches("/file");
+    let file = app.store.lock().unwrap().file(id);
+    let Some(p) = file else { return err(req, 404, "no such avatar") };
+    match std::fs::File::open(&p) {
+        Ok(f) => {
+            let r = with_security(tiny_http::Response::from_file(f))
+                .with_header(h("Content-Type", "model/gltf-binary"))
+                .with_header(h("Cache-Control", "private, max-age=86400, immutable"));
+            let _ = req.respond(r);
+        }
+        Err(e) => err(req, 500, &e.to_string()),
+    }
+}
+
+// --- streams ---------------------------------------------------------------
+
+/// The server writes a stream itself: tiny_http's own chunked writer buffers 8 KB, which would
+/// hold every token back.
+struct Stream {
+    w: Box<dyn Write + Send>,
+}
+
+impl Stream {
+    fn open(req: tiny_http::Request) -> Stream {
+        let mut w = req.into_writer();
+        let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n");
+        let _ = w.flush();
+        Stream { w }
+    }
+
+    fn chunk(&mut self, s: &str) -> bool {
+        if s.is_empty() {
+            return true;
+        }
+        write!(self.w, "{:x}\r\n{s}\r\n", s.len()).is_ok() && self.w.flush().is_ok()
+    }
+
+    fn end(mut self) {
+        let _ = self.w.write_all(b"0\r\n\r\n");
+        let _ = self.w.flush();
+    }
+}
+
+fn events(app: &App, req: tiny_http::Request, session: String) {
+    let token_live = {
+        let t = cookie_token(&req).unwrap_or_default();
+        move |app: &App| app.auth.lock().unwrap().check(&t).as_deref() == Some(session.as_str())
+    };
+    let (tx, rx) = channel();
+    app.subs.lock().unwrap().push(tx);
+    let mut s = Stream::open(req);
+    if !s.chunk(": connected\n\n") {
+        return;
+    }
+    loop {
+        match rx.recv_timeout(Duration::from_secs(15)) {
+            Ok(line) => {
+                if !s.chunk(&format!("data: {line}\n\n")) {
+                    return;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                // A revoked session loses its stream too.
+                if !token_live(app) || !s.chunk(": keepalive\n\n") {
+                    return;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    s.end();
+}
+
+/// Log what the owner said and hand it to the agent.
+fn say(app: &App, text: &str, stream: bool) -> Result<ureq::Response, String> {
+    let (session, log) = {
+        let mut st = app.store.lock().unwrap();
+        st.add_line("user", text);
+        (st.state.chat_session.clone(), st.chat.clone())
+    };
+    agent::send(&app.cfg, &session, &log, stream)
+}
+
+/// The kind of failure, without what an upstream answered: its body may quote what was said.
+fn reason_only(e: &str) -> String {
+    let code = e.split_whitespace().skip_while(|w| *w != "answered").nth(1).unwrap_or("").trim_end_matches(':');
+    if !code.is_empty() {
+        format!("agent_status_{code}")
+    } else if e.contains("not reachable") {
+        "agent_unreachable".into()
+    } else {
+        "other".into()
+    }
+}
+
+fn user_text(req: &mut tiny_http::Request) -> Result<String, String> {
+    let v = read_json(req)?;
+    let t = v["text"].as_str().unwrap_or("").trim().to_string();
+    if t.is_empty() {
+        return Err("nothing to send".into());
+    }
+    if t.len() > MAX_TEXT {
+        return Err("that message is too long".into());
+    }
+    Ok(t)
+}
+
+/// A typed message: the agent's stream goes to the page as it comes, and the reply joins the log.
+fn chat(app: &App, mut req: tiny_http::Request) {
+    let text = match user_text(&mut req) {
+        Ok(t) => t,
+        Err(e) => return err(req, 400, &e),
+    };
+    // The stream opens at once and stays alive while the agent works: some agents send nothing at
+    // all until the whole reply is ready, and that can take minutes. A failure now arrives in the
+    // stream, which the page already reads.
+    let started = std::time::Instant::now();
+    log("chat start", &format!("chars={}", text.chars().count()));
+    let mut s = Stream::open(req);
+    let (tx, rx) = channel();
+    let resp = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _ = tx.send(say(app, &text, true));
+        });
+        loop {
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(r) => break r,
+                Err(RecvTimeoutError::Timeout) => {
+                    // A page that has left is fine: the reply still joins the log.
+                    let _ = s.chunk(": keepalive\n\n");
+                }
+                Err(RecvTimeoutError::Disconnected) => break Err("the agent call ended without an answer".into()),
+            }
+        }
+    });
+    let resp = match resp {
+        Ok(r) => r,
+        Err(e) => {
+            log("chat failed", &format!("after_ms={} reason={}", started.elapsed().as_millis(), reason_only(&e)));
+            s.chunk(&format!("data: {}\n\n", json!({ "error": { "message": e } })));
+            return s.end();
+        }
+    };
+    let is_stream = resp.content_type().contains("event-stream");
+    let mut reply = String::new();
+    if !is_stream {
+        let v: Value = resp.into_json().unwrap_or_default();
+        if let Some(c) = v["choices"][0]["message"]["content"].as_str() {
+            app.store.lock().unwrap().add_line("assistant", c);
+        }
+        let out = agent::json_as_stream(&v).unwrap_or_else(|| {
+            let e = json!({ "error": { "message": format!("{} sent no answer", app.cfg.agent_name) } });
+            format!("data: {e}\n\n")
+        });
+        s.chunk(&out);
+        return s.end();
+    }
+    let mut reader = BufReader::new(resp.into_reader());
+    let mut line = String::new();
+    let mut client_gone = false;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if let Some(d) = line.strip_prefix("data: ") {
+            if let Ok(v) = serde_json::from_str::<Value>(d.trim()) {
+                if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
+                    reply.push_str(c);
+                }
+            }
+        }
+        // Keep reading if the page left: the reply still goes in the log.
+        if !client_gone && !s.chunk(&line) {
+            client_gone = true;
+        }
+    }
+    log("chat done", &format!("after_ms={} reply_chars={} page_left={client_gone}", started.elapsed().as_millis(), reply.chars().count()));
+    if !reply.is_empty() {
+        app.store.lock().unwrap().add_line("assistant", &reply);
+    }
+    if !client_gone {
+        s.end();
+    }
+}
+
+/// The voice model hands a question to the agent and speaks what comes back.
+fn ask(app: &App, mut req: tiny_http::Request) {
+    let text = match user_text(&mut req) {
+        Ok(t) => t,
+        Err(e) => return err(req, 400, &e),
+    };
+    let v: Result<Value, String> = say(app, &text, false).and_then(|r| r.into_json().map_err(|e| e.to_string()));
+    match v {
+        Ok(v) => {
+            let a = v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
+            if a.is_empty() {
+                return err(req, 502, &format!("{} sent no answer", app.cfg.agent_name));
+            }
+            app.store.lock().unwrap().add_line("assistant", &a);
+            send(req, 200, json!({ "text": a }))
+        }
+        Err(e) => err(req, 502, &e),
+    }
+}
+
+/// A short-lived key for the browser's own call to OpenAI. The real key stays here.
+fn voice_session(app: &App, req: tiny_http::Request) {
+    if app.cfg.openai_key_file.is_empty() {
+        return err(req, 409, "voice is off: no openai_key_file in the server's config");
+    }
+    let key = match read_key(&app.cfg.openai_key_file) {
+        Ok(k) => k,
+        Err(_) => return err(req, 500, "the server cannot read its OpenAI key"),
+    };
+    let voice = app.store.lock().unwrap().voice(&app.cfg.realtime_voice);
+    if voice.is_empty() {
+        return err(req, 409, NO_VOICE);
+    }
+    let moves = {
+        let s = app.store.lock().unwrap();
+        moves_said(&store::animations(&app.data), s.state.active.as_ref().and_then(|id| s.state.avatars.iter().find(|a| &a.id == id)))
+    };
+    let body = voice_body(&app.cfg, &voice, &moves);
+    let r = ureq::post("https://api.openai.com/v1/realtime/client_secrets")
+        .timeout(Duration::from_secs(20))
+        .set("Authorization", &format!("Bearer {key}"))
+        .send_json(body);
+    match r {
+        Ok(resp) => match resp.into_json::<Value>() {
+            Ok(v) => {
+                let value = v["value"].as_str().unwrap_or("").to_string();
+                if value.is_empty() {
+                    return err(req, 502, "OpenAI sent no session key");
+                }
+                log("voice session", &format!("voice={voice}"));
+                send(req, 200, json!({ "value": value, "model": app.cfg.realtime_model }))
+            }
+            Err(e) => err(req, 502, &e.to_string()),
+        },
+        Err(ureq::Error::Status(c, r)) => {
+            let b = r.into_string().unwrap_or_default();
+            log("voice session failed", &format!("status={c}"));
+            err(req, 502, &format!("OpenAI answered {c}: {}", b.chars().take(300).collect::<String>()))
+        }
+        Err(_) => {
+            log("voice session failed", "openai_unreachable");
+            err(req, 502, "OpenAI is not reachable")
+        }
+    }
+}
+
+/// The moves the voice may name: each clip once (not its -in, -out and -once parts), without those the body showing
+/// does not do, as a person would say them.
+pub fn moves_said(clips: &[String], body: Option<&store::Avatar>) -> String {
+    let mut out = String::new();
+    for c in clips {
+        if ["-in", "-out", "-once"].iter().any(|s| c.ends_with(s)) || body.is_some_and(|a| a.refuses(c).is_some()) {
+            continue;
+        }
+        let said = c.strip_prefix("bnb-").unwrap_or(c).replace(['-', '_'], " ");
+        if out.len() + said.len() > 4000 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(&said);
+    }
+    out
+}
+
+pub fn voice_body(cfg: &Config, voice: &str, moves: &str) -> Value {
+    let name = &cfg.agent_name;
+    let body = if moves.is_empty() {
+        format!("You are on their screen now as {name}'s 3D body, which nods and looks at them. ")
+    } else {
+        format!(
+            "You are on their screen now as {name}'s 3D body, and it really moves and dances. Its moves: {moves}. \
+             When they ask for a move or a dance, call ask_agent at once with their own words. Never ask how it is done, \
+             never talk of commands or formats, and never say you cannot move; if it turns out it did not work, say so. ")
+    };
+    json!({ "session": {
+        "type": "realtime",
+        "model": cfg.realtime_model,
+        "instructions": format!(
+            "You are the voice of {name}, an agent the person in front of you owns; they are its owner. \
+             You are {name}: speak in the first person, briefly, like a person talking, with no lists. \
+             You have no memory or tools of your own. {name}'s memory, knowledge and tools are behind ask_agent. \
+             For anything beyond small talk (a fact, their life, a task, what happened, what you remember) call \
+             ask_agent with what they asked, say a few words first if it may take a moment, then say its answer \
+             in your own natural speech, keeping every fact. Never invent an answer instead. {body}"),
+        "audio": {
+            "input": { "transcription": { "model": "gpt-4o-mini-transcribe" }, "turn_detection": { "type": "semantic_vad" } },
+            "output": { "voice": voice },
+        },
+        "tools": [{
+            "type": "function",
+            "name": "ask_agent",
+            "description": format!("Ask {name} itself: its memory, knowledge and tools. Takes a while. Returns what {name} answers."),
+            "parameters": { "type": "object", "properties": { "text": { "type": "string", "description": "What the owner said, word for word, as they said it, in the first person (\"do the roger rabbit\"): nothing added, explained or turned into a request about them" } }, "required": ["text"] },
+        }],
+        "tool_choice": "auto",
+    }})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_is_open_unless_named() {
+        for (m, p) in [("GET", "/"), ("GET", "/app.js"), ("GET", "/api/health"), ("GET", "/api/status"), ("POST", "/api/login"), ("POST", "/api/setup"), ("GET", "/render/x")] {
+            assert_eq!(access(m, p), Access::Public, "{m} {p}");
+        }
+        for (m, p) in [
+            ("GET", "/api/state"), ("PATCH", "/api/state"), ("POST", "/api/chat"), ("POST", "/api/ask"), ("GET", "/api/chat"),
+            ("GET", "/api/sessions"), ("DELETE", "/api/sessions"), ("POST", "/api/password"), ("POST", "/api/avatars"),
+            ("GET", "/api/avatars/x/file"), ("GET", "/api/events"), ("POST", "/api/tts"), ("POST", "/api/client-log"), ("POST", "/api/gesture"), ("GET", "/api/animations/x/file"), ("DELETE", "/api/animations/x"), ("GET", "/api/props/x/file"), ("GET", "/api/sets/x/file"), ("DELETE", "/api/sets/x"), ("POST", "/api/sets"), ("POST", "/api/stage-key"), ("DELETE", "/api/stage-key"), ("DELETE", "/api/props/x"), ("POST", "/api/props"), ("POST", "/api/voice/session"), ("GET", "/api/anything-new"),
+            ("GET", "/api/render/x"), ("GET", "/api/render/x/audio"), ("POST", "/api/render/x/frame"), ("POST", "/api/render/x/done"), ("POST", "/render/x"),
+            ("POST", "/app.js"),
+        ] {
+            assert_eq!(access(m, p), Access::Session, "{m} {p}");
+        }
+    }
+
+    #[test]
+    fn the_agent_key_reaches_only_its_own_routes() {
+        for p in ["/agent/v1/state", "/agent/v1/expression", "/agent/v1/gesture", "/agent/v1/avatars", "/agent/v1/animations", "/agent/v1/video", "/agent/v1/props", "/agent/v1/sets", "/agent/v1/clip-info", "/agent/v1/stage-key"] {
+            assert_eq!(access("POST", p), Access::AgentKey);
+        }
+        for p in ["/api/sessions", "/api/password", "/api/logout"] {
+            assert_ne!(access("POST", p), Access::AgentKey, "{p}");
+        }
+    }
+
+    #[test]
+    fn the_voice_knows_its_body() {
+        let clips: Vec<String> = ["bnb-wave", "roger-rabbit", "roger-rabbit-in", "roger-rabbit-once", "groove", "clap_2"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(moves_said(&clips, None), "wave, roger rabbit, groove, clap 2");
+        let shark = store::Avatar { blocked: json!({"clips": ["groove"], "reason": "x"}), ..Default::default() };
+        assert_eq!(moves_said(&clips, Some(&shark)), "wave, roger rabbit, clap 2");
+        assert!(moves_said(&(0..5000).map(|i| format!("move-{i}")).collect::<Vec<_>>(), None).len() <= 4100);
+        let v = voice_body(&Config::default(), "marin", "roger rabbit");
+        let said = v["session"]["instructions"].as_str().unwrap();
+        assert!(said.contains("Its moves: roger rabbit.") && said.contains("their own words") && said.contains("never say you cannot move"));
+        assert!(v["session"]["tools"][0]["parameters"]["properties"]["text"]["description"].as_str().unwrap().contains("word for word"));
+        assert!(!voice_body(&Config::default(), "marin", "")["session"]["instructions"].as_str().unwrap().contains("Its moves"));
+    }
+
+    #[test]
+    fn forwarded_for_takes_the_proxys_entry() {
+        assert_eq!(forwarded_last("203.0.113.9").as_deref(), Some("203.0.113.9"));
+        assert_eq!(forwarded_last("198.51.100.4, 203.0.113.9").as_deref(), Some("203.0.113.9"));
+        assert_eq!(forwarded_last("2001:db8::1").as_deref(), Some("2001:db8::1"));
+        assert_eq!(forwarded_last("not-an-ip"), None);
+    }
+
+    #[test]
+    fn plain_http_only_on_loopback() {
+        assert!(is_loopback_bind("127.0.0.1:8795"));
+        assert!(!is_loopback_bind("0.0.0.0:8795"));
+        assert!(!is_loopback_bind("192.168.1.50:8795"));
+    }
+
+    #[test]
+    fn cookie_is_httponly_strict_and_secure_on_tls() {
+        let mut c = Config::default();
+        let plain = session_cookie(&c, "t", 60);
+        assert!(plain.contains("HttpOnly") && plain.contains("SameSite=Strict") && !plain.contains("Secure"));
+        c.tls = true;
+        assert!(session_cookie(&c, "t", 60).contains("; Secure"));
+    }
+
+    #[test]
+    fn names_decode() {
+        assert_eq!(pct_decode("racer%20red"), "racer red");
+        assert_eq!(pct_decode("a+b"), "a b");
+        assert_eq!(pct_decode("100%"), "100%");
+        assert_eq!(pct_decode("%zz"), "%zz");
+    }
+
+    #[test]
+    fn the_voice_has_no_tool_but_the_agent_and_no_key_in_it() {
+        let v = voice_body(&Config::default(), "marin", "");
+        assert_eq!(v["session"]["audio"]["output"]["voice"], "marin");
+        assert_eq!(v["session"]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(v["session"]["tools"][0]["name"], "ask_agent");
+    }
+}

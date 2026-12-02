@@ -1,0 +1,1238 @@
+// The page: login, the avatar on stage, chat, talk, settings. The agent's changes arrive on
+// /api/events; a model's own expressions are read at load, since they differ from one to the next.
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
+import { unzipSync } from 'three/examples/jsm/libs/fflate.module.js';
+import { Motion, forgetClip, GESTURES, setClipBody } from './motion.js';
+import { StageSet, fitDistance } from './set.js';
+import { lighten, capTextures, textureBudget, loadStarted, loadHeld } from './lite.js';
+import { VR } from './vr.js';
+import { wearLook } from './look.js';
+import { attach as puppetAttach, connect as puppetConnect } from './vendor/bnb-puppet-1.1.0.js';
+
+const $ = (id) => document.getElementById(id);
+// Render mode: the server's own headless browser making a video of one move (render.rs).
+const RENDER = new URLSearchParams(location.search).get('render');
+
+// Problems reach the server's log so they can be read later: at most 20 a page load, and never what anyone said.
+let reported = 0;
+function report(kind, note) {
+  if (reported++ >= 20) return;
+  fetch('/api/client-log', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind, note: String(note || '').slice(0, 200) }) }).catch(() => {});
+}
+window.__report = report;
+addEventListener('error', (e) => report('script_error', `${e.message} @${(e.filename || '').split('/').pop()}:${e.lineno}`));
+addEventListener('unhandledrejection', (e) => report('promise_error', e.reason?.message || 'rejected'));
+let state = null;
+let status = null;
+
+// --- server calls --------------------------------------------------------
+async function api(method, path, body) {
+  const opts = { method, headers: {} };
+  if (body !== undefined) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const r = await fetch(path, opts);
+  const v = await r.json().catch(() => ({}));
+  if (r.status === 401 && path !== '/api/login' && path !== '/api/password') { showGate(); }
+  if (!r.ok) { const e = new Error(v.error || `${r.status}`); e.status = r.status; e.retry = v.retry_after; throw e; }
+  return v;
+}
+
+// --- login ---------------------------------------------------------------
+function showGate() {
+  $('app').hidden = true;
+  $('gate').hidden = false;
+  const first = status && !status.has_password;
+  $('gate-title').textContent = status ? status.agent : 'AvatarX';
+  $('gate-help').textContent = first
+    ? (status.can_setup ? `Choose a password for this page: at least ${status.min_password} characters.`
+      : 'No password yet. On the agent\'s machine run: hermes avatarx password (or avatarx password)')
+    : 'Log in to talk.';
+  $('gate-go').textContent = first ? 'Set password' : 'Log in';
+  $('gate-go').disabled = first && !status.can_setup;
+  $('gate-pw').autocomplete = first ? 'new-password' : 'current-password';
+  $('gate-pw').focus();
+}
+
+$('gate-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  $('gate-err').textContent = '';
+  $('gate-go').disabled = true;
+  try {
+    const path = status.has_password ? '/api/login' : '/api/setup';
+    await api('POST', path, { password: $('gate-pw').value });
+    $('gate-pw').value = '';
+    await start();
+  } catch (err) {
+    $('gate-err').textContent = err.message;
+  } finally {
+    $('gate-go').disabled = false;
+  }
+});
+
+// --- the stage -----------------------------------------------------------
+const canvas = $('stage');
+// Render mode draws without antialiasing: a software renderer on a small server pays dearly for it.
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: !RENDER, alpha: false, preserveDrawingBuffer: !!RENDER });
+renderer.xr.enabled = true;
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(28, 1, 0.05, 100);
+const fill0 = new THREE.HemisphereLight(0xffffff, 0x445566, 2.0);
+scene.add(fill0);
+const key = new THREE.DirectionalLight(0xffffff, 2.0);
+key.position.set(1, 2, 2);
+scene.add(key);
+const FOV = camera.fov, FAR = camera.far;
+const stageSet = new StageSet(scene, [fill0, key]);
+// Someone who asked their device for less motion sees a set's screens still.
+if (!RENDER) { const less = matchMedia('(prefers-reduced-motion: reduce)'); stageSet.still = less.matches; less.addEventListener?.('change', () => { stageSet.still = less.matches; }); }
+window.__stageSet = stageSet;  // for the tests
+// Drag to walk the camera round the avatar, pinch or wheel to come closer, double-tap for the front
+// again. The avatar stays where it stands; the view is the owner's.
+const controls = RENDER ? null : new OrbitControls(camera, canvas);
+let orbited = false;
+if (controls) {
+  Object.assign(controls, { enablePan: false, enableDamping: true, dampingFactor: 0.12, rotateSpeed: 0.7,
+    minDistance: 0.4 });
+  freeControls();
+  controls.addEventListener('start', () => { orbited = true; });
+  canvas.addEventListener('dblclick', () => { orbited = false; placeCamera(); });
+  window.__cam = () => ({ at: camera.position.toArray().map((x) => +x.toFixed(3)), orbited });
+}
+function freeControls() {
+  Object.assign(controls, { maxDistance: 8, minPolarAngle: 0.15, maxPolarAngle: Math.PI * 0.62, minAzimuthAngle: -Infinity, maxAzimuthAngle: Infinity });
+}
+const lookTarget = new THREE.Object3D();
+scene.add(lookTarget);
+const BACKGROUNDS = { nebula: 0x0b1020, dusk: 0x2a1a3a, studio: 0x8a93a3, black: 0x000000 };
+
+let vrm = null;
+let motion = null;
+let vrmId = null;
+let loading = 0;
+let framing = { y: 1.3, dist: 2.2 };
+const presets = new Set();
+const pointer = new THREE.Vector2(0, 0);
+let moodHold = null;
+let lastSpoke = -1e9;  // when the agent's voice was last heard (the talk loop follows it)
+window.__speakFor = (secs) => { lastSpoke = performance.now() + secs * 1000 - 1200; };  // tests: as if speaking
+let mouthLevel = 0;     // 0..1, from audio or from text arriving
+let textMouthUntil = 0;
+let lastFrame = performance.now();
+let fixedDt = 0;
+let skipDraw = false;  // render mode: settling steps move the body without drawing it  // render mode: a fixed step, so a slow machine still makes smooth video
+let elapsed = 0;
+let nextBlink = 2;
+let frames = 0;
+let thinking = false;
+let vr = null;
+let blinkT = -1;
+
+// An uploaded background picture fills the view like CSS cover: cropped, never stretched.
+const bg = { name: '', tex: null, ready: Promise.resolve() };
+let renderJob = null;
+const bgLoader = new THREE.TextureLoader();
+function coverBackground() {
+  const t = bg.tex;
+  if (!t || !t.image || !t.image.width) return;
+  const view = renderer.domElement.width / Math.max(1, renderer.domElement.height);
+  const pic = t.image.width / t.image.height;
+  if (view > pic) { t.repeat.set(1, pic / view); t.offset.set(0, (1 - pic / view) / 2); }
+  else { t.repeat.set(view / pic, 1); t.offset.set((1 - view / pic) / 2, 0); }
+}
+// A set, or none. What it needs of the page (camera limits, far plane) goes with it.
+const setNow = { key: '', ticket: 0 };
+function showSet(doc) {
+  const key = doc ? JSON.stringify(doc) : '';
+  if (key === setNow.key) return;
+  setNow.key = key;
+  const ticket = ++setNow.ticket;
+  const settle = () => {
+    camera.far = stageSet.doc ? 400 : FAR;
+    camera.fov = FOV;
+    camera.updateProjectionMatrix();
+    if (controls && !stageSet.doc) freeControls();
+    if (vr) { vr.room.visible = !stageSet.doc; if (renderer.xr.isPresenting) vr.home(); }
+    window.__set = stageSet.doc ? { id: stageSet.doc.id, kind: stageSet.doc.kind } : null;
+    orbited = false;
+    if (vrm && RENDER) frameModel(); else placeCamera();
+  };
+  if (!doc) { stageSet.clear(); settle(); return; }
+  bg.name = '';
+  bg.ready = stageSet.load(doc, () => ticket === setNow.ticket).then((on) => {
+    if (!on) return;
+    scene.background = new THREE.Color(0x000000);
+    settle();
+  }, (e) => {
+    if (ticket !== setNow.ticket) return;
+    stageSet.clear();
+    settle();
+    scene.background = new THREE.Color(BACKGROUNDS.nebula);
+    report('set', `${doc.id}: ${e.message || e}`);
+  });
+}
+// In VR, from the panel: the next of the sets, then the page's plain floor again.
+function nextRoom() {
+  const ids = [...(state.sets || []).map((x) => x.id), 'nebula'];
+  patch({ background: ids[(ids.indexOf(state.background) + 1) % ids.length] }).catch((e) => addMsg('error', e.message));
+}
+function setBackground(name) {
+  // A video can ask for its own background; the page's setting stays as it is.
+  if (RENDER && renderJob?.background) name = renderJob.background;
+  const set = (state.sets || []).find((x) => x.id === name);
+  showSet(set);
+  if (set) return;
+  if (!(state.custom_backgrounds || []).includes(name)) {
+    bg.name = '';
+    scene.background = new THREE.Color(BACKGROUNDS[name] ?? BACKGROUNDS.nebula);
+    bg.ready = Promise.resolve();
+    return;
+  }
+  if (bg.name === name) { if (bg.tex) scene.background = bg.tex; return; }
+  bg.name = name;
+  bg.ready = new Promise((done) => {
+    bgLoader.load(`/api/backgrounds/${encodeURIComponent(name)}/file`, (t) => {
+      if (bg.name !== name) { t.dispose(); done(); return; }
+      t.colorSpace = THREE.SRGBColorSpace;
+      bg.tex?.dispose();
+      bg.tex = t;
+      scene.background = t;
+      coverBackground();
+      done();
+    }, undefined, () => { report('background', name); done(); });
+  });
+}
+
+function resize() {
+  if (RENDER) return;
+  renderer.setSize(innerWidth, innerHeight, false);
+  coverBackground();
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  // A keyboard opening resizes the page: keep a view the owner chose.
+  if (orbited) setViewOffset(); else placeCamera();
+}
+addEventListener('resize', resize);
+let lastPointer = -1e9;
+addEventListener('pointermove', (e) => { lastPointer = performance.now(); pointer.set((e.clientX / innerWidth) * 2 - 1, -((e.clientY / innerHeight) * 2 - 1)); });
+
+function placeCamera() {
+  if (renderer.xr.isPresenting) return;
+  const zoom = state && !RENDER ? state.zoom : 1;
+  const narrow = camera.aspect < 0.8 && !RENDER ? 1.25 : 1;
+  // Zooming in aims at the face, so it never crops the head.
+  const y = framing.y + (framing.face ? (framing.face - framing.y) * Math.min(1, Math.max(0, zoom - 1)) : 0);
+  let dist = (framing.dist * narrow) / zoom;
+  if (stageSet.limits) {
+    const f = fitDistance(dist, FOV, [0.4, stageSet.limits.distance_m[1]]);  // closer is the owner's own zoom
+    dist = f.dist;
+    if (camera.fov !== f.fov) { camera.fov = f.fov; camera.updateProjectionMatrix(); }
+  }
+  camera.position.set(0, y, dist);
+  camera.lookAt(0, y, 0);
+  if (controls) { controls.target.set(0, y, 0); controls.update(); }
+  setViewOffset();
+}
+
+// The chat sits on the right on a wide screen, so the model stands left of centre.
+function setViewOffset() {
+  if (camera.aspect > 1.2 && !RENDER) camera.setViewOffset(innerWidth, innerHeight, innerWidth * 0.14, 0, innerWidth, innerHeight);
+  else camera.clearViewOffset();
+}
+
+let wornLook = null;
+// Live puppeting (Bots & Borgs 0.57): the agent streams pose commands for the avatar shown here; the store's
+// runtime (bundled, MIT, sha256 checked) solves each one on this body every frame. The page holds only a
+// receive-only viewer token the store plugin minted for this avatar; the account key never comes near it.
+let puppet = null, puppetConn = null, puppetFor = null;
+// For the tests: a normalized bone's world rotation (x, y, z, w), so a pose can be measured.
+window.__bone = (name) => {
+  const b = vrm?.humanoid?.getNormalizedBoneNode(name);
+  if (!b) return null;
+  b.updateWorldMatrix(true, false);
+  return b.getWorldQuaternion(new THREE.Quaternion()).toArray();
+};
+async function wirePuppet(id) {
+  if (RENDER) return;
+  const tok = state?.puppet?.[id];
+  const key = tok && vrm && vrmId === id ? JSON.stringify([id, tok.token, tok.vrm_sha256]) : null;
+  if (key === puppetFor) return;
+  puppetConn?.close(); puppetConn = null; puppet = null; puppetFor = key;
+  window.__puppet = key ? { id, state: 'rig' } : null;
+  if (!key) return;
+  try {
+    // The rig comes through this server (it fetches it from the store with the token): the page needs no CORS from the store.
+    const r = await fetch(`/api/puppet/rig/${encodeURIComponent(id)}`, { cache: 'no-store' });
+    if (r.status === 202) { // the store is still measuring this body: try again shortly
+      setTimeout(() => { if (puppetFor === key) { puppetFor = null; wirePuppet(id); } }, 8000);
+      window.__puppet = { id, state: 'pending' };
+      return;
+    }
+    if (!r.ok) throw new Error(`rig ${r.status}`);
+    const rig = await r.json();
+    if (puppetFor !== key || vrmId !== id || !vrm) return;
+    puppet = puppetAttach(THREE, vrm, rig, { camera, localVoice: true, log: (m) => console.warn(m) });
+    window.__puppet = { id, state: 'connecting', commands: 0 };
+    puppetConn = puppetConnect(tok.ws, tok.token, {
+      get rig() { return puppet.rig; },
+      apply: (m) => { puppet?.apply(m); if (window.__puppet) window.__puppet.commands++; },
+    }, {
+      onHello: () => { if (window.__puppet) window.__puppet.state = 'live'; },
+      onEnd: (reason) => { if (window.__puppet) window.__puppet.state = `ended: ${reason}`; },
+      log: (m) => console.warn(m),
+    });
+  } catch (e) {
+    window.__puppet = { id, state: `error: ${e.message || e}` };
+  }
+}
+let wornLookJson = 'null';
+async function loadAvatar(id) {
+  if (id === vrmId) return;
+  vrmId = id;
+  const ticket = ++loading;
+  if (vrm) { scene.remove(vrm.scene); VRMUtils.deepDispose(vrm.scene); vrm = null; motion = null; wornLook = null; }
+  puppetConn?.close(); puppetConn = null; puppet = null; puppetFor = null;
+  $('empty').hidden = !!id;
+  $('load-note').hidden = true;
+  presets.clear();
+  window.__avatar = { ready: false };
+  if (!id) return;
+  $('load-note').hidden = false;
+  $('load-note').textContent = 'Loading the avatar…';
+  const loader = new GLTFLoader();
+  loader.register((p) => new VRMLoaderPlugin(p));
+  // A device that did not survive this body last time (its app was killed) gets a lighter one.
+  const failed = RENDER ? 0 : loadStarted(id);
+  try {
+    const file = new THREE.FileLoader().setResponseType('arraybuffer');
+    let raw = await file.loadAsync(`/api/avatars/${id}/file`, (ev) => {
+      if (ticket === loading && ev.total) $('load-note').textContent = `Loading the avatar… ${Math.round(ev.loaded / ev.total * 100)}%`;
+    });
+    if (ticket !== loading) return;
+    const lite = lighten(raw, { look: state?.avatars?.find((a) => a.id === id)?.look, budget: textureBudget({ render: !!RENDER }) / 2 ** failed });
+    raw = null;
+    window.__lite = { id, failed, ...lite.info };
+    loader.register(capTextures(lite.caps));
+    const parsing = loader.parseAsync(lite.data, '');
+    lite.data = null;
+    const gltf = await parsing;
+    if (ticket !== loading) { VRMUtils.deepDispose(gltf.scene); return; }
+    const v = gltf.userData.vrm;
+    if (!v) throw new Error('this file has no VRM data');
+    // No VRMUtils.combineSkeletons here: on models with several skins it binds the hair wrong, and
+    // the hair flies up and sideways (2026-11-05, BotsAndBorgs models, physics off or on). It only saves a little.
+    VRMUtils.rotateVRM0(v);
+    v.scene.traverse((o) => { o.frustumCulled = false; });
+    scene.add(v.scene);
+    vrm = v;
+    // A lent body may carry the owner's saved look (colours, shape keys) from his locker.
+    wornLook = wearLook(v, state?.avatars?.find((a) => a.id === id)?.look);
+    motion?.props?.dispose();
+    // Clips fitted to this body play in place of the shipped ones (and are refetched when it changes).
+    bodyId = id;
+    setClipBody(state?.avatars?.find((a) => a.id === id)?.sha256);
+    motion = new Motion(v);
+    motion.props.setBody(state?.avatars?.find((a) => a.id === id));
+    motion.props.sync(state?.props);
+    pickIdle();
+    motion.thinkingOn = thinking;
+    if (v.lookAt) v.lookAt.target = lookTarget;
+    for (const name of Object.keys(v.expressionManager?.expressionMap || {})) presets.add(name);
+    motion.update(0, 0, { x: 0, y: 0 });
+    v.scene.updateMatrixWorld(true);
+    v.update(0);
+    v.springBoneManager?.setInitState();
+    v.springBoneManager?.reset();
+    frameModel();
+    applyMood();
+    $('load-note').hidden = true;
+    if (!RENDER) setTimeout(() => { if (vrmId === id) loadHeld(id, failed); }, 30000);
+    wirePuppet(id);
+    window.__avatar = { ready: true, id, presets: [...presets], lookAt: !!v.lookAt, look: { colors: wornLook.colors, morphs: wornLook.morphs, pieces: wornLook.pieces, hidden: wornLook.hidden } };
+
+  } catch (err) {
+    if (ticket !== loading) return;
+    $('load-note').textContent = `That avatar did not load: ${err.message}`;
+    report('avatar_load_failed', err.message);
+    window.__avatar = { ready: false, error: err.message };
+  }
+}
+
+function frameModel() {
+  vrm.scene.updateMatrixWorld(true);
+  const head = vrm.humanoid?.getNormalizedBoneNode('head');
+  // The body alone: the pole (a child of the model, hidden) must not count, or it frames 3 m of nothing.
+  const box = new THREE.Box3();
+  vrm.scene.traverse((o) => {
+    if (!o.isMesh) return;
+    for (let a = o; a; a = a.parent) if (a.userData?.notBody) return;
+    box.expandByObject(o);
+  });
+  const size = box.getSize(new THREE.Vector3());
+  const top = box.max.y;
+  if (head) {
+    const p = head.getWorldPosition(new THREE.Vector3());
+    // Chest up, the head in the upper part of the frame. The zoom setting takes it from there.
+    framing = { y: p.y - size.y * 0.14, dist: Math.max(size.y * 1.25, 1.1), face: p.y };
+  } else {
+    framing = { y: box.min.y + size.y * 0.55, dist: Math.max(size.y, size.x) * 3.0 };
+  }
+  framing.top = top;
+  if (RENDER) {
+    // A video: the whole body, with room for arms up and steps aside; or waist up, or head and shoulders.
+    const tan = Math.tan(THREE.MathUtils.degToRad(FOV / 2));
+    const how = renderJob?.framing || 'full';
+    const hips = vrm.humanoid?.getNormalizedBoneNode('hips')?.getWorldPosition(new THREE.Vector3());
+    const headY = head ? head.getWorldPosition(new THREE.Vector3()).y : top - size.y * 0.1;
+    let bottom = box.min.y, pad = 1.22;
+    if (how === 'waist') { bottom = (hips ? hips.y : box.min.y + size.y * 0.5) - size.y * 0.06; pad = 1.18; }
+    if (how === 'head') { bottom = headY - (top - headY) * 1.9; pad = 1.25; }
+    // A profile picture: the face and the top of the shoulders, the face a little above the middle.
+    if (how === 'portrait') { bottom = headY - (top - headY) * 0.9; pad = 1.12; }
+    const h = top - bottom;
+    framing = { y: bottom + h * 0.5, dist: (h * pad) / 2 / tan, top };
+  }
+  placeCamera();
+}
+
+function applyMood() {
+  if (!vrm?.expressionManager) return;
+  for (const m of state.moods) if (m !== 'neutral' && presets.has(m)) vrm.expressionManager.setValue(m, 0);
+  const m = moodHold ? moodHold.name : state.mood;
+  if (m !== 'neutral' && presets.has(m)) vrm.expressionManager.setValue(m, 0.8);
+}
+
+function animate() {
+  const now = performance.now();
+  const dt = fixedDt || Math.min((now - lastFrame) / 1000, 0.1);
+  lastFrame = now;
+  elapsed += dt;
+  const t = elapsed;
+  frames++;
+  const head = vr?.update(dt) || null;
+  if (vrm) {
+    // Looking: at the headset in VR, else at the pointer, or idly about.
+    const lookOn = state?.look_at_you !== false;
+    let look;
+    if (head) {
+      const faced = vrm.humanoid?.getNormalizedBoneNode('head')?.getWorldPosition(new THREE.Vector3());
+      lookTarget.position.copy(head);
+      const d = faced ? head.clone().sub(faced) : new THREE.Vector3(0, 0, 1);
+      look = { x: Math.atan2(d.x, d.z) * 1.6, y: Math.atan2(d.y, Math.hypot(d.x, d.z)) * 2 };
+    } else {
+      // Follow the pointer while it moves, gently, then settle back to looking ahead.
+      const fresh = THREE.MathUtils.clamp(1 - (now - lastPointer - 2500) / 1500, 0, 1);
+      look = lookOn ? { x: pointer.x * 0.7 * fresh, y: pointer.y * 0.35 * fresh } : { x: 0, y: 0 };
+      // Wherever the camera has been walked to: the head turns that way too, unless it is behind.
+      const faced = vrm.humanoid?.getNormalizedBoneNode('head')?.getWorldPosition(new THREE.Vector3());
+      if (lookOn && faced) {
+        const d = camera.position.clone().sub(faced);
+        const side = Math.atan2(d.x, d.z);
+        if (Math.abs(side) < 1.2) look = { x: look.x + side * 1.6, y: look.y };
+      }
+      const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);
+      lookTarget.position.copy(camera.position).addScaledVector(right, look.x * 0.5);
+      lookTarget.position.y += look.y;
+    }
+    const em = vrm.expressionManager;
+    // The voice's level, or a soft flutter while text arrives without speech.
+    let level = voiceLevel();
+    // Talking (the agent's voice heard, or a typed reply being spoken): the talk loop plays.
+    if (level > 0.03 || (speech.playing && !$('speech').paused)) lastSpoke = now;
+    motion.talking = now - lastSpoke < 1200;
+    if (level === 0 && performance.now() < textMouthUntil) level = 0.25 + 0.2 * Math.abs(Math.sin(t * 11));
+    mouthLevel += (level - mouthLevel) * Math.min(1, dt * 18);
+    motion.thinkingOn = thinking;
+    motion.update(dt, mouthLevel, look);
+    if (em) {
+      if (presets.has('blink')) {
+        nextBlink -= dt;
+        if (nextBlink <= 0 && blinkT < 0) { blinkT = 0; nextBlink = 2.5 + Math.random() * 4; }
+        let b = 0;
+        if (blinkT >= 0) { blinkT += dt; b = blinkT < 0.07 ? blinkT / 0.07 : Math.max(0, 1 - (blinkT - 0.07) / 0.1); if (blinkT > 0.17) blinkT = -1; }
+        em.setValue('blink', b);
+      }
+      if (presets.has('aa')) em.setValue('aa', Math.min(1, mouthLevel * 1.1));
+      if (presets.has('ou')) em.setValue('ou', Math.min(0.6, mouthLevel * 0.5 * (0.5 + 0.5 * Math.sin(t * 7))));
+      if (presets.has('ih')) em.setValue('ih', Math.min(0.5, mouthLevel * 0.4 * (0.5 + 0.5 * Math.sin(t * 5 + 1))));
+    }
+    window.__mouthPeak = Math.max(window.__mouthPeak || 0, mouthLevel);
+    if (moodHold && performance.now() > moodHold.until) { moodHold = null; applyMood(); }
+    // A dance's eyes go with its head: eyes held on the camera while the body turns look wrong
+    // (the head already stops following during a clip). They ease back to you when it ends.
+    const la = vrm.lookAt;
+    if (la) {
+      const dancing = !!motion?.clip && !head;
+      la.autoUpdate = !dancing;
+      if (dancing) {
+        const k = 1 - Math.min(1, dt * 6);
+        la.yaw *= k;
+        la.pitch *= k;
+      }
+    }
+    puppet?.update(dt);  // the agent's live pose: after the clip and the page's own face, before the VRM update
+    vrm.update(dt);
+    wornLook?.apply(vrm);  // the look's shape keys, again after the expressions
+  }
+  if (stageSet.group) {
+    const hips = vrm?.humanoid?.getNormalizedBoneNode('hips')?.getWorldPosition(new THREE.Vector3());
+    stageSet.update(renderer.xr.isPresenting ? renderer.xr.getCamera() : camera, hips, framing.top || 1.6, renderer.xr.isPresenting, dt);
+    if (controls && !renderer.xr.isPresenting) stageSet.clampControls(controls);
+  }
+  if (controls && !renderer.xr.isPresenting) controls.update();
+  if (!skipDraw) renderer.render(scene, camera);
+}
+
+// --- state and settings --------------------------------------------------
+function applyState() {
+  setBackground(state.background);
+  $('zoom').value = state.zoom;
+  $('look').checked = state.look_at_you;
+  $('speak').checked = state.speak_replies;
+  fillGestures();
+  motion?.props.setBody(state.avatars?.find((a) => a.id === vrmId));
+  motion?.props.sync(state.props);
+  pickIdle();
+  fillVoices();
+  fill($('background'), state.backgrounds, state.background, Object.fromEntries((state.sets || []).map((x) => [x.id, x.title])));
+  fill($('mood'), state.moods, state.mood);
+  const ul = $('avatars');
+  ul.replaceChildren(...state.avatars.map((a) => {
+    const li = document.createElement('li');
+    li.className = a.id === state.active ? 'active' : '';
+    const what = document.createElement('span');
+    what.className = 'what';
+    what.textContent = a.name;
+    const small = document.createElement('small');
+    const roles = ['public', 'assistant'].filter((r) => state.roles?.[r] === a.id);
+    small.textContent = `${(a.size / 1048576).toFixed(1)} MB${a.id === state.active ? ' · showing' : ''}${roles.map((r) => ` · ${r}`).join('')}`;
+    what.append(small);
+    li.append(what);
+    if (a.id !== state.active) li.append(button('Show', () => patch({ active: a.id })));
+    li.append(button('Delete', async () => { await api('DELETE', `/api/avatars/${a.id}`); }));
+    return li;
+  }));
+  fillRoles();
+  $('empty').hidden = !!state.active;
+  placeCamera();
+  // A video shows the avatar of its role (public, assistant or personal), not always the page's.
+  const showId = RENDER && renderJob?.avatar ? renderJob.avatar : state.active;
+  // The owner changed the look a lent body wears: put it on again with the new one.
+  const nowLook = JSON.stringify(state.avatars?.find((a) => a.id === showId)?.look ?? null);
+  if (showId === vrmId && nowLook !== wornLookJson) vrmId = null;
+  wornLookJson = nowLook;
+  loadAvatar(showId);
+  wirePuppet(showId);
+  applyMood();
+}
+function fillRoles() {
+  for (const r of ['public', 'assistant']) {
+    const sel = $(`role-${r}`);
+    sel.replaceChildren(...[{ id: '', name: 'Same as this page' }, ...state.avatars].map((a) => {
+      const o = document.createElement('option');
+      o.value = a.id; o.textContent = a.name;
+      return o;
+    }));
+    sel.value = state.roles?.[r] || '';
+    sel.disabled = !state.avatars.length;
+  }
+}
+function fillVoices() {
+  const sel = $('voice-pick');
+  sel.replaceChildren(...[{ name: '', sounds: '' }, ...state.voices].map((v) => {
+    const o = document.createElement('option');
+    o.value = v.name; o.textContent = v.name ? `${v.name} (${v.sounds})` : 'Choose a voice';
+    return o;
+  }));
+  sel.value = state.voice;
+  sel.disabled = !state.active;
+  $('voice-note').textContent = status?.voice && state.active && !state.voice ? 'Pick one to hear this avatar speak. Each avatar keeps its own.' : '';
+}
+const VROID = [1, 2, 3, 4, 5, 6, 7].map((i) => `https://hub.vroid.com/public/animations/VRMA_0${i}.vrma`);
+function fillVroidLinks() {
+  $('vroid-links').replaceChildren('Free motions from VRoid Hub (© pixiv Inc.), to download and add here: ', ...VROID.flatMap((u, i) => {
+    const a = document.createElement('a');
+    a.href = u; a.textContent = String(i + 1); a.target = '_blank'; a.rel = 'noopener';
+    return i ? [' ', a] : [a];
+  }));
+}
+function fillIdlePick() {
+  const sel = $('idle-pick');
+  sel.replaceChildren(...['', ...state.animations].map((n) => {
+    const o = document.createElement('option');
+    o.value = n; o.textContent = n ? n.replace(/_/g, ' ') : 'Casual standing (built in)';
+    return o;
+  }));
+  sel.value = state.idle || '';
+}
+function fillGestures() {
+  fillIdlePick();
+  const names = [...state.gestures, ...state.animations];
+  if ($('gestures').dataset.names === names.join()) return;
+  $('gestures').dataset.names = names.join();
+  $('gestures').replaceChildren(...names.map((n) => button(n.replace(/_/g, ' '), () => api('POST', '/api/gesture', { name: n }))));
+  $('clips').replaceChildren(...state.animations.map((n) => {
+    const li = document.createElement('li');
+    const what = document.createElement('span');
+    what.className = 'what'; what.textContent = n;
+    li.append(what, button('Delete', () => api('DELETE', `/api/animations/${encodeURIComponent(n)}`)));
+    return li;
+  }));
+}
+// The idle clip the owner picked, if any. The built-in casual stance is the default.
+// The talk loop the agent owns, if any: a clip named talk-loop (or ending in -talk-loop).
+function pickTalk() {
+  if (!motion) return;
+  const names = (state?.animations || []).filter((n) => !refused(n));
+  const name = names.find((n) => n === 'talk-loop') || names.find((n) => n.endsWith('-talk-loop')) || '';
+  if (motion.talkName === name) return;
+  motion.useTalk(name).catch((err) => report('motion_failed', `talk loop ${name}: ${err.message}`));
+}
+// Clips the store says this body must not play (an animal that is not made to dance).
+let bodyId = '';
+function refused(name) {
+  const clips = state?.avatars?.find((a) => a.id === bodyId)?.blocked?.clips || [];
+  return clips.includes(name) || clips.includes(name.replace(/^bnb-/, ''));
+}
+function pickIdle() {
+  pickTalk();
+  const idle = refused(state?.idle || '') ? '' : state?.idle || '';
+  if (!motion || motion.idleName === idle) return;
+  motion.useIdle(idle).catch((err) => addMsg('error', `That idle did not play: ${err.message}`));
+}
+function playGesture(name, seconds) {
+  if (refused(name)) return;
+  window.__lastGesture = name;
+  if (!motion) return;
+  if (motion.play(name)) return;
+  motion.playClip(name, seconds).catch((err) => { report('motion_failed', `${name}: ${err.message}`); addMsg('error', `That motion did not play: ${err.message}`); });
+}
+function fill(sel, items, value, titles = {}) {
+  sel.replaceChildren(...items.map((x) => { const o = document.createElement('option'); o.value = x; o.textContent = titles[x] || x; return o; }));
+  sel.value = value;
+}
+function button(label, fn) {
+  const b = document.createElement('button');
+  b.type = 'button'; b.textContent = label; b.addEventListener('click', fn);
+  return b;
+}
+async function refresh() { state = await api('GET', '/api/state'); applyState(); }
+async function patch(p) { state = await api('PATCH', '/api/state', p); applyState(); }
+
+$('open-settings').addEventListener('click', () => { $('settings').hidden = false; $('pair-box').hidden = true; loadSessions(); });
+$('close-settings').addEventListener('click', () => { $('settings').hidden = true; });
+$('zoom').addEventListener('input', () => { state.zoom = +$('zoom').value; placeCamera(); });
+$('zoom').addEventListener('change', () => patch({ zoom: +$('zoom').value }));
+$('background').addEventListener('change', () => patch({ background: $('background').value }));
+$('mood').addEventListener('change', () => patch({ mood: $('mood').value }));
+$('look').addEventListener('change', () => patch({ look_at_you: $('look').checked }));
+$('idle-pick').addEventListener('change', () => patch({ idle: $('idle-pick').value }));
+for (const r of ['public', 'assistant']) $(`role-${r}`).addEventListener('change', () => patch({ roles: { [r]: $(`role-${r}`).value } }));
+$('voice-pick').addEventListener('change', () => { if ($('voice-pick').value) { speech.errored = false; patch({ voice: $('voice-pick').value }); } });
+$('speak').addEventListener('change', () => { if (!$('speak').checked) stopSpeech(); patch({ speak_replies: $('speak').checked }); });
+// Your own motions: a .vrma, an .fbx, or a .zip with any number of them. A zip is opened here, so the
+// server only ever sees the clips themselves and checks each one.
+$('upload-clip').addEventListener('change', async () => {
+  const files = [...$('upload-clip').files];
+  $('upload-clip').value = '';
+  const send = async (name, body) => {
+    const r = await fetch(`/api/animations?name=${encodeURIComponent(name)}`, { method: 'POST', body });
+    const v = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(v.error || `${r.status}`);
+    forgetClip(v.animation);
+    return v.animation;
+  };
+  const added = [];
+  const note = $('clip-note');
+  try {
+    for (const f of files) {
+      note.textContent = `Adding ${f.name}…`;
+      if (/\.zip$/i.test(f.name)) {
+        const parts = unzipSync(new Uint8Array(await f.arrayBuffer()), { filter: (x) => /\.(vrma|fbx)$/i.test(x.name) && !/(^|\/)__MACOSX\//.test(x.name) && x.originalSize <= 64 * 1048576 });
+        const names = Object.keys(parts);
+        if (!names.length) throw new Error(`${f.name} has no .vrma or .fbx in it`);
+        for (const n of names) added.push(await send(n.split('/').pop(), parts[n]));
+      } else added.push(await send(f.name, f));
+    }
+    note.textContent = added.length ? `Added: ${added.join(', ')}. Tap one above to play it.` : '';
+    window.__clipsAdded = added;
+  } catch (err) { note.textContent = err.message; }
+});
+
+async function newChat() { await api('DELETE', '/api/chat'); $('log').replaceChildren(); $('settings').hidden = true; }
+$('new-chat').addEventListener('click', newChat);
+// One tap away in the header; a second tap within 3 s confirms, so a stray tap never wipes the conversation.
+let quickArmed = null;
+$('quick-new').addEventListener('click', async () => {
+  const b = $('quick-new');
+  if (!quickArmed) {
+    b.textContent = 'Clear?'; b.classList.add('armed');
+    quickArmed = setTimeout(() => { quickArmed = null; b.textContent = 'New chat'; b.classList.remove('armed'); }, 3000);
+    return;
+  }
+  clearTimeout(quickArmed); quickArmed = null; b.textContent = 'New chat'; b.classList.remove('armed');
+  await newChat();
+});
+$('logout').addEventListener('click', async () => { await api('POST', '/api/logout'); location.reload(); });
+$('logout-all').addEventListener('click', async () => { await api('DELETE', '/api/sessions'); location.reload(); });
+$('pw-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    await api('POST', '/api/password', { current: $('pw-cur').value, new: $('pw-new').value });
+    $('pw-note').textContent = 'Changed. Every other login has ended.';
+    $('pw-cur').value = ''; $('pw-new').value = '';
+    loadSessions();
+  } catch (err) { $('pw-note').textContent = err.message; }
+});
+$('upload').addEventListener('change', async () => {
+  const f = $('upload').files[0];
+  if (!f) return;
+  $('upload-note').textContent = `Uploading ${f.name}…`;
+  try {
+    const name = encodeURIComponent(f.name);
+    const r = await fetch(`/api/avatars?name=${name}`, { method: 'POST', body: f });
+    const v = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(v.error || `${r.status}`);
+    await patch({ active: v.avatar.id });
+    $('upload-note').textContent = '';
+  } catch (err) { $('upload-note').textContent = err.message; }
+  $('upload').value = '';
+});
+// Pairing Lull: the owner's own login asks for Lull's link; the code is drawn here, nothing leaves for a service.
+function drawQr(rows) {
+  const c = $('pair-qr'), g = c.getContext('2d'), n = rows.length + 8, s = Math.floor(c.width / n);
+  g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+  g.fillStyle = '#000';
+  rows.forEach((r, y) => { for (let x = 0; x < r.length; x++) if (r[x] === '1') g.fillRect((x + 4) * s, (y + 4) * s, s, s); });
+}
+$('pair-lull').addEventListener('click', async () => {
+  $('pair-note').textContent = '';
+  try {
+    const v = await api('POST', '/api/stage-key', { program: 'lull', page: location.origin });
+    drawQr(v.qr);
+    $('pair-open').href = /Android/i.test(navigator.userAgent) ? v.link : v.link_https;
+    $('pair-box').hidden = false;
+  } catch (e) { $('pair-note').textContent = e.message; }
+});
+$('pair-stop').addEventListener('click', async () => {
+  try {
+    await api('DELETE', '/api/stage-key?program=lull');
+    $('pair-box').hidden = true;
+    $('pair-open').href = '#';
+    $('pair-note').textContent = 'Lull is cut off. Pair again to give it a new code.';
+  } catch (e) { $('pair-note').textContent = e.message; }
+});
+
+async function loadSessions() {
+  const { sessions } = await api('GET', '/api/sessions');
+  $('sessions').replaceChildren(...sessions.map((s) => {
+    const li = document.createElement('li');
+    const what = document.createElement('span');
+    what.className = 'what';
+    what.textContent = (s.agent.match(/(Firefox|Brave|Edg|Chrome|Safari)/) || [s.agent.slice(0, 30)])[0] + (s.this ? ' (this one)' : '');
+    const small = document.createElement('small');
+    small.textContent = `${s.ip}, last seen ${new Date(s.last_seen * 1000).toLocaleString()}`;
+    what.append(small);
+    li.append(what);
+    if (!s.this) li.append(button('End', async () => { await api('DELETE', `/api/sessions/${s.id}`); loadSessions(); }));
+    return li;
+  }));
+}
+
+// --- a newer server: load its page --------------------------------------
+// A page left open (the phone app keeps one for days) would show the old page forever. When the server
+// comes back from a restart (the event stream reconnects) or the page comes to the front, ask its version;
+// a new one reloads the page, but never during a call: then it waits for the call to end.
+let reloadWhenFree = false;
+async function checkVersion() {
+  if (RENDER || !status?.version) return;
+  try {
+    const h = await (await fetch('/api/health', { cache: 'no-store' })).json();
+    window.__serverVersion = h.version;
+    if (h.version && h.version !== status.version) {
+      if (call) reloadWhenFree = true;
+      else location.reload();
+    }
+  } catch { /* the server is away: the next reconnect asks again */ }
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkVersion(); });
+
+// --- what the agent changes, as it happens --------------------------------
+function connectEvents() {
+  const es = new EventSource('/api/events');
+  // On every (re)connect read the state again: a change made before the stream was up, or while it was
+  // down (a phone asleep, a server restart), sends no event this page could have heard.
+  es.onopen = () => { $('link').className = 'up'; forgetClip(); checkVersion(); refresh().catch(() => {}); };
+  es.onerror = () => { $('link').className = 'down'; };
+  es.onmessage = (m) => {
+    const e = JSON.parse(m.data);
+    if (e.type === 'state') refresh();
+    if (e.type === 'clip') forgetClip(e.name); // replaced or removed: the next play fetches it again
+    if (e.type === 'expression') {
+      moodHold = { name: e.name, until: performance.now() + e.seconds * 1000 };
+      applyMood();
+      window.__lastExpression = e.name;
+    }
+    if (e.type === 'gesture') playGesture(e.name, e.seconds);
+  };
+}
+
+// --- chat ----------------------------------------------------------------
+function addMsg(role, text) {
+  if (chatOff()) $('chat-show').classList.add('new');
+  const d = document.createElement('div');
+  d.className = `msg ${role}`;
+  d.textContent = text;
+  $('log').append(d);
+  $('log').scrollTop = $('log').scrollHeight;
+  return d;
+}
+
+// The chat can be put away for voice only: Hide, or a swipe to the right on it; the Chat pill brings it back.
+function chatOff() { return $('app').classList.contains('chat-off'); }
+function setChat(on) {
+  $('app').classList.toggle('chat-off', !on);
+  $('chat-show').hidden = on;
+  if (on) { $('chat-show').classList.remove('new'); $('log').scrollTop = $('log').scrollHeight; }
+  try { localStorage.setItem('avatarx.chat', on ? 'on' : 'off'); } catch { /* private window: not remembered */ }
+}
+$('chat-hide').addEventListener('click', () => setChat(false));
+$('chat-show').addEventListener('click', () => setChat(true));
+{
+  let from = null;
+  $('chat').addEventListener('touchstart', (e) => { from = e.touches.length === 1 ? { x: e.touches[0].clientX, y: e.touches[0].clientY } : null; }, { passive: true });
+  $('chat').addEventListener('touchend', (e) => {
+    const t = e.changedTouches[0];
+    if (!from || !t) return;
+    const dx = t.clientX - from.x, dy = t.clientY - from.y;
+    from = null;
+    if (dx > 70 && Math.abs(dy) < dx * 0.6) setChat(false);
+  }, { passive: true });
+  try { if (localStorage.getItem('avatarx.chat') === 'off') setChat(false); } catch { /* no storage: chat shows */ }
+}
+window.__chat = () => ({ shown: !chatOff(), pill: !$('chat-show').hidden, unread: $('chat-show').classList.contains('new') });
+
+$('text').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('say').requestSubmit(); }
+});
+$('text').addEventListener('input', () => { const t = $('text'); t.style.height = 'auto'; t.style.height = `${t.scrollHeight + 2}px`; });
+
+$('say').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const text = $('text').value.trim();
+  if (!text) return;
+  $('text').value = ''; $('text').style.height = 'auto';
+  addMsg('user', text);
+  stopSpeech();
+  speech.buffer = '';
+  thinking = true;
+  $('send').disabled = true;
+  $('busy').hidden = false; $('busy').textContent = `${status.agent} is thinking…`;
+  let bubble = null;
+  try {
+    const r = await fetch('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
+    if (!r.ok) {
+      const v = await r.json().catch(() => ({}));
+      if (r.status === 401) showGate();
+      throw new Error(v.error || `${r.status}`);
+    }
+    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buf = ''; let event = ''; let failed = null;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += value;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trimEnd();
+        buf = buf.slice(i + 1);
+        if (line.startsWith('event: ')) { event = line.slice(7); continue; }
+        if (line === '') { event = ''; continue; }
+        if (!line.startsWith('data: ')) continue;
+        const d = line.slice(6);
+        if (d === '[DONE]') continue;
+        let v; try { v = JSON.parse(d); } catch { continue; }
+        if (event === 'hermes.tool.progress') {
+          $('busy').textContent = `${status.agent}: ${v.label || v.tool || v.name || 'working'}…`;
+          continue;
+        }
+        const c = v.choices?.[0];
+        if (v.error) failed = v.error.message || 'the agent failed';
+        if (c?.finish_reason === 'error' || c?.finish_reason === 'cancelled') failed = failed || `the turn ended: ${c.finish_reason}`;
+        const piece = c?.delta?.content;
+        if (piece) {
+          if (!bubble) { bubble = addMsg('assistant', ''); thinking = false; }
+          bubble.textContent += piece;
+          speakPiece(piece);
+          $('log').scrollTop = $('log').scrollHeight;
+          textMouthUntil = performance.now() + 500;
+        }
+      }
+    }
+    speakFlush();
+    if (failed) throw new Error(failed);
+    if (!bubble) throw new Error(`${status.agent} sent no answer`);
+  } catch (err) {
+    addMsg('error', err.message);
+  } finally {
+    thinking = false;
+    $('send').disabled = false;
+    $('busy').hidden = true;
+    $('text').focus();
+  }
+});
+
+// --- talk ----------------------------------------------------------------
+// A forgotten call keeps costing money: five quiet minutes end it. (window.__voiceIdleMs: tests.)
+const VOICE_IDLE_MS = 5 * 60 * 1000;
+let lastVoice = 0;
+setInterval(() => {
+  if (call && performance.now() - lastVoice > (window.__voiceIdleMs || VOICE_IDLE_MS)) stopTalk('Talk ended after five quiet minutes.');
+}, 1000);
+
+let call = null;
+let analyser = null;
+let levels = null;
+
+function levelOf(an, buf) {
+  an.getByteTimeDomainData(buf);
+  let sum = 0;
+  for (const x of buf) { const d = (x - 128) / 128; sum += d * d; }
+  return Math.min(1, Math.sqrt(sum / buf.length) * 5);
+}
+// A video's spoken line drives the mouth frame by frame (renderMain): the page is muted there.
+let renderLevel = null;
+function voiceLevel() {
+  if (renderLevel !== null) return renderLevel;
+  let l = 0;
+  if (analyser) l = Math.max(l, levelOf(analyser, levels));
+  if (speech.analyser && !$('speech').paused) l = Math.max(l, levelOf(speech.analyser, speech.levels));
+  return l;
+}
+
+// --- typed replies, spoken -------------------------------------------------
+// Sentence by sentence as the text arrives, so speech starts well before the reply ends.
+const speech = { buffer: '', queue: [], playing: false, ctx: null, analyser: null, levels: null, ticket: 0, errored: false };
+function speakable() {
+  if (!(status?.voice && state?.speak_replies && !call)) return false;
+  if (!state.voice) {
+    if (!speech.errored) { speech.errored = true; addMsg('error', 'This avatar has no voice yet: choose one in Settings to hear it speak.'); }
+    return false;
+  }
+  return true;
+}
+function speakPiece(piece) {
+  if (!speakable()) return;
+  speech.buffer += piece;
+  for (;;) {
+    const m = speech.buffer.match(/^[\s\S]{30,}?[.!?\n]+(\s|$)/);
+    if (!m) break;
+    enqueue(m[0]);
+    speech.buffer = speech.buffer.slice(m[0].length);
+  }
+}
+function speakFlush() {
+  if (speech.buffer.trim() && speakable()) enqueue(speech.buffer);
+  speech.buffer = '';
+}
+function enqueue(text) {
+  const clean = text.replace(/[*_`#>]/g, '').replace(/https?:\/\/\S+/g, 'a link').trim();
+  if (!clean) return;
+  const ticket = speech.ticket;
+  speech.queue.push(fetch('/api/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: clean }) })
+    .then(async (r) => {
+      if (!r.ok) { const v = await r.json().catch(() => ({})); throw new Error(v.error || `${r.status}`); }
+      return r.blob();
+    }).then((blob) => ({ blob, ticket })));
+  playNext();
+}
+async function playNext() {
+  if (speech.playing || !speech.queue.length) return;
+  speech.playing = true;
+  const el = $('speech');
+  try {
+    const { blob, ticket } = await speech.queue.shift();
+    if (ticket === speech.ticket) {
+      if (!speech.ctx) {
+        speech.ctx = new AudioContext();
+        speech.analyser = speech.ctx.createAnalyser();
+        speech.analyser.fftSize = 512;
+        speech.levels = new Uint8Array(speech.analyser.fftSize);
+        speech.ctx.createMediaElementSource(el).connect(speech.analyser);
+        speech.analyser.connect(speech.ctx.destination);
+      }
+      await speech.ctx.resume();
+      const url = URL.createObjectURL(blob);
+      el.src = url;
+      await el.play();
+      window.__spoke = (window.__spoke || 0) + 1;
+      await new Promise((done) => { el.onended = done; el.onerror = done; el.onpause = done; });
+      URL.revokeObjectURL(url);
+    }
+  } catch (err) {
+    if (!speech.errored) { speech.errored = true; report('speech_failed', err.message); addMsg('error', `Could not speak the reply: ${err.message}`); }
+  }
+  speech.playing = false;
+  playNext();
+}
+function stopSpeech() {
+  speech.ticket++;
+  speech.queue = [];
+  speech.buffer = '';
+  $('speech').pause();
+}
+
+async function startTalk() {
+  stopSpeech();
+  const b = $('talk');
+  b.disabled = true; b.textContent = 'Connecting…';
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('this browser only gives a page the microphone on https or localhost');
+    const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const { value, model } = await api('POST', '/api/voice/session');
+    const pc = new RTCPeerConnection();
+    call = { pc, mic, dc: null, ctx: null };
+    mic.getTracks().forEach((t) => pc.addTrack(t, mic));
+    pc.ontrack = (ev) => {
+      $('voice').srcObject = ev.streams[0];
+      const ctx = new AudioContext();
+      call.ctx = ctx;
+      const an = ctx.createAnalyser();
+      an.fftSize = 512;
+      ctx.createMediaStreamSource(ev.streams[0]).connect(an);
+      analyser = an; levels = new Uint8Array(an.fftSize);
+    };
+    pc.onconnectionstatechange = () => { if (['failed', 'closed'].includes(pc.connectionState)) stopTalk(pc.connectionState === 'failed' ? 'The voice connection failed.' : null); };
+    const dc = pc.createDataChannel('oai-events');
+    call.dc = dc;
+    dc.onmessage = (m) => onVoiceEvent(JSON.parse(m.data));
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    const r = await fetch(`https://api.openai.com/v1/realtime/calls?model=${encodeURIComponent(model)}`, {
+      method: 'POST', body: offer.sdp, headers: { Authorization: `Bearer ${value}`, 'Content-Type': 'application/sdp' },
+    });
+    if (!r.ok) throw new Error(`the voice service answered ${r.status}`);
+    await pc.setRemoteDescription({ type: 'answer', sdp: await r.text() });
+    lastVoice = performance.now();
+    b.textContent = 'Stop'; b.classList.add('on'); b.disabled = false;
+    window.__voice = { up: true, events: [] };
+    setMute(false); $('mute').hidden = false;
+  } catch (err) {
+    report('talk_failed', err.name === 'NotAllowedError' ? 'microphone refused' : err.message);
+    stopTalk(err.name === 'NotAllowedError' ? 'The browser refused the microphone.' : err.message);
+  }
+}
+
+function stopTalk(note) {
+  if (call) {
+    call.mic.getTracks().forEach((t) => t.stop());
+    call.pc.close();
+    call.ctx?.close();
+    call = null;
+  }
+  analyser = null;
+  $('voice').srcObject = null;
+  const b = $('talk');
+  b.disabled = false; b.textContent = 'Talk'; b.classList.remove('on');
+  $('mute').hidden = true; setMute(false);
+  if (reloadWhenFree) { location.reload(); return; }
+  if (note) addMsg('error', note);
+}
+
+$('talk').addEventListener('click', () => (call ? stopTalk() : startTalk()));
+
+// Mute: the call stays up and the agent can still speak; the microphone sends nothing until unmuted.
+function setMute(on) {
+  if (call) { call.muted = on; call.mic.getAudioTracks().forEach((t) => { t.enabled = !on; }); }
+  const m = $('mute');
+  m.textContent = on ? 'Unmute' : 'Mute'; m.classList.toggle('on', on); m.setAttribute('aria-pressed', String(on));
+  if (window.__voice) { window.__voice.muted = on; window.__voice.micOn = !!call && call.mic.getAudioTracks().every((t) => t.enabled); }
+}
+$('mute').addEventListener('click', () => { if (call) setMute(!call.muted); });
+
+let voiceBubble = null;
+async function onVoiceEvent(e) {
+  window.__voice?.events.push(e.type);
+  if (/speech_started|speech_stopped|response\.(created|done)|output_audio/.test(e.type)) lastVoice = performance.now();
+  if (e.type === 'conversation.item.input_audio_transcription.completed' && e.transcript?.trim()) addMsg('you-said user', e.transcript.trim());
+  if (e.type === 'response.output_audio_transcript.delta') {
+    if (!voiceBubble) voiceBubble = addMsg('assistant', '');
+    voiceBubble.textContent += e.delta;
+    $('log').scrollTop = $('log').scrollHeight;
+  }
+  if (e.type === 'response.output_audio_transcript.done') voiceBubble = null;
+  if (e.type === 'error') { report('voice_error', e.error?.code || e.error?.type || 'error'); addMsg('error', e.error?.message || 'voice error'); }
+  if (e.type === 'response.function_call_arguments.done' && e.name === 'ask_agent') {
+    lastVoice = performance.now();
+    thinking = true;
+    $('busy').hidden = false; $('busy').textContent = `${status.agent} is thinking…`;
+    let output;
+    try {
+      const a = JSON.parse(e.arguments || '{}');
+      output = (await api('POST', '/api/ask', { text: a.text || '' })).text;
+    } catch (err) { output = `Could not reach the agent: ${err.message}`; }
+    thinking = false;
+    $('busy').hidden = true;
+    lastVoice = performance.now();
+    if (!call?.dc || call.dc.readyState !== 'open') return;
+    call.dc.send(JSON.stringify({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: e.call_id, output } }));
+    call.dc.send(JSON.stringify({ type: 'response.create' }));
+  }
+}
+
+// --- start ---------------------------------------------------------------
+async function renderMain() {
+  document.body.classList.add('render');
+  const done = (error) => fetch(`/api/render/${RENDER}/done`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ error: error || '' }) });
+  try {
+    const job = await api('GET', `/api/render/${RENDER}`);
+    renderJob = job;
+    renderer.setAnimationLoop(null);
+    renderer.setPixelRatio(1);
+    renderer.setSize(job.width, job.height, false);
+    camera.aspect = job.width / job.height;
+    camera.updateProjectionMatrix();
+    await refresh();
+    const until = performance.now() + 180000;
+    while (!window.__avatar?.ready) {
+      if (window.__avatar?.error) throw new Error(window.__avatar.error);
+      if (performance.now() > until) throw new Error('the avatar did not load');
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    frameModel();
+    // The background is in the first frame, not popping in a moment later; so is any prop the move,
+    // the talk loop or the standing loop holds.
+    await Promise.race([bg.ready, new Promise((r) => setTimeout(r, 15000))]);
+    await motion.props.ready([job.name, motion.idleName, motion.talkName]);
+    fixedDt = 1 / job.fps;
+    motion.propsClipOnly = true;
+    motion.props.performance = !!job.performance;
+    motion.fidget = null;
+    motion.nextFidget = 1e9;
+    skipDraw = true;
+    for (let i = 0; i < job.fps * 0.6; i++) animate();  // hair and springs settle, unrecorded
+    skipDraw = false;
+    const frame = async () => {
+      animate();
+      const blob = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.88));
+      const r = await fetch(`/api/render/${RENDER}/frame`, { method: 'POST', body: blob });
+      if (!r.ok) throw new Error(`frame refused: ${r.status}`);
+    };
+    // The agent's spoken line, if any: its loudness per frame moves the mouth, from the move's start
+    // (the server lays the sound itself under the video at the same moment).
+    let lineLevels = null;
+    if (job.audio) {
+      const buf = await (await fetch(`/api/render/${RENDER}/audio`)).arrayBuffer();
+      const ctx = new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(1, 1, 44100);
+      const audio = await ctx.decodeAudioData(buf);
+      const data = audio.getChannelData(0);
+      const per = Math.max(1, Math.floor(audio.sampleRate / job.fps));
+      const rms = [];
+      for (let i = 0; i < data.length; i += per) {
+        let sum = 0;
+        const end = Math.min(data.length, i + per);
+        for (let k = i; k < end; k++) sum += data[k] * data[k];
+        rms.push(Math.sqrt(sum / (end - i)));
+      }
+      const peak = Math.max(0.0001, ...rms);
+      lineLevels = rms.map((v) => Math.min(1, (v / peak) * 1.2));
+    }
+    for (let i = 0; i < Math.round(job.fps * 0.3); i++) await frame();
+    let seconds;
+    if (GESTURES[job.name]) { motion.play(job.name); seconds = GESTURES[job.name].seconds; }
+    else { await motion.playClip(job.name); seconds = motion.clip?.duration || 2; }
+    // With a spoken line the video lasts as long as the line and no longer (the owner, 2026-11-15: past
+    // the words it is only a body moving, mouth shut): a longer move is cut, a shorter one ends in the
+    // standing loop. Without one, the move's own length.
+    let tail = 0.5;
+    if (lineLevels) { seconds = lineLevels.length / job.fps; tail = 0.3; }
+    const n = Math.min(Math.round((seconds + tail) * job.fps), Math.round(job.max_seconds * job.fps));
+    for (let i = 0; i < n; i++) {
+      if (lineLevels) renderLevel = i < lineLevels.length ? lineLevels[i] : 0;
+      await frame();
+    }
+    renderLevel = null;
+    await done();
+  } catch (err) {
+    await done(err.message || String(err));
+  }
+}
+
+async function start() {
+  status = await (await fetch('/api/status')).json();
+  if (RENDER && status.logged_in) return renderMain();
+  if (!status.logged_in) { showGate(); return; }
+  $('gate').hidden = true;
+  $('app').hidden = false;
+  $('name').textContent = status.agent;
+  document.title = status.agent;
+  if (!status.voice) { $('talk').disabled = true; $('talk').title = 'Voice is off on this server'; }
+  await refresh();
+  const { lines } = await api('GET', '/api/chat');
+  $('log').replaceChildren();
+  lines.forEach((l) => addMsg(l.role, l.text));
+  connectEvents();
+}
+
+resize();
+vr = new VR({
+  renderer, scene, camera,
+  onEnter: () => { $('vr').textContent = 'Exit VR'; window.__avatar.vr = true; },
+  onExit: () => { $('vr').textContent = 'VR'; if (window.__avatar) window.__avatar.vr = false; placeCamera(); resize(); },
+  actions: () => [
+    { label: call ? 'Stop' : 'Talk', fn: () => (call ? stopTalk() : startTalk()) },
+    ...(call ? [{ label: call.muted ? 'Unmute' : 'Mute', fn: () => setMute(!call.muted) }] : []),
+    ...(state?.sets?.length ? [{ label: 'Room', fn: nextRoom }] : [{ label: 'Nod', fn: () => playGesture('nod') }]),
+    { label: 'Exit', fn: () => vr.exit() },
+  ],
+  walk: (at, step) => stageSet.walk(at, step),
+  doorstep: () => stageSet.doorstep(),
+  around: () => stageSet.group,
+  // Standing or talking it turns; in a move, on a chair, the floor or the pole it stays as the clip has it.
+  mayTurn: () => !!motion && !motion.clip && !motion.gesture && !/sit|seat|chair|floor|kneel|lie|lying|pole/.test(`${motion.idleName || ''} ${motion.talking ? motion.talkName || '' : ''}`),
+  body: () => {
+    const n = vrm?.humanoid?.getNormalizedBoneNode('head');
+    if (!n) return null;
+    const p = n.getWorldPosition(new THREE.Vector3());
+    const up = Math.max(0.06, (framing.top || p.y + 0.2) - p.y);
+    return { head: p.add(new THREE.Vector3(0, up * 0.8, 0)), reach: Math.max(0.16, up * 0.8) };
+  },
+  onPat: () => {
+    window.__vrTouch = { pats: (window.__vrTouch?.pats || 0) + 1, waves: window.__vrTouch?.waves || 0 };
+    if (presets.has('happy')) { moodHold = { name: 'happy', until: performance.now() + 3000 }; applyMood(); }
+    if (!motion?.clip) playGesture('nod');
+  },
+  onWave: () => {
+    window.__vrTouch = { pats: window.__vrTouch?.pats || 0, waves: (window.__vrTouch?.waves || 0) + 1 };
+    // Its own wave, unless this body is kept from it; else a nod.
+    const own = (state?.animations || []).filter((n) => /(^|[-_])wave([-_]|$)/.test(n) && !/-(in|out|once)$/.test(n)).sort((a, b) => a.length - b.length)[0];
+    playGesture(own || 'nod');
+  },
+  lines: () => [...document.querySelectorAll('#log .msg')].slice(-5).map((m) => ({ role: m.className, text: m.textContent })),
+});
+window.__vr = vr;  // for the tests
+window.__reach = () => motion?.lastReach || {};
+window.__handsVsHips = () => {
+  if (!motion) return null;
+  const hips = vrm.humanoid.getNormalizedBoneNode('hips').getWorldPosition(new THREE.Vector3());
+  const out = {};
+  for (const side of ['left', 'right']) { const h = motion.ik.handAt(side); out[side] = h ? [h.x - hips.x, h.y - hips.y, h.z - hips.z] : null; }
+  const elbow = vrm.humanoid.getNormalizedBoneNode('rightLowerArm').getWorldPosition(new THREE.Vector3());
+  const shoulder = vrm.humanoid.getNormalizedBoneNode('rightUpperArm').getWorldPosition(new THREE.Vector3());
+  return { ...out, halfWidth: motion.halfWidth, waist: motion.waist, height: motion.ik.height, elbowBelowShoulder: shoulder.y - elbow.y, upperArm: shoulder.distanceTo(elbow) };
+};
+window.__hips = () => { const n = vrm?.humanoid?.getNormalizedBoneNode('hips'); return n ? n.getWorldPosition(new THREE.Vector3()).toArray() : null; };
+window.__vrState = () => ({ presenting: renderer.xr.isPresenting, frames: vr.frames, rig: vr.rig.position.toArray(), rot: vr.rig.rotation.y, turned: vr.pivot.rotation.y, talk: !!call, hover: vr.hover?.label || null, buttons: vr.buttons.map((b) => b.label), lastGesture: window.__lastGesture || null });
+VR.supported().then((yes) => { $('vr').hidden = !yes; });
+$('vr').addEventListener('click', () => {
+  (renderer.xr.isPresenting ? Promise.resolve(vr.exit()) : vr.enter()).catch((err) => addMsg('error', `VR did not start: ${err.message}`));
+});
+fillVroidLinks();
+renderer.setAnimationLoop(animate);
+start().catch((err) => { document.body.append(err.message); });

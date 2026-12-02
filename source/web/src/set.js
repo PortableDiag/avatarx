@@ -1,0 +1,270 @@
+// A 3D set (bnb-set/1): a room or a 360 scene the avatar stands in. It is moved so its mark lies where the
+// avatar already stands, facing the way it faces: nothing else on the page has to know where it is.
+// - the set's own lights light the body (a set without any keeps the page's);
+// - the camera stays inside the set's limits, and walls it names step aside when the camera is behind them;
+// - a soft patch of shadow keeps the feet on the floor.
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+
+const RAD = Math.PI / 180;
+
+/** A yaw (any degrees) inside [a, b]; a > b wraps past 180. */
+export function inRange(yaw, [a, b]) {
+  const y = ((yaw + 180) % 360 + 360) % 360 - 180;
+  return a <= b ? y >= a && y <= b : y >= a || y <= b;
+}
+
+/** What a set's loop says at t seconds (BnB #3910 6035): a UV shift, a brightness or a distance along its axis. */
+export function loopAt(l, t) {
+  if (l.type === 'frames') {
+    const k = Math.floor(t * Math.min(12, l.fps)) % l.count;
+    return [(k % l.cols) * l.du, Math.floor(k / l.cols) * l.dv];
+  }
+  const turn = 2 * Math.PI * (t / Math.max(0.5, l.period_s) + (l.phase || 0));  // never faster than twice a second
+  if (l.type === 'swing') return Math.min(25, l.angle_deg) * RAD * Math.sin(2 * Math.PI * (t / Math.max(3, l.period_s) + (l.phase || 0)));
+  return l.type === 'pulse' ? l.min + (l.max - l.min) * (0.5 - 0.5 * Math.cos(turn)) : l.amount_m * Math.sin(turn);
+}
+
+/** The mark to stand on: main, or the first. */
+export function mainMark(doc) { return doc.marks.find((m) => m.id === 'main') || doc.marks[0]; }
+
+/** Where a light stands, in the set's own directions (+Z = front at facing 0, +X = the avatar's left there). */
+export function lightFrom(doc, light) {
+  if (doc.kind !== 'equirect') return new THREE.Vector3(...light.from);
+  const yaw = (180 - (light.at_deg[0] - doc.front_deg)) * RAD, up = light.at_deg[1] * RAD;
+  return new THREE.Vector3(Math.sin(yaw) * Math.cos(up), Math.sin(up), Math.cos(yaw) * Math.cos(up)).multiplyScalar(8);
+}
+
+/**
+ * What a 360 picture lies on: the floor, flat out to ground_radius, then a half sphere of that same radius round
+ * the mark; projected from the eye (BnB #3910 5943). The picture's column `front` (+ = to the right) is at -Z.
+ */
+export function panorama(eye, r, front, cols = 192) {
+  // Rows from the zenith down: even in angle to the rim, then even in distance, so the floor is not smeared.
+  const rim = Math.atan2(eye, r), rows = [];
+  for (let i = 0; i <= 64; i++) rows.push(Math.PI / 2 - (Math.PI / 2 + rim) * i / 64);
+  for (let i = 1; i <= 64; i++) rows.push(-Math.atan2(eye, r * (1 - i / 64)));
+  const pos = [], uv = [], idx = [];
+  for (const up of rows) {
+    for (let c = 0; c <= cols; c++) {
+      const a = (c / cols - 0.5) * 2 * Math.PI - front * RAD, dy = Math.sin(up), dx = Math.sin(a) * Math.cos(up), dz = -Math.cos(a) * Math.cos(up);
+      const t = up < -rim - 1e-9 ? eye / -dy : -eye * dy + Math.sqrt(Math.max(0, eye * eye * dy * dy - eye * eye + r * r));
+      pos.push(dx * t, Math.max(0, eye + dy * t), dz * t);
+      uv.push(c / cols, 0.5 + up / Math.PI);
+    }
+  }
+  const w = cols + 1;
+  for (let y = 0; y < rows.length - 1; y++) {
+    for (let c = 0; c < cols; c++) { const k = y * w + c; idx.push(k, k + w, k + 1, k + 1, k + w, k + w + 1); }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  g.setIndex(idx);
+  return g;
+}
+
+/** The camera distance and opening that keep a framing made for `dist` inside the set's limits. */
+export function fitDistance(dist, fov, [lo, hi]) {
+  const d = Math.min(hi, Math.max(lo, dist));
+  if (d === dist) return { dist: d, fov };
+  return { dist: d, fov: Math.min(75, 2 * Math.atan(Math.tan(fov * RAD / 2) * dist / d) / RAD) };
+}
+
+function shadowPatch() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const g = c.getContext('2d'), r = g.createRadialGradient(64, 64, 4, 64, 64, 64);
+  r.addColorStop(0, 'rgba(0,0,0,0.5)'); r.addColorStop(0.45, 'rgba(0,0,0,0.26)'); r.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = r; g.fillRect(0, 0, 128, 128);
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false, toneMapped: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }));
+  m.rotation.x = -Math.PI / 2;
+  m.position.y = 0.004;
+  m.renderOrder = 1;
+  return m;
+}
+
+export class StageSet {
+  constructor(scene, pageLights, maxTexture) {
+    Object.assign(this, { scene, pageLights, maxTexture, doc: null, group: null, limits: null, shadow: null });
+    this.usual = pageLights.map((l) => l.intensity);
+  }
+
+  /** Loads a set and puts it on the stage, unless another was asked for meanwhile; the one before it goes. */
+  async load(doc, wanted = () => true) {
+    const url = `/api/sets/${encodeURIComponent(doc.id)}/file?v=${doc.sha256.slice(0, 12)}`;
+    const mark = mainMark(doc), group = new THREE.Group(), world = new THREE.Group(), hide = [], loops = [];
+    if (doc.kind === 'equirect') {
+      const tex = await new THREE.TextureLoader().loadAsync(url);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.anisotropy = 4;  // the ground is seen at a slant
+      const sky = new THREE.Mesh(panorama(doc.eye_height_m, doc.ground_radius_m, doc.front_deg), new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide, depthWrite: false }));
+      sky.renderOrder = -10;
+      sky.position.y = -0.005;
+      sky.userData.sky = true;
+      world.add(sky);
+    } else {
+      const { scene: room } = await new GLTFLoader().loadAsync(url);
+      for (const h of doc.hide || []) {
+        const nodes = [];
+        // The loader rewrites a node's name (spaces, dots) and keeps the true one in userData.
+        room.traverse((o) => { if (h.nodes.includes(o.userData?.name ?? o.name) || h.nodes.includes(o.name)) nodes.push(o); });
+        hide.push({ nodes, when: h.when_camera_deg });
+      }
+      for (const l of doc.loops || []) {
+        if (!['frames', 'pulse', 'sway', 'swing'].includes(l.type)) continue;
+        room.traverse((o) => {
+          if ((o.userData?.name ?? o.name) !== l.node && o.name !== l.node) return;
+          const loop = { l, node: o, at: o.position.clone(), axis: l.axis && new THREE.Vector3(...l.axis).normalize(), maps: [], colors: [] };
+          if (l.type === 'sway') loop.axis = new THREE.Vector3(...l.axis);
+          if (l.type === 'swing') loop.pivot = o.parent.worldToLocal(new THREE.Vector3(...l.pivot));  // the room is not placed yet: world is the set's own
+          if (l.type === 'frames' || l.type === 'pulse') {
+            o.traverse((m) => {
+              if (!m.isMesh) return;
+              // Its own material (the room shares one), the picture itself still held once.
+              if (!m.userData.own) { m.material = m.material.clone(); m.userData.own = true; if (m.material.map) m.material.map = m.material.map.clone(); }
+              if (l.type === 'frames' && m.material.map) loop.maps.push([m.material.map, m.material.map.offset.clone()]);
+              if (l.type === 'pulse') loop.colors.push([m.material.color, m.material.color.clone()]);
+            });
+          }
+          loops.push(loop);
+        });
+      }
+      // A beam of light is seen through and walked through, and drawn after everything solid.
+      room.traverse((o) => {
+        if (!(doc.beams || []).some((b) => b === (o.userData?.name ?? o.name) || b === o.name)) return;
+        o.traverse((m) => { if (m.isMesh) { m.userData.beam = true; m.renderOrder = 5; m.material.depthWrite = false; } });
+      });
+      world.add(room);
+    }
+    const floor = doc.kind === 'equirect' ? 0 : doc.floor_y;
+    const lights = (doc.lights || []).map((l) => {
+      const o = l.type === 'ambient' ? new THREE.AmbientLight(l.color, l.intensity) : new THREE.DirectionalLight(l.color, l.intensity);
+      if (l.type === 'directional') {
+        o.target.position.set(mark.position[0], floor + 1, mark.position[2]);
+        o.position.copy(lightFrom(doc, l)).add(new THREE.Vector3(mark.position[0], floor, mark.position[2]));
+        world.add(o.target);
+      }
+      world.add(o);
+      return o;
+    });
+    world.position.set(-mark.position[0], -floor, -mark.position[2]);
+    const turn = new THREE.Group();
+    turn.rotation.y = -mark.facing_deg * RAD;
+    turn.add(world);
+    const shadow = shadowPatch();
+    group.add(turn, shadow);
+    const old = this.group;
+    if (!wanted()) { this.drop(group); return false; }
+    if (old) this.clear();
+    Object.assign(this, { doc, group, hide, loops, t: 0, mark, shadow, limits: doc.camera[mark.id], solid: null });
+    this.pageLights.forEach((l, i) => { l.intensity = lights.length ? 0 : this.usual[i]; });
+    this.scene.add(group);
+    return true;
+  }
+
+  drop(group) {
+    group.traverse((o) => {
+      o.geometry?.dispose();
+      for (const m of [].concat(o.material || [])) {
+        for (const v of Object.values(m)) if (v?.isTexture) { v.dispose(); v.image?.close?.(); }
+        m.dispose();
+      }
+    });
+  }
+
+  clear() {
+    if (!this.group) return;
+    this.scene.remove(this.group);
+    this.drop(this.group);
+    Object.assign(this, { doc: null, group: null, hide: [], loops: [], limits: null, shadow: null });
+    this.pageLights.forEach((l, i) => { l.intensity = this.usual[i]; });
+  }
+
+  /** Every frame: the walls the camera stands behind step aside, the shadow follows the hips. */
+  update(camera, hips, height, inside = false, dt = 0) {
+    if (!this.group) return;
+    this.t += dt;
+    if (!this.still) for (const x of this.loops) {
+      const v = loopAt(x.l, this.t);
+      if (x.l.type === 'frames') for (const [map, base] of x.maps) map.offset.set(base.x + v[0], base.y + v[1]);
+      else if (x.l.type === 'pulse') for (const [color, base] of x.colors) color.copy(base).multiplyScalar(v);
+      else if (x.l.type === 'swing') {
+        // About its pivot; the node itself has no turn of its own.
+        x.node.quaternion.setFromAxisAngle(x.axis, v);
+        x.moved = x.at.clone().sub(x.pivot).applyQuaternion(x.node.quaternion).add(x.pivot);
+        x.node.position.copy(x.moved);
+      }
+    }
+    // After any turn of the same node: turn first, then move.
+    if (!this.still) for (const x of this.loops) if (x.l.type === 'sway') {
+      const turned = this.loops.find((y) => y.node === x.node && y.l.type === 'swing');
+      x.node.position.copy(turned?.moved || x.at).addScaledVector(x.axis, loopAt(x.l, this.t));
+    }
+    // World positions: in VR the camera rides a rig.
+    const at = camera.getWorldPosition(new THREE.Vector3());
+    const yaw = Math.atan2(at.x, at.z) / RAD + this.mark.facing_deg;
+    for (const h of this.hide) for (const n of h.nodes) n.visible = true;
+    // Standing in the room every wall is there; what is hidden all round (the day's window, at night) stays hidden.
+    for (const h of this.hide) if (inside ? h.when[1] - h.when[0] >= 360 : inRange(yaw, h.when)) for (const n of h.nodes) n.visible = false;
+    if (this.shadow && hips) {
+      const size = Math.max(0.3, height * 0.55);
+      const up = Math.max(0, hips.y / Math.max(0.2, height) - 0.55);   // a jump: the patch thins
+      const at = this.group.worldToLocal(hips.clone());  // in VR the set turns round the avatar
+      this.shadow.position.x = at.x; this.shadow.position.z = at.z;
+      this.shadow.scale.set(size, size, 1);
+      this.shadow.material.opacity = Math.max(0.2, 1 - up * 2.5);
+    }
+  }
+
+  /** The camera kept inside the set's limits (its arc, its distance and its height, around the mark). */
+  clampControls(controls) {
+    const [a, b] = this.limits.arc_deg;
+    const all = b - a >= 359;
+    controls.minAzimuthAngle = all ? -Infinity : a * RAD;
+    controls.maxAzimuthAngle = all ? Infinity : b * RAD;
+    controls.maxDistance = this.limits.distance_m[1];
+    const [, hi] = this.limits.height_m, lo = Math.max(0.1, this.limits.height_m[0]);
+    const d = Math.max(0.01, controls.object.position.distanceTo(controls.target));
+    const polar = (y) => Math.acos(Math.min(1, Math.max(-1, (y - controls.target.y) / d)));
+    controls.minPolarAngle = Math.max(0.15, polar(hi));
+    controls.maxPolarAngle = Math.max(controls.minPolarAngle + 0.01, Math.min(Math.PI * 0.62, polar(lo)));
+  }
+
+  /** In VR: how far a step from `at` (the head) along `step` may go, kept off the walls and inside the set. */
+  walk(at, step) {
+    if (!this.group || step.lengthSq() < 1e-10) return step;
+    const out = step.clone();
+    if (this.doc.kind === 'equirect') {
+      // The picture is true from the mark; near the dome it stretches.
+      const far = Math.max(1.8, this.doc.ground_radius_m * 0.6), to = at.clone().add(out);
+      const d = Math.hypot(to.x, to.z);
+      if (d > far && d > Math.hypot(at.x, at.z)) out.set(0, 0, 0);
+      return out;
+    }
+    if (!this.solid) { this.solid = []; this.group.traverse((o) => { if (o.isMesh && o !== this.shadow && !o.userData.beam) this.solid.push(o); }); }
+    const shown = this.solid.filter((o) => { for (let a = o; a; a = a.parent) if (!a.visible) return false; return true; });
+    const free = (v) => {
+      const len = v.length();
+      if (len < 1e-6) return true;
+      const ray = new THREE.Raycaster(at.clone(), v.clone().normalize(), 0, 2 * len + 0.3);
+      for (const y of [1.35, 0.9]) {
+        ray.ray.origin.y = y;
+        if (ray.intersectObjects(shown, false).length) return false;
+      }
+      // And a floor to stand on there: never out through an open side.
+      // (a little ahead: the head's place is a frame old).
+      const down = new THREE.Raycaster(at.clone().add(v).addScaledVector(v.clone().normalize(), 0.25).setY(1), new THREE.Vector3(0, -1, 0), 0, 1.4);
+      return down.intersectObjects(shown, false).length > 0;
+    };
+    if (free(out)) return out;
+    // Along the wall, when straight on is barred.
+    for (const slide of [new THREE.Vector3(out.x, 0, 0), new THREE.Vector3(0, 0, out.z)]) if (slide.lengthSq() > 1e-10 && free(slide)) return slide;
+    return out.set(0, 0, 0);
+  }
+
+  /** Where somebody coming in by VR stands: in front of the avatar, as near as the set's camera may be, never past it. */
+  doorstep(usual = 1.5) {
+    return this.limits ? Math.min(Math.max(usual, Math.min(this.limits.distance_m[0], 2)), this.limits.distance_m[1]) : usual;
+  }
+}

@@ -1,0 +1,97 @@
+---
+name: using-avatarx
+description: Your 3D body (AvatarX). Read this when the owner asks about your avatar, your page or the phone app, asks you to do a move, hold a prop or make a video, or asks how any of it works.
+---
+
+# Your 3D body: AvatarX
+
+AvatarX is a page that shows you as a 3D character (a VRM model). The owner opens it in a browser or in the
+AvatarX phone app, logs in with a password, and talks to you there: typed chat, spoken replies, live voice,
+and VR in a headset. It is you answering, with your memory, not a copy.
+
+## Answer from the tools, never from memory or code
+
+- `avatar_state` is the truth: the avatar you wear, every animation you can do, your props and the clips that
+  bring them, your backgrounds, moods and voices, and `page` (your page's address and how the owner gets in).
+- Before you say you can't do a move, have no prop, or have no background: read `avatar_state`. Never decide
+  that by reading plugin code or from what you remember.
+- A move with no clip is refused. Say so plainly, and if you have the store tools, offer what `store_find_clip`
+  finds (with its price). Never fake a move with another one.
+
+## What the owner can ask, and what you do
+
+| They ask | You do |
+|---|---|
+| "Wave", "dance", "nod" | `avatar_gesture name=<animation from avatar_state>` (plays on the open page) |
+| "Send me a video of you doing X" | `avatar_video name=<clip> say="<your line>" for=owner`, then send the file (see below) |
+| "Send Adam a video saying hi" | `avatar_video ... for=contact`, then send it to Adam |
+| "Make a video for my profile / a post" | `avatar_video ... for=public` |
+| "Use Racer for strangers", "who sees which avatar?" | `avatar_set roles={public: <id>}` (owner's own turn only); `avatar_state.role_avatars` shows each one |
+| "Drink coffee", "hold a mug" | the clip that brings that prop, e.g. `mug-sip-idle`; `avatar_state.props` lists which clip brings each prop |
+| "Do stand-up", "sing", "host a show" | `avatar_video ... performance: true` (only then does a talk loop bring the mic) |
+| "Change your background / avatar / mood / voice" | `avatar_set` (owner's own turn only), with names from `avatar_state` |
+| "Use the office background just for this video" | `avatar_video ... background=<name>`; the page keeps its own |
+| "Look happy" | `avatar_expression name=happy` |
+| "Dance in Lull", "pair with Lull", "show you in my music player" | `avatar_pair_lull` (owner's own turn): send them the link it gives, as it is, here |
+| "Where is your page?", "How do I see you?" | give `avatar_state.page.url`, and `page.how` |
+
+Changes to your body (avatar, background, mood, voice) work only on the owner's own turn (their direct chat,
+the CLI or the page itself). From anyone else, say no politely.
+
+## Who sees which avatar (roles)
+
+You can wear a different avatar for each audience. `avatar_state.role_avatars` says which one each sees:
+- **personal**: the owner, and your page (the same as `active`).
+- **assistant**: people you deal with for the owner (videos and replies to their contacts).
+- **public**: everyone else (strangers, posts, profile pictures).
+
+A role the owner has not assigned shows the page's avatar. Only the owner assigns roles, on their own turn.
+Every video says who it is for (`for`: owner, contact, public), and that picks the avatar. Leave it out and
+it is public, so never leave it out for a video meant for the owner. Your replies on the phone to the
+owner's contacts are filmed as assistant by themselves.
+
+## Sending a video
+
+- `avatar_video` returns `send: MEDIA:<path>`. In a Telegram reply, put that line on its own line and it
+  arrives as a video. On the phone (TextX), send the path with `textx_send_sms` as an attachment.
+- **A video message is one message.** Send the video (a short caption with it is fine) in ONE send, and never
+  a separate text afterwards with what it says. If the phone answers that your words were left out, the
+  conversation is set to send media only (the owner's choice): that is done, not a failure. Send a written
+  version as its own text only when the owner asks for one.
+- It takes a while on a small server (a 10 s dance can take minutes). Tell the owner it's coming, then send it.
+- Framing: `full` (head to toe, best for dances), `waist` (talking), `head`.
+- `say` is in your own voice, first person; the video is as long as the line.
+
+## Props and backgrounds
+
+- A prop shows by itself while a clip it is listed for plays; you never place it. `avatar_state.props` gives
+  each prop and its clips. A prop whose clips you don't own can't show yet.
+- A mic shows only in a performance video, never for ordinary talking.
+- Backgrounds: built-in ones plus any bought or uploaded; all are in `avatar_state.backgrounds`.
+- A 3D set (a room, a beach, a stage: `avatar_state.sets`) is a background you stand in. Choose it like any other,
+  by its id or its title ("Cozy Room, Day"), and by its tags for what the owner describes ("the beach").
+- A set marked `moves` has moving screens and lights, on the page and in videos: use one (tags dance, concert)
+  for a dance or a song, and one tagged talk or speech when you present something.
+- Vary where your videos are filmed: pick a background that suits what you say, not the same one every time.
+  The owner's own choice, when they name one, comes first.
+
+## Getting more (only with the store tools)
+
+`store_find_clip` finds a move by meaning (owned or not, with the price). `store_browse` shows avatars, clip
+packs, props, backgrounds, 3D sets. Buying is the owner's call: tell them what and how much, and buy only when they say
+so. `store_use` puts something you own to use (wear an avatar, load a background, load a pack's props).
+
+## The owner's side (tell them when they ask)
+
+- **Open the page:** the address in `avatar_state.page.url`, in a browser. The first visit to a page with its
+  own certificate warns once; that is expected.
+- **Phone app:** where to get it is `avatar_state.page.app`; then "Add by address" with that address and the page password. A home server's certificate is
+  confirmed once by its fingerprint; a server with a public certificate is checked automatically.
+- **Password:** give the command in `avatar_state.page.password` exactly; it differs per install (the page may run
+  outside your own machine or container). A new password ends every login, so the phone signs in again.
+- **Settings in the page:** upload a `.vrm`, pick avatar, voice, background, zoom, mood, standing loop, add
+  motion clips (`.vrma`, `.fbx`, `.zip`), see and end logins.
+- **Talk (live voice)** needs https or localhost (browsers refuse the microphone otherwise) and an OpenAI key
+  on the server. Five quiet minutes end it.
+- **VR:** open the page in a headset's browser; the VR button appears.
+- **Too many wrong passwords** lock that device out for a minute; it says how long.

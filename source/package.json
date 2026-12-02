@@ -1,0 +1,17 @@
+{
+  "name": "avatarx-web",
+  "private": true,
+  "description": "Bundles web/src/app.js to web/app.js. Node is needed only to change the page; the bundle is committed and compiled into the binary.",
+  "scripts": {
+    "build": "esbuild web/src/app.js --bundle --minify --format=esm --target=es2022 --outfile=web/app.js"
+  },
+  "devDependencies": {
+    "@pixiv/three-vrm": "3.5.5",
+    "esbuild": "0.27.2",
+    "iwer": "^2.8.0",
+    "three": "0.187.0"
+  },
+  "dependencies": {
+    "@pixiv/three-vrm-animation": "^3.5.5"
+  }
+}
