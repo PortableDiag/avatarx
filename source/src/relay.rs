@@ -65,6 +65,12 @@ fn secret_of(cfg: &RelayConfig, fixed: &HashMap<String, String>, name: &str) -> 
     read_key(&format!("{}/{name}", cfg.secrets_dir.trim_end_matches('/'))).ok().filter(|s| s.len() >= 16)
 }
 
+/// The sidecar signs the name as it said it (a full host on a shared relay); the relay knows it by the short
+/// name. Either is a proof: only the secret makes one, and the nonce makes it single-use.
+fn proves(line: &str, secret: &str, nonce: &str, said: &str, name: &str) -> bool {
+    eq_ct(line, &answer(secret, nonce, said)) || eq_ct(line, &answer(secret, nonce, name))
+}
+
 /// SHA-256 keyed the HMAC way: an answer proves the secret and says nothing about it.
 fn answer(secret: &str, nonce: &str, name: &str) -> String {
     let mut k = [0u8; 64];
@@ -191,7 +197,9 @@ fn sidecar(hub: Arc<Mutex<Hub>>, cfg: &RelayConfig, secrets: HashMap<String, Str
                 let _ = tx.send(w);
             }
         }
-        ["hello", name] => {
+        ["hello", said] => {
+            let said = said.to_string();
+            let name = &said;
             // A sidecar may say its full host name or just the name; both mean the same with a suffix.
             let name = name_of(name, &cfg.suffix).or_else(|| (!cfg.suffix.is_empty()).then(|| name_of(&format!("{name}.{}", cfg.suffix), &cfg.suffix)).flatten());
             let Some(name) = name else {
@@ -208,7 +216,7 @@ fn sidecar(hub: Arc<Mutex<Hub>>, cfg: &RelayConfig, secrets: HashMap<String, Str
                 return;
             }
             line.clear();
-            if r.read_line(&mut line).is_err() || !eq_ct(line.trim(), &answer(secret, &nonce, &name)) {
+            if r.read_line(&mut line).is_err() || !proves(line.trim(), secret, &nonce, &said, &name) {
                 let _ = writeln!(w, "refused");
                 return;
             }
@@ -433,6 +441,20 @@ mod tests {
         assert_eq!(label("Ava.avatars.example").as_deref(), Some("ava"));
         assert_eq!(label("../x.example"), None);
         assert_eq!(label(""), None);
+    }
+
+    #[test]
+    fn a_sidecar_saying_its_full_host_proves_on_a_shared_relay() {
+        let (said, sfx) = ("juno.o.relay.example.com", "relay.example.com");
+        let name = name_of(said, sfx).unwrap();
+        assert_eq!(name, "juno.o");
+        let s = "a-secret-long-enough-0123";
+        // What tunnel_once sends for relay_name = the full host.
+        let sent = answer(s, "n0nce", said);
+        assert!(proves(&sent, s, "n0nce", said, &name));
+        assert!(proves(&answer(s, "n0nce", "juno.o"), s, "n0nce", "juno.o", "juno.o"));
+        assert!(!proves(&sent, "another-secret-0123456", "n0nce", said, &name));
+        assert!(!proves(&sent, s, "other", said, &name));
     }
 
     #[test]
