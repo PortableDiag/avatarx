@@ -9,6 +9,7 @@ import { Motion, forgetClip, GESTURES, setClipBody } from './motion.js';
 import { StageSet, fitDistance } from './set.js';
 import { lighten, capTextures, textureBudget, loadStarted, loadHeld } from './lite.js';
 import { VR } from './vr.js';
+import { Meeting, OwnerBody } from './meet.js';
 import { wearLook } from './look.js';
 import { attach as puppetAttach, connect as puppetConnect } from './vendor/bnb-puppet-1.1.0.js';
 
@@ -77,7 +78,8 @@ $('gate-form').addEventListener('submit', async (e) => {
 // --- the stage -----------------------------------------------------------
 const canvas = $('stage');
 // Render mode draws without antialiasing: a software renderer on a small server pays dearly for it.
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: !RENDER, alpha: false, preserveDrawingBuffer: !!RENDER });
+// Alpha so AR can show the room behind the agents; the page always draws a background of its own otherwise.
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: !RENDER, alpha: !RENDER, preserveDrawingBuffer: !!RENDER });
 renderer.xr.enabled = true;
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -158,7 +160,7 @@ function showSet(doc) {
     camera.fov = FOV;
     camera.updateProjectionMatrix();
     if (controls && !stageSet.doc) freeControls();
-    if (vr) { vr.room.visible = !stageSet.doc; if (renderer.xr.isPresenting) vr.home(); }
+    if (vr) { if (vr.ar) vr.roomShown = !stageSet.doc; else vr.room.visible = !stageSet.doc; if (renderer.xr.isPresenting) vr.home(); }
     window.__set = stageSet.doc ? { id: stageSet.doc.id, kind: stageSet.doc.kind } : null;
     orbited = false;
     if (vrm && RENDER) frameModel(); else placeCamera();
@@ -416,6 +418,8 @@ function animate() {
   const t = elapsed;
   frames++;
   const head = vr?.update(dt) || null;
+  if (meeting.on) meeting.update(dt, head || camera.position);
+  ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, xrHands());
   if (vrm) {
     // Looking: at the headset in VR, else at the pointer, or idly about.
     const lookOn = state?.look_at_you !== false;
@@ -625,7 +629,7 @@ function button(label, fn) {
 async function refresh() { state = await api('GET', '/api/state'); applyState(); }
 async function patch(p) { state = await api('PATCH', '/api/state', p); applyState(); }
 
-$('open-settings').addEventListener('click', () => { $('settings').hidden = false; $('pair-box').hidden = true; loadSessions(); });
+$('open-settings').addEventListener('click', () => { $('settings').hidden = false; $('pair-box').hidden = true; loadSessions(); loadMeetGuests(); });
 $('close-settings').addEventListener('click', () => { $('settings').hidden = true; });
 $('zoom').addEventListener('input', () => { state.zoom = +$('zoom').value; placeCamera(); });
 $('zoom').addEventListener('change', () => patch({ zoom: +$('zoom').value }));
@@ -705,8 +709,8 @@ $('upload').addEventListener('change', async () => {
   $('upload').value = '';
 });
 // Pairing Lull: the owner's own login asks for Lull's link; the code is drawn here, nothing leaves for a service.
-function drawQr(rows) {
-  const c = $('pair-qr'), g = c.getContext('2d'), n = rows.length + 8, s = Math.floor(c.width / n);
+function drawQr(rows, c = $('pair-qr')) {
+  const g = c.getContext('2d'), n = rows.length + 8, s = Math.floor(c.width / n);
   g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
   g.fillStyle = '#000';
   rows.forEach((r, y) => { for (let x = 0; x < r.length; x++) if (r[x] === '1') g.fillRect((x + 4) * s, (y + 4) * s, s, s); });
@@ -829,6 +833,7 @@ $('say').addEventListener('submit', async (e) => {
   if (!text) return;
   $('text').value = ''; $('text').style.height = 'auto';
   addMsg('user', text);
+  if (meeting.on) { meeting.owner(text, { gaze: meeting.gazeNow() }); return; }
   stopSpeech();
   speech.buffer = '';
   thinking = true;
@@ -912,6 +917,7 @@ function voiceLevel() {
   if (renderLevel !== null) return renderLevel;
   let l = 0;
   if (analyser) l = Math.max(l, levelOf(analyser, levels));
+  if (meeting.voice) l = Math.max(l, meeting.selfLevel());
   if (speech.analyser && !$('speech').paused) l = Math.max(l, levelOf(speech.analyser, speech.levels));
   return l;
 }
@@ -1045,7 +1051,10 @@ function stopTalk(note) {
   if (note) addMsg('error', note);
 }
 
-$('talk').addEventListener('click', () => (call ? stopTalk() : startTalk()));
+$('talk').addEventListener('click', () => {
+  if (meeting.on) return meetVoice();
+  return call ? stopTalk() : startTalk();
+});
 
 // Mute: the call stays up and the agent can still speak; the microphone sends nothing until unmuted.
 function setMute(on) {
@@ -1178,15 +1187,69 @@ async function start() {
   $('log').replaceChildren();
   lines.forEach((l) => addMsg(l.role, l.text));
   connectEvents();
+  loadMeetGuests();
+  offerJoin();
 }
+
+// A meeting invite opened as a link (#meet=…): taken out of the address at once (history, bookmarks), kept for this
+// tab until the owner answers, even across the login.
+const JOIN = 'avatarx.meetJoin';
+function takeJoin() {
+  if (!location.hash.startsWith('#meet=')) return false;
+  sessionStorage.setItem(JOIN, decodeURIComponent(location.hash.slice(6)));
+  history.replaceState(null, '', location.pathname + location.search);
+  return true;
+}
+takeJoin();
+// The page already open in this tab: the link changes only the fragment, so nothing reloads.
+addEventListener('hashchange', () => { if (takeJoin() && !$('app').hidden) offerJoin(); });
+function inviteAgent(code) {
+  try {
+    const b = code.replace(/^avatarx-meet:/, '').replace(/-/g, '+').replace(/_/g, '/');
+    return JSON.parse(atob(b + '==='.slice((b.length + 3) % 4))).agent || null;
+  } catch { return null; }
+}
+function offerJoin() {
+  const code = sessionStorage.getItem(JOIN);
+  if (!code) return;
+  const who = inviteAgent(code);
+  if (!who) { sessionStorage.removeItem(JOIN); addMsg('error', 'That meeting link is cut short or changed. Ask the agent for a new one.'); return; }
+  $('meet-join-text').textContent = `Add ${who} to your meetings here? It can then join you in this room.`;
+  $('meet-join').hidden = false;
+}
+$('meet-join-no').addEventListener('click', () => { sessionStorage.removeItem(JOIN); $('meet-join').hidden = true; });
+$('meet-join-yes').addEventListener('click', async () => {
+  const code = sessionStorage.getItem(JOIN);
+  $('meet-join-yes').disabled = true; $('meet-join-text').textContent = 'Adding…';
+  try {
+    const r = await api('POST', '/api/meet/guests', { code });
+    sessionStorage.removeItem(JOIN);
+    $('meet-join').hidden = true;
+    addMsg('note', r.reached === true ? `${r.agent} is in your meetings. Press Meeting to bring everyone in.` : `${r.agent} is added, but it did not answer just now (${r.reached}). It will be tried again when you start a meeting.`);
+    loadMeetGuests();
+  } catch (err) {
+    $('meet-join-text').textContent = `Could not add it: ${err.message}`;
+  } finally { $('meet-join-yes').disabled = false; }
+});
 
 resize();
 vr = new VR({
   renderer, scene, camera,
-  onEnter: () => { $('vr').textContent = 'Exit VR'; window.__avatar.vr = true; },
-  onExit: () => { $('vr').textContent = 'VR'; if (window.__avatar) window.__avatar.vr = false; placeCamera(); resize(); },
+  onEnter: () => {
+    $(vr.ar ? 'ar' : 'vr').textContent = vr.ar ? 'Exit AR' : 'Exit VR'; window.__avatar.vr = true; window.__avatar.ar = !!vr.ar;
+    // In AR your own room is the room: the set steps aside.
+    if (vr.ar && stageSet.group) stageSet.group.visible = false;
+    if (!vr.ar) loadOwnerBody();
+  },
+  onExit: () => {
+    $('vr').textContent = 'VR'; $('ar').textContent = 'AR';
+    if (window.__avatar) { window.__avatar.vr = false; window.__avatar.ar = false; }
+    if (stageSet.group) stageSet.group.visible = true;
+    placeCamera(); resize();
+  },
   actions: () => [
-    { label: call ? 'Stop' : 'Talk', fn: () => (call ? stopTalk() : startTalk()) },
+    ...(meeting.on ? [{ label: meeting.voice ? 'Stop' : 'Talk', fn: meetVoice }, { label: 'Leave', fn: toggleMeeting }]
+      : [{ label: call ? 'Stop' : 'Talk', fn: () => (call ? stopTalk() : startTalk()) }, ...(meetGuests.length ? [{ label: 'Meet', fn: toggleMeeting }] : [])]),
     ...(call ? [{ label: call.muted ? 'Unmute' : 'Mute', fn: () => setMute(!call.muted) }] : []),
     ...(state?.sets?.length ? [{ label: 'Room', fn: nextRoom }] : [{ label: 'Nod', fn: () => playGesture('nod') }]),
     { label: 'Exit', fn: () => vr.exit() },
@@ -1195,7 +1258,7 @@ vr = new VR({
   doorstep: () => stageSet.doorstep(),
   around: () => stageSet.group,
   // Standing or talking it turns; in a move, on a chair, the floor or the pole it stays as the clip has it.
-  mayTurn: () => !!motion && !motion.clip && !motion.gesture && !/sit|seat|chair|floor|kneel|lie|lying|pole/.test(`${motion.idleName || ''} ${motion.talking ? motion.talkName || '' : ''}`),
+  mayTurn: () => !meeting.on && !!motion && !motion.clip && !motion.gesture && !/sit|seat|chair|floor|kneel|lie|lying|pole/.test(`${motion.idleName || ''} ${motion.talking ? motion.talkName || '' : ''}`),
   body: () => {
     const n = vrm?.humanoid?.getNormalizedBoneNode('head');
     if (!n) return null;
@@ -1230,9 +1293,135 @@ window.__handsVsHips = () => {
 window.__hips = () => { const n = vrm?.humanoid?.getNormalizedBoneNode('hips'); return n ? n.getWorldPosition(new THREE.Vector3()).toArray() : null; };
 window.__vrState = () => ({ presenting: renderer.xr.isPresenting, frames: vr.frames, rig: vr.rig.position.toArray(), rot: vr.rig.rotation.y, turned: vr.pivot.rotation.y, talk: !!call, hover: vr.hover?.label || null, buttons: vr.buttons.map((b) => b.label), lastGesture: window.__lastGesture || null });
 VR.supported().then((yes) => { $('vr').hidden = !yes; });
+VR.supported('immersive-ar').then((yes) => { $('ar').hidden = !yes; });
 $('vr').addEventListener('click', () => {
-  (renderer.xr.isPresenting ? Promise.resolve(vr.exit()) : vr.enter()).catch((err) => addMsg('error', `VR did not start: ${err.message}`));
+  (renderer.xr.isPresenting ? Promise.resolve(vr.exit()) : vr.enter('vr')).catch((err) => addMsg('error', `VR did not start: ${err.message}`));
 });
+$('ar').addEventListener('click', () => {
+  (renderer.xr.isPresenting ? Promise.resolve(vr.exit()) : vr.enter('ar')).catch((err) => addMsg('error', `AR did not start: ${err.message}`));
+});
+
+// --- meetings (meet.js): your other agents in this room ------------------
+// Where each of your hands is in VR, by side: the input source's own handedness, else the order they came in.
+function xrHands() {
+  const session = renderer.xr.getSession();
+  if (!session || !vr) return [null, null];
+  const out = [null, null];
+  [...session.inputSources].forEach((src, i) => {
+    const at = vr.handAt(i);
+    const side = src.handedness === 'left' ? 0 : src.handedness === 'right' ? 1 : i;
+    if (at && side < 2) out[side] = at;
+  });
+  return out;
+}
+const ownerBody = new OwnerBody(scene);
+async function loadOwnerBody() {
+  const id = localStorage.getItem('avatarx.ownerBody') || '';
+  const a = state?.avatars?.find((x) => x.id === id);
+  try { await ownerBody.load(a ? id : '', `/api/avatars/${id}/file`, a?.look); } catch (err) { addMsg('error', `Your body did not load: ${err.message}`); }
+}
+let meetGuests = [];
+const meeting = new Meeting({
+  scene, renderer, camera, api, addMsg, report,
+  self: () => ({ vrm, motion, agent: status?.agent || 'Agent' }),
+  viewer: () => (renderer.xr.isPresenting ? 1.6 : camera.position.z),
+});
+// The one you look at in VR, else none.
+meeting.gazeNow = () => {
+  if (!renderer.xr.isPresenting) return null;
+  const m = renderer.xr.getCamera().matrixWorld;
+  const head = new THREE.Vector3().setFromMatrixPosition(m);
+  const dir = new THREE.Vector3(0, 0, -1).transformDirection(m);
+  return meeting.gaze(head, dir);
+};
+window.__meetingApi = meeting;  // for the tests
+async function loadMeetGuests() {
+  try { meetGuests = (await api('GET', '/api/meet/guests')).guests || []; } catch { meetGuests = []; }
+  $('meet').hidden = !meetGuests.length;
+  $('meet-guests').replaceChildren(...meetGuests.map((g) => {
+    const li = document.createElement('li');
+    const what = document.createElement('span'); what.className = 'what'; what.textContent = g.agent;
+    const small = document.createElement('small'); small.textContent = g.urls.join(', '); what.append(small);
+    li.append(what, button('Remove', async () => { await api('DELETE', `/api/meet/guests/${g.name}`); loadMeetGuests(); }));
+    return li;
+  }));
+  try {
+    const { hosts, pages = [] } = await api('GET', '/api/meet-keys');
+    // One button per meeting page this server knows: a QR and a link, nothing to type.
+    $('meet-pages').replaceChildren(...pages.map((p) => button(`Join ${p[0].toUpperCase() + p.slice(1)}'s meetings`, () => makeInvite(p))));
+    $('meet-keys').replaceChildren(...hosts.map((h) => {
+      const li = document.createElement('li');
+      const what = document.createElement('span'); what.className = 'what'; what.textContent = `Invited host: ${h}`;
+      li.append(what, button('Cut off', async () => { await api('DELETE', `/api/meet-key?host=${encodeURIComponent(h)}`); loadMeetGuests(); }));
+      return li;
+    }));
+  } catch { /* an older server */ }
+  const sel = $('owner-body');
+  sel.replaceChildren(...[{ id: '', name: 'None: just your hands' }, ...(state?.avatars || [])].map((a) => { const o = document.createElement('option'); o.value = a.id; o.textContent = a.name; return o; }));
+  sel.value = localStorage.getItem('avatarx.ownerBody') || '';
+}
+$('owner-body').addEventListener('change', () => { localStorage.setItem('avatarx.ownerBody', $('owner-body').value); if (renderer.xr.isPresenting && !vr.ar) loadOwnerBody(); });
+$('meet-add').addEventListener('click', async () => {
+  const code = $('meet-code').value.trim();
+  if (!code) return;
+  $('meet-note').textContent = 'Adding…';
+  try {
+    const r = await api('POST', '/api/meet/guests', { code });
+    $('meet-code').value = '';
+    $('meet-note').textContent = r.reached === true ? `${r.agent} added; it answered.` : `${r.agent} added, but it did not answer now: ${r.reached}`;
+    loadMeetGuests();
+  } catch (err) { $('meet-note').textContent = err.message; }
+});
+async function makeInvite(host) {
+  try {
+    const r = await api('POST', '/api/meet-key', { host });
+    if (r.link) {
+      drawQr(r.qr, $('meet-qr'));
+      $('meet-open').href = r.link;
+      $('meet-invite-box').hidden = false;
+      $('meet-invite-code').hidden = true;
+      $('meet-note').textContent = `Scan it, or tap Open: ${r.host}'s page asks once and adds this agent.`;
+    } else {
+      $('meet-invite-box').hidden = true;
+      $('meet-invite-code').value = r.code; $('meet-invite-code').hidden = false;
+      navigator.clipboard?.writeText(r.code).catch(() => {});
+      $('meet-note').textContent = `A code for ${r.host} (copied): paste it into that page's Settings, Meetings, Use a code instead.`;
+    }
+    loadMeetGuests();
+  } catch (err) { $('meet-note').textContent = err.message; }
+}
+$('meet-invite').addEventListener('click', () => makeInvite($('meet-host').value));
+async function toggleMeeting() {
+  if (meeting.on) {
+    await meeting.stop();
+    $('meet').textContent = 'Meeting'; $('meet').classList.remove('on');
+    $('talk').textContent = 'Talk'; $('talk').classList.remove('on');
+    frameModel();
+    addMsg('note', 'The meeting ended.');
+    return;
+  }
+  if (call) stopTalk();
+  $('meet').disabled = true;
+  try {
+    await meeting.start();
+    $('meet').textContent = 'Leave'; $('meet').classList.add('on');
+    // Step back until the whole arc fits across the screen.
+    const half = Math.atan(Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * camera.aspect);
+    const width = (meeting.members.length - 1) * 1.05 + 1.1;
+    framing.dist = Math.max(framing.dist, (width / 2) / Math.tan(half) * 1.4);  // the chat panel takes the right side
+    placeCamera();
+  } catch (err) { addMsg('error', `The meeting did not start: ${err.message}`); }
+  $('meet').disabled = false;
+}
+async function meetVoice() {
+  const b = $('talk');
+  if (meeting.voice) { meeting.stopVoice(); b.textContent = 'Talk'; b.classList.remove('on'); return; }
+  b.disabled = true; b.textContent = 'Connecting…';
+  try { await meeting.startVoice(); b.textContent = 'Stop'; b.classList.add('on'); }
+  catch (err) { report('meet_voice_failed', err.name === 'NotAllowedError' ? 'microphone refused' : err.message); addMsg('error', err.name === 'NotAllowedError' ? 'The browser refused the microphone.' : err.message); b.textContent = 'Talk'; }
+  b.disabled = false;
+}
+$('meet').addEventListener('click', toggleMeeting);
 fillVroidLinks();
 renderer.setAnimationLoop(animate);
 start().catch((err) => { document.body.append(err.message); });

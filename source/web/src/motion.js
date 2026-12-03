@@ -76,20 +76,24 @@ export async function loadClip(name) {
     const q = clipBody ? `?for=${clipBody}` : '';
     clipCache.set(key, fetch(`/api/animations/${encodeURIComponent(name)}/file${q}`).then(async (r) => {
       if (!r.ok) throw new Error(`the server answered ${r.status}`);
-      const buf = await r.arrayBuffer();
-      if (new TextDecoder().decode(buf.slice(0, 4)) === 'glTF') {
-        const loader = new GLTFLoader();
-        loader.register((p) => new VRMAnimationLoaderPlugin(p));
-        const g = await loader.parseAsync(buf, '');
-        return { vrma: g.userData.vrmAnimations?.[0] };
-      }
-      // Only the motion is wanted: an FBX's textures point at paths on someone else's computer.
-      const manager = new THREE.LoadingManager();
-      manager.setURLModifier(() => 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==');
-      return { fbx: new FBXLoader(manager).parse(buf, '') };
+      return parseClip(await r.arrayBuffer());
     }).catch((err) => { clipCache.delete(key); throw err; }));
   }
   return clipCache.get(key);
+}
+
+// A clip file, sniffed: a VRMA carries its own humanoid data; an FBX is fitted to the body when it plays.
+export async function parseClip(buf) {
+  if (new TextDecoder().decode(buf.slice(0, 4)) === 'glTF') {
+    const loader = new GLTFLoader();
+    loader.register((p) => new VRMAnimationLoaderPlugin(p));
+    const g = await loader.parseAsync(buf, '');
+    return { vrma: g.userData.vrmAnimations?.[0] };
+  }
+  // Only the motion is wanted: an FBX's textures point at paths on someone else's computer.
+  const manager = new THREE.LoadingManager();
+  manager.setURLModifier(() => 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==');
+  return { fbx: new FBXLoader(manager).parse(buf, '') };
 }
 
 // No name: every clip (a body's fitted set was cleared).
@@ -166,7 +170,7 @@ function fitFbx(asset, vrm) {
 
 // Two-bone arm solve in world space, from the T-pose measured at load: where each joint is, how long
 // each segment is, and which way each one points at rest.
-class ArmIK {
+export class ArmIK {
   constructor(vrm, halfWidth) {
     this.hum = vrm.humanoid;
     vrm.scene.updateMatrixWorld(true);
@@ -194,6 +198,7 @@ class ArmIK {
 
   // Where a named place on the body is right now, plus an offset in heights of the avatar.
   target(at, off) {
+    if (at?.isVector3) return at.clone();  // a place in the world (the owner's own hand, in a meeting)
     const h = this.height;
     let base;
     if (at === 'hipLeft' || at === 'hipRight') {
@@ -321,8 +326,12 @@ function makePole() {
 }
 
 export class Motion {
-  constructor(vrm) {
+  // opts.load: where this body's clips come from (a meeting guest's own sidecar), else this page's.
+  // opts.guest: another agent's body in a meeting; it leaves the page's test hooks to the page's own body.
+  constructor(vrm, opts = {}) {
     this.vrm = vrm;
+    this.load = opts.load || loadClip;
+    const hooks = !opts.guest;
     this.hum = vrm.humanoid;
     const measured = armHang(vrm);
     this.hang = measured.hang;
@@ -330,7 +339,7 @@ export class Motion {
     this.waist = measured.waist;
     this.ik = new ArmIK(vrm, measured.waist);
     this.lastReach = {};
-    window.__armHang = this.hang;
+    if (hooks) window.__armHang = this.hang;
     this.rest = new Map();
     this.touched = new Set();
     this.hipsRest = this.node('hips')?.position.clone();
@@ -353,10 +362,10 @@ export class Motion {
     this.pole.userData.notBody = true;
     this.poleAt = new Map();  // clip name -> [x, z] in the model's own space
     vrm.scene.add(this.pole);
-    window.__pole = () => ({ visible: this.pole.visible, x: this.pole.position.x, z: this.pole.position.z, clip: this.clip?.name || null });
+    if (hooks) window.__pole = () => ({ visible: this.pole.visible, x: this.pole.position.x, z: this.pole.position.z, clip: this.clip?.name || null });
     // What is driving the body now: the clip's own time and weight, the idle, a fidget, a gesture.
     // For tests on a real page: world rotations of named bones, the hips' place, and the springs' tips.
-    window.__pose = (names) => {
+    if (hooks) window.__pose = (names) => {
       const q = new THREE.Quaternion(), p = new THREE.Vector3();
       const raw = (b) => this.hum?.getRawBoneNode(b);
       const joints = [...(this.vrm.springBoneManager?.joints || [])].slice(0, 400);
@@ -364,7 +373,7 @@ export class Motion {
         hips: raw('hips') ? raw('hips').getWorldPosition(p).toArray() : null,
         springs: joints.map((j) => j.bone.getWorldPosition(new THREE.Vector3()).toArray()) };
     };
-    window.__motion = () => ({ clip: this.clip?.name || null, t: this.clip?.t ?? null, duration: this.clip?.duration ?? null, actionTime: this.clip ? Math.min(this.clip.t, this.clip.duration) : null,
+    if (hooks) window.__motion = () => ({ clip: this.clip?.name || null, t: this.clip?.t ?? null, duration: this.clip?.duration ?? null, actionTime: this.clip ? Math.min(this.clip.t, this.clip.duration) : null,
       weight: this.clip ? smooth(this.clip.t / 0.5) * smooth((this.clip.total - this.clip.t) / 0.6) : 0, total: this.clip?.total ?? null,
       idle: this.idleOn ? this.idleName : null, idleW: this.idleW, talk: this.talkName || null, talkW: +this.talkW.toFixed(3), idleT: this.idleT, hipsQ: this.node('hips')?.quaternion.toArray().map((v) => +v.toFixed(3)), fidget: !!this.fidget, gesture: this.gesture?.name || null,
       eyes: this.vrm.lookAt ? { follow: this.vrm.lookAt.autoUpdate, yaw: +this.vrm.lookAt.yaw.toFixed(2), pitch: +this.vrm.lookAt.pitch.toFixed(2) } : null });
@@ -391,7 +400,7 @@ export class Motion {
 
   // Bones only: the face stays with the mood, the blink and the voice.
   async boneClip(name) {
-    const c = await loadClip(name);
+    const c = await this.load(name);
     if (c.fbx) return fitFbx(c.fbx, this.vrm);
     if (!c.vrma) throw new Error(`no animation in clip ${name}`);
     const raw = createVRMAnimationClip(c.vrma, this.vrm);

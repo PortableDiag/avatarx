@@ -9,7 +9,7 @@
 [hidden] { display: none !important; }
 html, body { margin: 0; height: 100%; background: var(--pf-background); color: var(--pf-text);
   font: 15px/1.45 system-ui, sans-serif; overflow: hidden; }
-#stage { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+#stage { position: fixed; inset: 0; width: 100%; height: 100%; display: block; z-index: 0; }
 button, select, input, textarea { font: inherit; color: inherit; }
 button { background: var(--pf-surface); border: 1px solid var(--pf-border); border-radius: 8px; padding: 7px 13px; cursor: pointer; min-height: 38px; }
 button:hover { border-color: var(--pf-accent); }
@@ -36,7 +36,7 @@ label { display: block; margin: 8px 0 4px; color: var(--pf-text-secondary); font
 #gate-help { color: var(--pf-text-secondary); margin: 6px 0 14px; }
 #gate-form button { width: 100%; margin-top: 14px; }
 
-#app { position: fixed; inset: 0; pointer-events: none; }
+#app { position: fixed; inset: 0; pointer-events: none; z-index: 1; }  /* above the canvas wherever it sits (a WebXR runtime may move it) */
 #app > *, #app header > * { pointer-events: auto; }
 header { position: absolute; top: 0; left: 0; right: 0; display: flex; align-items: center; gap: 8px; padding: 10px 14px; pointer-events: none !important; }
 #name { font-weight: 600; font-size: 17px; text-shadow: 0 1px 6px #000; }
@@ -91,3 +91,9 @@ header { position: absolute; top: 0; left: 0; right: 0; display: flex; align-ite
 
 /* Render mode: the stage alone. */
 body.render #app, body.render #gate { display: none !important; }
+
+/* A link that adds an agent to meetings: one question, two buttons, above everything. */
+.join { position: absolute; top: 60px; left: 50%; transform: translateX(-50%); z-index: 3; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: center; max-width: calc(100% - 24px); padding: 12px 14px; border-radius: 12px; background: var(--pf-bars); border: 1px solid var(--pf-border); box-shadow: 0 6px 24px rgba(0, 0, 0, .4); }
+.join span { flex: 1 1 100%; text-align: center; }
+#meet-pages { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+#meet-open { display: inline-block; margin: 6px 0; }

@@ -1,6 +1,6 @@
 [package]
 name = "avatarx"
-version = "0.4.30"
+version = "0.4.32"
 edition = "2021"
 description = "A 3D body for a Hermes agent: password login, a VRM avatar, chat and talk"
 license = "MIT"
@@ -25,3 +25,7 @@ base64 = "0.22"
 # The pairing code another program scans (avatarx stage-key NAME --qr), drawn in the terminal.
 qrcode = { version = "0.14", default-features = false }
 rcgen = "0.13"
+# A meeting host speaks to its guests pinned to the certificate each invite named, or a real one for the name.
+# Both are already in the tree through ureq.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"

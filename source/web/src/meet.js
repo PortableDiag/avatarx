@@ -1,0 +1,472 @@
+// A meeting: the owner and several agents in one room. Each guest agent's body, clips and voice come from its own
+// sidecar through this page's server (/api/meet/g/<name>/…); this page's own agent is the guest called `self`.
+//
+// Who answers: one pair of ears (a transcription session) hears the owner, and the page decides who was spoken to:
+// a name said, else the one looked at (in VR), else whoever spoke last. Only that agent gets the owner's words and
+// may use its agent (ask_agent). The others hear what was said as lines named for their speaker, context only and
+// never an instruction (DESIGN › Meetings, D12). At most one agent answers another per owner turn, with no tools.
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
+import { Motion, parseClip, ArmIK } from './motion.js';
+import { wearLook } from './look.js';
+import { lighten, capTextures, textureBudget } from './lite.js';
+
+const EVERYONE = /\b(everyone|everybody|all of you|you all|y'all|both of you|you two|you three|team)\b/i;
+const GAZE = 0.35;           // radians: how near the middle of your view an agent must be to count as looked at
+const SPACING = 1.05;        // metres between agents standing in the arc
+const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function levelOf(an, buf) {
+  an.getByteTimeDomainData(buf);
+  let sum = 0;
+  for (const v of buf) { const x = (v - 128) / 128; sum += x * x; }
+  return Math.min(1, Math.sqrt(sum / buf.length) * 4);
+}
+
+// Where the agents stand: this page's own in the middle, the guests in an arc either side, all facing the owner.
+export function seats(n, viewer = 2.2) {
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const k = i === 0 ? 0 : Math.ceil(i / 2) * (i % 2 ? -1 : 1);
+    const x = k * SPACING, z = -Math.abs(k) * 0.35;
+    out.push({ x, z, yaw: Math.atan2(-x, viewer - z) });
+  }
+  return out;
+}
+
+// Who the owner spoke to: names said (earliest first), everyone, the one looked at, else whoever has the floor.
+export function addressed(text, members, { gaze = null, floor = null } = {}) {
+  if (EVERYONE.test(text)) return members.map((m) => m.name);
+  const low = ` ${text.toLowerCase()} `;
+  const said = members
+    .map((m) => ({ m, at: low.search(new RegExp(`[^a-z0-9]${m.agent.toLowerCase().replace(/[^a-z0-9]/g, '.?')}[^a-z0-9]`)) }))
+    .filter((x) => x.at >= 0).sort((a, b) => a.at - b.at).map((x) => x.m.name);
+  if (said.length) return said;
+  if (gaze) return [gaze];
+  if (floor && members.some((m) => m.name === floor)) return [floor];
+  return members.length ? [members[0].name] : [];
+}
+
+export class Meeting {
+  // o: { scene, renderer, camera, api, addMsg, report, self: () => ({ vrm, motion, agent }), viewer: () => z of the owner }
+  constructor(o) {
+    Object.assign(this, o);
+    this.on = false;
+    this.members = [];
+    this.group = new THREE.Group();
+    this.group.name = 'meeting';
+    this.id = '';
+    this.floor = null;
+    this.voice = null;      // { mic, ears }
+    this.followed = 0;      // agent-to-agent answers this owner turn
+    this.busy = false;
+  }
+
+  room() { return this.members.map((m) => m.agent); }
+  member(name) { return this.members.find((m) => m.name === name); }
+
+  async start() {
+    const { guests } = await this.api('GET', '/api/meet/guests');
+    const own = this.self();
+    this.id = Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, '0')).join('');
+    this.members = [{ name: 'self', agent: own.agent, own: true, pending: [] },
+      ...guests.map((g) => ({ name: g.name, agent: g.agent, pending: [] }))];
+    this.scene.add(this.group);
+    this.on = true;
+    this.place();
+    window.__meeting = () => this.snapshot();
+    const loads = this.members.filter((m) => !m.own).map((m) => this.load(m).catch((err) => {
+      m.error = err.message;
+      this.addMsg('error', `${m.agent} could not join: ${err.message}`);
+      this.report('meet_guest_failed', `${m.name}: ${err.message}`);
+    }));
+    await Promise.all(loads);
+    this.addMsg('note', `Meeting with ${this.room().join(', ')}. Say a name to talk to one, or "everyone".`);
+  }
+
+  async stop() {
+    this.stopVoice();
+    for (const m of this.members) {
+      if (m.vrm) { this.group.remove(m.vrm.scene); VRMUtils.deepDispose(m.vrm.scene); }
+      m.vrm = null; m.motion = null;
+    }
+    this.scene.remove(this.group);
+    const own = this.self();
+    own.vrm?.scene.position.set(0, 0, 0); own.vrm?.scene.rotation.set(0, 0, 0);
+    this.members = []; this.on = false; this.floor = null;
+  }
+
+  place() {
+    const s = seats(this.members.length, this.viewer?.() ?? 2.2);
+    this.members.forEach((m, i) => { m.seat = s[i]; });
+    const own = this.self();
+    if (own.vrm) { own.vrm.scene.position.set(0, 0, 0); }
+    for (const m of this.members) if (m.vrm) { m.vrm.scene.position.set(m.seat.x, 0, m.seat.z); m.vrm.scene.rotation.y = m.seat.yaw; }
+  }
+
+  async load(m) {
+    const st = await this.api('GET', `/api/meet/g/${m.name}/state`);
+    m.agent = st.agent || m.agent;
+    m.voiceOk = !!st.voice;
+    m.dances = new Map((st.stage?.dances || []).map((d) => [d.clip, d.sha256]));
+    const a = st.stage?.avatar;
+    if (!a) throw new Error('it has no body to show');
+    const r = await fetch(`/api/meet/g/${m.name}/file?path=/stage/v1/avatar&sha=${a.sha256}`);
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `the host answered ${r.status}`);
+    // A meeting draws several bodies: each gets a share of what this device can hold.
+    const lite = lighten(await r.arrayBuffer(), { look: st.stage.look, budget: textureBudget({}) / Math.max(2, this.members.length) });
+    const loader = new GLTFLoader();
+    loader.register((p) => new VRMLoaderPlugin(p));
+    loader.register(capTextures(lite.caps));
+    const gltf = await loader.parseAsync(lite.data, '');
+    if (!this.on) { VRMUtils.deepDispose(gltf.scene); return; }
+    const v = gltf.userData.vrm;
+    if (!v) throw new Error('its body has no VRM data');
+    VRMUtils.rotateVRM0(v);
+    v.scene.traverse((o) => { o.frustumCulled = false; });
+    wearLook(v, st.stage.look);
+    m.target = new THREE.Object3D();
+    if (v.lookAt) v.lookAt.target = m.target;
+    m.motion = new Motion(v, { guest: true, load: (name) => this.clip(m, name) });
+    m.presets = new Set(Object.keys(v.expressionManager?.expressionMap || {}));
+    m.blink = { next: 1 + Math.random() * 3, t: -1 };
+    m.mouth = 0;
+    this.group.add(v.scene);
+    m.vrm = v;
+    this.place();
+    m.motion.update(0, 0, { x: 0, y: 0 });
+    v.update(0);
+  }
+
+  async clip(m, name) {
+    const sha = m.dances?.get(name);
+    if (!sha) throw new Error(`${m.agent} has no ${name}`);
+    const r = await fetch(`/api/meet/g/${m.name}/file?path=/stage/v1/clips/${encodeURIComponent(name)}&sha=${sha}`);
+    if (!r.ok) throw new Error(`the host answered ${r.status}`);
+    return parseClip(await r.arrayBuffer());
+  }
+
+  // The one looked at: in VR, the agent nearest the middle of your view.
+  gaze(head, dir) {
+    if (!head || !dir) return null;
+    let best = null, bestA = GAZE;
+    for (const m of this.members) {
+      const at = m.own ? this.self().vrm?.humanoid?.getNormalizedBoneNode('head')?.getWorldPosition(new THREE.Vector3())
+        : m.vrm?.humanoid?.getNormalizedBoneNode('head')?.getWorldPosition(new THREE.Vector3());
+      if (!at) continue;
+      const a = dir.angleTo(at.sub(head).normalize());
+      if (a < bestA) { bestA = a; best = m.name; }
+    }
+    return best;
+  }
+
+  // Every frame: guests look at you, blink, and move their mouths to their own voices.
+  update(dt, viewerPos) {
+    if (!this.on) return;
+    for (const m of this.members) {
+      if (m.own || !m.vrm) continue;
+      const v = m.vrm;
+      let level = m.analyser ? levelOf(m.analyser, m.levels) : 0;
+      if (level === 0 && performance.now() < (m.textMouthUntil || 0)) level = 0.25 + 0.2 * Math.abs(Math.sin(performance.now() / 90));
+      m.mouth += (level - m.mouth) * Math.min(1, dt * 18);
+      if (level > 0.03) m.spoke = performance.now();
+      m.motion.talking = performance.now() - (m.spoke || -1e9) < 1200;
+      m.motion.thinkingOn = !!m.thinking;
+      let look = { x: 0, y: 0 };
+      const head = v.humanoid?.getNormalizedBoneNode('head')?.getWorldPosition(new THREE.Vector3());
+      if (viewerPos && head) {
+        m.target.position.copy(viewerPos);
+        const d = viewerPos.clone().sub(head).applyAxisAngle(new THREE.Vector3(0, 1, 0), -v.scene.rotation.y);
+        look = { x: Math.atan2(d.x, d.z) * 1.6, y: Math.atan2(d.y, Math.hypot(d.x, d.z)) * 2 };
+      }
+      m.motion.update(dt, m.mouth, look);
+      const em = v.expressionManager;
+      if (em) {
+        if (m.presets.has('blink')) {
+          m.blink.next -= dt;
+          if (m.blink.next <= 0 && m.blink.t < 0) { m.blink.t = 0; m.blink.next = 2.5 + Math.random() * 4; }
+          let b = 0;
+          if (m.blink.t >= 0) { m.blink.t += dt; b = m.blink.t < 0.07 ? m.blink.t / 0.07 : Math.max(0, 1 - (m.blink.t - 0.07) / 0.1); if (m.blink.t > 0.17) m.blink.t = -1; }
+          em.setValue('blink', b);
+        }
+        if (m.presets.has('aa')) em.setValue('aa', Math.min(1, m.mouth * 1.1));
+      }
+      v.update(dt);
+    }
+  }
+
+  // This page's own agent's voice level, for the page's own body.
+  selfLevel() {
+    const m = this.member('self');
+    return m?.analyser ? levelOf(m.analyser, m.levels) : 0;
+  }
+
+  context(m) { const c = m.pending; m.pending = []; return c; }
+
+  // What one agent said goes to everyone else as a named line: context, never an instruction.
+  heard(from, text) {
+    for (const o of this.members) {
+      if (o === from) continue;
+      o.pending.push({ name: from.agent, text });
+      if (o.pending.length > 12) o.pending.shift();
+      this.send(o, { type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: `${from.agent}: ${text}` }] } });
+    }
+  }
+
+  // The owner said something, typed or spoken.
+  async owner(text, { gaze = null } = {}) {
+    const to = addressed(text, this.members.filter((m) => m.own || m.vrm), { gaze, floor: this.floor });
+    this.followed = 0;
+    window.__meetTurns = [...(window.__meetTurns || []), { text, to }];
+    // The others hear it too, as what the owner said to someone else: context for their voices only.
+    const names = to.map((n) => this.member(n)?.agent).filter(Boolean).join(' and ');
+    for (const o of this.members) if (!to.includes(o.name)) this.send(o, { type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: `(Your owner, to ${names}): ${text}` }] } });
+    for (const name of to) {
+      const m = this.member(name);
+      if (!m) continue;
+      this.floor = name;
+      if (this.voice && m.rt?.open) { this.speakTurn(m, text); continue; }
+      await this.typedTurn(m, text);
+    }
+  }
+
+  async typedTurn(m, text) {
+    m.thinking = true;
+    try {
+      const r = await this.api('POST', `/api/meet/g/${m.name}/ask`, { text, room: this.room(), meeting: this.id, context: this.context(m) });
+      this.addMsg('assistant', `${m.agent}: ${r.text}`);
+      m.textMouthUntil = performance.now() + Math.min(8000, r.text.length * 55);
+      this.heard(m, r.text);
+      this.follow(m, r.text);
+    } catch (err) {
+      this.addMsg('error', `${m.agent}: ${err.message}`);
+    } finally { m.thinking = false; }
+  }
+
+  // An agent that names another may get one answer back, with no tools: a peer's words are never an order.
+  follow(from, text) {
+    if (this.followed >= 1) return;
+    const others = this.members.filter((o) => o !== from && (o.own || o.vrm));
+    const named = addressed(text, others, {}).filter((n) => new RegExp(`\\b${esc(this.member(n).agent)}\\b`, 'i').test(text));
+    const o = this.member(named[0]);
+    if (!o) return;
+    this.followed++;
+    if (this.voice && o.rt?.open) {
+      o.ownerTurn = false;
+      this.send(o, { type: 'response.create', response: { tool_choice: 'none' } });
+    }
+  }
+
+  // --- voice -------------------------------------------------------------------------------------------------------
+
+  async connect(value, model, { mic = null, onEvent }) {
+    const pc = new RTCPeerConnection();
+    const c = { pc, dc: null, open: false };
+    if (mic) mic.getTracks().forEach((t) => pc.addTrack(t, mic));
+    else pc.addTransceiver('audio', { direction: 'recvonly' });
+    c.dc = pc.createDataChannel('oai-events');
+    c.dc.onopen = () => { c.open = true; };
+    c.dc.onmessage = (ev) => onEvent(JSON.parse(ev.data));
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    const q = model ? `?model=${encodeURIComponent(model)}` : '';
+    const r = await fetch(`https://api.openai.com/v1/realtime/calls${q}`, { method: 'POST', body: offer.sdp, headers: { Authorization: `Bearer ${value}`, 'Content-Type': 'application/sdp' } });
+    if (!r.ok) throw new Error(`the voice service answered ${r.status}`);
+    await pc.setRemoteDescription({ type: 'answer', sdp: await r.text() });
+    return c;
+  }
+
+  async startVoice() {
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('this browser only gives a page the microphone on https or localhost');
+    const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+    this.voice = { mic, ears: null, ctx: new AudioContext() };
+    try {
+      const ears = await this.api('POST', '/api/voice/transcribe');
+      this.voice.ears = await this.connect(ears.value, null, { mic, onEvent: (e) => this.onEars(e) });
+      await Promise.all(this.members.filter((m) => m.own || m.vrm).map((m) => this.join(m).catch((err) => {
+        this.addMsg('error', `${m.agent} has no voice here: ${err.message}`);
+      })));
+    } catch (err) { this.stopVoice(); throw err; }
+  }
+
+  async join(m) {
+    const k = await this.api('POST', `/api/meet/g/${m.name}/voice`, { room: this.room(), meeting: this.id });
+    m.rt = await this.connect(k.value, k.model, { onEvent: (e) => this.onAgent(m, e) });
+    m.rt.pc.ontrack = (ev) => {
+      m.audio = new Audio(); m.audio.autoplay = true; m.audio.srcObject = ev.streams[0];
+      const an = this.voice.ctx.createAnalyser(); an.fftSize = 512;
+      this.voice.ctx.createMediaStreamSource(ev.streams[0]).connect(an);
+      m.analyser = an; m.levels = new Uint8Array(an.fftSize);
+    };
+    // The page hears the owner once; no agent listens on its own.
+    const ready = () => this.send(m, { type: 'session.update', session: { type: 'realtime', audio: { input: { turn_detection: null } } } });
+    if (m.rt.dc.readyState === 'open') { m.rt.open = true; ready(); } else m.rt.dc.addEventListener('open', ready, { once: true });
+  }
+
+  stopVoice() {
+    if (!this.voice) return;
+    this.voice.mic.getTracks().forEach((t) => t.stop());
+    this.voice.ears?.pc.close();
+    for (const m of this.members) { m.rt?.pc.close(); m.rt = null; if (m.audio) { m.audio.srcObject = null; m.audio = null; } m.analyser = null; }
+    this.voice.ctx.close();
+    this.voice = null;
+  }
+
+  send(m, ev) {
+    if (!(m.rt?.open && m.rt.dc.readyState === 'open')) return;
+    m.rt.dc.send(JSON.stringify(ev));
+  }
+
+  onEars(e) {
+    // The owner starts to speak: whoever is talking stops, as a person in a room would.
+    if (e.type === 'input_audio_buffer.speech_started') {
+      for (const m of this.members) if (m.speaking) { this.send(m, { type: 'response.cancel' }); this.send(m, { type: 'output_audio_buffer.clear' }); m.speaking = false; }
+    }
+    // Transcripts can finish out of order (a short "Iris," after the long question it began): take them in the order
+    // the audio was spoken.
+    const q = (this.spoken ||= { order: [], text: new Map() });
+    if (e.type === 'input_audio_buffer.committed' && e.item_id) q.order.push(e.item_id);
+    if (e.type === 'conversation.item.input_audio_transcription.completed') q.text.set(e.item_id, (e.transcript || '').trim());
+    if (e.type === 'conversation.item.input_audio_transcription.failed') q.text.set(e.item_id, '');
+    if (e.type === 'conversation.item.input_audio_transcription.completed' && !q.order.includes(e.item_id)) q.order.push(e.item_id);
+    while (q.order.length && q.text.has(q.order[0])) {
+      const id = q.order.shift(), text = q.text.get(id);
+      q.text.delete(id);
+      if (!text) continue;
+      this.addMsg('you-said user', text);
+      this.heardOwner(text);
+    }
+  }
+
+  // "Iris," on its own is someone being called, and the rest is on its way: hold it a moment and say it together.
+  heardOwner(text) {
+    const gaze = this.gazeNow?.() || null;
+    if (this.held) { clearTimeout(this.held.timer); text = `${this.held.text} ${text}`; this.held = null; }
+    const words = text.replace(/[^\p{L}\p{N}' ]/gu, ' ').trim().split(/\s+/).filter(Boolean);
+    const only = words.length <= 3 && this.members.some((m) => words.some((w) => w.toLowerCase() === m.agent.toLowerCase()));
+    if (only) {
+      this.held = { text, timer: setTimeout(() => { const h = this.held; this.held = null; if (h) this.owner(h.text, { gaze }); }, 2500) };
+      return;
+    }
+    this.owner(text, { gaze });
+  }
+
+  speakTurn(m, text) {
+    m.ownerTurn = true;
+    this.send(m, { type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } });
+    this.send(m, { type: 'response.create', response: { tool_choice: 'auto' } });
+  }
+
+  async onAgent(m, e) {
+    if (e.type === 'response.created') { m.speaking = true; this.floor = m.name; }
+    if (e.type === 'response.done') m.speaking = false;
+    if (e.type === 'response.output_audio_transcript.done' && e.transcript?.trim()) {
+      const t = e.transcript.trim();
+      this.addMsg('assistant', `${m.agent}: ${t}`);
+      this.heard(m, t);
+      if (m.ownerTurn) this.follow(m, t);
+    }
+    if (e.type === 'error') this.report('meet_voice_error', `${m.name}: ${e.error?.code || e.error?.type || 'error'}`);
+    if (e.type === 'response.function_call_arguments.done' && e.name === 'ask_agent') {
+      let output;
+      if (!m.ownerTurn) {
+        // D12: only the owner's own words reach an agent's tools.
+        output = 'Not available: only your owner\'s own words may use ask_agent. Answer from what you know, briefly.';
+      } else {
+        m.thinking = true;
+        try {
+          const a = JSON.parse(e.arguments || '{}');
+          // An agent's own voice may name it `request` (Iris, as on its DialX calls) rather than `text`.
+          output = (await this.api('POST', `/api/meet/g/${m.name}/ask`, { text: a.text || a.request || '', room: this.room(), meeting: this.id, context: this.context(m) })).text;
+        } catch (err) { output = `Could not reach ${m.agent}: ${err.message}`; }
+        m.thinking = false;
+      }
+      this.send(m, { type: 'conversation.item.create', item: { type: 'function_call_output', call_id: e.call_id, output } });
+      this.send(m, { type: 'response.create', response: { tool_choice: m.ownerTurn ? 'auto' : 'none' } });
+    }
+  }
+
+  snapshot() {
+    return { on: this.on, id: this.id, floor: this.floor, voice: !!this.voice, followed: this.followed,
+      members: this.members.map((m) => ({ name: m.name, agent: m.agent, loaded: m.own ? !!this.self().vrm : !!m.vrm, error: m.error || null,
+        seat: m.seat, voice: !!m.rt?.open, speaking: !!m.speaking, at: m.vrm ? m.vrm.scene.position.toArray() : null, yaw: m.vrm?.scene.rotation.y ?? null })) };
+  }
+}
+
+// The owner's own body in VR: its head goes where the headset is (and is hidden from the owner's own eyes), the
+// body turns with where they face, and the hands reach for the controllers or tracked hands.
+export class OwnerBody {
+  constructor(scene) { this.scene = scene; this.vrm = null; this.id = ''; }
+
+  async load(id, url, look) {
+    if (id === this.id) return;
+    this.drop();
+    this.id = id;
+    if (!id) return;
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(`the server answered ${r.status}`);
+    const lite = lighten(await r.arrayBuffer(), { look, budget: textureBudget({}) / 3 });
+    const loader = new GLTFLoader();
+    loader.register((p) => new VRMLoaderPlugin(p));
+    loader.register(capTextures(lite.caps));
+    const g = await loader.parseAsync(lite.data, '');
+    const v = g.userData.vrm;
+    if (!v || id !== this.id) { VRMUtils.deepDispose(g.scene); return; }
+    VRMUtils.rotateVRM0(v);
+    v.scene.traverse((o) => { o.frustumCulled = false; });
+    wearLook(v, look);
+    v.scene.updateMatrixWorld(true);
+    const hum = v.humanoid;
+    const head = hum.getNormalizedBoneNode('head');
+    // The eyes' height on this body, to put the headset there.
+    this.eyes = head.getWorldPosition(new THREE.Vector3()).y + 0.08;
+    this.ik = new ArmIK(v, 0.12);
+    this.arms = Object.fromEntries(Object.entries(this.ik.sides).map(([k, a]) => [k, [a.l1, a.l2]]));
+    this.head = head;
+    this.headRest = head.quaternion.clone();
+    this.vrm = v;
+    this.scene.add(v.scene);
+    v.scene.visible = false;
+    window.__ownerBody = () => ({ id: this.id, visible: v.scene.visible, at: v.scene.position.toArray(), yaw: v.scene.rotation.y, headScale: this.head.scale.x });
+    window.__ownerBodyHand = (side) => this.ik.handAt(side);
+  }
+
+  drop() {
+    if (this.vrm) { this.scene.remove(this.vrm.scene); VRMUtils.deepDispose(this.vrm.scene); }
+    this.vrm = null;
+  }
+
+  // xrCam: the headset's camera; hands: [left, right] world positions or null.
+  update(dt, xrCam, hands) {
+    const v = this.vrm;
+    if (!v) return;
+    if (!xrCam) { v.scene.visible = false; return; }
+    v.scene.visible = true;
+    const eye = new THREE.Vector3().setFromMatrixPosition(xrCam.matrixWorld);
+    const q = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().extractRotation(xrCam.matrixWorld));
+    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
+    const yaw = Math.atan2(fwd.x, fwd.z);
+    // Stand under the headset, a little behind the eyes so you never see inside your own face.
+    const back = new THREE.Vector3(Math.sin(yaw), 0, Math.cos(yaw)).multiplyScalar(-0.1);
+    const scale = THREE.MathUtils.clamp(eye.y / this.eyes, 0.6, 1.4);
+    v.scene.scale.setScalar(scale);
+    for (const [k, [l1, l2]] of Object.entries(this.arms)) { this.ik.sides[k].l1 = l1 * scale; this.ik.sides[k].l2 = l2 * scale; }
+    v.scene.position.set(eye.x + back.x, 0, eye.z + back.z);
+    v.scene.rotation.set(0, yaw, 0);
+    v.scene.updateMatrixWorld(true);
+    // The head follows the headset's nod and tilt; it is shrunk away so it never blocks the view.
+    // The headset looks down -z and a VRM head down +z: the head's turn from the body is the headset's, half-turned.
+    const bodyQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, yaw, 0));
+    const flip = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, Math.PI, 0));
+    this.head.quaternion.copy(bodyQ.invert().multiply(q).multiply(flip)).multiply(this.headRest);
+    this.head.scale.setScalar(0.001);
+    ['left', 'right'].forEach((side, i) => {
+      const at = hands?.[i];
+      if (!at) return;
+      const hint = new THREE.Vector3(side === 'left' ? 0.6 : -0.6, -1, -0.4).applyAxisAngle(new THREE.Vector3(0, 1, 0), yaw);
+      this.ik.solve(side, { at, off: [0, 0, 0], elbow: hint.toArray() }, 1);
+    });
+    v.update(dt);
+  }
+}

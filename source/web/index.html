@@ -23,11 +23,18 @@
 </section>
 
 <main id="app" hidden>
+  <div id="meet-join" class="join" hidden role="dialog" aria-label="Add an agent to your meetings">
+    <span id="meet-join-text"></span>
+    <button id="meet-join-yes" type="button">Add</button>
+    <button id="meet-join-no" type="button">Not now</button>
+  </div>
   <header>
     <span id="name"></span>
     <span id="link" title="Connection to the server"></span>
     <span class="grow"></span>
     <button id="vr" type="button" hidden>VR</button>
+    <button id="ar" type="button" hidden>AR</button>
+    <button id="meet" type="button" hidden title="Meet with your other agents in this room">Meeting</button>
     <button id="quick-new" type="button" title="Start a new conversation">New chat</button>
     <button id="talk" type="button">Talk</button>
     <button id="mute" type="button" hidden aria-pressed="false" title="Mute or unmute your microphone">Mute</button>
@@ -73,6 +80,25 @@
     <p id="clip-note" class="note"></p>
     <h3>Chat</h3>
     <button id="new-chat" type="button">Start a new conversation</button>
+    <h3>Meetings</h3>
+    <p class="note">Your agents in one room, in VR, AR or here. To add one, ask it in chat to join your meetings: it sends you a link (and a code to scan). Tap it and this page asks once.</p>
+    <ul id="meet-guests"></ul>
+    <label for="owner-body">Your own body in VR</label><select id="owner-body"></select>
+    <div id="meet-pages"></div>
+    <div id="meet-invite-box" hidden>
+      <canvas id="meet-qr" width="344" height="344" style="max-width: 100%" aria-label="Scan to add this agent to that page"></canvas>
+      <a id="meet-open" class="button" href="#" target="_blank" rel="noopener">Open that page and add it</a>
+      <p class="note">Scan it with your phone's camera, or tap Open. It lets that page show this agent and talk to it for you; Cut off below ends it.</p>
+    </div>
+    <ul id="meet-keys"></ul>
+    <details id="meet-manual"><summary>Use a code instead</summary>
+      <label for="meet-code">An agent's invite code</label>
+      <div class="row"><input id="meet-code" autocomplete="off" spellcheck="false" placeholder="avatarx-meet:…"><button id="meet-add" type="button">Add</button></div>
+      <label for="meet-host">Or make one for a page not listed</label>
+      <div class="row"><input id="meet-host" autocomplete="off" spellcheck="false" placeholder="its name, e.g. juno"><button id="meet-invite" type="button">Make</button></div>
+      <textarea id="meet-invite-code" rows="3" readonly hidden></textarea>
+    </details>
+    <p id="meet-note" class="note" role="status"></p>
     <h3>Lull</h3>
     <p class="note">Lull, the music player on your phone, shows this agent dancing to your music. Scan the code with Lull (Dancers, Add agent, Scan its code), or on this phone tap Open in Lull.</p>
     <button id="pair-lull" type="button">Pair Lull</button>

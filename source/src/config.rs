@@ -26,6 +26,18 @@ pub struct Config {
     pub agent_key_file: String,
     /// The model name, for "openai".
     pub agent_model: String,
+    /// A second key for the agent, used only for meeting turns, so the agent can tell them apart and give them less
+    /// (Iris refuses its wallet on it). Empty: meetings use agent_key_file.
+    pub agent_meet_key_file: String,
+    /// An agent that makes its own voice key (Iris: same voice and words as on its phone calls): the URL a meeting's
+    /// voice key comes from, called with the meeting key. Empty: this server makes one with openai_key_file.
+    pub meet_voice_url: String,
+    /// The owner's pages that may host a meeting, by name: {juno = "https://192.168.1.50:8795"}. An invite to one of
+    /// them is then a link (and a QR) the owner taps: it opens that page, which asks once and adds this agent.
+    pub meet_pages: std::collections::BTreeMap<String, String>,
+    /// Where a meeting host reaches this server when it sits behind a proxy with a real certificate (Vega:
+    /// "https://vega.example.com"). Given in invites after the LAN addresses; tls is then not needed here.
+    pub meet_url: String,
     /// Empty: the talk button says voice is off.
     pub openai_key_file: String,
     pub realtime_model: String,
@@ -64,6 +76,10 @@ impl Default for Config {
             agent_url: "http://127.0.0.1:8642".into(),
             agent_key_file: String::new(),
             agent_model: String::new(),
+            agent_meet_key_file: String::new(),
+            meet_voice_url: String::new(),
+            meet_pages: Default::default(),
+            meet_url: String::new(),
             openai_key_file: String::new(),
             realtime_model: "gpt-realtime-2.1".into(),
             realtime_voice: String::new(),

@@ -244,13 +244,17 @@ export class StageSet {
     }
     if (!this.solid) { this.solid = []; this.group.traverse((o) => { if (o.isMesh && o !== this.shadow && !o.userData.beam) this.solid.push(o); }); }
     const shown = this.solid.filter((o) => { for (let a = o; a; a = a.parent) if (!a.visible) return false; return true; });
+    let hit = null;
     const free = (v) => {
       const len = v.length();
       if (len < 1e-6) return true;
-      const ray = new THREE.Raycaster(at.clone(), v.clone().normalize(), 0, 2 * len + 0.3);
-      for (const y of [1.35, 0.9]) {
-        ray.ray.origin.y = y;
-        if (ray.intersectObjects(shown, false).length) return false;
+      const dir = v.clone().normalize(), ray = new THREE.Raycaster(at.clone(), dir, 0, 2 * len + 0.3);
+      // A body, not a point: the middle and each shoulder, so the end of a wall is not slipped past.
+      const across = new THREE.Vector3(-dir.z, 0, dir.x);
+      for (const side of [0, -0.2, 0.2]) for (const y of [1.35, 0.9]) {
+        ray.ray.origin.copy(at).addScaledVector(across, side).setY(y);
+        const h = ray.intersectObjects(shown, false)[0];
+        if (h) { hit = h; return false; }
       }
       // And a floor to stand on there: never out through an open side.
       // (a little ahead: the head's place is a frame old).
@@ -258,8 +262,14 @@ export class StageSet {
       return down.intersectObjects(shown, false).length > 0;
     };
     if (free(out)) return out;
-    // Along the wall, when straight on is barred.
-    for (const slide of [new THREE.Vector3(out.x, 0, 0), new THREE.Vector3(0, 0, out.z)]) if (slide.lengthSq() > 1e-10 && free(slide)) return slide;
+    // Along the wall, when straight on is barred: along its own face, so a room turned to face you slides the same
+    // (sliding along the world's axes crept into a turned wall a little each step, and then through it).
+    const slides = [];
+    if (hit?.face) {
+      const n = hit.face.normal.clone().transformDirection(hit.object.matrixWorld).setY(0);
+      if (n.lengthSq() > 1e-6) { n.normalize(); slides.push(out.clone().addScaledVector(n, -out.dot(n))); }
+    }
+    for (const slide of slides) if (slide.lengthSq() > 1e-10 && free(slide)) return slide;
     return out.set(0, 0, 0);
   }
 

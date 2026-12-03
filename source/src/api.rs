@@ -29,6 +29,8 @@ pub enum Access {
     AgentKey,
     /// The read-only key of src/stage.rs: GET, and only what it lists.
     StageKey,
+    /// A meet key of src/meet.rs: a meeting host, for one guest agent. The owner's own key, made on their page.
+    MeetKey,
 }
 
 /// Who may call this route. Anything not named here needs a session, so a new route is closed
@@ -42,6 +44,7 @@ pub fn access(method: &str, path: &str) -> Access {
         ("GET", p) if p.starts_with("/render/") => Access::Public,
         _ if path.starts_with("/agent/v1/") => Access::AgentKey,
         ("GET", p) if p.starts_with("/stage/v1/") => Access::StageKey,
+        _ if path.starts_with("/meet/v1/") => Access::MeetKey,
         _ => Access::Session,
     }
 }
@@ -273,6 +276,7 @@ fn handle(app: &App, req: tiny_http::Request) {
     let method = req.method().as_str().to_string();
     let mut session_id = None;
     let mut stage_for = String::new();
+    let mut meet_for = String::new();
     match access(&method, &path) {
         Access::Public => {}
         Access::Session => {
@@ -300,6 +304,12 @@ fn handle(app: &App, req: tiny_http::Request) {
             match header(&req, "authorization").and_then(|a| a.strip_prefix("Bearer ").map(String::from)).and_then(|k| crate::stage::who(&app.data, &k)) {
                 Some(n) => stage_for = n,
                 None => return err(req, 401, "missing or invalid stage key"),
+            }
+        }
+        Access::MeetKey => {
+            match header(&req, "authorization").and_then(|a| a.strip_prefix("Bearer ").map(String::from)).and_then(|k| crate::meet::who(&app.data, &k)) {
+                Some(n) => meet_for = n,
+                None => return err(req, 401, "missing or invalid meet key"),
             }
         }
     }
@@ -557,6 +567,90 @@ fn handle(app: &App, req: tiny_http::Request) {
         ("POST", "/api/chat") => chat(app, req),
         ("POST", "/api/ask") => ask(app, req),
         ("POST", "/api/voice/session") => voice_session(app, req),
+        ("POST", "/api/voice/transcribe") => transcribe_session(app, req),
+        // A meeting, guest side: what the host may read and do with its meet key.
+        ("GET", "/meet/v1/state") => {
+            let st = app.store.lock().unwrap().state.clone();
+            let voice = !app.cfg.openai_key_file.is_empty() && !app.store.lock().unwrap().voice(&app.cfg.realtime_voice).is_empty();
+            send(req, 200, json!({ "agent": app.cfg.agent_name, "version": VERSION, "voice": voice, "stage": crate::stage::state(&app.data, &app.cfg.agent_name, &st, false) }))
+        }
+        ("GET", "/meet/v1/file") => {
+            let p = query_param(&url, "path").unwrap_or_default();
+            if !p.starts_with("/stage/v1/") || p == "/stage/v1/state" {
+                return err(req, 404, "no such file");
+            }
+            stage(app, req, &p, &url, false)
+        }
+        ("POST", "/meet/v1/voice") => {
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            log("meeting voice", &meet_for);
+            meet_voice(app, req, &v)
+        }
+        ("POST", "/meet/v1/ask") => {
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            log("meeting ask", &meet_for);
+            meet_ask(app, req, &v)
+        }
+        // Meet keys this page gave out, and a new invite (the owner's own turn: a logged-in page).
+        ("GET", "/api/meet-keys") => {
+            let me = crate::meet::clean_name(&app.cfg.agent_name);
+            let pages: Vec<String> = app.cfg.meet_pages.keys().map(|n| crate::meet::clean_name(n)).filter(|n| *n != me).collect();
+            send(req, 200, json!({ "hosts": crate::meet::keys(&app.data).into_iter().map(|(n, _)| n).collect::<Vec<_>>(), "pages": pages }))
+        }
+        ("POST", "/api/meet-key") => {
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            match crate::meet::pick_host(&app.cfg, v["host"].as_str()).and_then(|h| crate::meet::invitation(&app.cfg, &app.data, &h)) {
+                Ok(out) => { log("meet key shown", out["host"].as_str().unwrap_or("")); send(req, 200, out) }
+                Err(e) => err(req, 400, &e),
+            }
+        }
+        // The agent hands its owner the invite as a link to tap (the plugin lets only the owner's turn ask).
+        ("POST", "/agent/v1/meet-invite") => {
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            match crate::meet::pick_host(&app.cfg, v["host"].as_str()).and_then(|h| crate::meet::invitation(&app.cfg, &app.data, &h)) {
+                Ok(out) if out.get("link").is_some() => { log("meet invite given to the agent", out["host"].as_str().unwrap_or("")); send(req, 200, out) }
+                Ok(out) => err(req, 400, &format!("no page is set for {} (meet_pages in config.toml)", out["host"].as_str().unwrap_or(""))),
+                Err(e) => err(req, 400, &e),
+            }
+        }
+        ("DELETE", "/api/meet-key") => {
+            let host = query_param(&url, "host").unwrap_or_default();
+            match crate::meet::drop_key(&app.data, &host) {
+                Ok(()) => { log("meet key removed", &host); send(req, 200, json!({ "ok": true })) }
+                Err(e) => err(req, 400, &e),
+            }
+        }
+        // A meeting, host side: the guests, and everything the page asks of one, through this server.
+        ("GET", "/api/meet/guests") => send(req, 200, json!({ "guests": crate::meet::public_list(&app.data) })),
+        ("POST", "/api/meet/guests") => {
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            let inv = match crate::meet::read_invite(v["code"].as_str().unwrap_or("")) {
+                Ok(i) => i,
+                Err(e) => return err(req, 400, &e),
+            };
+            match crate::meet::add(&app.data, inv) {
+                Ok(g) => {
+                    log("meeting guest added", &g.name);
+                    let reach = crate::meet::get_json(&g, "/meet/v1/state").map(|_| json!(true)).unwrap_or_else(|e| json!(e));
+                    send(req, 200, json!({ "name": g.name, "agent": g.agent, "reached": reach }))
+                }
+                Err(e) => err(req, 400, &e),
+            }
+        }
+        ("DELETE", p) if p.starts_with("/api/meet/guests/") => {
+            let n = p.trim_start_matches("/api/meet/guests/").to_string();
+            match crate::meet::remove(&app.data, &n) {
+                Ok(true) => { log("meeting guest removed", &n); send(req, 200, json!({ "ok": true })) }
+                Ok(false) => err(req, 404, "no such guest"),
+                Err(e) => err(req, 500, &e),
+            }
+        }
+        (m, p) if p.starts_with("/api/meet/g/") => meet_host(app, req, m, p, &url),
         _ => err(req, 404, "no such route"),
     }
 }
@@ -1506,7 +1600,11 @@ fn ask(app: &App, mut req: tiny_http::Request) {
         Ok(t) => t,
         Err(e) => return err(req, 400, &e),
     };
-    let v: Result<Value, String> = say(app, &text, false).and_then(|r| r.into_json().map_err(|e| e.to_string()));
+    ask_text(app, req, &text)
+}
+
+fn ask_text(app: &App, req: tiny_http::Request, text: &str) {
+    let v: Result<Value, String> = say(app, text, false).and_then(|r| r.into_json().map_err(|e| e.to_string()));
     match v {
         Ok(v) => {
             let a = v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
@@ -1521,7 +1619,19 @@ fn ask(app: &App, mut req: tiny_http::Request) {
 }
 
 /// A short-lived key for the browser's own call to OpenAI. The real key stays here.
-fn voice_session(app: &App, req: tiny_http::Request) {
+fn voice_session(app: &App, mut req: tiny_http::Request) {
+    // The host's own agent in a meeting is told who else is there, like a guest.
+    let room = room_of(&read_json(&mut req).unwrap_or_default());
+    let note = (room.len() > 1).then(|| crate::meet::voice_note(&app.cfg.agent_name, &room));
+    voice_session_for(app, req, note)
+}
+
+/// The names in a meeting's room, as the page sends them (at most 12, each short).
+fn room_of(v: &Value) -> Vec<String> {
+    v["room"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(|s| s.chars().take(40).collect::<String>()).filter(|s| !s.trim().is_empty()).take(12).collect()).unwrap_or_default()
+}
+
+fn voice_session_for(app: &App, req: tiny_http::Request, note: Option<String>) {
     if app.cfg.openai_key_file.is_empty() {
         return err(req, 409, "voice is off: no openai_key_file in the server's config");
     }
@@ -1537,7 +1647,13 @@ fn voice_session(app: &App, req: tiny_http::Request) {
         let s = app.store.lock().unwrap();
         moves_said(&store::animations(&app.data), s.state.active.as_ref().and_then(|id| s.state.avatars.iter().find(|a| &a.id == id)))
     };
-    let body = voice_body(&app.cfg, &voice, &moves);
+    let mut body = voice_body(&app.cfg, &voice, &moves);
+    if let Some(n) = note {
+        let i = body["session"]["instructions"].as_str().unwrap_or("").to_string();
+        body["session"]["instructions"] = json!(format!("{n}{i}"));
+        // In a meeting the page hears the owner once and hands each agent text: no agent listens on its own.
+        body["session"]["audio"]["input"]["turn_detection"] = Value::Null;
+    }
     let r = ureq::post("https://api.openai.com/v1/realtime/client_secrets")
         .timeout(Duration::from_secs(20))
         .set("Authorization", &format!("Bearer {key}"))
@@ -1563,6 +1679,141 @@ fn voice_session(app: &App, req: tiny_http::Request) {
             log("voice session failed", "openai_unreachable");
             err(req, 502, "OpenAI is not reachable")
         }
+    }
+}
+
+/// The meeting's one pair of ears: a transcription-only session the host pays for, so the page knows who the owner
+/// spoke to before any agent answers.
+fn transcribe_session(app: &App, req: tiny_http::Request) {
+    if app.cfg.openai_key_file.is_empty() {
+        return err(req, 409, "voice is off: no openai_key_file in the server's config");
+    }
+    let Ok(key) = read_key(&app.cfg.openai_key_file) else { return err(req, 500, "the server cannot read its OpenAI key") };
+    let body = json!({ "session": { "type": "transcription", "audio": { "input": {
+        "transcription": { "model": "gpt-4o-mini-transcribe" },
+        "turn_detection": { "type": "server_vad", "silence_duration_ms": 900, "prefix_padding_ms": 600 },  // a pause after a name is not the end
+        "noise_reduction": { "type": "near_field" },
+    } } } });
+    let r = ureq::post("https://api.openai.com/v1/realtime/client_secrets").timeout(Duration::from_secs(20)).set("Authorization", &format!("Bearer {key}")).send_json(body);
+    match r.map_err(|e| match e { ureq::Error::Status(c, _) => format!("OpenAI answered {c}"), _ => "OpenAI is not reachable".into() }).and_then(|r| r.into_json::<Value>().map_err(|e| e.to_string())) {
+        Ok(v) if v["value"].as_str().is_some_and(|x| !x.is_empty()) => { log("meeting ears", ""); send(req, 200, json!({ "value": v["value"] })) }
+        Ok(_) => err(req, 502, "OpenAI sent no session key"),
+        Err(e) => { log("meeting ears failed", &e); err(req, 502, &e) }
+    }
+}
+
+/// A meeting's id as the page names it: short, plain.
+fn meeting_id(v: &Value) -> String {
+    let s: String = v["meeting"].as_str().unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(40).collect();
+    if s.is_empty() { "meeting".into() } else { s }
+}
+
+/// What the other agents said since this one last spoke: context only, at most 12 lines of 1000 characters.
+fn context_of(v: &Value, me: &str) -> Vec<(String, String)> {
+    v["context"].as_array().map(|a| a.iter().filter_map(|x| Some((x["name"].as_str()?.chars().take(40).collect::<String>(), x["text"].as_str()?.chars().take(1000).collect::<String>())))
+        .filter(|(n, t)| !n.trim().is_empty() && !t.trim().is_empty() && !n.eq_ignore_ascii_case(me)).take(12).collect()).unwrap_or_default()
+}
+
+/// The owner's own words to this agent in a meeting (only the owner's: the page never sends a peer's as `text`).
+fn meet_ask(app: &App, req: tiny_http::Request, v: &Value) {
+    let text = v["text"].as_str().unwrap_or("").trim().to_string();
+    if text.is_empty() || text.len() > MAX_TEXT {
+        return err(req, 400, "nothing to send, or too long");
+    }
+    let (room, ctx, id) = (room_of(v), context_of(v, &app.cfg.agent_name), meeting_id(v));
+    let m = agent::Meeting { id: &id, present: &room, context: &ctx };
+    match agent::send_meeting(&app.cfg, &text, &m) {
+        Ok(v) => {
+            let a = v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
+            if a.is_empty() {
+                return err(req, 502, &format!("{} sent no answer", app.cfg.agent_name));
+            }
+            send(req, 200, json!({ "text": a }))
+        }
+        Err(e) => err(req, 502, &e),
+    }
+}
+
+/// This agent's voice in a meeting: made by the agent itself when it makes its own (meet_voice_url), else here.
+fn meet_voice(app: &App, req: tiny_http::Request, v: &Value) {
+    let room = room_of(v);
+    if app.cfg.meet_voice_url.is_empty() {
+        return voice_session_for(app, req, Some(crate::meet::voice_note(&app.cfg.agent_name, &room)));
+    }
+    let key = match agent::meet_key(&app.cfg) {
+        Ok(Some(k)) => k,
+        Ok(None) => return err(req, 409, "no meeting key for the agent"),
+        Err(e) => return err(req, 500, &e),
+    };
+    let body = json!({ "room": room, "meeting": meeting_id(v) });
+    let r = ureq::post(&app.cfg.meet_voice_url).timeout(Duration::from_secs(20)).set("Authorization", &format!("Bearer {key}")).send_json(body);
+    match r.map_err(|e| match e { ureq::Error::Status(c, _) => format!("{} answered {c}", app.cfg.agent_name), _ => format!("{} is not reachable", app.cfg.agent_name) })
+        .and_then(|r| r.into_json::<Value>().map_err(|e| e.to_string())) {
+        Ok(v) => {
+            let value = v["client_secret"]["value"].as_str().or_else(|| v["client_secret"].as_str()).or_else(|| v["value"].as_str()).unwrap_or("").to_string();
+            if value.is_empty() {
+                return err(req, 502, &format!("{} sent no voice key", app.cfg.agent_name));
+            }
+            send(req, 200, json!({ "value": value, "model": v["model"].as_str().unwrap_or(&app.cfg.realtime_model), "own": true }))
+        }
+        Err(e) => err(req, 502, &e),
+    }
+}
+
+/// The page's calls about one agent in the meeting, made by this server: `self` is this page's own agent, anyone
+/// else a guest, reached with its key.
+fn meet_host(app: &App, req: tiny_http::Request, method: &str, path: &str, url: &str) {
+    let rest = path.trim_start_matches("/api/meet/g/");
+    let (name, what) = rest.split_once('/').unwrap_or((rest, ""));
+    if name == "self" {
+        return match (method, what) {
+            ("GET", "state") => {
+                let st = app.store.lock().unwrap().state.clone();
+                let voice = !app.cfg.openai_key_file.is_empty() || !app.cfg.meet_voice_url.is_empty();
+                send(req, 200, json!({ "agent": app.cfg.agent_name, "version": VERSION, "voice": voice, "stage": crate::stage::state(&app.data, &app.cfg.agent_name, &st, false) }))
+            }
+            ("GET", "file") => {
+                let p = query_param(url, "path").unwrap_or_default();
+                if !p.starts_with("/stage/v1/") || p == "/stage/v1/state" {
+                    return err(req, 404, "no such file");
+                }
+                stage(app, req, &p, url, false)
+            }
+            ("POST", "voice") => { let mut req = req; let v = read_json(&mut req).unwrap_or_default(); meet_voice(app, req, &v) }
+            ("POST", "ask") => { let mut req = req; let v = read_json(&mut req).unwrap_or_default(); meet_ask(app, req, &v) }
+            _ => err(req, 404, "no such route"),
+        };
+    }
+    let Some(g) = crate::meet::guest(&app.data, name) else { return err(req, 404, "no such guest") };
+    match (method, what) {
+        ("GET", "state") => match crate::meet::get_json(&g, "/meet/v1/state") {
+            Ok(v) => send(req, 200, v),
+            Err(e) => err(req, 502, &e),
+        },
+        ("GET", "file") => {
+            let (p, sha) = (query_param(url, "path").unwrap_or_default(), query_param(url, "sha").unwrap_or_default());
+            match crate::meet::file(&app.data, &g, &p, &sha) {
+                Ok(f) => match std::fs::File::open(&f) {
+                    Ok(f) => {
+                        let _ = req.respond(with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", "application/octet-stream")).with_header(h("Cache-Control", "private, max-age=86400, immutable")));
+                    }
+                    Err(e) => err(req, 500, &e.to_string()),
+                },
+                Err(e) if e == "no such file" => err(req, 404, &e),
+                Err(e) => err(req, 502, &e),
+            }
+        }
+        ("POST", "voice") | ("POST", "ask") => {
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            let body = json!({ "text": v["text"], "room": v["room"], "meeting": v["meeting"], "context": v["context"] });
+            let wait = Duration::from_secs(if what == "ask" { 300 } else { 30 });
+            match crate::meet::post_json(&g, &format!("/meet/v1/{what}"), &body, wait) {
+                Ok(v) => send(req, 200, v),
+                Err(e) => err(req, 502, &e),
+            }
+        }
+        _ => err(req, 404, "no such route"),
     }
 }
 
@@ -1623,6 +1874,26 @@ pub fn voice_body(cfg: &Config, voice: &str, moves: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meeting_routes_need_a_meet_key_or_a_session() {
+        for (m, p) in [("GET", "/meet/v1/state"), ("GET", "/meet/v1/file"), ("POST", "/meet/v1/voice"), ("POST", "/meet/v1/ask"), ("GET", "/meet/v1/anything")] {
+            assert_eq!(access(m, p), Access::MeetKey, "{m} {p}");
+        }
+        for (m, p) in [("GET", "/api/meet/guests"), ("POST", "/api/meet/guests"), ("POST", "/api/meet-key"), ("GET", "/api/meet/g/self/state"), ("POST", "/api/meet/g/rex/ask"), ("POST", "/api/voice/transcribe")] {
+            assert_eq!(access(m, p), Access::Session, "{m} {p}");
+        }
+    }
+
+    #[test]
+    fn peers_context_drops_the_agent_itself_and_is_capped() {
+        let v = json!({ "context": [{ "name": "Vega", "text": "hi" }, { "name": "Rex", "text": "me" }, { "name": "", "text": "x" }, { "name": "Iris" }] });
+        assert_eq!(context_of(&v, "rex"), vec![("Vega".to_string(), "hi".to_string())]);
+        let many = json!({ "context": (0..40).map(|i| json!({ "name": "Vega", "text": i.to_string() })).collect::<Vec<_>>() });
+        assert_eq!(context_of(&many, "x").len(), 12);
+        assert_eq!(meeting_id(&json!({ "meeting": "a b/../c" })), "abc");
+        assert_eq!(meeting_id(&json!({})), "meeting");
+    }
 
     #[test]
     fn nothing_is_open_unless_named() {

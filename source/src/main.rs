@@ -7,6 +7,7 @@ mod agent;
 mod api;
 mod auth;
 mod config;
+mod meet;
 mod relay;
 mod render;
 mod stage;
@@ -90,6 +91,27 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
+        Some("meet-key") => {
+            // avatarx meet-key HOST [off]: an invite for a meeting host (the owner pastes it into the host's page).
+            let cfg = config::Config::load_or_create()?;
+            let data = cfg.data()?;
+            let rest: Vec<String> = args.collect();
+            let host = meet::clean_name(rest.first().map(String::as_str).ok_or("avatarx meet-key HOST: which page will host (e.g. juno)")?);
+            if rest.get(1).map(String::as_str) == Some("off") {
+                meet::drop_key(&data, &host)?;
+                println!("{host}'s meet key is gone.");
+                return Ok(());
+            }
+            let out = meet::invitation(&cfg, &data, &host)?;
+            // The link when that page is known (the owner taps it, or scans the code); the bare invite always works too.
+            if let Some(link) = out["link"].as_str() {
+                println!("{link}\n");
+                print!("{}", stage::qr_text(link)?);
+                println!();
+            }
+            println!("{}", out["code"].as_str().unwrap_or(""));
+            Ok(())
+        }
         Some("--version" | "-V") => {
             println!("avatarx {}", api::VERSION);
             Ok(())
@@ -101,6 +123,7 @@ fn run() -> Result<(), String> {
             println!("  avatarx logout-all  end every login session");
             println!("  avatarx agent-key   print the agent's API key (for its plugin)");
             println!("  avatarx stage-key [NAME] [off] [--qr|--link] [--url PAGE]  a read-only key another program draws this agent with (NAME: whose, default gapless; off removes it; --qr / --link: its pairing link, e.g. for Lull, as a code to scan)");
+            println!("  avatarx meet-key HOST [off]  an invite for a meeting hosted on another page (HOST: its name; off removes the key)");
             println!("  avatarx relay FILE    run the relay for use away from home; it reads nothing it forwards");
             println!("  avatarx --version");
             println!("\nConfig: $AVATARX_CONFIG or the platform config dir.");

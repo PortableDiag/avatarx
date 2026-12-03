@@ -128,7 +128,28 @@ def avatar_pair_lull(args: dict, **kw) -> str:
     return json.dumps(res)
 
 
-def _qr_png(rows: list) -> str:
+def avatar_meet_invite(args: dict, **kw) -> str:
+    """A link for the owner to tap that adds you to their meetings on one of their pages (and the same as a code to scan)."""
+    if not _owner_turn(kw.get("turn_id", "")):
+        return json.dumps({"error": "refused: only the owner's own turn can invite you to their meetings"})
+    body = {"host": str(args.get("page") or "").strip()} if args.get("page") else {}
+    out = _call("POST", "/agent/v1/meet-invite", body)
+    try:
+        v = json.loads(out)
+    except ValueError:
+        return out
+    if v.get("error") or not v.get("link"):
+        return out
+    res = {"link": v["link"], "page": v.get("host"),
+           "how": "Send the owner this link as it is, in this chat, with the code (the same link, for a phone's camera). They open it where they are logged in to that page, it asks once, and you are in their meetings there. It lets that page show you and talk to you for them; do not post it anywhere else."}
+    try:
+        res["send"] = f"MEDIA:{_qr_png(v.get('qr') or [], 'meet-invite.png')}"
+    except (OSError, ValueError):
+        pass
+    return json.dumps(res)
+
+
+def _qr_png(rows: list, name: str = "pair-lull.png") -> str:
     """The pairing code as a PNG (black on white, 8 px a module, a quiet zone of 4), in Hermes's own image cache."""
     import struct
     import zlib
@@ -142,7 +163,7 @@ def _qr_png(rows: list) -> str:
     png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 0, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
     d = os.path.join(os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes"), "cache", "images")
     os.makedirs(d, exist_ok=True)
-    path = os.path.join(d, "pair-lull.png")
+    path = os.path.join(d, name)
     with open(path, "wb") as f:
         f.write(png)
     os.chmod(path, 0o600)
@@ -312,6 +333,9 @@ GESTURE = {
 PAIR_LULL = {"name": "avatar_pair_lull", "description": "When the owner asks to dance in Lull, pair with Lull, or see you in their music player: a link to send them, as it is, in this chat. They tap it on their phone and Lull shows you dancing to their music. Owner's own turn only.",
              "parameters": {"type": "object", "properties": {}}}
 
+MEET_INVITE = {"name": "avatar_meet_invite", "description": "When the owner asks you to join their meetings, meet them in VR or AR with their other agents, or be added to a meeting page: a link to send them, as it is, in this chat. They tap it and their page adds you. `page`: which of their pages hosts (e.g. juno); leave it out when there is one. Owner's own turn only.",
+               "parameters": {"type": "object", "properties": {"page": {"type": "string", "description": "the hosting page's name, if the owner said one"}}}}
+
 def register(ctx) -> None:
     from . import cli as _cli
     if hasattr(ctx, "register_cli_command"):
@@ -330,5 +354,5 @@ def register(ctx) -> None:
                                "your page's address and the phone app. Read it when the owner asks about any of these.")
         except Exception as e:  # an older Hermes, or a clash: the tools still work without it
             print(f"avatarx: skill not registered: {e}", file=sys.stderr)
-    for schema, fn, emoji in ((PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (VIDEO, avatar_video, "🎬")):
+    for schema, fn, emoji in ((MEET_INVITE, avatar_meet_invite, "🤝"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (VIDEO, avatar_video, "🎬")):
         ctx.register_tool(name=schema["name"], toolset="avatarx", schema=schema, handler=fn, check_fn=_available, emoji=emoji)

@@ -31,8 +31,8 @@ export class VR {
     renderer.xr.addEventListener('sessionend', () => this.ended());
   }
 
-  static async supported() {
-    try { return !!navigator.xr && await navigator.xr.isSessionSupported('immersive-vr'); } catch { return false; }
+  static async supported(mode = 'immersive-vr') {
+    try { return !!navigator.xr && await navigator.xr.isSessionSupported(mode); } catch { return false; }
   }
 
   buildRoom() {
@@ -76,8 +76,10 @@ export class VR {
     this.raycaster = new THREE.Raycaster();
   }
 
-  async enter() {
-    const session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking'] });
+  // mode 'ar': the same, with your own room seen through the headset (or a phone's camera) and no floor of ours.
+  async enter(mode = 'vr') {
+    this.mode = mode;
+    const session = await navigator.xr.requestSession(mode === 'ar' ? 'immersive-ar' : 'immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking'] });
     this.renderer.xr.setReferenceSpaceType('local-floor');
     await this.renderer.xr.setSession(session);
   }
@@ -87,6 +89,10 @@ export class VR {
   started() {
     this.face(0);
     this.savedBackground = this.scene.background;
+    this.ar = this.mode === 'ar';
+    // The floor is the page's to show or hide (a set brings its own); AR only hides it for the session.
+    this.roomShown = this.room.visible;
+    if (this.ar) { this.room.visible = false; this.scene.background = null; }
     this.home();
     this.rig.add(this.camera);
     this.world.visible = true;
@@ -99,6 +105,7 @@ export class VR {
   ended() {
     this.face(0);
     this.world.visible = false;
+    if (this.ar) { this.scene.background = this.savedBackground; this.room.visible = this.roomShown; this.ar = false; }
     this.scene.add(this.camera);
     this.rig.position.set(0, 0, 0);
     this.onExit?.();

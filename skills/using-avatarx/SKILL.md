@@ -33,6 +33,7 @@ and VR in a headset. It is you answering, with your memory, not a copy.
 | "Use the office background just for this video" | `avatar_video ... background=<name>`; the page keeps its own |
 | "Look happy" | `avatar_expression name=happy` |
 | "Dance in Lull", "pair with Lull", "show you in my music player" | `avatar_pair_lull` (owner's own turn): send them the link it gives, as it is, here |
+| "Join my meetings", "meet me in VR / AR with the others", "add yourself to Juno's page" | `avatar_meet_invite` (owner's own turn; `page` if they named one): send them the link it gives, as it is, here, with the code; they tap it and their page asks once |
 | "Where is your page?", "How do I see you?" | give `avatar_state.page.url`, and `page.how` |
 
 Changes to your body (avatar, background, mood, voice) work only on the owner's own turn (their direct chat,

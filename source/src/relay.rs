@@ -30,7 +30,39 @@ pub struct RelayConfig {
     /// Where sidecars dial out to, and dial back on.
     pub control: String,
     /// The first label of the host name, and the file holding that name's secret.
+    #[serde(default)]
     pub names: HashMap<String, String>,
+    /// A shared relay (one domain, many owners): names are everything before this suffix
+    /// (`rex.owner` of `rex.owner.relay.example.com`), not the first label alone.
+    #[serde(default)]
+    pub suffix: String,
+    /// A directory with one file per name holding its secret, read at each sidecar login: names are added and
+    /// removed by writing files, with no restart. Checked after `names`.
+    #[serde(default)]
+    pub secrets_dir: String,
+}
+
+/// The name a host or a sidecar's hello stands for: with a suffix, all the labels before it; without, the first.
+pub fn name_of(host: &str, suffix: &str) -> Option<String> {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if suffix.is_empty() {
+        return label(&host);
+    }
+    let sfx = format!(".{}", suffix.trim_matches('.').to_ascii_lowercase());
+    let n = host.strip_suffix(&sfx)?;
+    let ok = !n.is_empty() && n.len() <= 120 && n.split('.').all(|l| !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
+    ok.then(|| n.to_string())
+}
+
+/// A name's secret: from the config's map, else its file in secrets_dir (read now, so a new name needs no restart).
+fn secret_of(cfg: &RelayConfig, fixed: &HashMap<String, String>, name: &str) -> Option<String> {
+    if let Some(s) = fixed.get(name) {
+        return Some(s.clone());
+    }
+    if cfg.secrets_dir.is_empty() || name.contains('/') || name.starts_with('.') {
+        return None;
+    }
+    read_key(&format!("{}/{name}", cfg.secrets_dir.trim_end_matches('/'))).ok().filter(|s| s.len() >= 16)
 }
 
 /// SHA-256 keyed the HMAC way: an answer proves the secret and says nothing about it.
@@ -119,27 +151,28 @@ pub fn serve_relay(cfg: RelayConfig) -> Result<(), String> {
         secrets.insert(name.to_ascii_lowercase(), read_key(file)?);
     }
     let hub = Arc::new(Mutex::new(Hub::default()));
+    let cfg = Arc::new(cfg);
     let public = TcpListener::bind(&cfg.public).map_err(|e| format!("{}: {e}", cfg.public))?;
     let control = TcpListener::bind(&cfg.control).map_err(|e| format!("{}: {e}", cfg.control))?;
     println!("avatarx relay: public {}, sidecars {}", cfg.public, cfg.control);
     {
-        let hub = hub.clone();
+        let (hub, cfg) = (hub.clone(), cfg.clone());
         std::thread::spawn(move || {
             for s in control.incoming().flatten() {
-                let (hub, secrets) = (hub.clone(), secrets.clone());
-                std::thread::spawn(move || sidecar(hub, secrets, s));
+                let (hub, secrets, cfg) = (hub.clone(), secrets.clone(), cfg.clone());
+                std::thread::spawn(move || sidecar(hub, &cfg, secrets, s));
             }
         });
     }
     for s in public.incoming().flatten() {
-        let hub = hub.clone();
-        std::thread::spawn(move || visitor(hub, s));
+        let (hub, suffix) = (hub.clone(), cfg.suffix.clone());
+        std::thread::spawn(move || visitor(hub, &suffix, s));
     }
     Ok(())
 }
 
 /// A connection on the control port: either a sidecar logging in, or a sidecar dialling back.
-fn sidecar(hub: Arc<Mutex<Hub>>, secrets: HashMap<String, String>, s: TcpStream) {
+fn sidecar(hub: Arc<Mutex<Hub>>, cfg: &RelayConfig, secrets: HashMap<String, String>, s: TcpStream) {
     let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
     let Ok(clone) = s.try_clone() else { return };
     let mut r = BufReader::new(clone);
@@ -159,11 +192,17 @@ fn sidecar(hub: Arc<Mutex<Hub>>, secrets: HashMap<String, String>, s: TcpStream)
             }
         }
         ["hello", name] => {
-            let name = name.to_ascii_lowercase();
-            let Some(secret) = secrets.get(&name) else {
+            // A sidecar may say its full host name or just the name; both mean the same with a suffix.
+            let name = name_of(name, &cfg.suffix).or_else(|| (!cfg.suffix.is_empty()).then(|| name_of(&format!("{name}.{}", cfg.suffix), &cfg.suffix)).flatten());
+            let Some(name) = name else {
                 let _ = writeln!(w, "no such name");
                 return;
             };
+            let Some(secret) = secret_of(cfg, &secrets, &name) else {
+                let _ = writeln!(w, "no such name");
+                return;
+            };
+            let secret = &secret;
             let Ok(nonce) = random_hex(16) else { return };
             if writeln!(w, "prove {nonce}").is_err() {
                 return;
@@ -201,7 +240,7 @@ fn sidecar(hub: Arc<Mutex<Hub>>, secrets: HashMap<String, String>, s: TcpStream)
 }
 
 /// A browser or phone on the public port.
-fn visitor(hub: Arc<Mutex<Hub>>, mut s: TcpStream) {
+fn visitor(hub: Arc<Mutex<Hub>>, suffix: &str, mut s: TcpStream) {
     let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
     let mut hello = vec![0u8; HELLO_MAX];
     let mut got = 0;
@@ -212,7 +251,7 @@ fn visitor(hub: Arc<Mutex<Hub>>, mut s: TcpStream) {
         };
         got += n;
         if let Some(host) = sni(&hello[..got]) {
-            match label(&host) {
+            match name_of(&host, suffix) {
                 Some(l) => break l,
                 None => return,
             }
@@ -359,6 +398,34 @@ mod tests {
         for n in 0..hello("ava.example").len() {
             let _ = sni(&hello("ava.example")[..n]);
         }
+    }
+
+    #[test]
+    fn a_shared_relay_names_by_everything_before_its_suffix() {
+        let s = "relay.example.com";
+        assert_eq!(name_of("Rex.Owner.relay.example.com", s).as_deref(), Some("rex.owner"));
+        assert_eq!(name_of("rex.other.relay.example.com", s).as_deref(), Some("rex.other"), "same agent, other owner: another name");
+        assert_eq!(name_of("relay.example.com", s), None);
+        assert_eq!(name_of("rex.owner.example.org", s), None, "not under the suffix");
+        assert_eq!(name_of("a..b.relay.example.com", s), None);
+        assert_eq!(name_of("a_b.relay.example.com", s), None);
+        assert_eq!(name_of("ava.avatars.example", "").as_deref(), Some("ava"), "no suffix: the first label, as before");
+    }
+
+    #[test]
+    fn a_secrets_directory_is_read_at_each_login() {
+        let d = std::env::temp_dir().join(format!("avatarx-relay-secrets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let cfg = RelayConfig { public: String::new(), control: String::new(), names: HashMap::new(), suffix: "r.example".into(), secrets_dir: d.to_string_lossy().into() };
+        assert!(secret_of(&cfg, &HashMap::new(), "rex.owner").is_none());
+        std::fs::write(d.join("rex.owner"), "a-secret-long-enough-0123").unwrap();
+        assert_eq!(secret_of(&cfg, &HashMap::new(), "rex.owner").as_deref(), Some("a-secret-long-enough-0123"));
+        std::fs::write(d.join("short"), "x").unwrap();
+        assert!(secret_of(&cfg, &HashMap::new(), "short").is_none(), "too short to be a secret");
+        assert!(secret_of(&cfg, &HashMap::new(), "../etc").is_none() && secret_of(&cfg, &HashMap::new(), ".hidden").is_none());
+        std::fs::remove_file(d.join("rex.owner")).unwrap();
+        assert!(secret_of(&cfg, &HashMap::new(), "rex.owner").is_none(), "removing the file revokes the name");
     }
 
     #[test]
