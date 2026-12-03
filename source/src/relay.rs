@@ -72,7 +72,7 @@ fn proves(line: &str, secret: &str, nonce: &str, said: &str, name: &str) -> bool
 }
 
 /// SHA-256 keyed the HMAC way: an answer proves the secret and says nothing about it.
-fn answer(secret: &str, nonce: &str, name: &str) -> String {
+pub(crate) fn answer(secret: &str, nonce: &str, name: &str) -> String {
     let mut k = [0u8; 64];
     let s = secret.as_bytes();
     if s.len() > 64 {

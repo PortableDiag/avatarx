@@ -101,7 +101,11 @@ def avatar_state(args: dict, **kw) -> str:
         if isinstance(state.get("sets"), list):
             state["sets"] = [{**{k: s.get(k) for k in ("id", "title", "tags") if s.get(k)}, **({"moves": True} if s.get("loops") else {})}
                              for s in state["sets"] if isinstance(s, dict)]
-        return json.dumps(state)
+        # A prop's bone placements and fits are the page's (77 KB on a real install): the agent needs its name and clips.
+        if isinstance(state.get("props"), list):
+            state["props"] = [{"name": p.get("name"), "clips": sorted(p["clips"]) if isinstance(p.get("clips"), dict) else p.get("clips")}
+                              for p in state["props"] if isinstance(p, dict)]
+        return json.dumps(state, separators=(",", ":"))
     return out
 
 

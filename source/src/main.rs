@@ -3,6 +3,7 @@
 //!
 //! House conventions: flat modules, `Result<T, String>`, a blocking HTTP server, no async runtime.
 
+mod acme;
 mod agent;
 mod api;
 mod auth;

@@ -53,6 +53,11 @@ pub struct Config {
     pub relay: String,
     pub relay_name: String,
     pub relay_secret_file: String,
+    /// A real certificate for relay_name (a full host): the relay owner's DNS helper, e.g.
+    /// https://botsandborgs.com. Empty: the relay serves this page's self-signed certificate.
+    pub relay_acme: String,
+    /// The ACME CA. Empty: Let's Encrypt.
+    pub acme_directory: String,
     /// Videos of a move: a headless Chrome or Chromium. Empty: the first one found (render.rs).
     pub browser: String,
     pub ffmpeg: String,
@@ -89,6 +94,8 @@ impl Default for Config {
             relay: String::new(),
             relay_name: String::new(),
             relay_secret_file: String::new(),
+            relay_acme: String::new(),
+            acme_directory: String::new(),
             browser: String::new(),
             ffmpeg: "ffmpeg".into(),
             render_gate: String::new(),

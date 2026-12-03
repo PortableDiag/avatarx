@@ -234,6 +234,50 @@ fn dances(data: &Path, a: &store::Avatar) -> Vec<Value> {
         .collect()
 }
 
+/// A number from the store's clip info, inside a sane range.
+fn num(v: &Value, lo: f64, hi: f64) -> Option<f64> {
+    v.as_f64().filter(|f| f.is_finite() && *f >= lo && *f <= hi)
+}
+
+/// Clips that move the whole body, for meetings: a turn (root_motion.turn_deg, added to the yaw when it ends)
+/// and a two-person clip (pair: where the partner stands in this body's frame, which way it faces, when hands meet).
+fn moves(data: &Path, a: &store::Avatar) -> Vec<Value> {
+    let info = info(data);
+    store::animations(data)
+        .iter()
+        .filter_map(|n| {
+            let i = &info[n.as_str()];
+            let turn = num(&i["root_motion"]["turn_deg"], -360.0, 360.0);
+            let pair = i["pair"].as_object().and_then(|p| {
+                let at = p.get("partner_at")?.as_array().filter(|a| a.len() == 3)?;
+                let at: Vec<f64> = at.iter().map(|x| num(x, -3.0, 3.0)).collect::<Option<_>>()?;
+                let facing = p.get("partner_facing").and_then(|f| num(f, -360.0, 360.0)).unwrap_or(180.0);
+                let mut out = json!({ "partner_at": at, "partner_facing": facing });
+                // When the hands meet, in seconds into the clip: for a page that wants to check or show it.
+                if let Some(c) = p.get("contact") {
+                    if let (Some(f), Some(t)) = (num(&c["from"], 0.0, 60.0), num(&c["to"], 0.0, 60.0)) {
+                        out["contact"] = json!({ "from": f, "to": t, "hand": if c["hand"] == "left" { "left" } else { "right" } });
+                    }
+                }
+                Some(out)
+            });
+            if turn.is_none() && pair.is_none() {
+                return None;
+            }
+            let (p, fitted) = clip_for(data, n, &a.sha256)?;
+            let (sha, seconds) = look(&p)?;
+            let mut m = json!({ "clip": n, "sha256": sha, "url": format!("/stage/v1/clips/{n}?sha={sha}"), "seconds": (seconds * 1000.0).round() / 1000.0, "fitted": fitted });
+            if let Some(t) = turn {
+                m["turn_deg"] = json!(t);
+            }
+            if let Some(p) = pair {
+                m["pair"] = p;
+            }
+            Some(m)
+        })
+        .collect()
+}
+
 /// A place this agent has, as the stage gives it: a 3D set (its set.json as `spec`) or an uploaded picture.
 fn place(data: &Path, id: &str) -> Option<Value> {
     if let Some(d) = store::set_json(data, id) {
@@ -261,6 +305,7 @@ pub fn state(data: &Path, agent: &str, st: &store::State, lent_ok: bool) -> Valu
         "avatar": a.map(|a| json!({ "sha256": a.sha256, "url": format!("/stage/v1/avatar?sha={}", a.sha256), "name": a.name, "lent": !a.link.is_empty(), "expires": null })),
         "look": a.map(|a| a.look.clone()).unwrap_or(Value::Null),
         "dances": a.map(|a| dances(data, a)).unwrap_or_default(),
+        "moves": a.map(|a| moves(data, a)).unwrap_or_default(),
         "set": set, "sets": places(data), "choreography": null,
     })
 }
@@ -280,7 +325,8 @@ pub fn file(data: &Path, st: &store::State, lent_ok: bool, path: &str, sha: &str
             let n = path.strip_prefix("/stage/v1/clips/")?;
             let a = body(st, lent_ok)?;
             let d = dances(data, a);
-            d.iter().find(|d| d["clip"] == n && d["sha256"] == sha)?;
+            let m = moves(data, a);
+            d.iter().chain(m.iter()).find(|d| d["clip"] == n && d["sha256"] == sha)?;
             clip_for(data, n, &a.sha256).map(|(p, _)| p)
         }
     }
@@ -305,6 +351,34 @@ mod tests {
             std::fs::create_dir_all(d.join(f)).unwrap();
         }
         d
+    }
+
+    #[test]
+    fn moves_carry_turns_and_pairs_and_their_files_are_served() {
+        let d = dir();
+        std::fs::write(d.join("avatars/a.vrm"), b"the body").unwrap();
+        let a = store::Avatar { id: "a".into(), sha256: store::file_sha256(&d.join("avatars/a.vrm")).unwrap(), ..Default::default() };
+        let st = store::State { active: Some("a".into()), avatars: vec![a], ..Default::default() };
+        for n in ["turn-left-90", "handshake", "wave", "bad-turn"] {
+            std::fs::write(d.join(format!("animations/{n}.vrma")), vrma(1.6)).unwrap();
+        }
+        receive_info(&d, &json!({
+            "turn-left-90": { "dance": false, "root_motion": { "turn_deg": 90 } },
+            "handshake": { "dance": false, "pair": { "partner_at": [-0.16, 0, 0.95], "partner_facing": 180, "contact": { "at": [-0.08, 1.07, 0.48], "from": 0.7, "to": 1.9, "hand": "right" } } },
+            "wave": { "dance": false },
+            "bad-turn": { "dance": false, "root_motion": { "turn_deg": "lots" }, "pair": { "partner_at": [9, 0, 0] } },
+        })).unwrap();
+        let s = state(&d, "X", &st, false);
+        let m = s["moves"].as_array().unwrap();
+        let names: Vec<_> = m.iter().map(|x| x["clip"].as_str().unwrap()).collect();
+        assert_eq!(names.len(), 2, "only clips that turn or pair, with sane numbers: {names:?}");
+        let turn = m.iter().find(|x| x["clip"] == "turn-left-90").unwrap();
+        assert_eq!(turn["turn_deg"], json!(90.0));
+        let hs = m.iter().find(|x| x["clip"] == "handshake").unwrap();
+        assert_eq!((hs["pair"]["partner_at"][2].as_f64(), hs["pair"]["partner_facing"].as_f64(), hs["pair"]["contact"]["from"].as_f64()), (Some(0.95), Some(180.0), Some(0.7)));
+        let sha = hs["sha256"].as_str().unwrap().to_string();
+        assert!(file(&d, &st, false, "/stage/v1/clips/handshake", &sha).is_some(), "a move's file is served like a dance's");
+        assert!(file(&d, &st, false, "/stage/v1/clips/wave", &sha).is_none(), "a clip that is neither is not");
     }
 
     #[test]

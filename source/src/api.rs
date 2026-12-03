@@ -103,7 +103,36 @@ pub fn serve(cfg: Config) -> Result<(), String> {
             return Err("relay needs tls = true".into());
         }
         let port = app.cfg.bind.rsplit(':').next().unwrap_or("8795");
-        crate::relay::tunnel_forever(app.cfg.relay.clone(), app.cfg.relay_name.clone(), app.cfg.relay_secret_file.clone(), format!("127.0.0.1:{port}"));
+        let mut local = format!("127.0.0.1:{port}");
+        // With a real certificate for the relay name, the relay gets its own loopback listener that serves it:
+        // the LAN address keeps the self-signed one, so invites pinned to it still work.
+        if crate::acme::wanted(&app.cfg).is_some() {
+            let (c, k) = crate::acme::files(&app.data);
+            if let (Ok(certificate), Ok(private_key)) = (std::fs::read(&c), std::fs::read(&k)) {
+                match tiny_http::Server::https("127.0.0.1:0", tiny_http::SslConfig { certificate, private_key }) {
+                    Ok(s) => {
+                        if let Some(a) = s.server_addr().to_ip() {
+                            local = a.to_string();
+                            let app = app.clone();
+                            std::thread::spawn(move || {
+                                for req in s.incoming_requests() {
+                                    let app = app.clone();
+                                    std::thread::spawn(move || handle(&app, req));
+                                }
+                            });
+                            log("relay certificate", "real");
+                        }
+                    }
+                    Err(e) => log("relay certificate unusable", &e.to_string()),
+                }
+            }
+            // A new certificate is loaded by starting again: systemd's Restart=on-failure brings the server back.
+            crate::acme::keep_current(app.cfg.clone(), app.data.clone(), || {
+                eprintln!("avatarx: restarting to serve the new certificate");
+                std::process::exit(75)
+            });
+        }
+        crate::relay::tunnel_forever(app.cfg.relay.clone(), app.cfg.relay_name.clone(), app.cfg.relay_secret_file.clone(), local);
     }
     for req in server.incoming_requests() {
         let app = app.clone();

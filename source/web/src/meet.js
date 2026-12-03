@@ -48,6 +48,16 @@ export function addressed(text, members, { gaze = null, floor = null } = {}) {
   return members.length ? [members[0].name] : [];
 }
 
+// The one tool a meeting adds to each agent's voice: the room carries it out, so the agent's own tools are not asked.
+const MOVE_TOOL = (others) => ({
+  type: 'function', name: 'meet_move',
+  description: `In this meeting, when your owner asks you to turn to someone, shake hands or high-five with another agent here (${others.join(', ') || 'none'}): do it with this, not ask_agent. Then say a few words.`,
+  parameters: { type: 'object', properties: {
+    move: { type: 'string', enum: ['face', 'handshake', 'high_five'] },
+    with: { type: 'string', description: 'who: an agent here by name, or "owner" for the person who owns you' },
+  }, required: ['move', 'with'] },
+});
+
 export class Meeting {
   // o: { scene, renderer, camera, api, addMsg, report, self: () => ({ vrm, motion, agent }), viewer: () => z of the owner }
   constructor(o) {
@@ -76,6 +86,8 @@ export class Meeting {
     this.on = true;
     this.place();
     window.__meeting = () => this.snapshot();
+    window.__meetMove = (who, move, withWhom) => this.move(this.member(who), move, withWhom);
+    this.api('GET', '/api/meet/g/self/state').then((st) => { this.ownMoves = new Map((st.stage?.moves || []).map((d) => [d.clip, d])); }).catch(() => {});
     const loads = this.members.filter((m) => !m.own).map((m) => this.load(m).catch((err) => {
       m.error = err.message;
       this.addMsg('error', `${m.agent} could not join: ${err.message}`);
@@ -105,11 +117,121 @@ export class Meeting {
     for (const m of this.members) if (m.vrm) { m.vrm.scene.position.set(m.seat.x, 0, m.seat.z); m.vrm.scene.rotation.y = m.seat.yaw; }
   }
 
+  // --- moves: facing someone, and two-person clips (a handshake, a high five) ----------------------------------
+
+  bodyOf(m) { return m?.own ? this.self().vrm : m?.vrm; }
+  motionOf(m) { return m?.own ? this.self().motion : m?.motion; }
+  movesOf(m) { return (m?.own ? this.ownMoves : m?.moves) || new Map(); }
+  // How tall a body stands: its head's height above its feet, plus the top of the head.
+  heightOf(v) {
+    const h = v?.humanoid?.getNormalizedBoneNode('head')?.getWorldPosition(new THREE.Vector3());
+    return h ? Math.max(0.8, h.y - v.scene.position.y + 0.12) : 1.7;
+  }
+
+  seatOf(m) { return m.own ? { x: 0, z: 0, yaw: 0 } : m.seat; }
+
+  // Slide a body to {x, z, yaw} over `secs`, the short way round; resolves when it is there.
+  glide(m, to, secs = 0.8) {
+    const v = this.bodyOf(m);
+    if (!v) return Promise.resolve();
+    const from = { x: v.scene.position.x, z: v.scene.position.z, yaw: v.scene.rotation.y };
+    const d = Math.atan2(Math.sin(to.yaw - from.yaw), Math.cos(to.yaw - from.yaw));
+    return new Promise((done) => { m.glide = { from, to: { ...to, yaw: from.yaw + d }, t: 0, secs: Math.max(0.05, secs), done }; });
+  }
+
+  stepGlide(m, dt) {
+    const g = m.glide, v = this.bodyOf(m);
+    if (!g || !v) return;
+    g.t = Math.min(g.secs, g.t + dt);
+    const k = g.t / g.secs, e = k * k * (3 - 2 * k);
+    v.scene.position.set(g.from.x + (g.to.x - g.from.x) * e, 0, g.from.z + (g.to.z - g.from.z) * e);
+    v.scene.rotation.y = g.from.yaw + (g.to.yaw - g.from.yaw) * e;
+    if (k >= 1) { m.glide = null; g.done(); }
+  }
+
+  // Play one of m's clips to its end; a held one (a turn) hands its last frame to onEnd.
+  playMove(m, name, opts = {}) {
+    const mo = this.motionOf(m);
+    if (!mo) return Promise.reject(new Error('no body'));
+    return new Promise((done, fail) => {
+      mo.playClip(name, 0, { hold: !!opts.hold, onEnd: () => { try { opts.onEnd?.(); } finally { done(); } } }).catch(fail);
+    });
+  }
+
+  // Turn to face a point: a turn clip for the bulk of it where m has one, then a short slide for the rest.
+  async face(m, at) {
+    const v = this.bodyOf(m);
+    if (!v || !at) return;
+    const want = Math.atan2(at.x - v.scene.position.x, at.z - v.scene.position.z);
+    let d = Math.atan2(Math.sin(want - v.scene.rotation.y), Math.cos(want - v.scene.rotation.y));
+    const turns = [...this.movesOf(m).values()].filter((x) => typeof x.turn_deg === 'number');
+    const best = turns.sort((a, b) => Math.abs(d - a.turn_deg * Math.PI / 180) - Math.abs(d - b.turn_deg * Math.PI / 180))[0];
+    if (best && Math.abs(d) > 0.6 && Math.abs(d - best.turn_deg * Math.PI / 180) < Math.abs(d)) {
+      const turn = best.turn_deg * Math.PI / 180;
+      await this.playMove(m, best.clip, { hold: true, onEnd: () => { v.scene.rotation.y += turn; } });
+      d -= turn;
+    }
+    if (Math.abs(d) > 0.02) await this.glide(m, { x: v.scene.position.x, z: v.scene.position.z, yaw: v.scene.rotation.y + d }, Math.min(1, 0.25 + Math.abs(d) * 0.4));
+  }
+
+  where(name) {
+    if (name === 'owner' || name === 'me') return this.viewerAt || null;
+    const b = this.bodyOf(this.member(name) || this.members.find((x) => x.agent?.toLowerCase() === String(name || '').toLowerCase()));
+    return b ? b.scene.position.clone() : null;
+  }
+
+  // m does `move` with `withWhom`: "face" anyone (or the owner), or a two-person clip with another agent here.
+  async move(m, move, withWhom) {
+    if (!m) throw new Error('no such member');
+    if (m.moving) throw new Error(`${m.agent} is already moving`);
+    const other = this.member(withWhom) || this.members.find((x) => x.agent?.toLowerCase() === String(withWhom || '').toLowerCase());
+    m.moving = true;
+    try {
+      if (move === 'face') {
+        const at = this.where(other ? other.name : withWhom);
+        if (!at) throw new Error(`no one called ${withWhom} is here`);
+        await this.face(m, at);
+        return `${m.agent} turned to face ${other ? other.agent : 'you'}`;
+      }
+      const name = String(move || '').replace(/_/g, '-');
+      const mine = this.movesOf(m).get(name);
+      if (!mine?.pair) throw new Error(`${m.agent} has no ${name} that two can do`);
+      if (!other || other === m) throw new Error(`${name} needs another agent here: ${this.room().filter((a) => a !== m.agent).join(', ') || 'none'}`);
+      if (other.moving) throw new Error(`${other.agent} is busy moving`);
+      if (!this.movesOf(other).get(name)) throw new Error(`${other.agent} has no ${name}`);
+      other.moving = true;
+      try {
+        const a = this.bodyOf(m), b = this.bodyOf(other);
+        // They meet halfway, a step toward the owner (clear of whoever stands between them, and seen side on), as far
+        // apart as the clip wants for their real size (it is made for 1.7 m bodies), m's partner where the clip puts it.
+        const scale = Math.min(1.3, Math.max(0.6, (this.heightOf(a) + this.heightOf(b)) / 2 / 1.7));
+        const [px, , pz] = mine.pair.partner_at.map((v) => v * scale);
+        const pa = a.scene.position, pb = b.scene.position;
+        const along = Math.atan2(pb.x - pa.x, pb.z - pa.z);
+        const y = along - Math.atan2(px, pz), c = Math.cos(y), s = Math.sin(y);
+        const vec = { x: px * c + pz * s, z: -px * s + pz * c };
+        const mid = { x: (pa.x + pb.x) / 2, z: (pa.z + pb.z) / 2 };
+        const to = this.viewerAt ? { x: this.viewerAt.x - mid.x, z: this.viewerAt.z - mid.z } : { x: 0, z: 1 };
+        const len = Math.hypot(to.x, to.z) || 1, step = Math.min(0.9, len * 0.4);
+        mid.x += to.x / len * step; mid.z += to.z / len * step;
+        await Promise.all([
+          this.glide(m, { x: mid.x - vec.x / 2, z: mid.z - vec.z / 2, yaw: y }, 1.0),
+          this.glide(other, { x: mid.x + vec.x / 2, z: mid.z + vec.z / 2, yaw: y + (mine.pair.partner_facing ?? 180) * Math.PI / 180 }, 1.0),
+        ]);
+        await Promise.all([this.playMove(m, name), this.playMove(other, name)]);
+        const back = this.seatOf(other), mineSeat = this.seatOf(m);
+        await Promise.all([this.glide(other, back, 1.0), this.glide(m, mineSeat, 0.8)]);
+        return `${m.agent} and ${other.agent} did ${name}`;
+      } finally { other.moving = false; }
+    } finally { m.moving = false; }
+  }
+
   async load(m) {
     const st = await this.api('GET', `/api/meet/g/${m.name}/state`);
     m.agent = st.agent || m.agent;
     m.voiceOk = !!st.voice;
     m.dances = new Map((st.stage?.dances || []).map((d) => [d.clip, d.sha256]));
+    m.moves = new Map((st.stage?.moves || []).map((d) => [d.clip, d]));
     const a = st.stage?.avatar;
     if (!a) throw new Error('it has no body to show');
     const r = await fetch(`/api/meet/g/${m.name}/file?path=/stage/v1/avatar&sha=${a.sha256}`);
@@ -140,7 +262,7 @@ export class Meeting {
   }
 
   async clip(m, name) {
-    const sha = m.dances?.get(name);
+    const sha = m.dances?.get(name) || m.moves?.get(name)?.sha256;
     if (!sha) throw new Error(`${m.agent} has no ${name}`);
     const r = await fetch(`/api/meet/g/${m.name}/file?path=/stage/v1/clips/${encodeURIComponent(name)}&sha=${sha}`);
     if (!r.ok) throw new Error(`the host answered ${r.status}`);
@@ -164,7 +286,9 @@ export class Meeting {
   // Every frame: guests look at you, blink, and move their mouths to their own voices.
   update(dt, viewerPos) {
     if (!this.on) return;
+    if (viewerPos) this.viewerAt = new THREE.Vector3(viewerPos.x, 0, viewerPos.z);
     for (const m of this.members) {
+      this.stepGlide(m, dt);
       if (m.own || !m.vrm) continue;
       const v = m.vrm;
       let level = m.analyser ? levelOf(m.analyser, m.levels) : 0;
@@ -359,6 +483,25 @@ export class Meeting {
   }
 
   async onAgent(m, e) {
+    if ((e.type === 'session.created' || e.type === 'session.updated') && !m.moveTool && this.movesOf(m).size) {
+      // Its own tools stay; this meeting adds one the room itself carries out.
+      m.moveTool = true;
+      const tools = (e.session?.tools || []).filter((t) => t.name !== 'meet_move');
+      this.send(m, { type: 'session.update', session: { type: 'realtime', tools: [...tools, MOVE_TOOL(this.room().filter((a) => a !== m.agent))] } });
+    }
+    if (e.type === 'response.function_call_arguments.done' && e.name === 'meet_move') {
+      let output;
+      if (!m.ownerTurn) output = 'Not done: only your owner may ask you to move.';
+      else {
+        try {
+          const a = JSON.parse(e.arguments || '{}');
+          output = await this.move(m, a.move, a.with);
+        } catch (err) { output = `Could not: ${err.message}`; }
+      }
+      this.send(m, { type: 'conversation.item.create', item: { type: 'function_call_output', call_id: e.call_id, output } });
+      this.send(m, { type: 'response.create', response: { tool_choice: 'none' } });
+      return;
+    }
     if (e.type === 'response.created') { m.speaking = true; this.floor = m.name; }
     if (e.type === 'response.done') m.speaking = false;
     if (e.type === 'response.output_audio_transcript.done' && e.transcript?.trim()) {
@@ -390,7 +533,7 @@ export class Meeting {
   snapshot() {
     return { on: this.on, id: this.id, floor: this.floor, voice: !!this.voice, followed: this.followed,
       members: this.members.map((m) => ({ name: m.name, agent: m.agent, loaded: m.own ? !!this.self().vrm : !!m.vrm, error: m.error || null,
-        seat: m.seat, voice: !!m.rt?.open, speaking: !!m.speaking, at: m.vrm ? m.vrm.scene.position.toArray() : null, yaw: m.vrm?.scene.rotation.y ?? null })) };
+        seat: m.seat, moves: [...this.movesOf(m).keys()], moving: !!m.moving, clip: this.motionOf(m)?.clip?.name || null, clipT: this.motionOf(m)?.clip?.t ?? null, voice: !!m.rt?.open, speaking: !!m.speaking, at: m.vrm ? m.vrm.scene.position.toArray() : null, yaw: m.vrm?.scene.rotation.y ?? null })) };
   }
 }
 

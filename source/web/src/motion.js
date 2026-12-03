@@ -485,12 +485,15 @@ export class Motion {
   }
 
   // seconds: the clip goes on for at least that long, in whole passes with no pause between them.
-  async playClip(name, seconds = 0) {
+  // opts.hold: no fade at the end, for a clip that ends somewhere else (a turn): its last frame hands over to
+  // opts.onEnd, which runs on the frame the clip lets go, so whoever moves the body does it with no visible jump.
+  async playClip(name, seconds = 0, opts = {}) {
     const clip = await this.boneClip(name);
     if (POLE_CLIP.test(name) && !this.poleAt.has(name)) this.poleAt.set(name, this.polePoint(clip));
     const at = this.poleAt.get(name);
     if (at) this.pole.position.set(at[0], 1.5, at[1]);
-    this.clip = { sample: sampler(clip, this.vrm.scene), fresh: true, t: 0, duration: clip.duration, total: clip.duration * Math.max(1, Math.ceil((seconds || 0) / (clip.duration || 1) - 1e-3)), name, pole: !!at };
+    this.clip = { sample: sampler(clip, this.vrm.scene), fresh: true, t: 0, duration: clip.duration, total: clip.duration * Math.max(1, Math.ceil((seconds || 0) / (clip.duration || 1) - 1e-3)), name, pole: !!at,
+      hold: !!opts.hold, onEnd: opts.onEnd || null };
     this.gesture = null;
     this.fidget = null;  // a fidget begun just before would otherwise play over the clip
   }
@@ -539,7 +542,9 @@ export class Motion {
     if (this.clip) {
       const c = this.clip;
       if (c.fresh) c.fresh = false; else c.t += dt;  // its first frame starts at 0: the frame that prepared it was long
-      const w = smooth(c.t / 0.5) * smooth((c.total - c.t) / 0.6);
+      const ending = c.t >= c.total;
+      // A held clip shows fully to its last frame; on the frame it ends, the body is handed back at once (onEnd).
+      const w = c.hold ? (ending ? 0 : smooth(c.t / 0.5)) : smooth(c.t / 0.5) * smooth((c.total - c.t) / 0.6);
       const keep = [];
       for (const b of Object.keys(this.hum?.humanBones || {})) {
         const n = this.node(b);
@@ -552,9 +557,12 @@ export class Motion {
         this.touched.add(b);
       }
       if (hips && hipsBefore) hips.position.lerpVectors(hipsBefore, hips.position, w);
-      if (c.t >= c.total) this.clip = null;
+      if (ending) {
+        this.clip = null;
+        try { c.onEnd?.(); } catch (err) { /* whoever moves the body never stops it */ }
+      }
     }
-    const clipWeight = this.clip ? smooth(this.clip.t / 0.5) * smooth((this.clip.total - this.clip.t) / 0.6) : 0;
+    const clipWeight = !this.clip ? 0 : this.clip.hold ? smooth(this.clip.t / 0.5) : smooth(this.clip.t / 0.5) * smooth((this.clip.total - this.clip.t) / 0.6);
     // Props follow whichever clip shows most: a clip, else the talk loop, else the standing loop.
     // A video (propsClipOnly) shows a prop only with its own move: a loop fading in at the end of a
     // spoken line made the mic pop in for a moment (owner, 2026-11-15).
