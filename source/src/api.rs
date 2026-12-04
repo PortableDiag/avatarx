@@ -601,14 +601,16 @@ fn handle(app: &App, req: tiny_http::Request) {
         ("GET", "/meet/v1/state") => {
             let st = app.store.lock().unwrap().state.clone();
             let voice = !app.cfg.openai_key_file.is_empty() && !app.store.lock().unwrap().voice(&app.cfg.realtime_voice).is_empty();
-            send(req, 200, json!({ "agent": app.cfg.agent_name, "version": VERSION, "voice": voice, "stage": crate::stage::state(&app.data, &app.cfg.agent_name, &st, false) }))
+            send(req, 200, json!({ "agent": app.cfg.agent_name, "version": VERSION, "voice": voice, "stage": crate::stage::state(&app.data, &app.cfg.agent_name, &st, app.cfg.stage_lent) }))
         }
+        // A body lent by the store shows in the owner's own meetings only with stage_lent, as on the stage; the
+        // host draws it and keeps no copy (the reply says it is lent).
         ("GET", "/meet/v1/file") => {
             let p = query_param(&url, "path").unwrap_or_default();
             if !p.starts_with("/stage/v1/") || p == "/stage/v1/state" {
                 return err(req, 404, "no such file");
             }
-            stage(app, req, &p, &url, false)
+            stage(app, req, &p, &url, app.cfg.stage_lent)
         }
         ("POST", "/meet/v1/voice") => {
             let mut req = req;
@@ -1427,9 +1429,12 @@ fn stage(app: &App, req: tiny_http::Request, path: &str, url: &str, lent: bool) 
         let _ = req.respond(with_security(tiny_http::Response::empty(304)).with_header(tag));
         return;
     }
+    let lent = path == "/stage/v1/avatar" && st.avatars.iter().any(|a| Some(&a.id) == st.active.as_ref() && !a.link.is_empty());
     match std::fs::File::open(&p) {
         Ok(f) => {
-            let _ = req.respond(with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", "application/octet-stream")).with_header(h("Cache-Control", "private, no-cache")).with_header(tag));
+            let mut r = with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", "application/octet-stream")).with_header(tag);
+            r = if lent { r.with_header(h("Cache-Control", "no-store")).with_header(h("X-Avatarx-Lent", "1")) } else { r.with_header(h("Cache-Control", "private, no-cache")) };
+            let _ = req.respond(r);
         }
         Err(e) => err(req, 500, &e.to_string()),
     }
@@ -1799,14 +1804,15 @@ fn meet_host(app: &App, req: tiny_http::Request, method: &str, path: &str, url: 
             ("GET", "state") => {
                 let st = app.store.lock().unwrap().state.clone();
                 let voice = !app.cfg.openai_key_file.is_empty() || !app.cfg.meet_voice_url.is_empty();
-                send(req, 200, json!({ "agent": app.cfg.agent_name, "version": VERSION, "voice": voice, "stage": crate::stage::state(&app.data, &app.cfg.agent_name, &st, false) }))
+                send(req, 200, json!({ "agent": app.cfg.agent_name, "version": VERSION, "voice": voice, "stage": crate::stage::state(&app.data, &app.cfg.agent_name, &st, true) }))
             }
+            // The page's own body, to its own owner: lent or not, it is the body this page already shows.
             ("GET", "file") => {
                 let p = query_param(url, "path").unwrap_or_default();
                 if !p.starts_with("/stage/v1/") || p == "/stage/v1/state" {
                     return err(req, 404, "no such file");
                 }
-                stage(app, req, &p, url, false)
+                stage(app, req, &p, url, true)
             }
             ("POST", "voice") => { let mut req = req; let v = read_json(&mut req).unwrap_or_default(); meet_voice(app, req, &v) }
             ("POST", "ask") => { let mut req = req; let v = read_json(&mut req).unwrap_or_default(); meet_ask(app, req, &v) }
@@ -1822,9 +1828,14 @@ fn meet_host(app: &App, req: tiny_http::Request, method: &str, path: &str, url: 
         ("GET", "file") => {
             let (p, sha) = (query_param(url, "path").unwrap_or_default(), query_param(url, "sha").unwrap_or_default());
             match crate::meet::file(&app.data, &g, &p, &sha) {
-                Ok(f) => match std::fs::File::open(&f) {
+                Ok((path, lent)) => match std::fs::File::open(&path) {
                     Ok(f) => {
-                        let _ = req.respond(with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", "application/octet-stream")).with_header(h("Cache-Control", "private, max-age=86400, immutable")));
+                        // A lent body: drawn, never kept. The open file is served, its name gone at once.
+                        if lent {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                        let cache = if lent { "no-store" } else { "private, max-age=86400, immutable" };
+                        let _ = req.respond(with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", "application/octet-stream")).with_header(h("Cache-Control", cache)));
                     }
                     Err(e) => err(req, 500, &e.to_string()),
                 },

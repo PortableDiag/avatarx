@@ -405,7 +405,8 @@ fn hex_sha(s: &str) -> bool {
 }
 
 /// A file the guest's state names, kept here by its sha256 so a body crosses the network once. The sha is checked.
-pub fn file(data: &Path, g: &Guest, path: &str, sha: &str) -> Result<PathBuf, String> {
+/// A body the guest says is lent (by the store) is not kept: the part file comes back to be served once and removed.
+pub fn file(data: &Path, g: &Guest, path: &str, sha: &str) -> Result<(PathBuf, bool), String> {
     use sha2::{Digest, Sha256};
     use std::io::{Read, Write};
     if !hex_sha(sha) {
@@ -419,11 +420,12 @@ pub fn file(data: &Path, g: &Guest, path: &str, sha: &str) -> Result<PathBuf, St
     let dir = data.join(CACHE);
     let out = dir.join(sha.to_ascii_lowercase());
     if out.exists() {
-        return Ok(out);
+        return Ok((out, false));
     }
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let q = format!("/meet/v1/file?path={}&sha={sha}", kind.replace('/', "%2F"));
     let resp = call(g, "GET", &q, None, Duration::from_secs(300))?;
+    let lent = resp.header("X-Avatarx-Lent") == Some("1");
     let mut r = resp.into_reader().take(MAX_FILE + 1);
     // Two bodies in one meeting often play the same clip (same file, same sha) at the same moment: each fetch
     // writes its own part file, and the rename (same bytes either way) lets the last one win.
@@ -450,8 +452,11 @@ pub fn file(data: &Path, g: &Guest, path: &str, sha: &str) -> Result<PathBuf, St
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("{} sent a file that is not the one named", g.agent));
     }
+    if lent {
+        return Ok((tmp, true));
+    }
     std::fs::rename(&tmp, &out).map_err(|e| e.to_string())?;
-    Ok(out)
+    Ok((out, false))
 }
 
 #[cfg(test)]

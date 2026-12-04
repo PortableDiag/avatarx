@@ -1242,7 +1242,7 @@ vr = new VR({
     if (!vr.ar) loadOwnerBody();
   },
   onExit: () => {
-    $('vr').textContent = 'VR'; $('ar').textContent = 'AR';
+    $('vr').textContent = vrReady ? 'Enter VR' : 'VR'; $('ar').textContent = 'AR';
     if (window.__avatar) { window.__avatar.vr = false; window.__avatar.ar = false; }
     if (stageSet.group) stageSet.group.visible = true;
     placeCamera(); resize();
@@ -1292,10 +1292,31 @@ window.__handsVsHips = () => {
 };
 window.__hips = () => { const n = vrm?.humanoid?.getNormalizedBoneNode('hips'); return n ? n.getWorldPosition(new THREE.Vector3()).toArray() : null; };
 window.__vrState = () => ({ presenting: renderer.xr.isPresenting, frames: vr.frames, rig: vr.rig.position.toArray(), rot: vr.rig.rotation.y, turned: vr.pivot.rotation.y, talk: !!call, hover: vr.hover?.label || null, buttons: vr.buttons.map((b) => b.label), lastGesture: window.__lastGesture || null });
-VR.supported().then((yes) => { $('vr').hidden = !yes; });
+// The VR button is always there: hidden, a headset the browser cannot see looked like a page with no VR at all.
+// It says plainly why VR cannot start, and lights up when the browser sees the headset (it may connect later).
+let vrReady = false;
+const vrCheck = () => VR.supported().then((yes) => {
+  vrReady = yes;
+  $('vr').hidden = false;
+  if (renderer.xr.isPresenting) return;
+  $('vr').textContent = yes ? 'Enter VR' : 'VR';
+  $('vr').classList.toggle('primary', yes);
+  $('vr').title = yes ? 'Put the headset on and press this' : 'This browser sees no headset yet: press for why';
+});
+vrCheck();
+try { navigator.xr?.addEventListener('devicechange', vrCheck); } catch { /* older browsers */ }
+setInterval(() => { if (!vrReady && !document.hidden) vrCheck(); }, 5000);
+function whyNoVr() {
+  if (!window.isSecureContext) return 'this page is not a secure page in this browser, so it may not use the headset. Open it at its https address.';
+  if (!navigator.xr) return 'this browser has no WebXR. Use Chrome or Edge on this PC (or the headset\'s own browser).';
+  return 'the browser sees no headset. Start the headset\'s PC app (Meta Quest Link, or SteamVR) and make it the active OpenXR runtime, connect the headset, then press VR again. The button turns into "Enter VR" when it is seen.';
+}
 VR.supported('immersive-ar').then((yes) => { $('ar').hidden = !yes; });
-$('vr').addEventListener('click', () => {
-  (renderer.xr.isPresenting ? Promise.resolve(vr.exit()) : vr.enter('vr')).catch((err) => addMsg('error', `VR did not start: ${err.message}`));
+$('vr').addEventListener('click', async () => {
+  if (renderer.xr.isPresenting) return vr.exit();
+  if (!vrReady) await vrCheck();
+  if (!vrReady) return addMsg('error', `VR can't start yet: ${whyNoVr()}`);
+  vr.enter('vr').catch((err) => addMsg('error', `VR did not start: ${err.message}`));
 });
 $('ar').addEventListener('click', () => {
   (renderer.xr.isPresenting ? Promise.resolve(vr.exit()) : vr.enter('ar')).catch((err) => addMsg('error', `AR did not start: ${err.message}`));

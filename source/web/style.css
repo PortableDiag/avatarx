@@ -16,6 +16,7 @@ button:hover { border-color: var(--pf-accent); }
 button:disabled { opacity: .5; cursor: default; }
 button[type=submit], #talk { background: var(--pf-accent); color: var(--pf-on-accent); border-color: var(--pf-accent); font-weight: 600; }
 #talk.on { background: var(--pf-highlight); border-color: var(--pf-highlight); }
+#vr.primary { background: var(--pf-accent); color: var(--pf-on-accent); border-color: var(--pf-accent); font-weight: 600; }
 #quick-new { white-space: nowrap; }
 #quick-new.armed { background: var(--pf-highlight); border-color: var(--pf-highlight); color: var(--pf-on-accent); }
 input, select, textarea { background: var(--pf-raised); border: 1px solid var(--pf-border); border-radius: 8px; padding: 8px 10px; width: 100%; }
