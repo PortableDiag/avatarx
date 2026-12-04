@@ -81,7 +81,18 @@ export class VR {
     this.mode = mode;
     const session = await navigator.xr.requestSession(mode === 'ar' ? 'immersive-ar' : 'immersive-vr', { optionalFeatures: ['local-floor', 'bounded-floor', 'hand-tracking'] });
     this.renderer.xr.setReferenceSpaceType('local-floor');
-    await this.renderer.xr.setSession(session);
+    // three draws into a projection layer wherever the browser offers one, without asking for the session's
+    // 'layers' feature. On a PC headset through Brave (2026-12-03) such a session never got one frame (the
+    // headset called the page not responding), while the older XRWebGLLayer drew at once (/vr-check: 0 frames
+    // against 702). So the page always takes XRWebGLLayer: three looks for createProjectionLayer only here.
+    const B = typeof XRWebGLBinding !== 'undefined' ? XRWebGLBinding.prototype : null;
+    const had = B && Object.getOwnPropertyDescriptor(B, 'createProjectionLayer');
+    if (had) delete B.createProjectionLayer;
+    try {
+      await this.renderer.xr.setSession(session);
+    } finally {
+      if (had) Object.defineProperty(B, 'createProjectionLayer', had);
+    }
   }
 
   exit() { this.renderer.xr.getSession()?.end(); }

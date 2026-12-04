@@ -37,7 +37,7 @@ pub enum Access {
 /// until someone opens it on purpose.
 pub fn access(method: &str, path: &str) -> Access {
     match (method, path) {
-        ("GET", "/" | "/app.js" | "/style.css" | "/favicon.svg") => Access::Public,
+        ("GET", "/" | "/app.js" | "/style.css" | "/favicon.svg" | "/vr-check" | "/vrcheck.js") => Access::Public,
         ("GET", "/api/health" | "/api/status") => Access::Public,
         ("POST", "/api/login" | "/api/setup") => Access::Public,
         // The render browser's one-time link: it carries its own token, checked in render_link.
@@ -347,6 +347,9 @@ fn handle(app: &App, req: tiny_http::Request) {
         ("GET", "/app.js") => asset(req, include_bytes!("../web/app.js"), "text/javascript; charset=utf-8"),
         ("GET", "/style.css") => asset(req, include_bytes!("../web/style.css"), "text/css; charset=utf-8"),
         ("GET", "/favicon.svg") => asset(req, include_bytes!("../web/favicon.svg"), "image/svg+xml"),
+        // A bare VR check: is it the headset and browser, or this page? (no data, nothing but a cube)
+        ("GET", "/vr-check") => asset(req, include_bytes!("../web/vrcheck.html"), "text/html; charset=utf-8"),
+        ("GET", "/vrcheck.js") => asset(req, include_bytes!("../web/vrcheck.js"), "text/javascript; charset=utf-8"),
         ("GET", "/api/health") => send(req, 200, json!({ "status": "ok", "version": VERSION })),
         ("GET", "/api/status") => status(app, req),
         ("POST", "/api/setup") => setup(app, req),

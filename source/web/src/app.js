@@ -1236,7 +1236,7 @@ resize();
 vr = new VR({
   renderer, scene, camera,
   onEnter: () => {
-    $(vr.ar ? 'ar' : 'vr').textContent = vr.ar ? 'Exit AR' : 'Exit VR'; window.__avatar.vr = true; window.__avatar.ar = !!vr.ar;
+    $(vr.ar ? 'ar' : 'vr').textContent = vr.ar ? 'Exit AR' : 'Exit VR'; if (window.__avatar) { window.__avatar.vr = true; window.__avatar.ar = !!vr.ar; }
     // In AR your own room is the room: the set steps aside.
     if (vr.ar && stageSet.group) stageSet.group.visible = false;
     if (!vr.ar) loadOwnerBody();
@@ -1296,6 +1296,8 @@ window.__vrState = () => ({ presenting: renderer.xr.isPresenting, frames: vr.fra
 // It says plainly why VR cannot start, and lights up when the browser sees the headset (it may connect later).
 let vrReady = false;
 const vrCheck = () => VR.supported().then((yes) => {
+  // With a headset there, your own VR body loads now, hidden, so Enter VR has nothing heavy left to do.
+  if (yes && state) setTimeout(() => loadOwnerBody(), 0);
   vrReady = yes;
   $('vr').hidden = false;
   if (renderer.xr.isPresenting) return;
@@ -1305,18 +1307,60 @@ const vrCheck = () => VR.supported().then((yes) => {
 });
 vrCheck();
 try { navigator.xr?.addEventListener('devicechange', vrCheck); } catch { /* older browsers */ }
-setInterval(() => { if (!vrReady && !document.hidden) vrCheck(); }, 5000);
+setInterval(() => {
+  if (!vrReady && !document.hidden) vrCheck();
+  else if (vrReady && state && !renderer.xr.isPresenting && ownerBody.id !== (localStorage.getItem('avatarx.ownerBody') || '')) loadOwnerBody();
+}, 5000);
 function whyNoVr() {
   if (!window.isSecureContext) return 'this page is not a secure page in this browser, so it may not use the headset. Open it at its https address.';
   if (!navigator.xr) return 'this browser has no WebXR. Use Chrome or Edge on this PC (or the headset\'s own browser).';
   return 'the browser sees no headset. Start the headset\'s PC app (Meta Quest Link, or SteamVR) and make it the active OpenXR runtime, connect the headset, then press VR again. The button turns into "Enter VR" when it is seen.';
 }
 VR.supported('immersive-ar').then((yes) => { $('ar').hidden = !yes; });
+// Each step of starting VR goes to the server's log (no words, no keys): a headset that hangs the page says where.
+function vrNote(kind, note) {
+  const body = JSON.stringify({ kind, note: String(note).slice(0, 200) });
+  if (!navigator.sendBeacon?.('/api/client-log', new Blob([body], { type: 'application/json' }))) report(kind, note);
+}
+function gpuName() {
+  try { const gl = renderer.getContext(), x = gl.getExtension('WEBGL_debug_renderer_info'); return x ? gl.getParameter(x.UNMASKED_RENDERER_WEBGL) : '?'; } catch { return '?'; }
+}
 $('vr').addEventListener('click', async () => {
   if (renderer.xr.isPresenting) return vr.exit();
   if (!vrReady) await vrCheck();
   if (!vrReady) return addMsg('error', `VR can't start yet: ${whyNoVr()}`);
-  vr.enter('vr').catch((err) => addMsg('error', `VR did not start: ${err.message}`));
+  const t0 = performance.now(), ms = () => Math.round(performance.now() - t0);
+  vrNote('vr_click', `${navigator.userAgent.replace(/^Mozilla\/5.0 /, '').slice(0, 110)} | ${gpuName()} | body ${ownerBody.vrm ? 'ready' : ownerBody.id ? 'loading' : 'none'}`);
+  let worst = 0;
+  const lt = (() => { try { const o = new PerformanceObserver((l) => l.getEntries().forEach((e) => { worst = Math.max(worst, e.duration | 0); })); o.observe({ type: 'longtask' }); return o; } catch { return null; } })();
+  // A session the headset never sends a frame to (seen on Windows in Chromium browsers: the first session of a page
+  // starts and gets no frames, the runtime calls the page not responding): end it and start again, twice at most.
+  const start = (tries) => vr.enter('vr').then(() => {
+    const session = renderer.xr.getSession(), f0 = vr.frames, vis = [session?.visibilityState];
+    session?.addEventListener('visibilitychange', () => vis.push(session.visibilityState));
+    // The browser's own frame count, beside the page's: no frames at all is the headset or browser, not this page.
+    let raw = 0; const count = () => { raw++; if (renderer.xr.getSession() === session && raw < 100000) session.requestAnimationFrame(count); };
+    session?.requestAnimationFrame(count);
+    const layer = session?.renderState.layers?.length ? 'projection layer' : session?.renderState.baseLayer ? 'XRWebGLLayer' : 'no layer';
+    vrNote('vr_started', `session in ${ms()} ms, ${session?.visibilityState}, try ${window.__vrRetried ? 2 : 1}`);
+    setTimeout(() => {
+      if (renderer.xr.getSession() !== session) return;
+      if (vr.frames === f0 && tries > 0) {
+        vrNote('vr_no_frames', `no frame in 4 s (browser frames ${raw}, ${layer}, ${vis.join('>')}): asked for a second press`); window.__vrRetried = true;
+        // A new session needs a click: the browser refuses one started on its own.
+        session.end().catch(() => {});
+        addMsg('error', 'The headset did not draw the page. Press Enter VR once more; a second start often works.');
+        return;
+      }
+      if (vr.frames === f0) {
+        vrNote('vr_no_frames', `still no frame (browser frames ${raw}, ${layer}, ${vis.join('>')}): gave up`);
+        addMsg('error', `The headset took the page but never asked it for a picture (it said: ${vis.join(' then ')}). Put the headset on, close the headset's own menu if it is open, and press Enter VR again.`);
+        vr.exit();
+      }
+      setTimeout(() => { lt?.disconnect(); vrNote('vr_first_10s', `frames ${vr.frames}, browser frames ${raw}, ${layer}, longest block ${worst} ms, ${vis.join('>')}`); }, 6000);
+    }, 4000);
+  });
+  start(window.__vrRetried ? 0 : 1).catch((err) => { lt?.disconnect(); vrNote('vr_failed', `${err.name}: ${err.message} after ${ms()} ms`); addMsg('error', `VR did not start: ${err.message}`); });
 });
 $('ar').addEventListener('click', () => {
   (renderer.xr.isPresenting ? Promise.resolve(vr.exit()) : vr.enter('ar')).catch((err) => addMsg('error', `AR did not start: ${err.message}`));
@@ -1336,11 +1380,27 @@ function xrHands() {
   return out;
 }
 const ownerBody = new OwnerBody(scene);
+// A body nobody has seen yet has its textures sent to the graphics chip and its shaders built on the first frame it
+// is drawn: for a big body that froze the page for seconds on Enter VR ("page not responding", 2026-12-03). Done
+// here ahead of time, the shaders without blocking the page where the browser can.
+async function warmUp(obj) {
+  if (!obj) return;
+  const was = obj.visible;
+  obj.visible = true;
+  try {
+    obj.traverse((o) => {
+      for (const m of [].concat(o.material || [])) for (const v of Object.values(m)) if (v?.isTexture) renderer.initTexture(v);
+    });
+    await renderer.compileAsync(obj, camera, scene);
+  } catch { /* drawing it will do the same, only later */ }
+  obj.visible = was;
+}
 async function loadOwnerBody() {
   const id = localStorage.getItem('avatarx.ownerBody') || '';
   const a = state?.avatars?.find((x) => x.id === id);
-  try { await ownerBody.load(a ? id : '', `/api/avatars/${id}/file`, a?.look); } catch (err) { addMsg('error', `Your body did not load: ${err.message}`); }
+  try { await ownerBody.load(a ? id : '', `/api/avatars/${id}/file`, a?.look); await warmUp(ownerBody.vrm?.scene); } catch (err) { addMsg('error', `Your body did not load: ${err.message}`); }
 }
+window.__warmUp = warmUp;
 let meetGuests = [];
 const meeting = new Meeting({
   scene, renderer, camera, api, addMsg, report,

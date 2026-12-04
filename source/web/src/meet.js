@@ -122,6 +122,24 @@ export class Meeting {
   bodyOf(m) { return m?.own ? this.self().vrm : m?.vrm; }
   motionOf(m) { return m?.own ? this.self().motion : m?.motion; }
   movesOf(m) { return (m?.own ? this.ownMoves : m?.moves) || new Map(); }
+  // How tall a body stands at rest, from its own bones (not the clip it plays): the rest heights of hips to head.
+  restHeight(v) {
+    const pose = v?.humanoid?.normalizedRestPose || {};
+    const y = ['hips', 'spine', 'chest', 'upperChest', 'neck', 'head'].reduce((t, b) => t + (pose[b]?.position?.[1] || 0), 0);
+    return y > 0.3 ? y : null;
+  }
+
+  // Every guest stands as tall as this page's own body: models are made at any scale (one came in a head taller).
+  matchSizes() {
+    const own = this.self()?.vrm, want = own && this.restHeight(own);
+    for (const m of this.members) {
+      if (m.own || !m.vrm) continue;
+      m.rest ??= this.restHeight(m.vrm);
+      const s = want && m.rest ? THREE.MathUtils.clamp(want / m.rest, 0.5, 2) : 1;
+      if (Math.abs(m.vrm.scene.scale.x - s) > 1e-3) m.vrm.scene.scale.setScalar(s);
+    }
+  }
+
   // How tall a body stands: its head's height above its feet, plus the top of the head.
   heightOf(v) {
     const h = v?.humanoid?.getNormalizedBoneNode('head')?.getWorldPosition(new THREE.Vector3());
@@ -287,6 +305,7 @@ export class Meeting {
   update(dt, viewerPos) {
     if (!this.on) return;
     if (viewerPos) this.viewerAt = new THREE.Vector3(viewerPos.x, 0, viewerPos.z);
+    this.matchSizes();
     for (const m of this.members) {
       this.stepGlide(m, dt);
       if (m.own || !m.vrm) continue;
@@ -533,7 +552,7 @@ export class Meeting {
   snapshot() {
     return { on: this.on, id: this.id, floor: this.floor, voice: !!this.voice, followed: this.followed,
       members: this.members.map((m) => ({ name: m.name, agent: m.agent, loaded: m.own ? !!this.self().vrm : !!m.vrm, error: m.error || null,
-        seat: m.seat, moves: [...this.movesOf(m).keys()], moving: !!m.moving, clip: this.motionOf(m)?.clip?.name || null, clipT: this.motionOf(m)?.clip?.t ?? null, voice: !!m.rt?.open, speaking: !!m.speaking, at: m.vrm ? m.vrm.scene.position.toArray() : null, yaw: m.vrm?.scene.rotation.y ?? null })) };
+        seat: m.seat, scale: m.vrm ? m.vrm.scene.scale.x : 1, rest: m.own ? this.restHeight(this.self().vrm) : this.restHeight(m.vrm), moves: [...this.movesOf(m).keys()], moving: !!m.moving, clip: this.motionOf(m)?.clip?.name || null, clipT: this.motionOf(m)?.clip?.t ?? null, voice: !!m.rt?.open, speaking: !!m.speaking, at: m.vrm ? m.vrm.scene.position.toArray() : null, yaw: m.vrm?.scene.rotation.y ?? null })) };
   }
 }
 
