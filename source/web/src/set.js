@@ -87,6 +87,54 @@ function shadowPatch() {
   return m;
 }
 
+// --- live surfaces (BnB #3910 8200) ---------------------------------------------------------------------------
+// A shader is a SaverX-style `mainImage(out vec4, in vec2)` in GLSL ES 3.00, drawn on a named node of the room, with
+// iTime, iResolution (the node's picture size) and any uniforms the set gives; its `audio` names uniforms that carry
+// the page's sound bands. One that does not compile here keeps the node's baked look, and is reported, never black.
+function glslType(v) { return Array.isArray(v) ? `vec${v.length}` : 'float'; }
+function declared(code, name) { return new RegExp(`\\buniform\\s+\\w+\\s+${name}\\b`).test(code); }
+export function shaderBody(code, sh) {
+  const want = { iTime: 'float', iResolution: 'vec3' };
+  for (const [k, v] of Object.entries(sh.uniforms || {})) want[k] = glslType(v);
+  for (const u of Object.values(sh.audio || {})) want[u] = 'float';
+  const decls = Object.entries(want).filter(([k]) => !declared(code, k)).map(([k, t]) => `uniform ${t} ${k};`).join('\n');
+  return `${decls}\nvarying vec2 vUv;\n${code}\n`;
+}
+let scratch = null;
+/** Does it compile? In a scratch WebGL2 context, as the page will build it; '' when it does, else the log. */
+export function shaderError(code, sh) {
+  if (!/\bmainImage\s*\(/.test(code)) return 'no mainImage(out vec4, in vec2)';
+  scratch ||= document.createElement('canvas').getContext('webgl2');
+  if (!scratch) return 'this browser has no WebGL2';
+  const body = shaderBody(code, sh).replace(/\bvarying\b/g, 'in');
+  const src = `#version 300 es\nprecision highp float;\nprecision highp int;\n${body}out vec4 o_;\nvoid main() { vec4 c = vec4(0.0); mainImage(c, vUv * iResolution.xy); o_ = c; }\n`;
+  const s = scratch.createShader(scratch.FRAGMENT_SHADER);
+  scratch.shaderSource(s, src);
+  scratch.compileShader(s);
+  const ok = scratch.getShaderParameter(s, scratch.COMPILE_STATUS);
+  const log = ok ? '' : (scratch.getShaderInfoLog(s) || 'it did not compile').trim().slice(0, 300);
+  scratch.deleteShader(s);
+  return log;
+}
+function shaderMaterial(code, sh, size) {
+  const uniforms = { iTime: { value: 0 }, iResolution: { value: new THREE.Vector3(size[0], size[1], 1) } };
+  for (const [k, v] of Object.entries(sh.uniforms || {})) uniforms[k] = { value: Array.isArray(v) ? new THREE[`Vector${v.length}`](...v) : v };
+  for (const u of Object.values(sh.audio || {})) uniforms[u] = { value: 0 };
+  return new THREE.ShaderMaterial({
+    uniforms,
+    vertexShader: 'varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: `${shaderBody(code, sh)}void main() { vec4 c = vec4(0.0); mainImage(c, vUv * iResolution.xy); gl_FragColor = vec4(c.rgb, 1.0); }`,
+    side: THREE.DoubleSide,
+  });
+}
+/** How much a loop moves with the sound: 1 in silence, up to 1 + its gains with every band full. */
+export function audioGain(audio, bands) {
+  if (!audio || !bands) return 1;
+  let g = 1;
+  for (const [k, v] of Object.entries(audio)) g += (Number(v) || 0) * (bands[k] || 0);
+  return g;
+}
+
 export class StageSet {
   constructor(scene, pageLights, maxTexture) {
     Object.assign(this, { scene, pageLights, maxTexture, doc: null, group: null, limits: null, shadow: null });
@@ -96,7 +144,7 @@ export class StageSet {
   /** Loads a set and puts it on the stage, unless another was asked for meanwhile; the one before it goes. */
   async load(doc, wanted = () => true) {
     const url = `/api/sets/${encodeURIComponent(doc.id)}/file?v=${doc.sha256.slice(0, 12)}`;
-    const mark = mainMark(doc), group = new THREE.Group(), world = new THREE.Group(), hide = [], loops = [];
+    const mark = mainMark(doc), group = new THREE.Group(), world = new THREE.Group(), hide = [], loops = [], shaders = [], shaderNotes = [];
     if (doc.kind === 'equirect') {
       const tex = await new THREE.TextureLoader().loadAsync(url);
       tex.colorSpace = THREE.SRGBColorSpace;
@@ -139,6 +187,25 @@ export class StageSet {
         o.traverse((m) => { if (m.isMesh) { m.userData.beam = true; m.renderOrder = 5; m.material.depthWrite = false; } });
       });
       world.add(room);
+      for (const [i, sh] of (doc.shaders || []).entries()) {
+        if (!sh.stored) continue;
+        const nodes = [];
+        room.traverse((o) => { if ((o.userData?.name ?? o.name) === sh.node || o.name === sh.node) nodes.push(o); });
+        if (!nodes.length) { shaderNotes.push({ node: sh.node, error: 'no such node' }); continue; }
+        let code = '';
+        try {
+          const r = await fetch(`/api/sets/${encodeURIComponent(doc.id)}/shader/${i}?v=${sh.stored.slice(7, 19)}`);
+          code = r.ok ? await r.text() : '';
+        } catch { /* left baked */ }
+        const error = code ? shaderError(code, sh) : 'not fetched';
+        shaderNotes.push({ node: sh.node, error });
+        if (error) continue;
+        let size = [512, 512];
+        nodes[0].traverse((m) => { const img = m.isMesh && m.material?.map?.image; if (img?.width && size[0] === 512) size = [img.width, img.height]; });
+        const mat = shaderMaterial(code, sh, size);
+        for (const n of nodes) n.traverse((m) => { if (m.isMesh) m.material = mat; });
+        shaders.push({ sh, mat });
+      }
     }
     const floor = doc.kind === 'equirect' ? 0 : doc.floor_y;
     const lights = (doc.lights || []).map((l) => {
@@ -161,7 +228,7 @@ export class StageSet {
     const old = this.group;
     if (!wanted()) { this.drop(group); return false; }
     if (old) this.clear();
-    Object.assign(this, { doc, group, hide, loops, t: 0, mark, shadow, limits: doc.camera[mark.id], solid: null, world, turn, floor, raise });
+    Object.assign(this, { doc, group, hide, loops, shaders, shaderNotes, t: 0, mark, shadow, limits: doc.camera[mark.id], solid: null, world, turn, floor, raise });
     this.pageLights.forEach((l, i) => { l.intensity = lights.length ? 0 : this.usual[i]; });
     this.scene.add(group);
     return true;
@@ -217,7 +284,7 @@ export class StageSet {
     if (!this.group) return;
     this.scene.remove(this.group);
     this.drop(this.group);
-    Object.assign(this, { doc: null, group: null, hide: [], loops: [], limits: null, shadow: null });
+    Object.assign(this, { doc: null, group: null, hide: [], loops: [], shaders: [], shaderNotes: [], limits: null, shadow: null });
     this.pageLights.forEach((l, i) => { l.intensity = this.usual[i]; });
   }
 
@@ -225,8 +292,13 @@ export class StageSet {
   update(camera, hips, height, inside = false, dt = 0) {
     if (!this.group) return;
     this.t += dt;
+    for (const { sh, mat } of this.shaders || []) {
+      mat.uniforms.iTime.value = this.t;
+      for (const [band, u] of Object.entries(sh.audio || {})) mat.uniforms[u].value = this.bands?.[band] || 0;
+    }
     if (!this.still) for (const x of this.loops) {
-      const v = loopAt(x.l, this.t);
+      const g = audioGain(x.l.audio, this.bands);
+      const v = x.l.type === 'frames' ? loopAt(x.l, this.t) : loopAt(x.l, this.t) * g;
       if (x.l.type === 'frames') for (const [map, base] of x.maps) map.offset.set(base.x + v[0], base.y + v[1]);
       else if (x.l.type === 'pulse') for (const [color, base] of x.colors) color.copy(base).multiplyScalar(v);
       else if (x.l.type === 'swing') {
@@ -239,7 +311,7 @@ export class StageSet {
     // After any turn of the same node: turn first, then move.
     if (!this.still) for (const x of this.loops) if (x.l.type === 'sway') {
       const turned = this.loops.find((y) => y.node === x.node && y.l.type === 'swing');
-      x.node.position.copy(turned?.moved || x.at).addScaledVector(x.axis, loopAt(x.l, this.t));
+      x.node.position.copy(turned?.moved || x.at).addScaledVector(x.axis, loopAt(x.l, this.t) * audioGain(x.l.audio, this.bands));
     }
     // World positions: in VR the camera rides a rig.
     const at = camera.getWorldPosition(new THREE.Vector3());

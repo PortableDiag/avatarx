@@ -7,6 +7,7 @@ import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 import { unzipSync } from 'three/examples/jsm/libs/fflate.module.js';
 import { Motion, forgetClip, GESTURES, setClipBody } from './motion.js';
 import { StageSet, fitDistance } from './set.js';
+import { Sound, Music } from './sound.js';
 import { lighten, capTextures, textureBudget, loadStarted, loadHeld } from './lite.js';
 import { VR } from './vr.js';
 import { Meeting, OwnerBody } from './meet.js';
@@ -159,7 +160,8 @@ ambience.loop = true;
 ambience.preload = 'auto';
 let ambVol = Number(localStorage.getItem('avatarx.ambVol') ?? 0.5);
 let ambMute = localStorage.getItem('avatarx.ambMute') === '1';
-function ambLevel() { ambience.volume = ambMute ? 0 : Math.min(1, ambVol * (ambience.dataset.gain ? Number(ambience.dataset.gain) : 1)); }
+let ambDuck = false;  // music is playing: the room's sound 6 dB down
+function ambLevel() { ambience.volume = ambMute ? 0 : Math.min(1, ambVol * (ambience.dataset.gain ? Number(ambience.dataset.gain) : 1) * (ambDuck ? 0.5 : 1)); }
 function playAmbience(doc) {
   const url = doc?.ambience?.file && !RENDER ? `/api/sets/${encodeURIComponent(doc.id)}/ambience?v=${(doc.ambience.sha256 || doc.sha256).slice(0, 12)}` : '';
   window.__ambience = url ? { url, set: doc.id, el: ambience } : null;  // for the tests
@@ -174,6 +176,30 @@ $('amb-vol').value = ambVol;
 $('amb-mute').checked = ambMute;
 $('amb-vol').addEventListener('input', () => { ambVol = Number($('amb-vol').value); localStorage.setItem('avatarx.ambVol', ambVol); if (ambMute && ambVol > 0) { ambMute = false; $('amb-mute').checked = false; localStorage.setItem('avatarx.ambMute', '0'); } ambLevel(); });
 $('amb-mute').addEventListener('change', () => { ambMute = $('amb-mute').checked; localStorage.setItem('avatarx.ambMute', ambMute ? '1' : '0'); ambLevel(); });
+
+// Music (BnB #3910 8200): the owner's own files (played from memory, never uploaded) or an https stream, on its own
+// volume. The room's sound ducks 6 dB under it, and the room hears whichever plays (music first) through one analyser.
+const sound = new Sound();
+const music = new Music(sound, musicChanged);
+music.setVolume(Number(localStorage.getItem('avatarx.musicVol') ?? 0.6));
+function musicChanged() {
+  const on = music.playing;
+  ambDuck = on;
+  $('music-toggle').disabled = !music.el.src;
+  $('music-toggle').textContent = on ? 'Pause' : 'Play';
+  $('music-now').textContent = music.error || (music.name ? `${on ? 'Playing' : 'Paused'}: ${music.name}` : '');
+  ambLevel();
+  if (sound.ctx) sound.hear(on && music.el.dataset.tapped ? music.el : ambience);
+}
+window.__music = () => ({ playing: music.playing, name: music.name, error: music.error, ambience: ambience.volume, hears: sound.listen === music.el ? 'music' : sound.listen === ambience ? 'ambience' : null });
+window.__bands = () => ({ ...sound.bands });
+$('music-vol').value = music.volume;
+$('music-vol').addEventListener('input', () => { music.setVolume(Number($('music-vol').value)); localStorage.setItem('avatarx.musicVol', music.volume); });
+$('music-file').addEventListener('change', () => { sound.start(); music.playFiles($('music-file').files); });
+$('music-url-go').addEventListener('click', () => { sound.start(); music.playUrl($('music-url').value.trim()); });
+$('music-toggle').addEventListener('click', () => music.toggle());
+// The graph starts on the first touch (a context made before one is suspended and would mute the room's sound).
+addEventListener('pointerdown', () => { if (sound.start()) musicChanged(); }, { once: true });
 
 // --- pointing: a click, tap or VR trigger on part of the room; the agent hears what it is with the next words ---
 let pointed = null;
@@ -379,7 +405,8 @@ function showSet(doc) {
     camera.updateProjectionMatrix();
     if (controls && !stageSet.doc) freeControls();
     if (vr) { if (vr.ar) vr.roomShown = !stageSet.doc; else vr.room.visible = !stageSet.doc; if (renderer.xr.isPresenting) vr.home(); }
-    window.__set = stageSet.doc ? { id: stageSet.doc.id, kind: stageSet.doc.kind } : null;
+    window.__set = stageSet.doc ? { id: stageSet.doc.id, kind: stageSet.doc.kind, shaders: stageSet.shaderNotes || [] } : null;
+    for (const n of stageSet.shaderNotes || []) if (n.error) report('set_shader', `${stageSet.doc.id} ${n.node}: ${n.error}`.slice(0, 200));
     fillRoomUses();
     pickIdle();
     orbited = false;
@@ -712,6 +739,7 @@ function animate() {
   }
   if (stageSet.group) {
     const hips = vrm?.humanoid?.getNormalizedBoneNode('hips')?.getWorldPosition(new THREE.Vector3());
+    stageSet.bands = sound.step(dt);
     stageSet.update(renderer.xr.isPresenting ? renderer.xr.getCamera() : camera, hips, framing.top || 1.6, renderer.xr.isPresenting, dt);
     if (controls && !renderer.xr.isPresenting) stageSet.clampControls(controls);
   }

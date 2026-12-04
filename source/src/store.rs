@@ -599,7 +599,7 @@ fn stored_zip(d: &[u8]) -> Result<Vec<(String, &[u8])>, String> {
     let end = (from..d.len().saturating_sub(21)).rev().find(|&o| d[o..].starts_with(b"PK\x05\x06")).ok_or_else(bad)?;
     let (count, mut at) = (u16at(end + 10).ok_or_else(bad)?, u32at(end + 16).ok_or_else(bad)?);
     if count > 8 {
-        return Err("a set's zip holds set.json and one media file".into());
+        return Err("a set's zip holds set.json, its media file, its sound and at most 4 shaders".into());
     }
     let mut out = Vec::new();
     for _ in 0..count {
@@ -698,8 +698,77 @@ fn check_set(v: &serde_json::Value) -> Result<(), String> {
         if !ok {
             return Err("set.json: a loop is frames (count, fps, cols, du, dv), pulse (min, max, period_s), sway (axis, amount_m, period_s) or swing (pivot, axis, angle_deg, period_s), on a node".into());
         }
+        if !l["audio"].is_null() && !audio_ok(&l["audio"], false) {
+            return Err("set.json: a loop's audio is {level|bass|mid|high: gain 0 to 1}".into());
+        }
+    }
+    // Live surfaces (BnB #3910 8200): up to 4 fragment shaders drawn on named nodes, each a file in the zip.
+    if let Some(sh) = v.get("shaders").filter(|x| !x.is_null()) {
+        let list = sh.as_array().filter(|a| a.len() <= MAX_SHADERS).ok_or("set.json: shaders is a list of at most 4")?;
+        for x in list {
+            let uniforms_ok = x["uniforms"].is_null() || x["uniforms"].as_object().is_some_and(|o| o.len() <= 16 && o.iter().all(|(k, v)| glsl_name(k) && (v.as_f64().is_some() || v.as_array().is_some_and(|a| (2..=4).contains(&a.len()) && a.iter().all(|n| n.as_f64().is_some())))));
+            let ok = x["node"].as_str().is_some_and(|n| !n.is_empty() && n.len() <= 64)
+                && x["file"].as_str().is_some_and(|f| f.ends_with(".glsl") && f.len() <= 64 && f != "set.json")
+                && (x["sha256"].is_null() || x["sha256"].as_str().is_some_and(|h| h.len() == 64))
+                && uniforms_ok
+                && (x["audio"].is_null() || audio_ok(&x["audio"], true));
+            if !ok {
+                return Err("set.json: a shader is {node, file (.glsl), sha256?, uniforms? {name: number or 2-4 numbers}, audio? {level|bass|mid|high: uniform name}}".into());
+            }
+        }
     }
     Ok(())
+}
+
+const MAX_SHADERS: usize = 4;
+const MAX_SHADER: usize = 64 * 1024;
+
+/// A GLSL identifier the page may declare (not gl_ or a reserved word's shape).
+fn glsl_name(k: &str) -> bool {
+    !k.is_empty() && k.len() <= 32 && !k.starts_with("gl_") && k.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// What a sound drives: on a shader each band names a uniform; on a loop each band is a gain from 0 to 1.
+fn audio_ok(a: &serde_json::Value, shader: bool) -> bool {
+    a.as_object().is_some_and(|o| !o.is_empty() && o.iter().all(|(k, v)| ["level", "bass", "mid", "high"].contains(&k.as_str())
+        && if shader { v.as_str().is_some_and(glsl_name) } else { v.as_f64().is_some_and(|g| (0.0..=1.0).contains(&g)) }))
+}
+
+/// A set's shader files from its zip: (stored name, text), each checked against its sha256 when given. One the zip
+/// lacks is left out (the node keeps its baked look).
+fn shaders_in(v: &serde_json::Value, files: &[(String, &[u8])]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    use sha2::{Digest, Sha256};
+    let mut out = vec![];
+    for x in v["shaders"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        let file = x["file"].as_str().unwrap_or_default();
+        let Some(bytes) = files.iter().find(|(n, _)| n == file).map(|f| f.1) else { continue };
+        if bytes.len() > MAX_SHADER || std::str::from_utf8(bytes).is_err() {
+            return Err(format!("shader {file}: text of at most {} KB", MAX_SHADER / 1024));
+        }
+        let sha: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+        if x["sha256"].as_str().is_some_and(|h| !h.eq_ignore_ascii_case(&sha)) {
+            return Err(format!("shader {file}: not the one set.json names (its sha256 differs)"));
+        }
+        out.push((format!("shader-{}.glsl", &sha[..16]), bytes.to_vec()));
+    }
+    Ok(out)
+}
+
+/// The text of a set's shader by its place in set.json's list, when the set brought it.
+pub fn shader_text(dir: &std::path::Path, id: &str, i: usize) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let v = set_json(dir, id)?;
+    let _ = v["shaders"].as_array()?.get(i)?;
+    let folder = dir.join("sets").join(set_id(id)?);
+    // Stored by its own sha: the i-th one set.json names is found by the file it was stored from.
+    let want = v["shaders"][i]["stored"].as_str()?;
+    let hex = want.strip_prefix("shader-")?.strip_suffix(".glsl")?;
+    if hex.len() != 16 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let t = std::fs::read(folder.join(want)).ok()?;
+    let sha: String = Sha256::digest(&t).iter().map(|b| format!("{b:02x}")).collect();
+    (want == format!("shader-{}.glsl", &sha[..16])).then(|| String::from_utf8(t).ok()).flatten()
 }
 
 /// A set as the store ships it: one zip of set.json and the media file it names. The same id replaces it.
@@ -732,6 +801,23 @@ pub fn receive_set(dir: &std::path::Path, body: &mut dyn Read) -> Result<serde_j
     };
     // Its sound, checked before anything is written: a refused one leaves what is there alone.
     let amb = ambience_in(&v, &files)?;
+    let shaders = shaders_in(&v, &files)?;
+    let mut v = v;
+    if let Some(list) = v["shaders"].as_array_mut() {
+        // Each entry keeps the name its text is stored under; one the zip lacked has none and is not drawn.
+        let mut it = shaders.iter();
+        for x in list.iter_mut() {
+            if let Some(o) = x.as_object_mut() {
+                o.remove("stored");  // only this server names where it keeps a file
+            }
+            let file = x["file"].as_str().unwrap_or_default().to_string();
+            if files.iter().any(|(n, _)| *n == file) {
+                if let Some((stored, _)) = it.next() {
+                    x["stored"] = serde_json::json!(stored);
+                }
+            }
+        }
+    }
     let folder = dir.join("sets").join(&id);
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let part = folder.join(format!("{}.part", random_hex(6)?));
@@ -752,10 +838,13 @@ pub fn receive_set(dir: &std::path::Path, body: &mut dyn Read) -> Result<serde_j
     if let Some((aname, bytes)) = &amb {
         put(aname, bytes)?;
     }
+    for (sname, text) in &shaders {
+        put(sname, text)?;
+    }
     put("set.json", &serde_json::to_vec(&v).unwrap_or_default())?;
     for f in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
         let n = f.file_name().to_string_lossy().to_string();
-        if n != "set.json" && n != name && amb.as_ref().map(|a| a.0.as_str()) != Some(n.as_str()) {
+        if n != "set.json" && n != name && amb.as_ref().map(|a| a.0.as_str()) != Some(n.as_str()) && !shaders.iter().any(|x| x.0 == n) {
             let _ = std::fs::remove_file(f.path());
         }
     }

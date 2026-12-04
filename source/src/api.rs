@@ -587,6 +587,17 @@ fn handle(app: &App, req: tiny_http::Request) {
                 Err(e) => err(req, 400, &e),
             }
         }
+        ("GET", p) if p.starts_with("/api/sets/") && p.contains("/shader/") => {
+            let rest = p.trim_start_matches("/api/sets/");
+            let (n, i) = rest.split_once("/shader/").unwrap_or_default();
+            match i.parse::<usize>().ok().and_then(|i| store::shader_text(&app.data, n, i)) {
+                Some(t) => {
+                    let r = with_security(tiny_http::Response::from_string(t)).with_header(h("Content-Type", "text/plain; charset=utf-8")).with_header(h("Cache-Control", "no-cache"));
+                    let _ = req.respond(r);
+                }
+                None => err(req, 404, "this set has no such shader"),
+            }
+        }
         ("GET", p) if p.starts_with("/api/sets/") && p.ends_with("/ambience") => {
             let n = p.trim_start_matches("/api/sets/").trim_end_matches("/ambience");
             match store::ambience_file(&app.data, n).and_then(|p| std::fs::File::open(&p).ok().map(|f| (p, f))) {
