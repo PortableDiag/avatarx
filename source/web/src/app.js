@@ -10,6 +10,7 @@ import { StageSet, fitDistance } from './set.js';
 import { lighten, capTextures, textureBudget, loadStarted, loadHeld } from './lite.js';
 import { VR } from './vr.js';
 import { Meeting, OwnerBody } from './meet.js';
+import { openMic, keepMic, mics, loudest } from './mic.js';
 import { wearLook } from './look.js';
 import { attach as puppetAttach, connect as puppetConnect } from './vendor/bnb-puppet-1.1.0.js';
 
@@ -418,6 +419,7 @@ function animate() {
   const t = elapsed;
   frames++;
   const head = vr?.update(dt) || null;
+  fitToViewer(head);
   if (meeting.on) meeting.update(dt, head || camera.position);
   ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, xrHands());
   if (vrm) {
@@ -557,6 +559,16 @@ function askVoice() {
   sel.focus();
 }
 window.__askVoice = askVoice;
+async function fillMics() {
+  const sel = $('mic-pick');
+  if (!sel || !navigator.mediaDevices?.enumerateDevices) return;
+  const list = await mics().catch(() => []);
+  const keep = localStorage.getItem('avatarx.mic') || '';
+  sel.replaceChildren(...[{ deviceId: '', label: 'The browser\'s default' }, ...list].map((d, i) => {
+    const o = document.createElement('option'); o.value = d.deviceId; o.textContent = d.label || `Microphone ${i}`; return o;
+  }));
+  sel.value = list.some((d) => d.deviceId === keep) ? keep : '';
+}
 function fillVoices() {
   const sel = $('voice-pick');
   sel.replaceChildren(...[{ name: '', sounds: '' }, ...state.voices].map((v) => {
@@ -639,7 +651,8 @@ function button(label, fn) {
 async function refresh() { state = await api('GET', '/api/state'); applyState(); }
 async function patch(p) { state = await api('PATCH', '/api/state', p); applyState(); }
 
-$('open-settings').addEventListener('click', () => { $('settings').hidden = false; $('pair-box').hidden = true; loadSessions(); loadMeetGuests(); });
+$('open-settings').addEventListener('click', () => { $('settings').hidden = false; $('pair-box').hidden = true; loadSessions(); loadMeetGuests(); fillMics(); });
+$('mic-pick').addEventListener('change', () => keepMic($('mic-pick').value));
 $('close-settings').addEventListener('click', () => { $('settings').hidden = true; });
 $('zoom').addEventListener('input', () => { state.zoom = +$('zoom').value; placeCamera(); });
 $('zoom').addEventListener('change', () => patch({ zoom: +$('zoom').value }));
@@ -1018,7 +1031,7 @@ async function startTalkOnce() {
   b.disabled = true; b.textContent = 'Connecting…';
   try {
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('this browser only gives a page the microphone on https or localhost');
-    const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const mic = await openMic();
     const { value, model } = await api('POST', '/api/voice/session');
     const pc = new RTCPeerConnection();
     call = { pc, mic, dc: null, ctx: null };
@@ -1049,6 +1062,8 @@ async function startTalkOnce() {
     b.textContent = 'Stop'; b.classList.add('on'); b.disabled = false;
     window.__voice = { up: true, events: [] };
     setMute(false); $('mute').hidden = false;
+    talkHealth(call);
+    findLiveMic(call);
   } catch (err) {
     report('talk_failed', err.name === 'NotAllowedError' ? 'microphone refused' : err.message);
     if (/no voice yet/.test(err.message || '')) askVoice();
@@ -1058,6 +1073,7 @@ async function startTalkOnce() {
 
 function stopTalk(note) {
   if (call) {
+    try { call.health?.(); } catch { /* best effort */ }
     call.mic.getTracks().forEach((t) => t.stop());
     call.pc.close();
     call.ctx?.close();
@@ -1087,8 +1103,67 @@ function setMute(on) {
 $('mute').addEventListener('click', () => { if (call) setMute(!call.muted); });
 
 let voiceBubble = null;
+// A microphone that gives only silence for 6 s while the call is up: try the others in turn and keep the first that
+// hears anything, swapped into the call without starting again. Stops once one is heard.
+async function findLiveMic(c) {
+  await new Promise((r) => setTimeout(r, 6000));
+  if (call !== c || c.heard) return;
+  const cur = c.mic.getAudioTracks()[0];
+  if (await loudest(c.mic, 1500) > 2 || call !== c) return;
+  const tried = new Set([cur?.getSettings?.().deviceId]);
+  for (const d of await mics()) {
+    if (tried.has(d.deviceId) || call !== c) continue;
+    tried.add(d.deviceId);
+    let s;
+    try { s = await openMic(d.deviceId); } catch { continue; }
+    const peak = await loudest(s, 2500);
+    if (peak > 2 && call === c) {
+      const sender = c.pc.getSenders().find((x) => x.track?.kind === 'audio');
+      await sender?.replaceTrack(s.getAudioTracks()[0]);
+      c.mic.getTracks().forEach((t) => t.stop());
+      c.mic = s;
+      keepMic(d.deviceId);
+      vrNote('mic_switched', `"${(cur?.label || '?').slice(0, 40)}" gave silence: now "${d.label.slice(0, 40)}" (peak ${peak})`);
+      addMsg('note', `Your microphone "${cur?.label || 'default'}" gave only silence, so this page now listens on "${d.label}" (kept for next time; Settings › Microphone to change).`);
+      fillMics();
+      return;
+    }
+    s.getTracks().forEach((t) => t.stop());
+  }
+  vrNote('mic_silent', `no microphone gave any sound (${tried.size} tried)`);
+  addMsg('error', 'No microphone on this computer gives any sound to the page. Check the one you speak into is on and not muted, then press Talk again.');
+}
+
+// What a call actually did, to the server's log (no words): the mic it got and whether it heard any sound, the
+// service's events by kind, and whether the reply played. "It never heard me" (2026-12-03) left nothing to go on.
+function talkHealth(c) {
+  const firstTrack = c.mic.getAudioTracks()[0];
+  let peak = 0, ctx = null, timer = null;
+  try {
+    ctx = new AudioContext();
+    const an = ctx.createAnalyser(); an.fftSize = 512;
+    let src = ctx.createMediaStreamSource(c.mic), on = c.mic;
+    src.connect(an);
+    const buf = new Uint8Array(an.fftSize);
+    timer = setInterval(() => {
+      if (c.mic !== on) { src.disconnect(); on = c.mic; src = ctx.createMediaStreamSource(on); src.connect(an); peak = 0; }  // the mic was swapped
+      an.getByteTimeDomainData(buf); for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
+    }, 100);
+  } catch { /* no level then */ }
+  const kinds = {};
+  c.kinds = kinds;
+  const send = (when) => {
+    const track = c.mic.getAudioTracks()[0];
+    const ev = Object.entries(kinds).map(([k, n]) => `${k.replace(/^(conversation\.item\.|input_audio_buffer\.|response\.)/, '')}:${n}`).join(' ').slice(0, 120);
+    vrNote('talk_health', `${when}: mic${c.mic.getAudioTracks()[0] !== firstTrack ? ' (switched)' : ''} "${(track?.label || '?').slice(0, 40)}" ${track?.readyState}${track?.muted ? ' muted' : ''}${track?.enabled === false ? ' off' : ''}, peak ${peak}/128, ${ctx?.state || 'no ctx'}, channel ${c.dc?.readyState}, reply audio ${$('voice').paused ? 'paused' : 'playing'}, events ${ev || 'none'}`);
+  };
+  setTimeout(() => { if (call === c) send('20 s'); }, 20000);
+  c.health = () => { clearInterval(timer); ctx?.close(); send('end'); };
+}
 async function onVoiceEvent(e) {
   window.__voice?.events.push(e.type);
+  if (call?.kinds) call.kinds[e.type] = (call.kinds[e.type] || 0) + 1;
+  if (call && e.type === 'input_audio_buffer.speech_started') call.heard = true;
   if (/speech_started|speech_stopped|response\.(created|done)|output_audio/.test(e.type)) lastVoice = performance.now();
   if (e.type === 'conversation.item.input_audio_transcription.completed' && e.transcript?.trim()) addMsg('you-said user', e.transcript.trim());
   if (e.type === 'response.output_audio_transcript.delta') {
@@ -1273,6 +1348,7 @@ vr = new VR({
       : [{ label: talkStarting ? 'Connecting' : call ? 'Stop' : 'Talk', fn: () => (talkStarting ? null : call ? stopTalk() : startTalk()) }, ...(meetGuests.length ? [{ label: 'Meet', fn: toggleMeeting }] : [])]),
     ...(call ? [{ label: call.muted ? 'Unmute' : 'Mute', fn: () => setMute(!call.muted) }] : []),
     ...(state?.sets?.length ? [{ label: 'Room', fn: nextRoom }] : [{ label: 'Nod', fn: () => playGesture('nod') }]),
+    { label: `Size ${vrSize}x`, fn: nextVrSize },
     { label: 'Exit', fn: () => vr.exit() },
   ],
   walk: (at, step) => stageSet.walk(at, step),
@@ -1400,6 +1476,30 @@ function xrHands() {
   });
   return out;
 }
+// In VR and AR the avatars stand as tall as you (from the headset's height; sitting, a standing adult is assumed),
+// times the size you chose: Settings › Size in VR, or the panel's Size button. On the screen they keep their own size.
+const VR_SIZES = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
+let vrSize = Number(localStorage.getItem('avatarx.vrSize')) || 1;
+let viewerEyes = 0, sizedRest = null;
+function setVrSize(x) { vrSize = x; localStorage.setItem('avatarx.vrSize', String(x)); if ($('vr-size')) $('vr-size').value = String(x); if (vr) vr.lastDrawn = ''; }
+function nextVrSize() { setVrSize(VR_SIZES[(VR_SIZES.indexOf(vrSize) + 1) % VR_SIZES.length]); }
+function fitToViewer(head) {
+  if (!vrm) return;
+  let s = 1;
+  if (renderer.xr.isPresenting && head) {
+    viewerEyes = Math.max(viewerEyes, Math.min(2.2, head.y));
+    const eyes = viewerEyes >= 1.3 ? viewerEyes : 1.6;
+    if (sizedRest?.v !== vrm) sizedRest = { v: vrm, h: meeting.restHeight(vrm) || 1.45 };
+    // The head bone sits a little below the eyes: put the avatar's eyes at yours.
+    s = THREE.MathUtils.clamp(((eyes - 0.06) * vrSize) / sizedRest.h, 0.2, 6);
+  } else viewerEyes = 0;
+  if (Math.abs(vrm.scene.scale.x - s) > 1e-3) vrm.scene.scale.setScalar(s);
+}
+$('vr-size').replaceChildren(...VR_SIZES.map((x) => { const o = document.createElement('option'); o.value = String(x); o.textContent = x === 1 ? 'Your height' : `${x} × your height`; return o; }));
+$('vr-size').value = String(vrSize);
+$('vr-size').addEventListener('change', () => setVrSize(Number($('vr-size').value)));
+window.__vrSize = () => ({ size: vrSize, eyes: viewerEyes, scale: vrm?.scene.scale.x ?? null });
+
 const ownerBody = new OwnerBody(scene);
 // A body nobody has seen yet has its textures sent to the graphics chip and its shaders built on the first frame it
 // is drawn: for a big body that froze the page for seconds on Enter VR ("page not responding", 2026-12-03). Done

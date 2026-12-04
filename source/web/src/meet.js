@@ -11,6 +11,7 @@ import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 import { Motion, parseClip, ArmIK } from './motion.js';
 import { wearLook } from './look.js';
 import { lighten, capTextures, textureBudget } from './lite.js';
+import { openMic } from './mic.js';
 
 const EVERYONE = /\b(everyone|everybody|all of you|you all|y'all|both of you|you two|you three|team)\b/i;
 const GAZE = 0.35;           // radians: how near the middle of your view an agent must be to count as looked at
@@ -131,7 +132,7 @@ export class Meeting {
 
   // Every guest stands as tall as this page's own body: models are made at any scale (one came in a head taller).
   matchSizes() {
-    const own = this.self()?.vrm, want = own && this.restHeight(own);
+    const own = this.self()?.vrm, want = own && this.restHeight(own) * own.scene.scale.x;  // the page's body as drawn (in VR: your height)
     for (const m of this.members) {
       if (m.own || !m.vrm) continue;
       m.rest ??= this.restHeight(m.vrm);
@@ -422,7 +423,7 @@ export class Meeting {
 
   async startVoice() {
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('this browser only gives a page the microphone on https or localhost');
-    const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const mic = await openMic();
     this.voice = { mic, ears: null, ctx: new AudioContext() };
     try {
       const ears = await this.api('POST', '/api/voice/transcribe');
