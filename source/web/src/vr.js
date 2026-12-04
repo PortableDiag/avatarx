@@ -35,15 +35,39 @@ export class VR {
     try { return !!navigator.xr && await navigator.xr.isSessionSupported(mode); } catch { return false; }
   }
 
+  // Under a plain background: a floor of the background's own colour that fades into it at the edge, so you stand
+  // somewhere that belongs to the sky (a grid read as a workshop floor under the nebula, 2026-12-03).
   buildRoom() {
-    const grid = new THREE.GridHelper(20, 40, 0x22d3ee, 0x1e2942);
-    grid.material.transparent = true; grid.material.opacity = 0.5;
-    const floor = new THREE.Mesh(new THREE.CircleGeometry(10, 48), new THREE.MeshStandardMaterial({ color: 0x0a0f1a, roughness: 1 }));
+    this.floorTex = new THREE.CanvasTexture(document.createElement('canvas'));
+    const floor = new THREE.Mesh(new THREE.CircleGeometry(6, 64), new THREE.MeshBasicMaterial({ map: this.floorTex, transparent: true, depthWrite: false }));
     floor.rotation.x = -Math.PI / 2;
     floor.position.y = -0.01;
     this.room = new THREE.Group();  // hidden in a set, which brings its own floor
-    this.room.add(grid, floor);
+    this.room.add(floor);
     this.world.add(this.room);
+    this.floorFor('nebula');
+  }
+
+  floorFor(name) {
+    const look = { nebula: ['#1a2348', 0.9, true], dusk: ['#3b2650', 0.9, false], studio: ['#b4bccb', 1, false], black: ['#16181d', 0.95, false] }[name] || ['#141a2a', 0.85, false];
+    if (this.floorLook === look) return;
+    this.floorLook = look;
+    const [color, alpha, stars] = look;
+    const c = this.floorTex.image; c.width = c.height = 512;
+    const g = c.getContext('2d'), r = g.createRadialGradient(256, 256, 0, 256, 256, 256);
+    r.addColorStop(0, color); r.addColorStop(0.55, color); r.addColorStop(1, `${color}00`);  // fades in its own colour, not through black
+    g.clearRect(0, 0, 512, 512); g.globalAlpha = alpha; g.fillStyle = r; g.fillRect(0, 0, 512, 512);
+    if (stars) {
+      // A few faint points in the floor, as if the platform were glass over the same space.
+      g.globalAlpha = 1;
+      for (let i = 0; i < 260; i++) {
+        const a = Math.random() * Math.PI * 2, d = Math.sqrt(Math.random()) * 230, x = 256 + Math.cos(a) * d, y = 256 + Math.sin(a) * d;
+        g.fillStyle = `rgba(200,215,255,${(0.15 + Math.random() * 0.45) * (1 - d / 256)})`;
+        g.fillRect(x, y, Math.random() < 0.15 ? 2 : 1, Math.random() < 0.15 ? 2 : 1);
+      }
+    }
+    this.floorTex.colorSpace = THREE.SRGBColorSpace;
+    this.floorTex.needsUpdate = true;
   }
 
   buildPanel() {

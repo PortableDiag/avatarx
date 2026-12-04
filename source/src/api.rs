@@ -1912,7 +1912,8 @@ pub fn voice_body(cfg: &Config, voice: &str, moves: &str) -> Value {
              ask_agent with what they asked, say a few words first if it may take a moment, then say its answer \
              in your own natural speech, keeping every fact. Never invent an answer instead. {body}"),
         "audio": {
-            "input": { "transcription": { "model": "gpt-4o-mini-transcribe" }, "turn_detection": { "type": "semantic_vad" } },
+            // A headset mic sits by the mouth; noise and the voice's own sound in the ear are not the owner speaking.
+            "input": { "transcription": { "model": "gpt-4o-mini-transcribe" }, "turn_detection": { "type": "semantic_vad", "eagerness": "low" }, "noise_reduction": { "type": "near_field" } },
             "output": { "voice": voice },
         },
         "tools": [{

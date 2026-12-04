@@ -252,6 +252,7 @@ function setBackground(name) {
   const set = (state.sets || []).find((x) => x.id === name);
   showSet(set);
   if (set) return;
+  vr?.floorFor(BACKGROUNDS[name] !== undefined ? name : 'picture');
   if (!(state.custom_backgrounds || []).includes(name)) {
     bg.name = '';
     scene.background = new THREE.Color(BACKGROUNDS[name] ?? BACKGROUNDS.nebula);
@@ -1259,7 +1260,9 @@ function talkHealth(c) {
   c.kinds = kinds;
   const send = (when) => {
     const track = c.mic.getAudioTracks()[0];
-    const ev = Object.entries(kinds).map(([k, n]) => `${k.replace(/^(conversation\.item\.|input_audio_buffer\.|response\.)/, '')}:${n}`).join(' ').slice(0, 120);
+    // The counts that say how a call went: turns heard, replies begun, finished and cut off, words transcribed.
+    const k = (n) => kinds[n] || 0;
+    const ev = `heard ${k('input_audio_buffer.speech_started')}, transcribed ${k('conversation.item.input_audio_transcription.completed')}, replies ${k('response.created')}, cut ${c.cut || 0}, tools ${k('response.function_call_arguments.done')}`;
     vrNote('talk_health', `${when}: mic${c.mic.getAudioTracks()[0] !== firstTrack ? ' (switched)' : ''} "${(track?.label || '?').slice(0, 40)}" ${track?.readyState}${track?.muted ? ' muted' : ''}${track?.enabled === false ? ' off' : ''}, peak ${peak}/128, ${ctx?.state || 'no ctx'}, channel ${c.dc?.readyState}, reply audio ${$('voice').paused ? 'paused' : 'playing'}, events ${ev || 'none'}`);
   };
   setTimeout(() => { if (call === c) send('20 s'); }, 20000);
@@ -1280,8 +1283,10 @@ async function onVoiceEvent(e) {
   // A reply under way: a tool's answer waits for it to end (the owner may speak again while the agent thinks, and the
   // service starts that reply itself), instead of asking for a second one ("conversation_already_has_active_response").
   if (call && e.type === 'response.created') call.replying = true;
+  if (call && e.type === 'response.done' && e.response?.status === 'cancelled') call.cut = (call.cut || 0) + 1;
   if (call && e.type === 'response.done') { call.replying = false; const next = call.afterReply; call.afterReply = null; next?.(); }
-  if (e.type === 'error' && e.error?.code === 'conversation_already_has_active_response') { report('voice_error', e.error.code); return; }
+  // Already answering (the owner spoke again as a reply began): the new turn waits for it; nothing failed.
+  if (e.type === 'error' && e.error?.code === 'conversation_already_has_active_response') return;
   if (e.type === 'error') { report('voice_error', e.error?.code || e.error?.type || 'error'); addMsg('error', e.error?.message || 'voice error'); }
   if (e.type === 'response.function_call_arguments.done' && e.name === 'ask_agent') {
     lastVoice = performance.now();
@@ -1444,6 +1449,7 @@ vr = new VR({
   renderer, scene, camera,
   onPoint: (ray) => { const p = pick(ray, { set: stageSet, body: vrm?.scene, agent: status?.agent }); if (p) setPointed(p); },
   onEnter: () => {
+    vr.floorFor(BACKGROUNDS[state?.background] !== undefined ? state.background : 'picture');
     $(vr.ar ? 'ar' : 'vr').textContent = vr.ar ? 'Exit AR' : 'Exit VR'; if (window.__avatar) { window.__avatar.vr = true; window.__avatar.ar = !!vr.ar; }
     // In AR your own room is the room: the set steps aside.
     if (vr.ar && stageSet.group) stageSet.group.visible = false;

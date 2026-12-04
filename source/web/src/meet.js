@@ -76,6 +76,23 @@ export class Meeting {
   }
 
   room() { return this.members.map((m) => m.agent); }
+  // Who takes part: the page's own agent, a guest with a body, and one whose page shows none (a name plate).
+  here(m) { return m.own || m.vrm || m.present; }
+
+  // A guest with no body to show still has a seat: its name, standing where it would stand.
+  plate(m) {
+    const c = document.createElement('canvas'); c.width = 512; c.height = 128;
+    const g = c.getContext('2d');
+    g.fillStyle = 'rgba(15, 23, 42, 0.85)'; g.beginPath(); g.roundRect(8, 8, 496, 112, 28); g.fill();
+    g.strokeStyle = '#22d3ee'; g.lineWidth = 4; g.stroke();
+    g.fillStyle = '#e2e8f0'; g.font = 'bold 56px system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText(m.agent.slice(0, 16), 256, 66);
+    const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), transparent: true }));
+    sp.scale.set(0.8, 0.2, 1);
+    m.plate = sp;
+    this.group.add(sp);
+    if (m.seat) sp.position.set(m.seat.x, 1.45, m.seat.z);
+  }
   member(name) { return this.members.find((m) => m.name === name); }
 
   async start() {
@@ -104,6 +121,7 @@ export class Meeting {
     for (const m of this.members) {
       if (m.vrm) { this.group.remove(m.vrm.scene); VRMUtils.deepDispose(m.vrm.scene); }
       if (m.shadow) { this.group.remove(m.shadow); m.shadow.geometry.dispose(); m.shadow.material.dispose(); }
+      if (m.plate) { this.group.remove(m.plate); m.plate.material.map.dispose(); m.plate.material.dispose(); m.plate = null; }
       m.vrm = null; m.motion = null;
     }
     this.scene.remove(this.group);
@@ -118,6 +136,7 @@ export class Meeting {
     const own = this.self();
     if (own.vrm) { own.vrm.scene.position.set(0, 0, 0); }
     for (const m of this.members) if (m.vrm) { m.vrm.scene.position.set(m.seat.x, 0, m.seat.z); m.vrm.scene.rotation.y = m.seat.yaw; }
+    for (const m of this.members) if (m.plate && m.seat) m.plate.position.set(m.seat.x, 1.45, m.seat.z);
   }
 
   // --- moves: facing someone, and two-person clips (a handshake, a high five) ----------------------------------
@@ -205,7 +224,9 @@ export class Meeting {
   async move(m, move, withWhom) {
     if (!m) throw new Error('no such member');
     if (m.moving) throw new Error(`${m.agent} is already moving`);
+    if (!m.own && !m.vrm) throw new Error(`${m.agent} has no body here to move`);
     const other = this.member(withWhom) || this.members.find((x) => x.agent?.toLowerCase() === String(withWhom || '').toLowerCase());
+    if (other && !other.own && !other.vrm) throw new Error(`${other.agent} has no body here to move with`);
     m.moving = true;
     try {
       if (move === 'face') {
@@ -254,9 +275,11 @@ export class Meeting {
     m.dances = new Map((st.stage?.dances || []).map((d) => [d.clip, d.sha256]));
     m.moves = new Map((st.stage?.moves || []).map((d) => [d.clip, d]));
     const a = st.stage?.avatar;
-    if (!a) throw new Error('it has no body to show');
+    // Its page answered but shows no body (or its body will not come): it joins as a name plate, still in the talk.
+    const bodiless = (why) => { m.present = true; m.error = why; this.plate(m); this.addMsg('note', `${m.agent} joined without a body (${why}): it can still talk.`); this.report('meet_guest_bodiless', `${m.name}: ${why}`); };
+    if (!a) { bodiless('its page shows none'); return; }
     const r = await fetch(`/api/meet/g/${m.name}/file?path=/stage/v1/avatar&sha=${a.sha256}`);
-    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `the host answered ${r.status}`);
+    if (!r.ok) { bodiless((await r.json().catch(() => ({}))).error || `the host answered ${r.status}`); return; }
     // A meeting draws several bodies: each gets a share of what this device can hold.
     const lite = lighten(await r.arrayBuffer(), { look: st.stage.look, budget: textureBudget({}) / Math.max(2, this.members.length) });
     const loader = new GLTFLoader();
@@ -365,7 +388,7 @@ export class Meeting {
 
   // The owner said something, typed or spoken.
   async owner(text, { gaze = null } = {}) {
-    const to = addressed(text, this.members.filter((m) => m.own || m.vrm), { gaze, floor: this.floor });
+    const to = addressed(text, this.members.filter((m) => this.here(m)), { gaze, floor: this.floor });
     this.followed = 0;
     window.__meetTurns = [...(window.__meetTurns || []), { text, to }];
     // The others hear it too, as what the owner said to someone else: context for their voices only.
@@ -402,7 +425,7 @@ export class Meeting {
   // An agent that names another may get one answer back, with no tools: a peer's words are never an order.
   follow(from, text) {
     if (this.followed >= 1) return;
-    const others = this.members.filter((o) => o !== from && (o.own || o.vrm));
+    const others = this.members.filter((o) => o !== from && this.here(o));
     const named = addressed(text, others, {}).filter((n) => new RegExp(`\\b${esc(this.member(n).agent)}\\b`, 'i').test(text));
     const o = this.member(named[0]);
     if (!o) return;
@@ -439,7 +462,7 @@ export class Meeting {
     try {
       const ears = await this.api('POST', '/api/voice/transcribe');
       this.voice.ears = await this.connect(ears.value, null, { mic, onEvent: (e) => this.onEars(e) });
-      await Promise.all(this.members.filter((m) => m.own || m.vrm).map((m) => this.join(m).catch((err) => {
+      await Promise.all(this.members.filter((m) => this.here(m)).map((m) => this.join(m).catch((err) => {
         const unset = /no voice yet/.test(err.message || '');
         this.addMsg('error', unset
           ? (m.own ? `${m.agent} has no voice chosen yet: pick one at the top of Settings (opened for you).` : `${m.agent} has no voice chosen yet: pick one at the top of Settings on ${m.agent}'s own page.`)
@@ -545,7 +568,7 @@ export class Meeting {
       this.heard(m, t);
       if (m.ownerTurn) this.follow(m, t);
     }
-    if (e.type === 'error') this.report('meet_voice_error', `${m.name}: ${e.error?.code || e.error?.type || 'error'}`);
+    if (e.type === 'error' && e.error?.code !== 'conversation_already_has_active_response') this.report('meet_voice_error', `${m.name}: ${e.error?.code || e.error?.type || 'error'}`);
     if (e.type === 'response.function_call_arguments.done' && e.name === 'ask_agent') {
       let output;
       if (!m.ownerTurn) {
@@ -567,7 +590,7 @@ export class Meeting {
 
   snapshot() {
     return { on: this.on, id: this.id, floor: this.floor, voice: !!this.voice, followed: this.followed,
-      members: this.members.map((m) => ({ name: m.name, agent: m.agent, loaded: m.own ? !!this.self().vrm : !!m.vrm, error: m.error || null,
+      members: this.members.map((m) => ({ name: m.name, agent: m.agent, loaded: m.own ? !!this.self().vrm : !!m.vrm, present: !!m.present, error: m.error || null,
         seat: m.seat, scale: m.vrm ? m.vrm.scene.scale.x : 1, rest: m.own ? this.restHeight(this.self().vrm) : this.restHeight(m.vrm), moves: [...this.movesOf(m).keys()], moving: !!m.moving, clip: this.motionOf(m)?.clip?.name || null, clipT: this.motionOf(m)?.clip?.t ?? null, voice: !!m.rt?.open, speaking: !!m.speaking, at: m.vrm ? m.vrm.scene.position.toArray() : null, yaw: m.vrm?.scene.rotation.y ?? null })) };
   }
 }

@@ -3,7 +3,10 @@
 const KEY = 'avatarx.mic';
 
 export function openMic(id = localStorage.getItem(KEY) || '') {
-  return navigator.mediaDevices.getUserMedia({ audio: id ? { deviceId: { ideal: id } } : true });
+  // The voice's own speech coming back through a headset's mic set it talking over itself (122 turns heard in one
+  // call, 2026-12-03): the browser's echo cancelling and noise suppression asked for by name, whichever mic.
+  const clean = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+  return navigator.mediaDevices.getUserMedia({ audio: id ? { deviceId: { ideal: id }, ...clean } : clean });
 }
 
 export function keepMic(id) { if (id) localStorage.setItem(KEY, id); else localStorage.removeItem(KEY); }
