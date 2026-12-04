@@ -58,6 +58,7 @@ header { position: absolute; top: 0; left: 0; right: 0; display: flex; align-ite
 .msg.you-said { align-self: flex-end; font-style: italic; }
 #busy { color: var(--pf-text-secondary); font-size: 13px; text-shadow: 0 1px 4px #000; }
 #say { display: flex; gap: 8px; align-items: flex-end; pointer-events: auto; }
+#pointing, #room-uses button { pointer-events: auto; }  /* the chat lets clicks through to the stage, but not on these */
 #chat-hide { flex: none; padding: 6px 10px; }
 #mute.on { background: var(--pf-highlight); border-color: var(--pf-highlight); color: #fff; }
 /* Chat hidden (a tap on Hide, or a swipe to the right): voice only; a pill brings it back and shows a dot for anything new. */
@@ -102,4 +103,9 @@ body.render #app, body.render #gate { display: none !important; }
 
 #pointing { display: flex; align-items: center; gap: 8px; padding: 6px 10px; margin: 0 0 6px; border: 1px solid #22d3ee; border-radius: 8px; color: #a5f3fc; font-size: 13px; background: rgba(8, 47, 73, 0.6); }
 #pointing[hidden] { display: none; }
+#room-uses { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 6px; }
+#room-uses[hidden] { display: none; }
+#room-uses button, #pointing-use { padding: 4px 10px; border: 1px solid #22d3ee; border-radius: 14px; background: rgba(8, 47, 73, 0.7); color: #a5f3fc; font-size: 13px; cursor: pointer; }
+#room-uses button.on { background: #22d3ee; color: #082f49; }
+#pointing-use[hidden] { display: none; }
 #pointing button { background: none; border: 0; color: inherit; cursor: pointer; padding: 0 4px; }

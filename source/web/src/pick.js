@@ -36,10 +36,13 @@ export function pick(raycaster, { set, body, agent }) {
     const d = raycaster.ray.direction, yaw = Math.atan2(d.x, -d.z) / RAD, pitch = Math.asin(Math.max(-1, Math.min(1, d.y))) / RAD;
     return { set: doc.id, title: doc.title, yaw: Math.round(yaw), pitch: Math.round(pitch), at };
   }
+  const useNodes = new Map((doc.marks || []).filter((m) => m.uses?.node).map((m) => [m.uses.node, m.id]));
+  let use = null;
+  for (let x = h.object; x && x !== set.group && !use; x = x.parent) use = useNodes.get(x.userData?.name ?? x.name) || useNodes.get(x.name) || null;
   const node = named(h.object, set.group, doc.labels);
-  if (!node) return { set: doc.id, title: doc.title, at };
+  if (!node) return { set: doc.id, title: doc.title, at, ...(use && { use }) };
   const l = doc.labels?.[node];
-  return { set: doc.id, title: doc.title, node, label: l?.label || node.replace(/[_-]+/g, ' '), about: l?.about || '', at };
+  return { set: doc.id, title: doc.title, node, label: l?.label || node.replace(/[_-]+/g, ' '), about: l?.about || '', at, ...(use && { use }) };
 }
 
 /** The pointing, as words the owner might have said, ahead of what they did say. */

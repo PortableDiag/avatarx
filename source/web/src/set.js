@@ -157,10 +157,29 @@ export class StageSet {
     const old = this.group;
     if (!wanted()) { this.drop(group); return false; }
     if (old) this.clear();
-    Object.assign(this, { doc, group, hide, loops, t: 0, mark, shadow, limits: doc.camera[mark.id], solid: null });
+    Object.assign(this, { doc, group, hide, loops, t: 0, mark, shadow, limits: doc.camera[mark.id], solid: null, world, turn, floor });
     this.pageLights.forEach((l, i) => { l.intensity = lights.length ? 0 : this.usual[i]; });
     this.scene.add(group);
     return true;
+  }
+
+  /** Stand at another mark (a room prop's: the chair, the deck): the room moves so that mark is where the body is. */
+  standAt(id) {
+    const m = this.doc?.marks.find((x) => x.id === id) || (this.doc && mainMark(this.doc));
+    if (!m || !this.world) return null;
+    this.world.position.set(-m.position[0], -this.floor, -m.position[2]);
+    this.turn.rotation.y = -m.facing_deg * RAD;
+    this.mark = m;
+    this.limits = this.doc.camera[m.id] || this.doc.camera[mainMark(this.doc).id];
+    return m;
+  }
+
+  /** The room props a person can use here: marks with `uses` (BnB #3910 8095), each {mark, node, clip, prop, label}. */
+  uses() {
+    return (this.doc?.marks || []).filter((m) => m.uses?.clip).map((m) => ({
+      mark: m.id, node: m.uses.node || '', clip: m.uses.clip, prop: m.uses.prop || '',
+      label: m.uses.label || this.doc.labels?.[m.uses.node]?.label || (m.use || []).find((v) => !['stand', 'talk', 'dance'].includes(v)) || m.id,
+    }));
   }
 
   drop(group) {

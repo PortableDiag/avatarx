@@ -178,11 +178,67 @@ $('amb-mute').addEventListener('change', () => { ambMute = $('amb-mute').checked
 // --- pointing: a click, tap or VR trigger on part of the room; the agent hears what it is with the next words ---
 let pointed = null;
 const pointRay = new THREE.Raycaster();
+// Room props (BnB #3910 8095): a mark with `uses` is a thing in the room to use in place (a chair, a deck, a mic on a
+// stand). Using it moves the room so that mark is where the body stands, and its clip plays as the idle until "Stand
+// up". Only uses whose clip the agent has are offered: nothing is faked.
+let roomUse = null;
+function roomClip(clip) {
+  const a = state?.animations || [];
+  const n = a.includes(clip) ? clip : a.includes(`bnb-${clip}`) ? `bnb-${clip}` : '';
+  return n && !refused(n) ? n : '';
+}
+function roomUses() { return stageSet.doc ? stageSet.uses().map((u) => ({ ...u, play: roomClip(u.clip) })).filter((u) => u.play) : []; }
+function useRoom(id) {
+  if (!id || id === 'none') {
+    if (!roomUse) return true;
+    roomUse = null;
+    stageSet.standAt();
+  } else {
+    const u = roomUses().find((x) => x.mark === id || x.node === id);
+    if (!u) return false;
+    roomUse = u;
+    stageSet.standAt(u.mark);
+    vrNote('room_use', `${u.mark}: ${u.play}`);
+  }
+  pickIdle();
+  fillRoomUses();
+  orbited = false;
+  if (renderer.xr.isPresenting) vr?.home(); else placeCamera();
+  window.__roomUse = roomUse && { mark: roomUse.mark, clip: roomUse.play, label: roomUse.label };
+  return true;
+}
+function fillRoomUses() {
+  const us = roomUses(), box = $('room-uses');
+  box.hidden = !us.length;
+  const key = JSON.stringify([us.map((u) => [u.mark, u.label]), roomUse?.mark || '']);
+  if (box.dataset.key === key) return;  // the state comes often: a button kept is a button that can be pressed
+  box.dataset.key = key;
+  box.replaceChildren(...us.map((u) => {
+    const b = button(roomUse?.mark === u.mark ? `${u.label} ✓` : u.label, () => useRoom(roomUse?.mark === u.mark ? 'none' : u.mark));
+    b.classList.toggle('on', roomUse?.mark === u.mark);
+    return b;
+  }), ...(roomUse ? [button('Stand up', () => useRoom('none'))] : []));
+}
+window.__useRoom = useRoom;  // tests too
+window.__pointAtNode = (name) => {
+  const o = stageSet.group?.getObjectByName(name);
+  if (!o) return null;
+  const v = new THREE.Box3().setFromObject(o).getCenter(new THREE.Vector3()).project(camera);
+  return window.__pointAt(v.x, v.y);
+};
+window.__nodeAt = (name) => { const o = stageSet.group?.getObjectByName(name); return o ? new THREE.Box3().setFromObject(o).getCenter(new THREE.Vector3()).toArray() : null; };
+window.__idle = () => motion?.idleName || '';
+window.__roomUses = () => roomUses().map(({ mark, node, play, label }) => ({ mark, node, clip: play, label }));
+$('pointing-use').addEventListener('click', () => { const u = pointed?.use; setPointed(null); useRoom(u); });
 function setPointed(p) {
   pointed = p ? { ...p, t: performance.now() } : null;
   $('pointing').hidden = !p;
   if (!p) return;
   $('pointing-what').textContent = p.what === 'agent' ? `Pointing at ${p.label}` : p.label ? `Pointing at: ${p.label}` : 'Pointing there';
+  const u = p.use && roomUses().find((x) => x.mark === p.use);
+  $('pointing-use').hidden = !u;
+  if (u) $('pointing-use').textContent = roomUse?.mark === u.mark ? 'Stand up' : `Use: ${u.label}`;
+  if (u && roomUse?.mark === u.mark) p.use = 'none';
   const m = marker(scene, p.at);
   setTimeout(() => { scene.remove(m); m.geometry.dispose(); m.material.dispose(); }, 2500);
   vrNote('pointed', p.node || p.what || (p.yaw !== undefined ? `yaw ${p.yaw} pitch ${p.pitch}` : 'a part with no name'));
@@ -214,6 +270,7 @@ function showSet(doc) {
   const key = doc ? JSON.stringify(doc) : '';
   if (key === setNow.key) return;
   setNow.key = key;
+  roomUse = null; window.__roomUse = null;
   playAmbience(doc);
   const ticket = ++setNow.ticket;
   const settle = () => {
@@ -223,6 +280,8 @@ function showSet(doc) {
     if (controls && !stageSet.doc) freeControls();
     if (vr) { if (vr.ar) vr.roomShown = !stageSet.doc; else vr.room.visible = !stageSet.doc; if (renderer.xr.isPresenting) vr.home(); }
     window.__set = stageSet.doc ? { id: stageSet.doc.id, kind: stageSet.doc.kind } : null;
+    fillRoomUses();
+    pickIdle();
     orbited = false;
     if (vrm && RENDER) frameModel(); else placeCamera();
   };
@@ -562,6 +621,7 @@ function animate() {
 // --- state and settings --------------------------------------------------
 function applyState() {
   setBackground(state.background);
+  if (stageSet.doc) fillRoomUses();  // a clip that came in makes its room prop usable
   $('zoom').value = state.zoom;
   $('look').checked = state.look_at_you;
   $('speak').checked = state.speak_replies;
@@ -692,7 +752,7 @@ function refused(name) {
 }
 function pickIdle() {
   pickTalk();
-  const idle = refused(state?.idle || '') ? '' : state?.idle || '';
+  const idle = roomUse ? roomUse.play : refused(state?.idle || '') ? '' : state?.idle || '';
   if (!motion || motion.idleName === idle) return;
   motion.useIdle(idle).catch((err) => addMsg('error', `That idle did not play: ${err.message}`));
 }
@@ -900,6 +960,7 @@ function connectEvents() {
       window.__lastExpression = e.name;
     }
     if (e.type === 'gesture') playGesture(e.name, e.seconds);
+    if (e.type === 'use' && !RENDER) { if (!useRoom(e.mark)) report('room_use', `${e.mark}: not here, or its clip is missing`); }
   };
 }
 
@@ -1447,7 +1508,13 @@ $('meet-join-yes').addEventListener('click', async () => {
 resize();
 vr = new VR({
   renderer, scene, camera,
-  onPoint: (ray) => { const p = pick(ray, { set: stageSet, body: vrm?.scene, agent: status?.agent }); if (p) setPointed(p); },
+  onPoint: (ray) => {
+    const p = pick(ray, { set: stageSet, body: vrm?.scene, agent: status?.agent });
+    if (!p) return;
+    // In a headset there is no button to press: the trigger on a room prop uses it (again: stands up).
+    if (p.use && roomUses().some((x) => x.mark === p.use)) { useRoom(roomUse?.mark === p.use ? 'none' : p.use); return; }
+    setPointed(p);
+  },
   onEnter: () => {
     vr.floorFor(BACKGROUNDS[state?.background] !== undefined ? state.background : 'picture');
     $(vr.ar ? 'ar' : 'vr').textContent = vr.ar ? 'Exit AR' : 'Exit VR'; if (window.__avatar) { window.__avatar.vr = true; window.__avatar.ar = !!vr.ar; }

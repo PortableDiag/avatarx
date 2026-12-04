@@ -392,6 +392,7 @@ fn handle(app: &App, req: tiny_http::Request) {
         ("PATCH", "/api/state") | ("PATCH", "/agent/v1/state") => patch_state(app, req),
         ("POST", "/agent/v1/expression") => expression(app, req),
         ("POST", "/agent/v1/gesture") | ("POST", "/api/gesture") => gesture(app, req),
+        ("POST", "/agent/v1/use") => room_use(app, req),
         ("POST", "/agent/v1/video") => video(app, req),
         ("GET", p) if p.starts_with("/render/") => render_link(app, req, p),
         ("GET", p) if p.starts_with("/api/render/") && p.ends_with("/audio") => render_audio(app, req, p),
@@ -1211,6 +1212,37 @@ fn gesture(app: &App, mut req: tiny_http::Request) {
     send(req, 200, done)
 }
 
+/// Use a room prop in the set showing now (sit in its chair, play its deck): `{"mark": id}`, or `"none"` to stand up.
+/// The page moves there and plays the mark's clip until told otherwise.
+fn room_use(app: &App, mut req: tiny_http::Request) {
+    let v = match read_json(&mut req) {
+        Ok(v) => v,
+        Err(e) => return err(req, 400, &e),
+    };
+    let asked = v["mark"].as_str().unwrap_or("").to_string();
+    let bg = app.store.lock().unwrap().state.background.clone();
+    let uses: Vec<Value> = store::sets(&app.data).into_iter().find(|x| x["id"].as_str() == Some(bg.as_str()))
+        .and_then(|d| d["marks"].as_array().cloned())
+        .unwrap_or_default().into_iter().filter(|m| m["uses"]["clip"].is_string()).collect();
+    if asked != "none" {
+        let Some(m) = uses.iter().find(|m| m["id"].as_str() == Some(&asked) || m["uses"]["node"].as_str() == Some(&asked) || m["uses"]["label"].as_str().is_some_and(|l| l.eq_ignore_ascii_case(&asked))) else {
+            let have: Vec<String> = uses.iter().map(|m| m["uses"]["label"].as_str().or(m["id"].as_str()).unwrap_or("").to_string()).collect();
+            return err(req, 400, &if have.is_empty() { "the room showing now has nothing to use in place".to_string() } else { format!("no {asked:?} here: one of {}", have.join(", ")) });
+        };
+        let clip = m["uses"]["clip"].as_str().unwrap_or("");
+        let have = store::animations(&app.data);
+        if !have.iter().any(|a| a == clip || *a == format!("bnb-{clip}")) {
+            return err(req, 409, &format!("{clip} is not among your animations: get it from the store first"));
+        }
+        let id = m["id"].as_str().unwrap_or("").to_string();
+        log("use", &id);
+        broadcast(app, json!({ "type": "use", "mark": id }));
+        return send(req, 200, json!({ "ok": true, "mark": id, "clip": clip }));
+    }
+    broadcast(app, json!({ "type": "use", "mark": "none" }));
+    send(req, 200, json!({ "ok": true, "mark": "none" }))
+}
+
 fn upload_clip(app: &App, mut req: tiny_http::Request, url: &str) {
     let name = query_name(url).unwrap_or_default();
     // ?for=<a body's sha256>: the clip fitted to that body (Bots & Borgs body fit), kept beside the shipped one.
@@ -1968,7 +2000,7 @@ mod tests {
 
     #[test]
     fn the_agent_key_reaches_only_its_own_routes() {
-        for p in ["/agent/v1/state", "/agent/v1/expression", "/agent/v1/gesture", "/agent/v1/avatars", "/agent/v1/animations", "/agent/v1/video", "/agent/v1/props", "/agent/v1/sets", "/agent/v1/clip-info", "/agent/v1/stage-key"] {
+        for p in ["/agent/v1/state", "/agent/v1/expression", "/agent/v1/gesture", "/agent/v1/avatars", "/agent/v1/animations", "/agent/v1/video", "/agent/v1/props", "/agent/v1/sets", "/agent/v1/clip-info", "/agent/v1/stage-key", "/agent/v1/use"] {
             assert_eq!(access("POST", p), Access::AgentKey);
         }
         for p in ["/api/sessions", "/api/password", "/api/logout"] {

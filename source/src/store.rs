@@ -643,6 +643,15 @@ fn check_set(v: &serde_json::Value) -> Result<(), String> {
         if !place || !num(&m["facing_deg"], -360.0, 360.0) || !num(&m["clear_radius_m"], 0.1, 10.0) {
             return Err(format!("set.json: mark {mark}: position, facing_deg, clear_radius_m"));
         }
+        // A room prop used in place (BnB #3910 8095): {node, clip, prop?, label?}; the verbs in `use` are free.
+        let u = &m["uses"];
+        if !u.is_null() {
+            let text = |x: &serde_json::Value, max: usize| x.as_str().is_some_and(|t| (1..=max).contains(&t.chars().count()) && !t.chars().any(char::is_control));
+            let clip = u["clip"].as_str().is_some_and(|c| (1..=64).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+            if !u.is_object() || !text(&u["node"], 128) || !clip || !(u["prop"].is_null() || text(&u["prop"], 64)) || !(u["label"].is_null() || text(&u["label"], 60)) {
+                return Err(format!("set.json: mark {mark}: uses is {{node, clip, prop?, label?}}"));
+            }
+        }
         let c = &v["camera"][mark];
         if !span(&c["arc_deg"], -180.0, 180.0) || !span(&c["distance_m"], 0.3, 50.0) || !span(&c["height_m"], 0.0, 20.0) {
             return Err(format!("set.json: camera {mark}: arc_deg, distance_m, height_m"));
