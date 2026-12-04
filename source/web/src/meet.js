@@ -108,7 +108,10 @@ export class Meeting {
     window.__meeting = () => this.snapshot();
     window.__meetMove = (who, move, withWhom) => this.move(this.member(who), move, withWhom);
     this.api('GET', '/api/meet/g/self/state').then((st) => { this.ownMoves = new Map((st.stage?.moves || []).map((d) => [d.clip, d])); }).catch(() => {});
-    const loads = this.members.filter((m) => !m.own).map((m) => this.load(m).catch((err) => {
+    // A guest whose body is still coming when the owner presses Talk joins the talk as it arrives (#4784 106: Talk was
+    // pressed a second after Meeting; the guest's lent body took longer, and it never heard a word).
+    const late = (m) => { if (this.voice && !m.rt && this.here(m)) this.join(m).catch((err) => this.addMsg('error', `${m.agent} has no voice here: ${err.message}`)); };
+    const loads = this.members.filter((m) => !m.own).map((m) => this.load(m).then(() => late(m), (err) => {
       m.error = err.message;
       this.addMsg('error', `${m.agent} could not join: ${err.message}`);
       this.report('meet_guest_failed', `${m.name}: ${err.message}`);
