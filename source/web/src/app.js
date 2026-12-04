@@ -152,10 +152,33 @@ function coverBackground() {
 }
 // A set, or none. What it needs of the page (camera limits, far plane) goes with it.
 const setNow = { key: '', ticket: 0 };
+// The room's own sound: a loop the set ships, on its own volume (Settings › Room sound), apart from the voice.
+const ambience = new Audio();
+ambience.loop = true;
+ambience.preload = 'auto';
+let ambVol = Number(localStorage.getItem('avatarx.ambVol') ?? 0.5);
+let ambMute = localStorage.getItem('avatarx.ambMute') === '1';
+function ambLevel() { ambience.volume = ambMute ? 0 : Math.min(1, ambVol * (ambience.dataset.gain ? Number(ambience.dataset.gain) : 1)); }
+function playAmbience(doc) {
+  const url = doc?.ambience?.file && !RENDER ? `/api/sets/${encodeURIComponent(doc.id)}/ambience?v=${(doc.ambience.sha256 || doc.sha256).slice(0, 12)}` : '';
+  window.__ambience = url ? { url, set: doc.id, el: ambience } : null;  // for the tests
+  if (!url) { ambience.pause(); ambience.removeAttribute('src'); ambience.load(); return; }
+  if (!ambience.src.endsWith(url)) { ambience.src = url; }
+  ambience.dataset.gain = doc.ambience.volume ?? 1;
+  ambLevel();
+  // Browsers play sound only after a tap on the page: the first one starts it.
+  ambience.play().catch(() => addEventListener('pointerdown', () => { if (ambience.src) ambience.play().catch(() => {}); }, { once: true }));
+}
+$('amb-vol').value = ambVol;
+$('amb-mute').checked = ambMute;
+$('amb-vol').addEventListener('input', () => { ambVol = Number($('amb-vol').value); localStorage.setItem('avatarx.ambVol', ambVol); if (ambMute && ambVol > 0) { ambMute = false; $('amb-mute').checked = false; localStorage.setItem('avatarx.ambMute', '0'); } ambLevel(); });
+$('amb-mute').addEventListener('change', () => { ambMute = $('amb-mute').checked; localStorage.setItem('avatarx.ambMute', ambMute ? '1' : '0'); ambLevel(); });
+
 function showSet(doc) {
   const key = doc ? JSON.stringify(doc) : '';
   if (key === setNow.key) return;
   setNow.key = key;
+  playAmbience(doc);
   const ticket = ++setNow.ticket;
   const settle = () => {
     camera.far = stageSet.doc ? 400 : FAR;
@@ -175,6 +198,7 @@ function showSet(doc) {
     settle();
   }, (e) => {
     if (ticket !== setNow.ticket) return;
+    playAmbience(null);
     stageSet.clear();
     settle();
     scene.background = new THREE.Color(BACKGROUNDS.nebula);

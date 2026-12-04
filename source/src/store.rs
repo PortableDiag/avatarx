@@ -721,6 +721,8 @@ pub fn receive_set(dir: &std::path::Path, body: &mut dyn Read) -> Result<serde_j
         m if !mesh && m.starts_with(b"\x89PNG\r\n\x1a\n") => "png",
         _ => return Err("the media is a .glb for a mesh, a JPEG or PNG for a 360".into()),
     };
+    // Its sound, checked before anything is written: a refused one leaves what is there alone.
+    let amb = ambience_in(&v, &files)?;
     let folder = dir.join("sets").join(&id);
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let part = folder.join(format!("{}.part", random_hex(6)?));
@@ -737,14 +739,65 @@ pub fn receive_set(dir: &std::path::Path, body: &mut dyn Read) -> Result<serde_j
         }
     }
     std::fs::rename(&part, folder.join(&name)).map_err(|e| e.to_string())?;
+    // Its sound, when it has one: "ambience": {"file", "sha256", "volume"?}, a loop in the same zip (OGG, MP3, M4A, WAV).
+    if let Some((aname, bytes)) = &amb {
+        put(aname, bytes)?;
+    }
     put("set.json", &serde_json::to_vec(&v).unwrap_or_default())?;
     for f in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
         let n = f.file_name().to_string_lossy().to_string();
-        if n != "set.json" && n != name {
+        if n != "set.json" && n != name && amb.as_ref().map(|a| a.0.as_str()) != Some(n.as_str()) {
             let _ = std::fs::remove_file(f.path());
         }
     }
     Ok(serde_json::json!({ "id": id, "title": v["title"], "kind": v["kind"], "sha256": sha }))
+}
+
+const MAX_AMBIENCE: usize = 12 * 1024 * 1024;
+const AMBIENCE_EXT: [&str; 4] = ["ogg", "mp3", "m4a", "wav"];
+
+/// A set's ambience from its zip: (stored name, bytes), checked against its sha256 and by what it is. None when it has none.
+fn ambience_in(v: &serde_json::Value, files: &[(String, &[u8])]) -> Result<Option<(String, Vec<u8>)>, String> {
+    let a = &v["ambience"];
+    if a.is_null() {
+        return Ok(None);
+    }
+    let file = a["file"].as_str().ok_or("set.json: ambience is {\"file\", \"sha256\", \"volume\"?}, a sound loop in the zip")?;
+    // Not in this zip (a store that ships the sound on its own, later): the room comes in silent rather than not at all.
+    let Some(bytes) = files.iter().find(|(n, _)| n == file && n != "set.json").map(|f| f.1) else { return Ok(None) };
+    if bytes.len() > MAX_AMBIENCE {
+        return Err(format!("the ambience is over {} MB", MAX_AMBIENCE / 1024 / 1024));
+    }
+    use sha2::{Digest, Sha256};
+    let sha: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if a["sha256"].as_str().is_some_and(|x| !x.eq_ignore_ascii_case(&sha)) {
+        return Err("the ambience file is not the one set.json names (its sha256 differs)".into());
+    }
+    if a.get("volume").is_some_and(|x| !x.as_f64().is_some_and(|f| (0.0..=1.0).contains(&f))) {
+        return Err("set.json: ambience volume is 0 to 1".into());
+    }
+    let b = bytes;
+    let ext = if b.starts_with(b"OggS") {
+        "ogg"
+    } else if b.starts_with(b"ID3") || (b.len() > 1 && b[0] == 0xFF && b[1] & 0xE0 == 0xE0) {
+        "mp3"
+    } else if b.len() > 12 && &b[4..8] == b"ftyp" {
+        "m4a"
+    } else if b.len() > 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WAVE" {
+        "wav"
+    } else {
+        return Err("the ambience is an OGG, MP3, M4A or WAV sound".into());
+    };
+    Ok(Some((format!("ambience-{}.{ext}", &sha[..16]), bytes.to_vec())))
+}
+
+/// The set's sound loop, if it has one.
+pub fn ambience_file(dir: &std::path::Path, id: &str) -> Option<PathBuf> {
+    let v = set_json(dir, id)?;
+    v["ambience"]["file"].as_str()?;
+    let folder = dir.join("sets").join(set_id(id)?);
+    std::fs::read_dir(&folder).ok()?.flatten().map(|f| f.path())
+        .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("ambience-") && AMBIENCE_EXT.iter().any(|e| n.ends_with(&format!(".{e}")))))
 }
 
 pub fn set_json(dir: &std::path::Path, id: &str) -> Option<serde_json::Value> {
@@ -1466,6 +1519,40 @@ mod tests {
             "front_deg": -30, "eye_height_m": 1.5, "ground_radius_m": 12, "marks": [{ "id": "main", "use": ["stand"], "position": [0, 0, 0], "facing_deg": 0, "clear_radius_m": 2 }],
             "camera": { "main": { "arc_deg": [-180, 180], "distance_m": [2, 5], "height_m": [0.8, 2] } }, "env_hdr": null,
             "lights": [{ "type": "directional", "color": "#ffeecc", "intensity": 2, "at_deg": [150, 9] }] })
+    }
+
+    #[test]
+    fn a_set_keeps_its_sound_loop() {
+        use sha2::{Digest, Sha256};
+        let d = dir();
+        let jpg = [&[0xFFu8, 0xD8, 0xFF, 0xE0][..], b"a wide picture"].concat();
+        let ogg = [&b"OggS"[..], b"rain on the window"].concat();
+        let sha: String = Sha256::digest(&ogg).iter().map(|b| format!("{b:02x}")).collect();
+        let mut doc = set_doc("rainy", &jpg);
+        doc["ambience"] = serde_json::json!({ "file": "rain.ogg", "sha256": sha, "volume": 0.6 });
+        let put = |v: &serde_json::Value, snd: &[u8]| receive_set(&d, &mut zip(&[("set.json", v.to_string().as_bytes()), ("beach.jpg", &jpg), ("rain.ogg", snd)]).as_slice());
+        put(&doc, &ogg).unwrap();
+        let f = ambience_file(&d, "rainy").expect("kept");
+        assert_eq!(std::fs::read(&f).unwrap(), ogg);
+        assert!(f.to_string_lossy().ends_with(".ogg"));
+        assert_eq!(std::fs::read_dir(d.join("sets/rainy")).unwrap().count(), 3, "set.json, picture, sound");
+        // Refused: another file than it names, not a sound, a volume past 1, or none in the zip.
+        assert!(put(&doc, b"OggSother").unwrap_err().contains("sha256"));
+        let mut v = doc.clone(); v["ambience"]["sha256"] = serde_json::Value::Null;
+        assert!(put(&v, b"<html>not a sound").unwrap_err().contains("OGG"));
+        let mut v = doc.clone(); v["ambience"]["volume"] = serde_json::json!(2);
+        assert!(put(&v, &ogg).unwrap_err().contains("volume"));
+        assert!(ambience_file(&d, "rainy").is_some(), "what is refused leaves what is there alone");
+        // Named but not in the zip: the room is kept, silent.
+        let mut v = doc.clone(); v["ambience"]["file"] = serde_json::json!("wind.ogg");
+        put(&v, &ogg).unwrap();
+        assert!(ambience_file(&d, "rainy").is_none());
+        put(&doc, &ogg).unwrap();
+        // A new version without a sound: the old loop goes.
+        doc["ambience"] = serde_json::Value::Null;
+        put(&doc, &ogg).unwrap();
+        assert!(ambience_file(&d, "rainy").is_none());
+        assert_eq!(std::fs::read_dir(d.join("sets/rainy")).unwrap().count(), 2);
     }
 
     #[test]

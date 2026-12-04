@@ -538,6 +538,17 @@ fn handle(app: &App, req: tiny_http::Request) {
                 Err(e) => err(req, 400, &e),
             }
         }
+        ("GET", p) if p.starts_with("/api/sets/") && p.ends_with("/ambience") => {
+            let n = p.trim_start_matches("/api/sets/").trim_end_matches("/ambience");
+            match store::ambience_file(&app.data, n).and_then(|p| std::fs::File::open(&p).ok().map(|f| (p, f))) {
+                Some((p, f)) => {
+                    let ct = match p.extension().and_then(|e| e.to_str()) { Some("ogg") => "audio/ogg", Some("mp3") => "audio/mpeg", Some("m4a") => "audio/mp4", _ => "audio/wav" };
+                    let r = with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", ct)).with_header(h("Cache-Control", "no-cache"));
+                    let _ = req.respond(r);
+                }
+                None => err(req, 404, "this set has no sound"),
+            }
+        }
         ("GET", p) if p.starts_with("/api/sets/") && p.ends_with("/file") => {
             let n = p.trim_start_matches("/api/sets/").trim_end_matches("/file");
             match store::set_file(&app.data, n).and_then(|p| std::fs::File::open(&p).ok().map(|f| (p, f))) {
