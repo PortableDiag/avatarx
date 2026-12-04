@@ -1004,7 +1004,15 @@ function stopSpeech() {
   $('speech').pause();
 }
 
+// One start at a time: a headset trigger can fire twice, and a second press while connecting used to close the
+// half-made call under the first ("signalingState is 'closed'", 2026-12-03) or open two calls at once.
+let talkStarting = false;
 async function startTalk() {
+  if (talkStarting || call) return;
+  talkStarting = true;
+  try { await startTalkOnce(); } finally { talkStarting = false; }
+}
+async function startTalkOnce() {
   stopSpeech();
   const b = $('talk');
   b.disabled = true; b.textContent = 'Connecting…';
@@ -1034,7 +1042,9 @@ async function startTalk() {
       method: 'POST', body: offer.sdp, headers: { Authorization: `Bearer ${value}`, 'Content-Type': 'application/sdp' },
     });
     if (!r.ok) throw new Error(`the voice service answered ${r.status}`);
-    await pc.setRemoteDescription({ type: 'answer', sdp: await r.text() });
+    const sdp = await r.text();
+    if (call?.pc !== pc) return;  // stopped while it connected: nothing to say
+    await pc.setRemoteDescription({ type: 'answer', sdp });
     lastVoice = performance.now();
     b.textContent = 'Stop'; b.classList.add('on'); b.disabled = false;
     window.__voice = { up: true, events: [] };
@@ -1259,8 +1269,8 @@ vr = new VR({
     placeCamera(); resize();
   },
   actions: () => [
-    ...(meeting.on ? [{ label: meeting.voice ? 'Stop' : 'Talk', fn: meetVoice }, { label: 'Leave', fn: toggleMeeting }]
-      : [{ label: call ? 'Stop' : 'Talk', fn: () => (call ? stopTalk() : startTalk()) }, ...(meetGuests.length ? [{ label: 'Meet', fn: toggleMeeting }] : [])]),
+    ...(meeting.on ? [{ label: meetStarting ? 'Connecting' : meeting.voice ? 'Stop' : 'Talk', fn: meetVoice }, { label: 'Leave', fn: toggleMeeting }]
+      : [{ label: talkStarting ? 'Connecting' : call ? 'Stop' : 'Talk', fn: () => (talkStarting ? null : call ? stopTalk() : startTalk()) }, ...(meetGuests.length ? [{ label: 'Meet', fn: toggleMeeting }] : [])]),
     ...(call ? [{ label: call.muted ? 'Unmute' : 'Mute', fn: () => setMute(!call.muted) }] : []),
     ...(state?.sets?.length ? [{ label: 'Room', fn: nextRoom }] : [{ label: 'Nod', fn: () => playGesture('nod') }]),
     { label: 'Exit', fn: () => vr.exit() },
@@ -1505,12 +1515,15 @@ async function toggleMeeting() {
   } catch (err) { addMsg('error', `The meeting did not start: ${err.message}`); }
   $('meet').disabled = false;
 }
+let meetStarting = false;
 async function meetVoice() {
   const b = $('talk');
+  if (meetStarting) return;  // a second press while it connects (see startTalk)
   if (meeting.voice) { meeting.stopVoice(); b.textContent = 'Talk'; b.classList.remove('on'); return; }
-  b.disabled = true; b.textContent = 'Connecting…';
+  b.disabled = true; b.textContent = 'Connecting…'; meetStarting = true;
   try { await meeting.startVoice(); b.textContent = 'Stop'; b.classList.add('on'); }
   catch (err) { report('meet_voice_failed', err.name === 'NotAllowedError' ? 'microphone refused' : err.message); addMsg('error', err.name === 'NotAllowedError' ? 'The browser refused the microphone.' : err.message); b.textContent = 'Talk'; }
+  finally { meetStarting = false; }
   b.disabled = false;
 }
 $('meet').addEventListener('click', toggleMeeting);

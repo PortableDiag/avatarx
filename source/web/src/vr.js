@@ -123,6 +123,10 @@ export class VR {
   }
 
   press(con) {
+    // One press, one action: a trigger can report selectstart twice in a row.
+    const now = performance.now();
+    if (now - (this.lastPress || 0) < 350) return;
+    this.lastPress = now;
     const b = this.hit(con);
     if (b) { b.fn(); this.lastDrawn = ''; }
   }
