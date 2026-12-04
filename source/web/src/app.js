@@ -197,7 +197,7 @@ function useRoom(id) {
     const u = roomUses().find((x) => x.mark === id || x.node === id);
     if (!u) return false;
     roomUse = u;
-    seatFit.sign = 0; seatFit.t = 0;
+    seatFit.sign = 0; seatFit.t = 0; reachFit.t = 0;
     stageSet.standAt(u.mark);
     vrNote('room_use', `${u.mark}: ${u.play}`);
   }
@@ -215,7 +215,8 @@ function useRoom(id) {
 const seatFit = { dy: null, t: 0, a: 0, sign: 0 };
 const seatQ = new THREE.Quaternion(), seatX = new THREE.Vector3(1, 0, 0), seatV = new THREE.Vector3();
 function fitSeat(dt) {
-  const u = roomUse, seat = +u?.seat;
+  const u = roomUse, seat = u?.seat == null ? NaN : +u.seat;
+  if (u?.reach != null && vrm && motion && !motion.clip && motion.idleName === u.play) fitReach(dt, +u.reach); else { reachFit.t = 0; window.__reachFit = null; }
   if (!u || !(seat >= 0 && seat <= 2) || !vrm || !motion || motion.clip || motion.idleName !== u.play) { seatFit.dy = null; seatFit.t = 0; window.__seatFit = null; return; }
   const node = (n) => vrm.humanoid.getNormalizedBoneNode(n);
   const hips = node('hips'), legs = ['left', 'right'].map((s) => [node(`${s}UpperLeg`), node(`${s}LowerLeg`), node(`${s}Foot`)]);
@@ -238,6 +239,7 @@ function fitSeat(dt) {
   hips.updateMatrixWorld(true);
   const foot = () => Math.min(...legs.map((l) => at(l[2])));
   const bend = (a) => { for (const [up, low] of legs) { up.quaternion.premultiply(seatQ.setFromAxisAngle(seatX, a)); low.quaternion.premultiply(seatQ.setFromAxisAngle(seatX, -a)); } hips.updateMatrixWorld(true); };
+  if (u.perch) { seatFit.a = 0; window.__seatFit = { dy: +(seatFit.dy * k).toFixed(3), deg: 0, heel: +(foot() - ankle).toFixed(3), hips: +at(hips).toFixed(3), perch: true }; return; }
   // Which way lowers the feet, on this rig in this pose: asked every frame (on the first ones the clip is still
   // blending in from standing, where either way lifts the foot).
   { const f0 = foot(); bend(0.05); const f1 = foot(); bend(-0.05); seatFit.sign = f1 < f0 ? 1 : -1; }
@@ -246,6 +248,63 @@ function fitSeat(dt) {
   while (foot() > ankle + 0.005 && a < max) { bend(seatFit.sign * step); a += step; }
   seatFit.a = a;
   window.__seatFit = { dy: +(seatFit.dy * k).toFixed(3), deg: +((a * 180) / Math.PI).toFixed(1), heel: +(foot() - ankle).toFixed(3), hips: +at(hips).toFixed(3) };
+}
+// A control's own height (uses.reach_height_m, BnB #3910 8166): the clip's hands, measured over its first moments,
+// are moved up or down together so they meet the control there; the clip's own hand motion stays, as offsets. Each
+// arm reaches by two-bone IK, the elbow bending the way the clip had it, a little out and down; each hand keeps the
+// turn the clip gave it.
+const reachFit = { t: 0, sum: 0, n: 0, dy: 0 };
+const ik = { s: new THREE.Vector3(), e: new THREE.Vector3(), h: new THREE.Vector3(), t: new THREE.Vector3(), d: new THREE.Vector3(), p: new THREE.Vector3(), w: new THREE.Vector3(),
+  q: new THREE.Quaternion(), qa: new THREE.Quaternion(), qh: new THREE.Quaternion(), qp: new THREE.Quaternion() };
+function aimBone(bone, from, to, want) {
+  // Turn `bone` (in world) so the direction from..to becomes from..want.
+  const a = ik.d.copy(to).sub(from).normalize(), b = ik.w.copy(want).sub(from).normalize();
+  if (a.lengthSq() < 1e-8 || b.lengthSq() < 1e-8) return;
+  ik.q.setFromUnitVectors(a, b);
+  bone.getWorldQuaternion(ik.qa); bone.parent.getWorldQuaternion(ik.qp);
+  bone.quaternion.copy(ik.qp.invert().multiply(ik.q.multiply(ik.qa)));
+  bone.updateMatrixWorld(true);
+}
+function fitReach(dt, reach) {
+  const node = (n) => vrm.humanoid.getNormalizedBoneNode(n);
+  const arms = ['left', 'right'].map((s) => [s, node(`${s}UpperArm`), node(`${s}LowerArm`), node(`${s}Hand`)]);
+  const hips = node('hips');
+  if (!hips || arms.some((a) => a.slice(1).some((b) => !b))) return;
+  vrm.scene.updateMatrixWorld(true);
+  const base = vrm.scene.position.y;
+  const handY = () => arms.reduce((t, a) => t + a[3].getWorldPosition(ik.h).y - base, 0) / 2;
+  if (reachFit.t < 0.4) {
+    if (!reachFit.t) { reachFit.sum = 0; reachFit.n = 0; }
+    reachFit.t += Math.max(dt, 1e-3);
+    reachFit.sum += handY(); reachFit.n += 1;
+    reachFit.dy = reach - reachFit.sum / reachFit.n;
+  }
+  const hq = hips.getWorldQuaternion(ik.qp).clone();
+  let worst = 0;
+  for (const [side, up, low, hand] of arms) {
+    const S = up.getWorldPosition(ik.s).clone(), E = low.getWorldPosition(ik.e).clone(), H = hand.getWorldPosition(ik.h).clone();
+    const T = H.clone().add(new THREE.Vector3(0, reachFit.dy, 0));
+    const a = S.distanceTo(E), b = E.distanceTo(H);
+    let d = S.distanceTo(T);
+    const dir = T.clone().sub(S).normalize();
+    d = Math.min(Math.max(d, Math.abs(a - b) + 1e-4), (a + b) * 0.999);
+    const x = (a * a - b * b + d * d) / (2 * d), h = Math.sqrt(Math.max(0, a * a - x * x));
+    // The bend: the clip's own elbow, nudged out (the body's side) and down.
+    const out = new THREE.Vector3(side === 'left' ? 1 : -1, 0, 0).applyQuaternion(hq);
+    const pole = E.clone().sub(S).addScaledVector(dir, -E.clone().sub(S).dot(dir)).normalize().multiplyScalar(1).addScaledVector(out, 0.35).add(new THREE.Vector3(0, -0.35, 0));
+    pole.addScaledVector(dir, -pole.dot(dir)).normalize();
+    const want = S.clone().addScaledVector(dir, x).addScaledVector(pole, h);
+    const turn = hand.getWorldQuaternion(new THREE.Quaternion());
+    aimBone(up, S, E, want);
+    const E2 = low.getWorldPosition(new THREE.Vector3()), H2 = hand.getWorldPosition(new THREE.Vector3());
+    aimBone(low, E2, H2, S.clone().addScaledVector(dir, d));
+    // The hand as the clip turned it, in the world.
+    hand.parent.getWorldQuaternion(ik.qp);
+    hand.quaternion.copy(ik.qp.invert().multiply(turn));
+    hand.updateMatrixWorld(true);
+    worst = Math.max(worst, hand.getWorldPosition(ik.h).distanceTo(T));
+  }
+  window.__reachFit = { dy: +reachFit.dy.toFixed(3), hands: +handY().toFixed(3), err: +worst.toFixed(3) };
 }
 function fillRoomUses() {
   const us = roomUses(), box = $('room-uses');

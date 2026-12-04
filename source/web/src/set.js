@@ -189,6 +189,9 @@ export class StageSet {
     }));
     const all = (this.doc?.marks || []).filter((m) => m.uses?.clip).map((m) => ({
       mark: m.id, node: m.uses.node || '', clip: m.uses.clip, prop: m.uses.prop || '', seat: typeof m.uses.seat_height_m === 'number' ? m.uses.seat_height_m : null,
+      reach: typeof m.uses.reach_height_m === 'number' ? m.uses.reach_height_m : null,
+      // A perch (a stool, a bunk's edge: BnB #3910 8166): the feet hang, so the thighs are not swung to the floor.
+      perch: /perch/.test(m.uses.clip) || (m.use || []).includes('perch'),
       label: m.uses.label || this.doc.labels?.[m.uses.node]?.label || (m.use || []).find((v) => !['stand', 'talk', 'dance'].includes(v)) || m.id,
     }));
     // Two of a kind (the train's two window seats): numbered, so each button and each name is one place.
