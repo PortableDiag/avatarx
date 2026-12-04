@@ -116,16 +116,46 @@ export function shaderError(code, sh) {
   scratch.deleteShader(s);
   return log;
 }
-function shaderMaterial(code, sh, size) {
-  const uniforms = { iTime: { value: 0 }, iResolution: { value: new THREE.Vector3(size[0], size[1], 1) } };
-  for (const [k, v] of Object.entries(sh.uniforms || {})) uniforms[k] = { value: Array.isArray(v) ? new THREE[`Vector${v.length}`](...v) : v };
+// Drawn once a frame into a picture, which the node then shows: drawn on the node itself it ran once per screen pixel
+// it covered, so its cost had no ceiling as the camera came close (the store's Cosmic Claw over a whole OnePlus 12
+// screen: 35 ms a frame, twice the budget). The picture is as big as the node shows on screen (re-measured twice a
+// second, in steps), in the node's picture's shape, its long side 256 px to SHADER_MAX: 768 on a touch device (about
+// 8 ms on that phone), 2048 elsewhere; in a headset, SHADER_MAX.
+const SHADER_MAX = matchMedia?.('(pointer: coarse)').matches ? 768 : 2048;
+const STEPS = [256, 384, 512, 768, 1024, 1536, 2048];
+function sizeFor(shape, long) {
+  const want = STEPS.find((x) => x >= Math.min(SHADER_MAX, long)) || SHADER_MAX, k = Math.min(SHADER_MAX, want) / Math.max(shape[0], shape[1], 1);
+  return [Math.max(1, Math.round(shape[0] * k)), Math.max(1, Math.round(shape[1] * k))];
+}
+// uv: the part of the texture the node's faces use, {lo, hi}: a sprite sheet's frame is a small patch of it (the Cosmic
+// Claw's window, 7% x 10%), so the picture covers that patch alone; iResolution and fragCoord stay the texture's, so the
+// shader draws exactly what it drew on the node.
+function shaderSurface(code, sh, size, uv) {
+  const shape = [size[0] * (uv.hi[0] - uv.lo[0]), size[1] * (uv.hi[1] - uv.lo[1])];
+  const [w, h] = sizeFor(shape, 512);
+  const lo = { value: new THREE.Vector2(...uv.lo) }, hi = { value: new THREE.Vector2(...uv.hi) };
+  const uniforms = { iTime: { value: 0 }, iResolution: { value: new THREE.Vector3(size[0], size[1], 1) }, uvLo_: lo, uvHi_: hi };
+  for (const [k2, v] of Object.entries(sh.uniforms || {})) uniforms[k2] = { value: Array.isArray(v) ? new THREE[`Vector${v.length}`](...v) : v };
   for (const u of Object.values(sh.audio || {})) uniforms[u] = { value: 0 };
-  return new THREE.ShaderMaterial({
-    uniforms,
-    vertexShader: 'varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+  const mat = new THREE.ShaderMaterial({
+    uniforms, depthTest: false, depthWrite: false,
+    vertexShader: 'uniform vec2 uvLo_;\nuniform vec2 uvHi_;\nvarying vec2 vUv;\nvoid main() { vUv = mix(uvLo_, uvHi_, uv); gl_Position = vec4(position.xy, 0.0, 1.0); }',
     fragmentShader: `${shaderBody(code, sh)}void main() { vec4 c = vec4(0.0); mainImage(c, vUv * iResolution.xy); gl_FragColor = vec4(c.rgb, 1.0); }`,
-    side: THREE.DoubleSide,
   });
+  const rt = new THREE.WebGLRenderTarget(w, h, { depthBuffer: false, generateMipmaps: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
+  const quad = new THREE.Scene();
+  quad.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), mat));
+  // The node shows the picture as it was drawn: no colour conversion, as when the shader drew on the node itself.
+  const show = new THREE.ShaderMaterial({
+    uniforms: { map: { value: rt.texture }, uvLo_: lo, uvHi_: hi }, side: THREE.DoubleSide,
+    vertexShader: 'varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: 'uniform sampler2D map;\nuniform vec2 uvLo_;\nuniform vec2 uvHi_;\nvarying vec2 vUv;\nvoid main() { gl_FragColor = vec4(texture2D(map, (vUv - uvLo_) / (uvHi_ - uvLo_)).rgb, 1.0); }',
+  });
+  return { mat, rt, quad, show, size: [w, h], shape, nextSize: 0 };
+}
+const quadCam = new THREE.Camera();
+function dropShaders(list) {
+  for (const x of list || []) { x.rt?.dispose(); x.mat?.dispose(); x.quad?.children[0]?.geometry.dispose(); x.show?.dispose(); }
 }
 /** How much a loop moves with the sound: 1 in silence, up to 1 + its gains with every band full. */
 export function audioGain(audio, bands) {
@@ -202,9 +232,17 @@ export class StageSet {
         if (error) continue;
         let size = [512, 512];
         nodes[0].traverse((m) => { const img = m.isMesh && m.material?.map?.image; if (img?.width && size[0] === 512) size = [img.width, img.height]; });
-        const mat = shaderMaterial(code, sh, size);
-        for (const n of nodes) n.traverse((m) => { if (m.isMesh) m.material = mat; });
-        shaders.push({ sh, mat });
+        // The UV patch its faces use.
+        const ulo = [Infinity, Infinity], uhi = [-Infinity, -Infinity];
+        for (const n of nodes) n.traverse((m) => {
+          const a = m.isMesh && m.geometry.attributes.uv;
+          if (a) for (let i = 0; i < a.count; i++) { const u = a.getX(i), v = a.getY(i); ulo[0] = Math.min(ulo[0], u); ulo[1] = Math.min(ulo[1], v); uhi[0] = Math.max(uhi[0], u); uhi[1] = Math.max(uhi[1], v); }
+        });
+        const uv = ulo[0] < uhi[0] && ulo[1] < uhi[1] ? { lo: ulo, hi: uhi } : { lo: [0, 0], hi: [1, 1] };
+        const surf = shaderSurface(code, sh, size, uv);
+        for (const n of nodes) n.traverse((m) => { if (m.isMesh) m.material = surf.show; });
+        shaderNotes[shaderNotes.length - 1].size = surf.size;
+        shaders.push({ sh, ...surf, nodes });
       }
     }
     const floor = doc.kind === 'equirect' ? 0 : doc.floor_y;
@@ -226,7 +264,7 @@ export class StageSet {
     const shadow = shadowPatch();
     group.add(turn, shadow);
     const old = this.group;
-    if (!wanted()) { this.drop(group); return false; }
+    if (!wanted()) { this.drop(group); dropShaders(shaders); return false; }
     if (old) this.clear();
     Object.assign(this, { doc, group, hide, loops, shaders, shaderNotes, t: 0, mark, shadow, limits: doc.camera[mark.id], solid: null, world, turn, floor, raise });
     this.pageLights.forEach((l, i) => { l.intensity = lights.length ? 0 : this.usual[i]; });
@@ -301,17 +339,52 @@ export class StageSet {
     if (!this.group) return;
     this.scene.remove(this.group);
     this.drop(this.group);
+    dropShaders(this.shaders);
     Object.assign(this, { doc: null, group: null, hide: [], loops: [], shaders: [], shaderNotes: [], limits: null, shadow: null });
     this.pageLights.forEach((l, i) => { l.intensity = this.usual[i]; });
+  }
+
+  /** A live surface's picture, as big as its node shows on screen now (its box's corners, projected). */
+  sizeShader(x, camera, r, headset) {
+    let long = SHADER_MAX;
+    if (!headset && !r.xr.isPresenting) {
+      const box = new THREE.Box3(), px = r.getDrawingBufferSize(new THREE.Vector2());
+      for (const n of x.nodes) box.expandByObject(n);
+      const lo = new THREE.Vector2(Infinity, Infinity), hi = new THREE.Vector2(-Infinity, -Infinity), v = new THREE.Vector3();
+      for (let i = 0; i < 8; i++) {
+        v.set(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z).project(camera);
+        if (v.z > 1) continue;  // behind the camera
+        lo.min(new THREE.Vector2(v.x, v.y)); hi.max(new THREE.Vector2(v.x, v.y));
+      }
+      const clamp = (a) => Math.max(-1, Math.min(1, a));
+      long = lo.x === Infinity ? 256 : Math.max((clamp(hi.x) - clamp(lo.x)) * px.x, (clamp(hi.y) - clamp(lo.y)) * px.y) / 2;
+    }
+    const [w, h] = sizeFor(x.shape, long);
+    if (w === x.size[0] && h === x.size[1]) return;
+    x.rt.setSize(w, h);
+    x.size = [w, h];
+    const note = this.shaderNotes?.find((n) => n.node === x.sh.node);
+    if (note) note.size = [w, h];
   }
 
   /** Every frame: the walls the camera stands behind step aside, the shadow follows the hips. */
   update(camera, hips, height, inside = false, dt = 0) {
     if (!this.group) return;
     this.t += dt;
-    for (const { sh, mat } of this.shaders || []) {
+    const r = this.renderer;
+    for (const x of this.shaders || []) {
+      const { sh, mat, rt, quad } = x;
+      if (r && this.t >= x.nextSize) { x.nextSize = this.t + 0.5; this.sizeShader(x, camera, r, inside); }
       mat.uniforms.iTime.value = this.t;
       for (const [band, u] of Object.entries(sh.audio || {})) mat.uniforms[u].value = this.bands?.[band] || 0;
+      if (!r) continue;
+      // Into its picture, outside any headset view (a render target in an XR frame must not take the XR camera).
+      const xr = r.xr.enabled, was = r.getRenderTarget();
+      r.xr.enabled = false;
+      r.setRenderTarget(rt);
+      r.render(quad, quadCam);
+      r.setRenderTarget(was);
+      r.xr.enabled = xr;
     }
     if (!this.still) for (const x of this.loops) {
       const g = audioGain(x.l.audio, this.bands);

@@ -96,6 +96,7 @@ key.position.set(1, 2, 2);
 scene.add(key);
 const FOV = camera.fov, FAR = camera.far;
 const stageSet = new StageSet(scene, [fill0, key]);
+stageSet.renderer = renderer;  // a set's live surfaces draw into their pictures with it
 // Someone who asked their device for less motion sees a set's screens still.
 if (!RENDER) { const less = matchMedia('(prefers-reduced-motion: reduce)'); stageSet.still = less.matches; less.addEventListener?.('change', () => { stageSet.still = less.matches; }); }
 window.__stageSet = stageSet;  // for the tests
@@ -110,6 +111,20 @@ if (controls) {
   controls.addEventListener('start', () => { orbited = true; });
   canvas.addEventListener('dblclick', () => { orbited = false; placeCamera(); });
   window.__cam = () => ({ at: camera.position.toArray().map((x) => +x.toFixed(3)), orbited });
+  // For the tests: the camera `dist` m in front of a set's node, looking at it (as an owner walking up to it would).
+  window.__camAt = (name, dist = 0.4) => {
+    let n = null;
+    stageSet.world?.traverse((o) => { if (!n && (o.userData?.name ?? o.name) === name) n = o; });
+    if (!n) return false;
+    const c = new THREE.Box3().setFromObject(n).getCenter(new THREE.Vector3());
+    const out = camera.position.clone().sub(c).setY(0).normalize();
+    orbited = true;
+    Object.assign(controls, { minDistance: 0, maxDistance: 100, minAzimuthAngle: -Infinity, maxAzimuthAngle: Infinity, minPolarAngle: 0, maxPolarAngle: Math.PI });
+    controls.target.copy(c);
+    camera.position.copy(c).addScaledVector(out, dist);
+    controls.update();
+    return true;
+  };
 }
 function freeControls() {
   Object.assign(controls, { maxDistance: 8, minPolarAngle: 0.15, maxPolarAngle: Math.PI * 0.62, minAzimuthAngle: -Infinity, maxAzimuthAngle: Infinity });
