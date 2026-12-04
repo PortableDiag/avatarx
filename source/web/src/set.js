@@ -176,10 +176,17 @@ export class StageSet {
 
   /** The room props a person can use here: marks with `uses` (BnB #3910 8095), each {mark, node, clip, prop, label}. */
   uses() {
-    return (this.doc?.marks || []).filter((m) => m.uses?.clip).map((m) => ({
-      mark: m.id, node: m.uses.node || '', clip: m.uses.clip, prop: m.uses.prop || '',
+    const all = (this.doc?.marks || []).filter((m) => m.uses?.clip).map((m) => ({
+      mark: m.id, node: m.uses.node || '', clip: m.uses.clip, prop: m.uses.prop || '', seat: typeof m.uses.seat_height_m === 'number' ? m.uses.seat_height_m : null,
       label: m.uses.label || this.doc.labels?.[m.uses.node]?.label || (m.use || []).find((v) => !['stand', 'talk', 'dance'].includes(v)) || m.id,
     }));
+    // Two of a kind (the train's two window seats): numbered, so each button and each name is one place.
+    const was = all.map((u) => u.label);
+    all.forEach((u, i) => {
+      const same = was.filter((l) => l === was[i]).length;
+      if (same > 1) u.label = `${was[i]} ${was.slice(0, i + 1).filter((l) => l === was[i]).length}`;
+    });
+    return all;
   }
 
   drop(group) {

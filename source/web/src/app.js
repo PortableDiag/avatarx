@@ -197,6 +197,7 @@ function useRoom(id) {
     const u = roomUses().find((x) => x.mark === id || x.node === id);
     if (!u) return false;
     roomUse = u;
+    seatFit.sign = 0; seatFit.t = 0;
     stageSet.standAt(u.mark);
     vrNote('room_use', `${u.mark}: ${u.play}`);
   }
@@ -206,6 +207,42 @@ function useRoom(id) {
   if (renderer.xr.isPresenting) vr?.home(); else placeCamera();
   window.__roomUse = roomUse && { mark: roomUse.mark, clip: roomUse.play, label: roomUse.label };
   return true;
+}
+// A seat's own height (uses.seat_height_m, BnB #3910 8149): the seated clip was made on one body over one seat, so
+// on this body over this seat the hips go to seat + 0.2246 × its standing hip height, then both thighs swing down
+// (at most 15°) and the knees back by as much, until the heels are on the floor. The pose is rebuilt from rest
+// every frame, so this never stacks.
+const seatFit = { dy: null, t: 0, a: 0, sign: 0 };
+const seatQ = new THREE.Quaternion(), seatX = new THREE.Vector3(1, 0, 0), seatV = new THREE.Vector3();
+function fitSeat(dt) {
+  const u = roomUse, seat = +u?.seat;
+  if (!u || !(seat >= 0 && seat <= 2) || !vrm || !motion || motion.clip || motion.idleName !== u.play) { seatFit.dy = null; seatFit.t = 0; window.__seatFit = null; return; }
+  const node = (n) => vrm.humanoid.getNormalizedBoneNode(n);
+  const hips = node('hips'), legs = ['left', 'right'].map((s) => [node(`${s}UpperLeg`), node(`${s}LowerLeg`), node(`${s}Foot`)]);
+  if (!hips || !motion.hipsRest || legs.some((l) => l.some((b) => !b))) return;
+  const k = vrm.scene.scale.y, base = vrm.scene.position.y;
+  const standHips = motion.hipsRest.y * k;
+  // The ankle's height standing: the rest pose's leg, straight down.
+  const ankle = (motion.hipsRest.y + legs[0][0].position.y + legs[0][1].position.y + legs[0][2].position.y) * k;
+  vrm.scene.updateMatrixWorld(true);
+  const at = (b) => b.getWorldPosition(seatV).y - base;
+  // Where the clip puts the hips, measured over its first moments, then held: the clip's own breathing stays.
+  if (seatFit.t < 0.4) {
+    seatFit.t += dt;
+    const want = seat + 0.2246 * standHips;
+    seatFit.dy = (want - at(hips)) / k;
+  }
+  hips.position.y += seatFit.dy;
+  hips.updateMatrixWorld(true);
+  const foot = () => Math.min(...legs.map((l) => at(l[2])));
+  const bend = (a) => { for (const [up, low] of legs) { up.quaternion.premultiply(seatQ.setFromAxisAngle(seatX, a)); low.quaternion.premultiply(seatQ.setFromAxisAngle(seatX, -a)); } hips.updateMatrixWorld(true); };
+  // Which way lowers the knees on this rig: tried once per sitting.
+  if (!seatFit.sign) { const f0 = foot(); bend(0.05); const f1 = foot(); bend(-0.05); seatFit.sign = f1 < f0 ? 1 : -1; }
+  let a = 0;
+  const step = (0.5 * Math.PI) / 180, max = (15 * Math.PI) / 180;
+  while (foot() > ankle + 0.005 && a < max) { bend(seatFit.sign * step); a += step; }
+  seatFit.a = a;
+  window.__seatFit = { dy: +(seatFit.dy * k).toFixed(3), deg: +((a * 180) / Math.PI).toFixed(1), heel: +(foot() - ankle).toFixed(3), hips: +at(hips).toFixed(3) };
 }
 function fillRoomUses() {
   const us = roomUses(), box = $('room-uses');
@@ -228,6 +265,7 @@ window.__pointAtNode = (name) => {
 };
 window.__nodeAt = (name) => { const o = stageSet.group?.getObjectByName(name); return o ? new THREE.Box3().setFromObject(o).getCenter(new THREE.Vector3()).toArray() : null; };
 window.__idle = () => motion?.idleName || '';
+window.__standHips = () => (motion?.hipsRest?.y || 0) * (vrm?.scene.scale.y || 1);
 window.__roomUses = () => roomUses().map(({ mark, node, play, label }) => ({ mark, node, clip: play, label }));
 $('pointing-use').addEventListener('click', () => { const u = pointed?.use; setPointed(null); useRoom(u); });
 function setPointed(p) {
@@ -579,6 +617,7 @@ function animate() {
     mouthLevel += (level - mouthLevel) * Math.min(1, dt * 18);
     motion.thinkingOn = thinking;
     motion.update(dt, mouthLevel, look);
+    fitSeat(dt);
     if (em) {
       if (presets.has('blink')) {
         nextBlink -= dt;
