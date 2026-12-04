@@ -54,6 +54,9 @@
   <button id="chat-show" type="button" hidden title="Show the chat" aria-label="Show the chat">Chat</button>
   <aside id="settings" hidden aria-label="Settings">
     <div class="row"><h2>Settings</h2><span class="grow"></span><button id="close-settings" type="button">Close</button></div>
+    <h3>Voice</h3>
+    <label for="voice-pick">Voice of the avatar showing</label><select id="voice-pick"></select>
+    <p id="voice-note" class="note"></p>
     <h3>Avatar</h3>
     <ul id="avatars"></ul>
     <label class="file">Upload a .vrm<input id="upload" type="file" accept=".vrm"></label>
@@ -63,8 +66,6 @@
     <label for="role-public">Public: strangers, profile pictures</label><select id="role-public"></select>
     <label for="role-assistant">Assistant: acting for you with others</label><select id="role-assistant"></select>
     <h3>View</h3>
-    <label for="voice-pick">Voice of this avatar</label><select id="voice-pick"></select>
-    <p id="voice-note" class="note"></p>
     <label for="zoom">Zoom</label><input id="zoom" type="range" min="0.4" max="2.5" step="0.05">
     <label for="background">Background</label><select id="background"></select>
     <label for="mood">Mood</label><select id="mood"></select>

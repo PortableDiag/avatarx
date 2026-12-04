@@ -428,7 +428,11 @@ export class Meeting {
       const ears = await this.api('POST', '/api/voice/transcribe');
       this.voice.ears = await this.connect(ears.value, null, { mic, onEvent: (e) => this.onEars(e) });
       await Promise.all(this.members.filter((m) => m.own || m.vrm).map((m) => this.join(m).catch((err) => {
-        this.addMsg('error', `${m.agent} has no voice here: ${err.message}`);
+        const unset = /no voice yet/.test(err.message || '');
+        this.addMsg('error', unset
+          ? (m.own ? `${m.agent} has no voice chosen yet: pick one at the top of Settings (opened for you).` : `${m.agent} has no voice chosen yet: pick one at the top of Settings on ${m.agent}'s own page.`)
+          : `${m.agent} has no voice here: ${err.message}`);
+        if (unset && m.own) window.__askVoice?.();
       })));
     } catch (err) { this.stopVoice(); throw err; }
   }

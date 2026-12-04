@@ -98,3 +98,4 @@ body.render #app, body.render #gate { display: none !important; }
 .join span { flex: 1 1 100%; text-align: center; }
 #meet-pages { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
 #meet-open { display: inline-block; margin: 6px 0; }
+#voice-pick.wanted { outline: 3px solid var(--pf-highlight); outline-offset: 2px; }

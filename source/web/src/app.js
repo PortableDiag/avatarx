@@ -547,6 +547,16 @@ function fillRoles() {
     sel.disabled = !state.avatars.length;
   }
 }
+// No voice chosen: open Settings at the voice picker, marked, instead of only saying so.
+function askVoice() {
+  if (renderer.xr.isPresenting) return;
+  $('settings').hidden = false;
+  const sel = $('voice-pick');
+  sel.scrollIntoView({ block: 'center' });
+  sel.classList.add('wanted');
+  sel.focus();
+}
+window.__askVoice = askVoice;
 function fillVoices() {
   const sel = $('voice-pick');
   sel.replaceChildren(...[{ name: '', sounds: '' }, ...state.voices].map((v) => {
@@ -638,7 +648,7 @@ $('mood').addEventListener('change', () => patch({ mood: $('mood').value }));
 $('look').addEventListener('change', () => patch({ look_at_you: $('look').checked }));
 $('idle-pick').addEventListener('change', () => patch({ idle: $('idle-pick').value }));
 for (const r of ['public', 'assistant']) $(`role-${r}`).addEventListener('change', () => patch({ roles: { [r]: $(`role-${r}`).value } }));
-$('voice-pick').addEventListener('change', () => { if ($('voice-pick').value) { speech.errored = false; patch({ voice: $('voice-pick').value }); } });
+$('voice-pick').addEventListener('change', () => { if ($('voice-pick').value) { speech.errored = false; $('voice-pick').classList.remove('wanted'); patch({ voice: $('voice-pick').value }); } });
 $('speak').addEventListener('change', () => { if (!$('speak').checked) stopSpeech(); patch({ speak_replies: $('speak').checked }); });
 // Your own motions: a .vrma, an .fbx, or a .zip with any number of them. A zip is opened here, so the
 // server only ever sees the clips themselves and checks each one.
@@ -928,7 +938,7 @@ const speech = { buffer: '', queue: [], playing: false, ctx: null, analyser: nul
 function speakable() {
   if (!(status?.voice && state?.speak_replies && !call)) return false;
   if (!state.voice) {
-    if (!speech.errored) { speech.errored = true; addMsg('error', 'This avatar has no voice yet: choose one in Settings to hear it speak.'); }
+    if (!speech.errored) { speech.errored = true; addMsg('error', 'This avatar has no voice yet: pick one at the top of Settings (opened for you).'); askVoice(); }
     return false;
   }
   return true;
@@ -1031,6 +1041,7 @@ async function startTalk() {
     setMute(false); $('mute').hidden = false;
   } catch (err) {
     report('talk_failed', err.name === 'NotAllowedError' ? 'microphone refused' : err.message);
+    if (/no voice yet/.test(err.message || '')) askVoice();
     stopTalk(err.name === 'NotAllowedError' ? 'The browser refused the microphone.' : err.message);
   }
 }
