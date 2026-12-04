@@ -11,6 +11,7 @@ import { lighten, capTextures, textureBudget, loadStarted, loadHeld } from './li
 import { VR } from './vr.js';
 import { Meeting, OwnerBody } from './meet.js';
 import { openMic, keepMic, mics, loudest } from './mic.js';
+import { makeShadow, placeShadow } from './shadow.js';
 import { wearLook } from './look.js';
 import { attach as puppetAttach, connect as puppetConnect } from './vendor/bnb-puppet-1.1.0.js';
 
@@ -420,6 +421,8 @@ function animate() {
   frames++;
   const head = vr?.update(dt) || null;
   fitToViewer(head);
+  // In AR your own floor is the floor: no patch of ours on it.
+  placeShadow(ownShadow, vrm, !vr?.ar);
   if (meeting.on) meeting.update(dt, head || camera.position);
   ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, xrHands());
   if (vrm) {
@@ -1527,6 +1530,8 @@ function xrHands() {
 // times the size you chose: Settings › Size in VR, or the panel's Size button. On the screen they keep their own size.
 const VR_SIZES = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 let vrSize = Number(localStorage.getItem('avatarx.vrSize')) || 1;
+const ownShadow = makeShadow();
+scene.add(ownShadow);
 let viewerEyes = 0, sizedRest = null;
 function setVrSize(x) { vrSize = x; localStorage.setItem('avatarx.vrSize', String(x)); if ($('vr-size')) $('vr-size').value = String(x); if (vr) vr.lastDrawn = ''; }
 function nextVrSize() { setVrSize(VR_SIZES[(VR_SIZES.indexOf(vrSize) + 1) % VR_SIZES.length]); }

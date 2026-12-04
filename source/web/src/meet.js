@@ -12,6 +12,7 @@ import { Motion, parseClip, ArmIK } from './motion.js';
 import { wearLook } from './look.js';
 import { lighten, capTextures, textureBudget } from './lite.js';
 import { openMic } from './mic.js';
+import { makeShadow, placeShadow } from './shadow.js';
 
 const EVERYONE = /\b(everyone|everybody|all of you|you all|y'all|both of you|you two|you three|team)\b/i;
 const GAZE = 0.35;           // radians: how near the middle of your view an agent must be to count as looked at
@@ -102,6 +103,7 @@ export class Meeting {
     this.stopVoice();
     for (const m of this.members) {
       if (m.vrm) { this.group.remove(m.vrm.scene); VRMUtils.deepDispose(m.vrm.scene); }
+      if (m.shadow) { this.group.remove(m.shadow); m.shadow.geometry.dispose(); m.shadow.material.dispose(); }
       m.vrm = null; m.motion = null;
     }
     this.scene.remove(this.group);
@@ -274,6 +276,8 @@ export class Meeting {
     m.blink = { next: 1 + Math.random() * 3, t: -1 };
     m.mouth = 0;
     this.group.add(v.scene);
+    m.shadow = makeShadow();
+    this.group.add(m.shadow);
     m.vrm = v;
     this.place();
     m.motion.update(0, 0, { x: 0, y: 0 });
@@ -311,6 +315,7 @@ export class Meeting {
       this.stepGlide(m, dt);
       if (m.own || !m.vrm) continue;
       const v = m.vrm;
+      placeShadow(m.shadow, v);
       let level = m.analyser ? levelOf(m.analyser, m.levels) : 0;
       if (level === 0 && performance.now() < (m.textMouthUntil || 0)) level = 0.25 + 0.2 * Math.abs(Math.sin(performance.now() / 90));
       m.mouth += (level - m.mouth) * Math.min(1, dt * 18);
