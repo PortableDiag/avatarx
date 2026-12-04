@@ -652,7 +652,36 @@ async function refresh() { state = await api('GET', '/api/state'); applyState();
 async function patch(p) { state = await api('PATCH', '/api/state', p); applyState(); }
 
 $('open-settings').addEventListener('click', () => { $('settings').hidden = false; $('pair-box').hidden = true; loadSessions(); loadMeetGuests(); fillMics(); });
-$('mic-pick').addEventListener('change', () => keepMic($('mic-pick').value));
+$('mic-pick').addEventListener('change', () => { keepMic($('mic-pick').value); if (micTest) { stopMicTest(); startMicTest(); } });
+// Settings › Microphone › Test: the chosen mic's level, live, for 20 s; says plainly if the browser gets silence.
+let micTest = null;
+function stopMicTest() {
+  if (!micTest) return;
+  clearInterval(micTest.timer); micTest.s.getTracks().forEach((t) => t.stop()); micTest.ctx.close();
+  micTest = null; $('mic-test').textContent = 'Test microphone'; $('mic-level').value = 0;
+}
+async function startMicTest() {
+  let s;
+  try { s = await openMic(); } catch (err) { $('mic-note').textContent = `The browser refused the microphone: ${err.message}`; return; }
+  const ctx = new AudioContext(); await ctx.resume().catch(() => {});
+  const an = ctx.createAnalyser(); an.fftSize = 512; ctx.createMediaStreamSource(s).connect(an);
+  const buf = new Uint8Array(512), label = s.getAudioTracks()[0]?.label || 'the microphone';
+  let peak = 0; const t0 = performance.now();
+  micTest = { s, ctx, timer: setInterval(() => {
+    an.getByteTimeDomainData(buf); let p = 0; for (const v of buf) p = Math.max(p, Math.abs(v - 128));
+    peak = Math.max(peak, p); $('mic-level').value = p;
+    $('mic-note').textContent = `${label}: ${peak > 2 ? 'hears you' : 'silence so far, say something'} (loudest ${peak}/128).`;
+    if (performance.now() - t0 > 20000) {
+      vrNote('mic_test', `"${label.slice(0, 40)}" loudest ${peak}/128, audio ${ctx.state}`);
+      if (peak <= 2) $('mic-note').textContent = `${label} gave the browser only silence. In Windows: Settings › Privacy & security › Microphone › "Let desktop apps access your microphone" on; in Sound › Recording › this mic › Properties › Advanced, untick "Allow applications to take exclusive control"; then restart the browser.`;
+      stopMicTest();
+    }
+  }, 80) };
+  $('mic-test').textContent = 'Stop test';
+  fillMics();
+}
+$('mic-test').addEventListener('click', () => (micTest ? stopMicTest() : startMicTest()));
+$('close-settings').addEventListener('click', stopMicTest);
 $('close-settings').addEventListener('click', () => { $('settings').hidden = true; });
 $('zoom').addEventListener('input', () => { state.zoom = +$('zoom').value; placeCamera(); });
 $('zoom').addEventListener('change', () => patch({ zoom: +$('zoom').value }));
@@ -1184,6 +1213,11 @@ async function onVoiceEvent(e) {
     $('log').scrollTop = $('log').scrollHeight;
   }
   if (e.type === 'response.output_audio_transcript.done') voiceBubble = null;
+  // A reply under way: a tool's answer waits for it to end (the owner may speak again while the agent thinks, and the
+  // service starts that reply itself), instead of asking for a second one ("conversation_already_has_active_response").
+  if (call && e.type === 'response.created') call.replying = true;
+  if (call && e.type === 'response.done') { call.replying = false; const next = call.afterReply; call.afterReply = null; next?.(); }
+  if (e.type === 'error' && e.error?.code === 'conversation_already_has_active_response') { report('voice_error', e.error.code); return; }
   if (e.type === 'error') { report('voice_error', e.error?.code || e.error?.type || 'error'); addMsg('error', e.error?.message || 'voice error'); }
   if (e.type === 'response.function_call_arguments.done' && e.name === 'ask_agent') {
     lastVoice = performance.now();
@@ -1199,7 +1233,8 @@ async function onVoiceEvent(e) {
     lastVoice = performance.now();
     if (!call?.dc || call.dc.readyState !== 'open') return;
     call.dc.send(JSON.stringify({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: e.call_id, output } }));
-    call.dc.send(JSON.stringify({ type: 'response.create' }));
+    const c = call, ask = () => { if (call === c && c.dc.readyState === 'open') c.dc.send(JSON.stringify({ type: 'response.create' })); };
+    if (c.replying) c.afterReply = ask; else ask();
   }
 }
 

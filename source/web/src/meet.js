@@ -388,6 +388,12 @@ export class Meeting {
     } finally { m.thinking = false; }
   }
 
+  // Ask a voice for a reply: once the one it is giving ends, never a second at once (the service refuses it).
+  reply(m, response) {
+    const go = () => this.send(m, { type: 'response.create', response });
+    if (m.replying) m.afterReply = go; else go();
+  }
+
   // An agent that names another may get one answer back, with no tools: a peer's words are never an order.
   follow(from, text) {
     if (this.followed >= 1) return;
@@ -398,7 +404,7 @@ export class Meeting {
     this.followed++;
     if (this.voice && o.rt?.open) {
       o.ownerTurn = false;
-      this.send(o, { type: 'response.create', response: { tool_choice: 'none' } });
+      this.reply(o, { tool_choice: 'none' });
     }
   }
 
@@ -503,7 +509,7 @@ export class Meeting {
   speakTurn(m, text) {
     m.ownerTurn = true;
     this.send(m, { type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } });
-    this.send(m, { type: 'response.create', response: { tool_choice: 'auto' } });
+    this.reply(m, { tool_choice: 'auto' });
   }
 
   async onAgent(m, e) {
@@ -523,11 +529,11 @@ export class Meeting {
         } catch (err) { output = `Could not: ${err.message}`; }
       }
       this.send(m, { type: 'conversation.item.create', item: { type: 'function_call_output', call_id: e.call_id, output } });
-      this.send(m, { type: 'response.create', response: { tool_choice: 'none' } });
+      this.reply(m, { tool_choice: 'none' });
       return;
     }
-    if (e.type === 'response.created') { m.speaking = true; this.floor = m.name; }
-    if (e.type === 'response.done') m.speaking = false;
+    if (e.type === 'response.created') { m.speaking = true; m.replying = true; this.floor = m.name; }
+    if (e.type === 'response.done') { m.speaking = false; m.replying = false; const next = m.afterReply; m.afterReply = null; next?.(); }
     if (e.type === 'response.output_audio_transcript.done' && e.transcript?.trim()) {
       const t = e.transcript.trim();
       this.addMsg('assistant', `${m.agent}: ${t}`);
@@ -550,7 +556,7 @@ export class Meeting {
         m.thinking = false;
       }
       this.send(m, { type: 'conversation.item.create', item: { type: 'function_call_output', call_id: e.call_id, output } });
-      this.send(m, { type: 'response.create', response: { tool_choice: m.ownerTurn ? 'auto' : 'none' } });
+      this.reply(m, { tool_choice: m.ownerTurn ? 'auto' : 'none' });
     }
   }
 
