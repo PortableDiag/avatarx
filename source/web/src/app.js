@@ -1446,27 +1446,61 @@ async function onVoiceEvent(e) {
   // service starts that reply itself), instead of asking for a second one ("conversation_already_has_active_response").
   if (call && e.type === 'response.created') call.replying = true;
   if (call && e.type === 'response.done' && e.response?.status === 'cancelled') call.cut = (call.cut || 0) + 1;
-  if (call && e.type === 'response.done') { call.replying = false; const next = call.afterReply; call.afterReply = null; next?.(); }
+  if (call && e.type === 'response.done') { call.replying = false; const next = call.afterReply || []; call.afterReply = []; next.forEach((f) => f()); }
   // Already answering (the owner spoke again as a reply began): the new turn waits for it; nothing failed.
   if (e.type === 'error' && e.error?.code === 'conversation_already_has_active_response') return;
   if (e.type === 'error') { report('voice_error', e.error?.code || e.error?.type || 'error'); addMsg('error', e.error?.message || 'voice error'); }
   if (e.type === 'response.function_call_arguments.done' && e.name === 'ask_agent') {
     lastVoice = performance.now();
-    thinking = true;
-    $('busy').hidden = false; $('busy').textContent = `${status.agent} is thinking…`;
-    let output;
-    try {
-      const a = JSON.parse(e.arguments || '{}');
-      output = (await api('POST', '/api/ask', { text: takePointing() + (a.text || '') })).text;
-    } catch (err) { output = `Could not reach the agent: ${err.message}`; }
-    thinking = false;
-    $('busy').hidden = true;
-    lastVoice = performance.now();
-    if (!call?.dc || call.dc.readyState !== 'open') return;
-    call.dc.send(JSON.stringify({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: e.call_id, output } }));
-    const c = call, ask = () => { if (call === c && c.dc.readyState === 'open') c.dc.send(JSON.stringify({ type: 'response.create' })); };
-    if (c.replying) c.afterReply = ask; else ask();
+    let text = '';
+    try { text = JSON.parse(e.arguments || '{}').text || ''; } catch { /* empty ask */ }
+    askAgent(call, e.call_id, takePointing() + text);
   }
+}
+
+// The voice never waits on the agent. A turn of the agent's took 30 s to 2 min on a tour (2026-12-03): the voice
+// held the call open, asked again, and the owner repeated himself while up to three runs piled onto one session.
+// Now ask_agent is answered at once, the asks go to the agent one at a time in order, a repeat of one still under
+// way is not sent again, and each answer is spoken as it arrives.
+const asks = { queue: [], running: null };
+window.__asks = () => ({ running: asks.running?.text || null, queued: asks.queue.map((q) => q.text) });
+const askKey = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+function voiceSay(c, item, after) {
+  const go = () => { if (call === c && c.dc?.readyState === 'open') { c.dc.send(JSON.stringify({ type: 'conversation.item.create', item })); c.dc.send(JSON.stringify(after)); } };
+  if (c.replying) (c.afterReply ||= []).push(go); else go();
+}
+function askAgent(c, callId, text) {
+  const name = status.agent;
+  const key = askKey(text);
+  const dup = key && [asks.running, ...asks.queue].some((q) => q && q.key === key);
+  const ahead = (asks.running ? 1 : 0) + asks.queue.length;
+  const output = dup
+    ? `Already asked ${name} that; it is still working on it. Do not ask again: the answer comes by itself.`
+    : `Sent to ${name}${ahead ? `, after ${ahead} earlier request${ahead > 1 ? 's' : ''}` : ''}. Its answer comes by itself when it is done. Say in a few words that you are on it and keep talking with them meanwhile; never ask again for the same thing and never guess the answer.`;
+  if (c?.dc?.readyState === 'open') voiceSay(c, { type: 'function_call_output', call_id: callId, output }, { type: 'response.create' });
+  if (dup || !key) return;
+  asks.queue.push({ text, key, c });
+  pumpAsks();
+}
+async function pumpAsks() {
+  if (asks.running || !asks.queue.length) return;
+  const job = asks.running = asks.queue.shift();
+  thinking = true;
+  $('busy').hidden = false; $('busy').textContent = `${status.agent} is working on it…${asks.queue.length ? ` (${asks.queue.length} more waiting)` : ''}`;
+  let answer, failed = false;
+  try { answer = (await api('POST', '/api/ask', { text: job.text })).text; } catch (err) { answer = err.message; failed = true; }
+  asks.running = null;
+  thinking = !!asks.queue.length;
+  $('busy').hidden = !asks.queue.length;
+  lastVoice = performance.now();
+  const c = call;
+  if (c?.dc?.readyState === 'open') {
+    const said = failed ? `${status.agent} could not be reached for "${job.text}": ${answer}` : `${status.agent} answered "${job.text}": ${answer}`;
+    voiceSay(c, { type: 'message', role: 'system', content: [{ type: 'input_text', text: said }] },
+      { type: 'response.create', response: { instructions: `Tell them now, in your own natural speech and keeping every fact, what ${status.agent} answered to "${job.text}". If it failed, say so plainly.` } });
+  } else if (!failed) addMsg('assistant', answer);  // the talk ended meanwhile: the answer stays in the chat
+  else addMsg('error', answer);
+  pumpAsks();
 }
 
 // --- start ---------------------------------------------------------------

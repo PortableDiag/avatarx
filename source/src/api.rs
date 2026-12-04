@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -298,6 +299,52 @@ fn public_state(app: &App) -> Value {
 
 // --- routing ---------------------------------------------------------------
 
+// Is someone talking with the agent here? A deploy that restarts this server or the agent cut off every turn under
+// way: on the 2026-12-03 tour, 13 restarts in 90 minutes dropped the owner's asks and he repeated himself. /api/health
+// gives the asks in flight and the seconds since the last talk, chat, voice or page note, and the install scripts
+// wait for quiet.
+static ASKS: AtomicUsize = AtomicUsize::new(0);
+static LAST_TALK: AtomicU64 = AtomicU64::new(0);
+
+/// An ask, chat turn or voice call (held while it runs), or a page note (marks the moment only).
+fn talk_route(method: &str, path: &str) -> Option<bool> {
+    if method != "POST" {
+        return None;
+    }
+    match path {
+        "/api/ask" | "/api/chat" | "/meet/v1/ask" => Some(true),
+        p if p.starts_with("/api/meet/") && p.ends_with("/ask") => Some(true),
+        "/api/voice/session" | "/api/voice/transcribe" | "/meet/v1/voice" | "/api/client-log" | "/api/gesture" => Some(false),
+        _ => None,
+    }
+}
+
+struct Talking(bool);
+impl Talking {
+    fn start(method: &str, path: &str) -> Option<Talking> {
+        let held = talk_route(method, path)?;
+        LAST_TALK.store(crate::auth::now(), Ordering::Relaxed);
+        if held {
+            ASKS.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(Talking(held))
+    }
+}
+impl Drop for Talking {
+    fn drop(&mut self) {
+        LAST_TALK.store(crate::auth::now(), Ordering::Relaxed);
+        if self.0 {
+            ASKS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn busy() -> Value {
+    let last = LAST_TALK.load(Ordering::Relaxed);
+    let quiet = (last > 0).then(|| (crate::auth::now()).saturating_sub(last));
+    json!({ "asks": ASKS.load(Ordering::Relaxed), "quiet_s": quiet })
+}
+
 fn handle(app: &App, req: tiny_http::Request) {
     app.auth.lock().unwrap().refresh();
     let url = req.url().to_string();
@@ -342,6 +389,7 @@ fn handle(app: &App, req: tiny_http::Request) {
             }
         }
     }
+    let _talking = Talking::start(&method, &path);
     match (method.as_str(), path.as_str()) {
         ("GET", "/") => asset(req, include_bytes!("../web/index.html"), "text/html; charset=utf-8"),
         ("GET", "/app.js") => asset(req, include_bytes!("../web/app.js"), "text/javascript; charset=utf-8"),
@@ -350,7 +398,7 @@ fn handle(app: &App, req: tiny_http::Request) {
         // A bare VR check: is it the headset and browser, or this page? (no data, nothing but a cube)
         ("GET", "/vr-check") => asset(req, include_bytes!("../web/vrcheck.html"), "text/html; charset=utf-8"),
         ("GET", "/vrcheck.js") => asset(req, include_bytes!("../web/vrcheck.js"), "text/javascript; charset=utf-8"),
-        ("GET", "/api/health") => send(req, 200, json!({ "status": "ok", "version": VERSION })),
+        ("GET", "/api/health") => send(req, 200, json!({ "status": "ok", "version": VERSION, "busy": busy() })),
         ("GET", "/api/status") => status(app, req),
         ("POST", "/api/setup") => setup(app, req),
         ("POST", "/api/login") => login(app, req),
@@ -1946,8 +1994,9 @@ pub fn voice_body(cfg: &Config, voice: &str, moves: &str) -> Value {
              You are {name}: speak in the first person, briefly, like a person talking, with no lists. \
              You have no memory or tools of your own. {name}'s memory, knowledge and tools are behind ask_agent. \
              For anything beyond small talk (a fact, their life, a task, what happened, what you remember) call \
-             ask_agent with what they asked, say a few words first if it may take a moment, then say its answer \
-             in your own natural speech, keeping every fact. Never invent an answer instead. {body}"),
+             ask_agent with what they asked. It does not wait: {name} works on it while you keep talking with them, \
+             and its answer comes later as a system message; then say it in your own natural speech, keeping every \
+             fact. Ask once per request, never again for one still under way, and never invent an answer. {body}"),
         "audio": {
             // A headset mic sits by the mouth; noise and the voice's own sound in the ear are not the owner speaking.
             "input": { "transcription": { "model": "gpt-4o-mini-transcribe" }, "turn_detection": { "type": "semantic_vad", "eagerness": "low" }, "noise_reduction": { "type": "near_field" } },
@@ -1956,7 +2005,7 @@ pub fn voice_body(cfg: &Config, voice: &str, moves: &str) -> Value {
         "tools": [{
             "type": "function",
             "name": "ask_agent",
-            "description": format!("Ask {name} itself: its memory, knowledge and tools. Takes a while. Returns what {name} answers."),
+            "description": format!("Ask {name} itself: its memory, knowledge and tools. Returns at once that it is on it; {name}'s answer arrives later as a system message."),
             "parameters": { "type": "object", "properties": { "text": { "type": "string", "description": "What the owner said, word for word, as they said it, in the first person (\"do the roger rabbit\"): nothing added, explained or turned into a request about them" } }, "required": ["text"] },
         }],
         "tool_choice": "auto",
@@ -1966,6 +2015,25 @@ pub fn voice_body(cfg: &Config, voice: &str, moves: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn talk_routes_mark_a_deploy_busy() {
+        assert_eq!(talk_route("POST", "/api/ask"), Some(true));
+        assert_eq!(talk_route("POST", "/api/chat"), Some(true));
+        assert_eq!(talk_route("POST", "/api/meet/g/rex/ask"), Some(true));
+        assert_eq!(talk_route("POST", "/meet/v1/ask"), Some(true));
+        assert_eq!(talk_route("POST", "/api/voice/session"), Some(false));
+        assert_eq!(talk_route("POST", "/api/client-log"), Some(false));
+        assert_eq!(talk_route("GET", "/api/ask"), None);
+        assert_eq!(talk_route("POST", "/api/props"), None);
+        let before = ASKS.load(Ordering::Relaxed);
+        {
+            let _t = Talking::start("POST", "/api/ask");
+            assert_eq!(ASKS.load(Ordering::Relaxed), before + 1);
+            assert!(busy()["quiet_s"].as_u64().is_some());
+        }
+        assert_eq!(ASKS.load(Ordering::Relaxed), before);
+    }
 
     #[test]
     fn meeting_routes_need_a_meet_key_or_a_session() {

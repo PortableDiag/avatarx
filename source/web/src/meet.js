@@ -419,7 +419,7 @@ export class Meeting {
   // Ask a voice for a reply: once the one it is giving ends, never a second at once (the service refuses it).
   reply(m, response) {
     const go = () => this.send(m, { type: 'response.create', response });
-    if (m.replying) m.afterReply = go; else go();
+    if (m.replying) (m.afterReply ||= []).push(go); else go();
   }
 
   // An agent that names another may get one answer back, with no tools: a peer's words are never an order.
@@ -561,7 +561,7 @@ export class Meeting {
       return;
     }
     if (e.type === 'response.created') { m.speaking = true; m.replying = true; this.floor = m.name; }
-    if (e.type === 'response.done') { m.speaking = false; m.replying = false; const next = m.afterReply; m.afterReply = null; next?.(); }
+    if (e.type === 'response.done') { m.speaking = false; m.replying = false; const next = m.afterReply || []; m.afterReply = []; next.forEach((f) => f()); }
     if (e.type === 'response.output_audio_transcript.done' && e.transcript?.trim()) {
       const t = e.transcript.trim();
       this.addMsg('assistant', `${m.agent}: ${t}`);
@@ -570,22 +570,53 @@ export class Meeting {
     }
     if (e.type === 'error' && e.error?.code !== 'conversation_already_has_active_response') this.report('meet_voice_error', `${m.name}: ${e.error?.code || e.error?.type || 'error'}`);
     if (e.type === 'response.function_call_arguments.done' && e.name === 'ask_agent') {
-      let output;
       if (!m.ownerTurn) {
         // D12: only the owner's own words reach an agent's tools.
-        output = 'Not available: only your owner\'s own words may use ask_agent. Answer from what you know, briefly.';
-      } else {
-        m.thinking = true;
-        try {
-          const a = JSON.parse(e.arguments || '{}');
-          // An agent's own voice may name it `request` (Iris, as on its DialX calls) rather than `text`.
-          output = (await this.api('POST', `/api/meet/g/${m.name}/ask`, { text: a.text || a.request || '', room: this.room(), meeting: this.id, context: this.context(m) })).text;
-        } catch (err) { output = `Could not reach ${m.agent}: ${err.message}`; }
-        m.thinking = false;
+        this.send(m, { type: 'conversation.item.create', item: { type: 'function_call_output', call_id: e.call_id, output: 'Not available: only your owner\'s own words may use ask_agent. Answer from what you know, briefly.' } });
+        this.reply(m, { tool_choice: 'none' });
+        return;
       }
-      this.send(m, { type: 'conversation.item.create', item: { type: 'function_call_output', call_id: e.call_id, output } });
-      this.reply(m, { tool_choice: m.ownerTurn ? 'auto' : 'none' });
+      let a = {};
+      try { a = JSON.parse(e.arguments || '{}'); } catch { /* empty ask */ }
+      // An agent's own voice may name it `request` (Iris, as on its DialX calls) rather than `text`.
+      this.askLater(m, e.call_id, a.text || a.request || '');
     }
+  }
+
+  // As on the page: the voice never waits on its agent. The ask is answered at once, sent to the agent one at a
+  // time in order (a repeat of one under way is not sent again), and each answer is spoken when it arrives.
+  askLater(m, callId, text) {
+    const q = (m.asks ||= { queue: [], running: null });
+    const key = text.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    const dup = key && [q.running, ...q.queue].some((j) => j && j.key === key);
+    const ahead = (q.running ? 1 : 0) + q.queue.length;
+    const output = dup
+      ? `Already asked ${m.agent} that; it is still working on it. Do not ask again: the answer comes by itself.`
+      : `Sent to ${m.agent}${ahead ? `, after ${ahead} earlier request${ahead > 1 ? 's' : ''}` : ''}. Its answer comes by itself when it is done. Say in a few words that you are on it; never ask again for the same thing and never guess the answer.`;
+    this.send(m, { type: 'conversation.item.create', item: { type: 'function_call_output', call_id: callId, output } });
+    this.reply(m, { tool_choice: 'none' });
+    if (dup || !key) return;
+    q.queue.push({ text, key, room: this.room(), meeting: this.id, context: this.context(m) });
+    this.pumpAsks(m);
+  }
+
+  async pumpAsks(m) {
+    const q = m.asks;
+    if (q.running || !q.queue.length) return;
+    const job = q.running = q.queue.shift();
+    m.thinking = true;
+    let said;
+    try {
+      const r = await this.api('POST', `/api/meet/g/${m.name}/ask`, { text: job.text, room: job.room, meeting: job.meeting, context: job.context });
+      said = `${m.agent} answered "${job.text}": ${r.text}`;
+    } catch (err) { said = `${m.agent} could not be reached for "${job.text}": ${err.message}`; }
+    q.running = null;
+    m.thinking = !!q.queue.length;
+    if (this.on && this.id === job.meeting && m.rt?.open) {
+      this.send(m, { type: 'conversation.item.create', item: { type: 'message', role: 'system', content: [{ type: 'input_text', text: said }] } });
+      this.reply(m, { tool_choice: 'auto', instructions: `Tell your owner now, in your own natural speech and keeping every fact, what ${m.agent} answered to "${job.text}". If it failed, say so plainly.` });
+    } else this.addMsg('assistant', said);
+    this.pumpAsks(m);
   }
 
   snapshot() {
