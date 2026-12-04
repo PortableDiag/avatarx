@@ -1109,29 +1109,41 @@ async function findLiveMic(c) {
   await new Promise((r) => setTimeout(r, 6000));
   if (call !== c || c.heard) return;
   const cur = c.mic.getAudioTracks()[0];
-  if (await loudest(c.mic, 1500) > 2 || call !== c) return;
-  const tried = new Set([cur?.getSettings?.().deviceId]);
-  for (const d of await mics()) {
-    if (tried.has(d.deviceId) || call !== c) continue;
-    tried.add(d.deviceId);
-    let s;
-    try { s = await openMic(d.deviceId); } catch { continue; }
-    const peak = await loudest(s, 2500);
-    if (peak > 2 && call === c) {
-      const sender = c.pc.getSenders().find((x) => x.track?.kind === 'audio');
-      await sender?.replaceTrack(s.getAudioTracks()[0]);
-      c.mic.getTracks().forEach((t) => t.stop());
-      c.mic = s;
-      keepMic(d.deviceId);
-      vrNote('mic_switched', `"${(cur?.label || '?').slice(0, 40)}" gave silence: now "${d.label.slice(0, 40)}" (peak ${peak})`);
-      addMsg('note', `Your microphone "${cur?.label || 'default'}" gave only silence, so this page now listens on "${d.label}" (kept for next time; Settings › Microphone to change).`);
-      fillMics();
-      return;
-    }
-    s.getTracks().forEach((t) => t.stop());
+  if (await loudest(c.mic, 1500) > 2 || call !== c || c.heard) return;
+  // Every other microphone at once, while the owner is asked to speak: the first that hears them wins. One at a time,
+  // each for a moment, missed a person who happened to be quiet just then (2026-12-03).
+  const others = (await mics()).filter((d) => d.deviceId !== cur?.getSettings?.().deviceId);
+  const open = [];
+  for (const d of others) { try { open.push({ d, s: await openMic(d.deviceId), peak: 0 }); } catch { /* busy or gone */ } }
+  if (!open.length) { vrNote('mic_silent', `"${(cur?.label || '?').slice(0, 40)}" gives silence and there is no other microphone`); addMsg('error', `Your microphone "${cur?.label || 'default'}" gives only silence, and there is no other. Check it is on and not muted, then press Talk again.`); return; }
+  addMsg('note', `Your microphone "${cur?.label || 'default'}" gives only silence. Say something: finding the one you speak into…`);
+  const ctx = new AudioContext();
+  const meters = open.map((o) => { const an = ctx.createAnalyser(); an.fftSize = 512; ctx.createMediaStreamSource(o.s).connect(an); return { o, an, buf: new Uint8Array(512) }; });
+  let win = null;
+  const t0 = performance.now();
+  while (!win && call === c && !c.heard && performance.now() - t0 < 30000) {
+    await new Promise((r) => setTimeout(r, 100));
+    for (const m of meters) { m.an.getByteTimeDomainData(m.buf); for (const v of m.buf) m.o.peak = Math.max(m.o.peak, Math.abs(v - 128)); }
+    win = open.filter((o) => o.peak > 8).sort((a, b) => b.peak - a.peak)[0] || null;
   }
-  vrNote('mic_silent', `no microphone gave any sound (${tried.size} tried)`);
-  addMsg('error', 'No microphone on this computer gives any sound to the page. Check the one you speak into is on and not muted, then press Talk again.');
+  ctx.close();
+  const seen = open.map((o) => `"${o.d.label.slice(0, 30)}" ${o.peak}`).join(', ');
+  for (const o of open) if (o !== win) o.s.getTracks().forEach((t) => t.stop());
+  if (win && call === c) {
+    const sender = c.pc.getSenders().find((x) => x.track?.kind === 'audio');
+    await sender?.replaceTrack(win.s.getAudioTracks()[0]);
+    c.mic.getTracks().forEach((t) => t.stop());
+    c.mic = win.s;
+    keepMic(win.d.deviceId);
+    vrNote('mic_switched', `"${(cur?.label || '?').slice(0, 30)}" silent: now "${win.d.label.slice(0, 30)}" (${seen})`.slice(0, 200));
+    addMsg('note', `Now listening on "${win.d.label}" (kept for next time; Settings › Microphone to change). Go ahead.`);
+    fillMics();
+    return;
+  }
+  if (win) win.s.getTracks().forEach((t) => t.stop());
+  if (call !== c || c.heard) return;
+  vrNote('mic_silent', `none heard in 30 s: "${(cur?.label || '?').slice(0, 30)}" 0, ${seen}`.slice(0, 200));
+  addMsg('error', 'No microphone on this computer heard you. Check the one you speak into is on and not muted (Windows sound settings), then press Talk again.');
 }
 
 // What a call actually did, to the server's log (no words): the mic it got and whether it heard any sound, the
