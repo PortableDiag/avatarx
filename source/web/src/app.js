@@ -228,16 +228,19 @@ function fitSeat(dt) {
   const at = (b) => b.getWorldPosition(seatV).y - base;
   // Where the clip puts the hips, measured over its first moments, then held: the clip's own breathing stays.
   if (seatFit.t < 0.4) {
-    seatFit.t += dt;
-    const want = seat + 0.2246 * standHips;
-    seatFit.dy = (want - at(hips)) / k;
+    // The mean over those moments: one frame of a clip that moves is not where it sits.
+    if (!seatFit.t) { seatFit.sum = 0; seatFit.n = 0; }
+    seatFit.t += Math.max(dt, 1e-3);
+    seatFit.sum += at(hips); seatFit.n += 1;
+    seatFit.dy = (seat + 0.2246 * standHips - seatFit.sum / seatFit.n) / k;
   }
   hips.position.y += seatFit.dy;
   hips.updateMatrixWorld(true);
   const foot = () => Math.min(...legs.map((l) => at(l[2])));
   const bend = (a) => { for (const [up, low] of legs) { up.quaternion.premultiply(seatQ.setFromAxisAngle(seatX, a)); low.quaternion.premultiply(seatQ.setFromAxisAngle(seatX, -a)); } hips.updateMatrixWorld(true); };
-  // Which way lowers the knees on this rig: tried once per sitting.
-  if (!seatFit.sign) { const f0 = foot(); bend(0.05); const f1 = foot(); bend(-0.05); seatFit.sign = f1 < f0 ? 1 : -1; }
+  // Which way lowers the feet, on this rig in this pose: asked every frame (on the first ones the clip is still
+  // blending in from standing, where either way lifts the foot).
+  { const f0 = foot(); bend(0.05); const f1 = foot(); bend(-0.05); seatFit.sign = f1 < f0 ? 1 : -1; }
   let a = 0;
   const step = (0.5 * Math.PI) / 180, max = (15 * Math.PI) / 180;
   while (foot() > ankle + 0.005 && a < max) { bend(seatFit.sign * step); a += step; }

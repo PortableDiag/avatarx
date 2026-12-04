@@ -25,6 +25,9 @@ export function loopAt(l, t) {
   return l.type === 'pulse' ? l.min + (l.max - l.min) * (0.5 - 0.5 * Math.cos(turn)) : l.amount_m * Math.sin(turn);
 }
 
+/** A mark more than 5 cm over the floor stands on what is there (a table top, BnB #3910 8153): how far up. */
+export function raised(m, floor) { const up = (m.position?.[1] ?? floor) - floor; return up > 0.05 ? up : 0; }
+
 /** The mark to stand on: main, or the first. */
 export function mainMark(doc) { return doc.marks.find((m) => m.id === 'main') || doc.marks[0]; }
 
@@ -148,7 +151,8 @@ export class StageSet {
       world.add(o);
       return o;
     });
-    world.position.set(-mark.position[0], -floor, -mark.position[2]);
+    const raise = raised(mark, floor);
+    world.position.set(-mark.position[0], -(floor + raise), -mark.position[2]);
     const turn = new THREE.Group();
     turn.rotation.y = -mark.facing_deg * RAD;
     turn.add(world);
@@ -157,7 +161,7 @@ export class StageSet {
     const old = this.group;
     if (!wanted()) { this.drop(group); return false; }
     if (old) this.clear();
-    Object.assign(this, { doc, group, hide, loops, t: 0, mark, shadow, limits: doc.camera[mark.id], solid: null, world, turn, floor });
+    Object.assign(this, { doc, group, hide, loops, t: 0, mark, shadow, limits: doc.camera[mark.id], solid: null, world, turn, floor, raise });
     this.pageLights.forEach((l, i) => { l.intensity = lights.length ? 0 : this.usual[i]; });
     this.scene.add(group);
     return true;
@@ -167,7 +171,8 @@ export class StageSet {
   standAt(id) {
     const m = this.doc?.marks.find((x) => x.id === id) || (this.doc && mainMark(this.doc));
     if (!m || !this.world) return null;
-    this.world.position.set(-m.position[0], -this.floor, -m.position[2]);
+    this.raise = raised(m, this.floor);
+    this.world.position.set(-m.position[0], -(this.floor + this.raise), -m.position[2]);
     this.turn.rotation.y = -m.facing_deg * RAD;
     this.mark = m;
     this.limits = this.doc.camera[m.id] || this.doc.camera[mainMark(this.doc).id];
@@ -250,7 +255,8 @@ export class StageSet {
     controls.minAzimuthAngle = all ? -Infinity : a * RAD;
     controls.maxAzimuthAngle = all ? Infinity : b * RAD;
     controls.maxDistance = this.limits.distance_m[1];
-    const [, hi] = this.limits.height_m, lo = Math.max(0.1, this.limits.height_m[0]);
+    // The heights are over the room's floor; a raised mark's feet are `raise` over it.
+    const r = this.raise || 0, hi = this.limits.height_m[1] - r, lo = Math.max(0.1 - r, this.limits.height_m[0] - r, -r + 0.1);
     const d = Math.max(0.01, controls.object.position.distanceTo(controls.target));
     const polar = (y) => Math.acos(Math.min(1, Math.max(-1, (y - controls.target.y) / d)));
     controls.minPolarAngle = Math.max(0.15, polar(hi));
