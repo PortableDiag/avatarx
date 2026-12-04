@@ -215,6 +215,9 @@ def avatar_use(args: dict, **kw) -> str:
         uses = [{"thing": (m["uses"].get("label") or (doc.get("labels") or {}).get(m["uses"].get("node"), {}).get("label") or m["id"]), "mark": m["id"],
                  "clip": m["uses"]["clip"], "have_clip": m["uses"]["clip"] in have or "bnb-" + m["uses"]["clip"] in have}
                 for m in (doc or {}).get("marks") or [] if isinstance(m.get("uses"), dict) and m["uses"].get("clip")]
+        marks = (doc or {}).get("marks") or []
+        uses += [{"thing": "stand on " + ((doc.get("labels") or {}).get(m["id"], {}).get("label") or m["id"].replace("-", " ")), "mark": m["id"], "clip": None, "have_clip": True}
+                 for i, m in enumerate(marks) if i > 0 and m.get("id") != "main" and not (m.get("uses") or {}).get("clip") and "stand" in (m.get("use") or [])]
         return json.dumps({"room": (doc or {}).get("title") or None, "things": uses,
                            "how": "avatar_use thing=<one of them> goes there and uses it; thing=none stands up. One whose clip you lack is not offered."})
     if not _owner_turn(kw.get("turn_id", "")):
@@ -356,7 +359,7 @@ GESTURE = {
 
 
 USE = {"name": "avatar_use",
-       "description": "Use something in the room you are standing in, in place, as the owner asks: sit in its chair, play its deck, sing at its mic stand. You go to it and stay until told otherwise; thing=none stands up. Leave thing out to hear what this room has (only rooms that list such things). Owner's own turn only.",
+       "description": "Use something in the room you are standing in, in place, as the owner asks: sit in its chair, play its deck, sing at its mic stand, or stand somewhere else in it (on the table). You go to it and stay until told otherwise; thing=none stands up. Leave thing out to hear what this room has (only rooms that list such things). Owner's own turn only.",
        "parameters": {"type": "object", "properties": {"thing": {"type": "string", "description": "the thing's name (comfy chair, turntable...) or none"}}}}
 
 PAIR_LULL = {"name": "avatar_pair_lull", "description": "When the owner asks to dance in Lull, pair with Lull, or see you in their music player: a link to send them, as it is, in this chat. They tap it on their phone and Lull shows you dancing to their music. Owner's own turn only.",

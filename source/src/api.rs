@@ -1223,15 +1223,20 @@ fn room_use(app: &App, mut req: tiny_http::Request) {
     let bg = app.store.lock().unwrap().state.background.clone();
     let uses: Vec<Value> = store::sets(&app.data).into_iter().find(|x| x["id"].as_str() == Some(bg.as_str()))
         .and_then(|d| d["marks"].as_array().cloned())
-        .unwrap_or_default().into_iter().filter(|m| m["uses"]["clip"].is_string()).collect();
+        .unwrap_or_default().into_iter().enumerate()
+        // What is there to use, and the places to stand other than the first mark (a table top).
+        .filter(|(i, m)| m["uses"]["clip"].is_string() || (*i > 0 && m["id"] != "main" && m["use"].as_array().is_some_and(|u| u.iter().any(|x| x == "stand"))))
+        .map(|(_, m)| m).collect();
     if asked != "none" {
-        let Some(m) = uses.iter().find(|m| m["id"].as_str() == Some(&asked) || m["uses"]["node"].as_str() == Some(&asked) || m["uses"]["label"].as_str().is_some_and(|l| l.eq_ignore_ascii_case(&asked))) else {
+        let words = |s: &str| s.to_lowercase().replace(['-', '_'], " ");
+        let Some(m) = uses.iter().find(|m| m["id"].as_str() == Some(&asked) || m["uses"]["node"].as_str() == Some(&asked) || m["uses"]["label"].as_str().is_some_and(|l| l.eq_ignore_ascii_case(&asked))
+            || (m["uses"]["clip"].is_null() && m["id"].as_str().is_some_and(|id| words(&asked).trim_start_matches("stand on ").trim_start_matches("the ") == words(id)))) else {
             let have: Vec<String> = uses.iter().map(|m| m["uses"]["label"].as_str().or(m["id"].as_str()).unwrap_or("").to_string()).collect();
             return err(req, 400, &if have.is_empty() { "the room showing now has nothing to use in place".to_string() } else { format!("no {asked:?} here: one of {}", have.join(", ")) });
         };
         let clip = m["uses"]["clip"].as_str().unwrap_or("");
         let have = store::animations(&app.data);
-        if !have.iter().any(|a| a == clip || *a == format!("bnb-{clip}")) {
+        if !clip.is_empty() && !have.iter().any(|a| a == clip || *a == format!("bnb-{clip}")) {
             return err(req, 409, &format!("{clip} is not among your animations: get it from the store first"));
         }
         let id = m["id"].as_str().unwrap_or("").to_string();

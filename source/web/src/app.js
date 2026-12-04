@@ -187,7 +187,7 @@ function roomClip(clip) {
   const n = a.includes(clip) ? clip : a.includes(`bnb-${clip}`) ? `bnb-${clip}` : '';
   return n && !refused(n) ? n : '';
 }
-function roomUses() { return stageSet.doc ? stageSet.uses().map((u) => ({ ...u, play: roomClip(u.clip) })).filter((u) => u.play) : []; }
+function roomUses() { return stageSet.doc ? stageSet.uses().map((u) => ({ ...u, play: u.clip ? roomClip(u.clip) : '' })).filter((u) => u.play || !u.clip) : []; }
 function useRoom(id) {
   if (!id || id === 'none') {
     if (!roomUse) return true;
@@ -794,7 +794,7 @@ function refused(name) {
 }
 function pickIdle() {
   pickTalk();
-  const idle = roomUse ? roomUse.play : refused(state?.idle || '') ? '' : state?.idle || '';
+  const idle = roomUse?.play ? roomUse.play : refused(state?.idle || '') ? '' : state?.idle || '';
   if (!motion || motion.idleName === idle) return;
   motion.useIdle(idle).catch((err) => addMsg('error', `That idle did not play: ${err.message}`));
 }

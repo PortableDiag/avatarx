@@ -181,6 +181,12 @@ export class StageSet {
 
   /** The room props a person can use here: marks with `uses` (BnB #3910 8095), each {mark, node, clip, prop, label}. */
   uses() {
+    const main = this.doc && mainMark(this.doc);
+    // A place to stand that is not the main mark (the board room's table top): offered too, with no clip of its own.
+    const places = (this.doc?.marks || []).filter((m) => m !== main && !m.uses?.clip && (m.use || []).includes('stand')).map((m) => ({
+      mark: m.id, node: '', clip: '', prop: '', seat: null,
+      label: `stand on ${this.doc.labels?.[m.id]?.label || m.id.replace(/[-_]+/g, ' ')}`,
+    }));
     const all = (this.doc?.marks || []).filter((m) => m.uses?.clip).map((m) => ({
       mark: m.id, node: m.uses.node || '', clip: m.uses.clip, prop: m.uses.prop || '', seat: typeof m.uses.seat_height_m === 'number' ? m.uses.seat_height_m : null,
       label: m.uses.label || this.doc.labels?.[m.uses.node]?.label || (m.use || []).find((v) => !['stand', 'talk', 'dance'].includes(v)) || m.id,
@@ -191,7 +197,7 @@ export class StageSet {
       const same = was.filter((l) => l === was[i]).length;
       if (same > 1) u.label = `${was[i]} ${was.slice(0, i + 1).filter((l) => l === was[i]).length}`;
     });
-    return all;
+    return all.concat(places);
   }
 
   drop(group) {
