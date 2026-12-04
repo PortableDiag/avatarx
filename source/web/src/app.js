@@ -446,7 +446,7 @@ function animate() {
   const head = vr?.update(dt) || null;
   fitToViewer(head);
   // In AR your own floor is the floor: no patch of ours on it.
-  placeShadow(ownShadow, vrm, !vr?.ar);
+  placeShadow(ownShadow, vrm, !vr?.ar && !stageSet.shadow);  // a set draws its own under this body
   if (meeting.on) meeting.update(dt, head || camera.position);
   ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, xrHands());
   if (vrm) {
