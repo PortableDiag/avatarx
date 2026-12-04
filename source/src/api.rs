@@ -290,6 +290,7 @@ fn public_state(app: &App) -> Value {
     v["moods"] = json!(store::MOODS);
     v["gestures"] = json!(store::GESTURES);
     v["animations"] = json!(store::animations(&app.data));
+    v["tempo"] = crate::stage::tempos(&app.data);
     v["fitted_animations"] = json!(store::fitted_clips(&app.data));
     v["props"] = json!(store::props(&app.data));
     // What each audience sees now, with the fallbacks applied (roles holds only what is assigned).

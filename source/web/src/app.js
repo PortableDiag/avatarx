@@ -5,7 +5,7 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 import { unzipSync } from 'three/examples/jsm/libs/fflate.module.js';
-import { Motion, forgetClip, GESTURES, setClipBody } from './motion.js';
+import { Motion, forgetClip, GESTURES, setClipBody, music as music_, POLE_CLIP } from './motion.js';
 import { StageSet, fitDistance } from './set.js';
 import { Sound, Music } from './sound.js';
 import { lighten, capTextures, textureBudget, loadStarted, loadHeld } from './lite.js';
@@ -223,10 +223,14 @@ function useRoom(id) {
     const u = roomUses().find((x) => x.mark === id || x.node === id);
     if (!u) return false;
     roomUse = u;
+    // A move under way (a dance the agent was asked for) fades out: the prop's own loop is what plays there now.
+    if (u.play && motion?.clip && !motion.clip.hold) motion.clip.total = Math.min(motion.clip.total, motion.clip.t + 0.6);
     seatFit.sign = 0; seatFit.t = 0; reachFit.t = 0;
     stageSet.standAt(u.mark);
+    fitPole(u);
     vrNote('room_use', `${u.mark}: ${u.play}`);
   }
+  if (motion) motion.roomPole = !!roomUse && POLE_CLIP.test(roomUse.play || '');
   pickIdle();
   fillRoomUses();
   orbited = false;
@@ -234,6 +238,42 @@ function useRoom(id) {
   window.__roomUse = roomUse && { mark: roomUse.mark, clip: roomUse.play, label: roomUse.label };
   return true;
 }
+// A room's pole (BnB #3910 8211): the routine was keyed on one body, so on this one its hands meet somewhere else. The
+// hands' median over the routine, on this body (Motion.polePoint), is where its pole must be: the room is moved along
+// the floor so its pole node stands there. The clip plays as made; nothing pulls the hands onto the pole.
+async function fitPole(u) {
+  window.__poleFit = null;
+  if (!u.node || !POLE_CLIP.test(u.play || '') || !motion || !vrm) return;
+  try {
+    const raw = await motion.boneClip(u.play);
+    if (roomUse !== u) return;
+    // As the room plays it: a standing loop that keeps the routine's own path round the pole, its height re-centred.
+    const [x, z] = motion.polePoint(new THREE.AnimationClip(raw.name, raw.duration, motion.loopTracks(raw, true)));
+    vrm.scene.updateMatrixWorld(true);
+    const at = vrm.scene.localToWorld(new THREE.Vector3(x, 0, z));
+    window.__poleFit = { ...(stageSet.fitNode(u.node, at) || { node: u.node, moved: null }), grip: +(motion.poleGrip ?? NaN).toFixed(3) };
+    if (window.__poleFit.moved != null) vrNote('pole_fit', `${u.node} moved ${window.__poleFit.moved} m to this body's hands`);
+  } catch (err) { window.__report?.('pole_fit', String(err.message || err)); }
+}
+// For the tests: how far the nearer hand is from a room node's vertical axis, median over `seconds` of the routine
+// (a whole pass: one second of a 38 s routine is one moment of it).
+window.__grip = async (name, seconds = motion?.idleDur || 5) => {
+  let node = null;
+  stageSet.world?.traverse((o) => { if (!node && (o.userData?.name ?? o.name) === name) node = o; });
+  if (!node || !vrm) return null;
+  const d = [], c = new THREE.Vector3(), p = new THREE.Vector3();
+  const end = performance.now() + seconds * 1000;
+  while (performance.now() < end) {
+    await new Promise((r) => requestAnimationFrame(r));
+    new THREE.Box3().setFromObject(node).getCenter(c);
+    d.push(Math.min(...['left', 'right'].map((s) => {
+      const b = vrm.humanoid.getRawBoneNode(`${s}MiddleProximal`) || vrm.humanoid.getRawBoneNode(`${s}Hand`);
+      b.getWorldPosition(p); return Math.hypot(p.x - c.x, p.z - c.z);
+    })));
+  }
+  d.sort((x, y) => x - y);
+  return d[d.length >> 1];
+};
 // A seat's own height (uses.seat_height_m, BnB #3910 8149): the seated clip was made on one body over one seat, so
 // on this body over this seat the hips go to seat + 0.2246 × its standing hip height, then both thighs swing down
 // (at most 15°) and the knees back by as much, until the heels are on the floor. The pose is rebuilt from rest
@@ -592,6 +632,8 @@ async function loadAvatar(id) {
     motion.props.setBody(state?.avatars?.find((a) => a.id === id));
     motion.props.sync(state?.props);
     pickIdle();
+    // At a room's pole, a new body has its own hands: the room is put back on the mark and fitted to them.
+    if (roomUse && POLE_CLIP.test(roomUse.play || '')) { stageSet.standAt(roomUse.mark); motion.roomPole = true; setTimeout(() => fitPole(roomUse), 0); }
     motion.thinkingOn = thinking;
     if (v.lookAt) v.lookAt.target = lookTarget;
     for (const name of Object.keys(v.expressionManager?.expressionMap || {})) presets.add(name);
@@ -666,6 +708,9 @@ function animate() {
   elapsed += dt;
   const t = elapsed;
   frames++;
+  // The music's bands and beat, every frame: the room reacts to them and every body dances in time with them.
+  sound.step(dt);
+  music_.beat = sound.beat;
   const head = vr?.update(dt) || null;
   fitToViewer(head);
   // In AR your own floor is the floor: no patch of ours on it.
@@ -739,7 +784,7 @@ function animate() {
   }
   if (stageSet.group) {
     const hips = vrm?.humanoid?.getNormalizedBoneNode('hips')?.getWorldPosition(new THREE.Vector3());
-    stageSet.bands = sound.step(dt);
+    stageSet.bands = sound.bands;
     stageSet.update(renderer.xr.isPresenting ? renderer.xr.getCamera() : camera, hips, framing.top || 1.6, renderer.xr.isPresenting, dt);
     if (controls && !renderer.xr.isPresenting) stageSet.clampControls(controls);
   }
@@ -749,6 +794,7 @@ function animate() {
 
 // --- state and settings --------------------------------------------------
 function applyState() {
+  music_.tempo = state.tempo || {};
   setBackground(state.background);
   if (stageSet.doc) fillRoomUses();  // a clip that came in makes its room prop usable
   $('zoom').value = state.zoom;
@@ -901,8 +947,12 @@ function button(label, fn) {
   b.type = 'button'; b.textContent = label; b.addEventListener('click', fn);
   return b;
 }
-async function refresh() { state = await api('GET', '/api/state'); applyState(); }
-async function patch(p) { state = await api('PATCH', '/api/state', p); applyState(); }
+// Two reads in flight (a set added, then the background set to it) may answer out of order: only the newest asked is
+// applied, or the older answer put the page back on the room before (sets-e2e "two-seats" waited forever).
+let stateAsked = 0;
+async function newest(p) { const n = ++stateAsked; const s = await p; if (n !== stateAsked) return; state = s; applyState(); }
+async function refresh() { return newest(api('GET', '/api/state')); }
+async function patch(p) { return newest(api('PATCH', '/api/state', p)); }
 
 $('open-settings').addEventListener('click', () => { $('settings').hidden = false; $('pair-box').hidden = true; loadSessions(); loadMeetGuests(); fillMics(); });
 $('mic-pick').addEventListener('change', () => { keepMic($('mic-pick').value); if (micTest) { stopMicTest(); startMicTest(); } });

@@ -11,6 +11,21 @@ export class Sound {
     this.srcs = new Map();      // <audio> → its source node, made once (an element can be tapped only once)
     this.listen = null;         // the element whose sound the analyser hears
     this.bands = { level: 0, bass: 0, mid: 0, high: 0 };
+    this.beat = null;           // { bpm, last (s, performance clock), conf } while music with a steady beat plays
+    this.env = [];              // [time s, onset strength], the last WINDOW seconds
+    this.prev = null;
+    this.nextTempo = 0;
+    this.cand = null;
+  }
+
+  /** Onset strength this frame: how much the spectrum rose since the last, low end counted double (kicks, then snares). */
+  onset(hz) {
+    const f = this.freq, prev = this.prev || (this.prev = new Uint8Array(f.length));
+    const lo = Math.round(250 / hz), hi = Math.min(f.length, Math.round(3000 / hz));
+    let flux = 0;
+    for (let i = 1; i < hi; i++) { const d = f[i] - prev[i]; if (d > 0) flux += i < lo ? 2 * d : d; }
+    prev.set(f);
+    return flux / (hi + lo);
   }
 
   /** The audio graph, once the page has been touched (a context made before that is suspended and mutes what it taps). */
@@ -48,11 +63,16 @@ export class Sound {
     const b = this.bands;
     if (!this.an || !this.listen || this.listen.paused) {
       for (const k in b) b[k] = Math.max(0, b[k] - b[k] * Math.min(1, dt / 0.3));
+      this.env.length = 0; this.beat = null; this.cand = null;
       return b;
     }
     this.an.getByteFrequencyData(this.freq);
     this.an.getByteTimeDomainData(this.wave);
     const hz = this.ctx.sampleRate / this.an.fftSize;
+    const now = performance.now() / 1000;
+    this.env.push([now, this.onset(hz)]);
+    while (this.env.length && this.env[0][0] < now - WINDOW) this.env.shift();
+    if (now >= this.nextTempo) { this.nextTempo = now + 0.5; this.tempo(now); }
     const raw = {};
     for (const [k, [lo, hi]] of Object.entries(BANDS)) {
       const a = Math.max(1, Math.round(lo / hz)), z = Math.min(this.freq.length - 1, Math.round(hi / hz));
@@ -69,6 +89,74 @@ export class Sound {
     }
     return b;
   }
+}
+
+// The beat (BnB #3910 8204): onsets over the last WINDOW seconds, binned at 100 Hz, autocorrelated over 70-180 bpm with
+// a soft pull toward 120 (so a song is not read at half or double its tempo), then the phase that puts most onsets on
+// beats. A new tempo is taken once two readings in a row agree; a weak beat (speech, ambient) gives none.
+const WINDOW = 8, RATE = 100;
+Sound.prototype.tempo = function tempo(now) {
+  const env = this.env;
+  if (!env.length || now - env[0][0] < 4) { this.beat = null; return; }
+  // The frames read on a steady 100 Hz grid, between neighbouring frames (summing them into bins instead left a
+  // pattern of full and empty bins at the frame rate, which read as a beat in plain noise).
+  const n = Math.round((now - env[0][0]) * RATE), e = new Float32Array(n);
+  for (let i = 0, j = 0; i < n; i++) {
+    const t = env[0][0] + i / RATE;
+    while (j < env.length - 2 && env[j + 1][0] <= t) j++;
+    const [t0, v0] = env[j], [t1, v1] = env[Math.min(j + 1, env.length - 1)];
+    e[i] = t1 > t0 ? v0 + (v1 - v0) * Math.min(1, Math.max(0, (t - t0) / (t1 - t0))) : v0;
+  }
+  let mean = 0;
+  for (const v of e) mean += v / n;
+  // Signed about the mean for the correlation (noise then correlates to ~0 at every lag); only the rises for the phase.
+  const z = new Float32Array(n);
+  for (let i = 0; i < n; i++) { z[i] = e[i] - mean; e[i] = Math.max(0, z[i]); }
+  const ac = (lag) => { let s = 0; for (let i = lag; i < n; i++) s += z[i] * z[i - lag]; return s / (n - lag); };
+  const zero = ac(0);
+  if (!(zero > 0)) { this.beat = null; return; }
+  const lo = Math.floor((60 / 180) * RATE), hi = Math.ceil((60 / 70) * RATE);
+  const score = [];
+  let best = -1, bestS = -Infinity;
+  for (let lag = lo - 1; lag <= hi + 1; lag++) {
+    const bpm = (60 * RATE) / lag, prior = Math.exp(-0.5 * (Math.log2(bpm / 120) / 0.9) ** 2);
+    score[lag] = ac(lag);
+    if (lag >= lo && lag <= hi && score[lag] * prior > bestS) { bestS = score[lag] * prior; best = lag; }
+  }
+  const conf = score[best] / zero;
+  if (conf < 0.12) { this.beat = null; this.cand = null; return; }
+  // The peak between bins.
+  const [a, c, d] = [score[best - 1], score[best], score[best + 1]];
+  const shift = a - 2 * c + d < 0 ? (0.5 * (a - d)) / (a - 2 * c + d) : 0;
+  const period = (best + Math.max(-0.5, Math.min(0.5, shift))) / RATE, bpm = 60 / period;
+  // The phase: the offset from now whose comb over the window holds the most onset.
+  const L = period * RATE;
+  let off = 0, offS = -1;
+  for (let o = 0; o < Math.ceil(L); o++) {
+    let s = 0;
+    for (let x = n - 1 - o; x >= 0; x -= L) s += e[Math.round(x)] || 0;
+    if (s > offS) { offS = s; off = o; }
+  }
+  const last = env[0][0] + (n - 1 - off) / RATE;
+  const same = (x, y) => Math.abs(x / y - 1) < 0.03;
+  if (this.beat && same(bpm, this.beat.bpm)) this.beat = { bpm: 0.7 * this.beat.bpm + 0.3 * bpm, last, conf };
+  else if (this.cand && same(bpm, this.cand)) this.beat = { bpm, last, conf };
+  this.cand = bpm;
+};
+
+// How fast a clip plays now: the song's bpm over the clip's (taking the clip at x0.5/1/2, whichever is nearest), only
+// inside 0.8-1.25 so a move is never visibly rushed or dragged, and nudged by at most 6% so its beats (beat0, then
+// every beat) land on the song's. No music, no steady beat, or a clip with no bpm: as made.
+export function beatRate(tempo, beat, clipT, now) {
+  if (!tempo?.bpm || !beat?.bpm) return { rate: 1, locked: false };
+  let cb = tempo.bpm, r = beat.bpm / cb;
+  for (const m of [0.5, 2]) { const x = beat.bpm / (tempo.bpm * m); if (Math.abs(Math.log(x)) < Math.abs(Math.log(r))) { r = x; cb = tempo.bpm * m; } }
+  if (r < 0.8 || r > 1.25) return { rate: 1, locked: false };
+  const frac = (x) => x - Math.floor(x);
+  const pc = frac((clipT - (tempo.beat0 || 0)) / (60 / cb)), pm = frac((now - beat.last) / (60 / beat.bpm));
+  let e = pm - pc;
+  if (e > 0.5) e -= 1; else if (e < -0.5) e += 1;
+  return { rate: r * (1 + Math.max(-0.06, Math.min(0.06, 0.25 * e))), locked: true, err: e, bpm: cb };
 }
 
 /** The music player: a list of the owner's files, or one stream, on its own volume. */

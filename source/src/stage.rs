@@ -229,6 +229,7 @@ fn dances(data: &Path, a: &store::Avatar) -> Vec<Value> {
                 "clip": n, "sha256": sha, "url": format!("/stage/v1/clips/{n}?sha={sha}"), "seconds": (seconds * 1000.0).round() / 1000.0,
                 "loop": i["loop"] == true, "faces": i["faces"].as_str().unwrap_or("front"), "energy": energy, "fitted": fitted,
                 "bodies": i["bodies"].as_str().unwrap_or("any"), "lent": fitted && !a.link.is_empty(),
+                "tempo": tempo_of(i),
             }))
         })
         .collect()
@@ -237,6 +238,28 @@ fn dances(data: &Path, a: &store::Avatar) -> Vec<Value> {
 /// A number from the store's clip info, inside a sane range.
 fn num(v: &Value, lo: f64, hi: f64) -> Option<f64> {
     v.as_f64().filter(|f| f.is_finite() && *f >= lo && *f <= hi)
+}
+
+/// A clip's tempo from the store's clip info (BnB #3910 8212): bpm, beats in one pass, beat0 (the first beat, s), and
+/// for a pole routine where the pole stands from the mark. Only sane numbers; a clip with no bpm has no tempo.
+fn tempo_of(i: &Value) -> Option<Value> {
+    let bpm = num(&i["bpm"], 40.0, 240.0)?;
+    let mut t = json!({ "bpm": bpm, "beat0": num(&i["beat0"], 0.0, 60.0).unwrap_or(0.0) });
+    if let Some(b) = num(&i["beats"], 1.0, 4096.0) {
+        t["beats"] = json!(b.round());
+    }
+    let p = &i["pole"]["position"];
+    if let Some(at) = p.as_array().filter(|a| a.len() == 3).and_then(|a| a.iter().map(|x| num(x, -3.0, 3.0)).collect::<Option<Vec<f64>>>()) {
+        t["pole"] = json!({ "position": at });
+    }
+    Some(t)
+}
+
+/// Every clip's tempo, by name, for the page: it plays a dance in time with the music (0.4.55).
+pub fn tempos(data: &Path) -> Value {
+    let info = info(data);
+    let m: serde_json::Map<String, Value> = info.as_object().map(|o| o.iter().filter_map(|(k, i)| Some((k.clone(), tempo_of(i)?))).collect()).unwrap_or_default();
+    Value::Object(m)
 }
 
 /// Clips that move the whole body, for meetings: a turn (root_motion.turn_deg, added to the yaw when it ends)
@@ -351,6 +374,27 @@ mod tests {
             std::fs::create_dir_all(d.join(f)).unwrap();
         }
         d
+    }
+
+    #[test]
+    fn clip_tempo_is_kept_only_when_sane() {
+        let d = dir();
+        receive_info(&d, &json!({
+            "pole-dance": { "dance": true, "bpm": 100, "beats": 64, "beat0": 0.12, "pole": { "position": [-0.4, 0, 0], "axis": [0, 1, 0] } },
+            "gogo": { "dance": true, "bpm": 125.0, "beats": 48 },
+            "nod": { "dance": false, "bpm": 900 },
+            "wave": { "dance": false },
+            "odd": { "dance": true, "bpm": "fast", "beat0": -3 },
+            "far-pole": { "dance": true, "bpm": 90, "beat0": -1, "pole": { "position": [40, 0, 0] } },
+        })).unwrap();
+        let t = tempos(&d);
+        assert_eq!(t["pole-dance"], json!({ "bpm": 100.0, "beat0": 0.12, "beats": 64.0, "pole": { "position": [-0.4, 0.0, 0.0] } }));
+        assert_eq!(t["gogo"]["bpm"], json!(125.0));
+        assert_eq!(t["gogo"]["beat0"], json!(0.0), "no beat0: the clip starts on a beat");
+        assert_eq!(t["far-pole"], json!({ "bpm": 90.0, "beat0": 0.0 }), "a beat0 or pole out of range is dropped, the bpm kept");
+        for n in ["nod", "wave", "odd"] {
+            assert!(t.get(n).is_none(), "{n}: no sane bpm, no tempo");
+        }
     }
 
     #[test]

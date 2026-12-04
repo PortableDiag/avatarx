@@ -6,6 +6,7 @@ import { VRMAnimationLoaderPlugin, createVRMAnimationClip } from '@pixiv/three-v
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { Props } from './props.js';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
+import { beatRate } from './sound.js';
 
 const q = new THREE.Quaternion();
 const e = new THREE.Euler();
@@ -309,13 +310,16 @@ function armHang(vrm) {
   return { hang: THREE.MathUtils.clamp(angle, HANG_LEAST, HANG_MOST), halfWidth, waist: waist || halfWidth };
 }
 
+// Dancing in time (BnB #3910 8204/8212): the music's beat from the page's analyser and each clip's tempo from the
+// store, shared by every body on the page (a meeting's guests dance to the same song).
+export const music = { beat: null, tempo: {} };
+
 // A clip that needs a pole (the store's pole dance): one stands beside the body while it plays.
 // The README's spot, avatar at the origin facing +Z, fits only the body it was keyed on (LANAgent
 // measured the hands at X -0.28 on a model with 0.81 m hips), so the spot is fitted to each body.
 export const POLE_CLIP = /(^|[-_])pole([-_]|$)/;
 const POLE_SPOT = new THREE.Vector3(-0.40, 0, 0);
 const POLE_SAMPLES = 120;
-function median(v) { const s = [...v].sort((a, b) => a - b); return s[Math.floor(s.length / 2)]; }
 function makePole() {
   const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.0225, 0.0225, 3, 24),
     new THREE.MeshStandardMaterial({ color: 0xd9dee4, metalness: 0.55, roughness: 0.3 }));
@@ -362,6 +366,7 @@ export class Motion {
     this.pole.userData.notBody = true;
     this.poleAt = new Map();  // clip name -> [x, z] in the model's own space
     vrm.scene.add(this.pole);
+    if (hooks) window.__inTime = () => ({ beat: music.beat && { bpm: +music.beat.bpm.toFixed(1), conf: +music.beat.conf.toFixed(2) }, ...(this.inTime || {}) });
     if (hooks) window.__pole = () => ({ visible: this.pole.visible, x: this.pole.position.x, z: this.pole.position.z, clip: this.clip?.name || null });
     // What is driving the body now: the clip's own time and weight, the idle, a fidget, a gesture.
     // For tests on a real page: world rotations of named bones, the hips' place, and the springs' tips.
@@ -412,7 +417,9 @@ export class Motion {
   // clip's own hip height once threw the body 0.56 m up, which was the offset, not the movement.
   // A looping clip's tracks as a standing loop uses them: hips position re-centred on where this body
   // stands, every other position dropped.
-  loopTracks(clip) {
+  // travel: keep the clip's own path along the floor (a pole routine circles its pole by moving the hips: re-centred,
+  // the body spun in place 20-27 cm from it); only the height is re-centred.
+  loopTracks(clip, travel = POLE_CLIP.test(clip.name || '')) {
     const rest = this.hipsRest;
     return clip.tracks.flatMap((t) => {
       if (!t.name.endsWith('.position')) return [t];
@@ -420,7 +427,7 @@ export class Motion {
       const v = t.values, n = v.length / 3, mean = [0, 0, 0];
       for (let i = 0; i < v.length; i++) mean[i % 3] += v[i] / n;
       const at = [rest.x, rest.y, rest.z];
-      return [new THREE.VectorKeyframeTrack(t.name, t.times, Array.from(v, (x, i) => x - mean[i % 3] + at[i % 3]))];
+      return [new THREE.VectorKeyframeTrack(t.name, t.times, Array.from(v, (x, i) => (travel && i % 3 !== 1 ? x : x - mean[i % 3] + at[i % 3])))];
     });
   }
 
@@ -431,7 +438,7 @@ export class Motion {
     if (!name) { this.talkSample = null; return; }
     const clip = await this.boneClip(name);
     if (this.talkName !== name) return;
-    this.talkSample = sampler(new THREE.AnimationClip(clip.name, clip.duration, this.loopTracks(clip)), this.vrm.scene);
+    this.talkSample = sampler(new THREE.AnimationClip(clip.name, clip.duration, this.loopTracks(clip, false)), this.vrm.scene);
     this.talkT = 0;
     this.talkDur = clip.duration;
   }
@@ -443,45 +450,50 @@ export class Motion {
     if (!name) return;
     const clip = await this.boneClip(name);
     if (this.idleName !== name) return;
-    const rest = this.hipsRest;
-    const tracks = clip.tracks.flatMap((t) => {
-      if (!t.name.endsWith('.position')) return [t];
-      if (!rest || !t.name.startsWith(this.node('hips')?.name + '.')) return [];
-      const v = t.values, n = v.length / 3, mean = [0, 0, 0];
-      for (let i = 0; i < v.length; i++) mean[i % 3] += v[i] / n;
-      const at = [rest.x, rest.y, rest.z];
-      return [new THREE.VectorKeyframeTrack(t.name, t.times, Array.from(v, (x, i) => x - mean[i % 3] + at[i % 3]))];
-    });
+    const tracks = this.loopTracks(clip, POLE_CLIP.test(name));
     this.idleSample = sampler(new THREE.AnimationClip(clip.name, clip.duration, tracks), this.vrm.scene);
     this.idleT = 0;
     this.idleDur = clip.duration;
     this.idleOn = true;
   }
 
-  // Where this body's hands hold the pole: the routine sampled on this model, hand (middle knuckle)
-  // positions near the README's spot, their median, refined twice. Few points near it: the spot stays.
+  // Where this body's hands hold the pole: the routine sampled on this model, both hands (middle knuckle) on the floor
+  // plane each frame, and the vertical axis the nearer hand stays closest to (median over the routine), searched within
+  // 0.4 m of the README's spot, 1 cm then 2 mm. (The median of the hand points themselves sat on the arc the hands
+  // sweep, not at its middle: 9-12 cm off the grip on the store's Racer bodies.) An axis through the body is never
+  // right, nor one the hands never come near: the README's spot stays.
   polePoint(clip) {
     const root = this.vrm.scene;
     const start = root.worldToLocal(POLE_SPOT.clone());
     const bones = ['left', 'right'].map((s) => this.hum.getRawBoneNode(`${s}MiddleProximal`) || this.hum.getRawBoneNode(`${s}Hand`)).filter(Boolean);
     const sample = sampler(clip, root);
-    const pts = [], p = new THREE.Vector3();
+    const frames = [], p = new THREE.Vector3();
     for (let i = 0; i < POLE_SAMPLES; i++) {
       sample((clip.duration * i) / POLE_SAMPLES);
       this.hum.update();
       root.updateMatrixWorld(true);
-      for (const b of bones) { root.worldToLocal(b.getWorldPosition(p)); pts.push([p.x, p.z]); }
+      frames.push(bones.map((b) => { root.worldToLocal(b.getWorldPosition(p)); return [p.x, p.z]; }));
     }
     for (const b of Object.keys(this.hum?.humanBones || {})) this.touched.add(b);
-    let c = [start.x, start.z];
-    for (let k = 0; k < 3; k++) {
-      const near = pts.filter(([x, z]) => Math.hypot(x - c[0], z - c[1]) < 0.25);
-      if (near.length < POLE_SAMPLES / 4) break;
-      c = [median(near.map((q) => q[0])), median(near.map((q) => q[1]))];
+    const near = new Float64Array(frames.length);
+    const cost = (cx, cz) => {
+      frames.forEach((hs, k) => { near[k] = Math.min(...hs.map(([x, z]) => Math.hypot(x - cx, z - cz))); });
+      near.sort();
+      return near[near.length >> 1];
+    };
+    let best = [start.x, start.z], bestC = cost(start.x, start.z);
+    for (const [span, step] of [[0.4, 0.01], [0.012, 0.002]]) {
+      const [x0, z0] = best;
+      for (let dx = -span; dx <= span + 1e-9; dx += step) {
+        for (let dz = -span; dz <= span + 1e-9; dz += step) {
+          const c = cost(x0 + dx, z0 + dz);
+          if (c < bestC) { bestC = c; best = [x0 + dx, z0 + dz]; }
+        }
+      }
     }
-    // A pole through the body is never right: hands that stay close in give the README's spot.
     const body = root.worldToLocal(new THREE.Vector3(0, 0, 0));
-    return Math.hypot(c[0] - body.x, c[1] - body.z) < 0.15 ? [start.x, start.z] : c;
+    this.poleGrip = bestC;
+    return Math.hypot(best[0] - body.x, best[1] - body.z) < 0.15 || bestC > 0.25 ? [start.x, start.z] : best;
   }
 
   // seconds: the clip goes on for at least that long, in whole passes with no pause between them.
@@ -515,8 +527,12 @@ export class Motion {
     // to it: dropping the loop first passed the arms through the rest pose (a 59-degree jump in one
     // frame), and blending from a loop still moving (Roger Rabbit's elbows) flapped them.
     this.idleW = 1;
+    // In time with the music: the clip that is showing (a move, else the standing loop) runs at the beat's rate.
+    const playing = this.clip ? this.clip.name : this.idleOn ? this.idleName : '';
+    const inTime = beatRate(music.tempo[playing], music.beat, this.clip ? this.clip.t % (this.clip.duration || 1) : this.idleT, performance.now() / 1000);
+    this.inTime = playing ? { clip: playing, ...inTime } : null;
     if (this.idleOn) {
-      if (!this.clip) this.idleT = this.idleDur > 0 ? (this.idleT + dt) % this.idleDur : 0;
+      if (!this.clip) this.idleT = this.idleDur > 0 ? (this.idleT + dt * inTime.rate) % this.idleDur : 0;
       this.idleSample?.(this.idleT);
       for (const b of Object.keys(this.hum?.humanBones || {})) this.touched.add(b);
     }
@@ -541,7 +557,7 @@ export class Motion {
     // 2. A clip, faded in and out over the standing pose (the loop's, else the rest pose).
     if (this.clip) {
       const c = this.clip;
-      if (c.fresh) c.fresh = false; else c.t += dt;  // its first frame starts at 0: the frame that prepared it was long
+      if (c.fresh) c.fresh = false; else c.t += dt * inTime.rate;  // its first frame starts at 0: the frame that prepared it was long
       const ending = c.t >= c.total;
       // A held clip shows fully to its last frame; on the frame it ends, the body is handed back at once (onEnd).
       const w = c.hold ? (ending ? 0 : smooth(c.t / 0.5)) : smooth(c.t / 0.5) * smooth((c.total - c.t) / 0.6);
@@ -571,7 +587,7 @@ export class Motion {
     if (!this.propsClipOnly && this.talkName && this.talkSample) active.push({ name: this.talkName, weight: this.talkW, t: this.talkT });
     if (!this.propsClipOnly && this.idleOn && this.idleName) active.push({ name: this.idleName, weight: 1 - clipWeight - this.talkW, t: this.idleT });
     try { this.props.update(active, dt); } catch (err) { /* a prop never stops the body */ }
-    this.pole.visible = !!this.clip?.pole && !this.props.replacesPole(this.clip.name);
+    this.pole.visible = !!this.clip?.pole && !this.roomPole && !this.props.replacesPole(this.clip.name);  // a room's own pole stands in for it
     // A standing clip plays as it was made: nothing in code moves the body over it.
     const life = (1 - clipWeight) * (this.idleOn ? 0 : 1) * (1 - this.talkW);
 

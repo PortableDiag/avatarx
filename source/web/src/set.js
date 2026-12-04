@@ -246,6 +246,23 @@ export class StageSet {
     return m;
   }
 
+  /** Moves the room along the floor so the middle of a named node (a pole) is at `at` (a world point beside the body):
+   * the body stays where it is and plays its clip as made. Undone by the next standAt. Returns the move, or null. */
+  fitNode(name, at) {
+    if (!this.world || !this.turn) return null;
+    let node = null;
+    this.world.traverse((o) => { if (!node && ((o.userData?.name ?? o.name) === name || o.name === name)) node = o; });
+    if (!node) return null;
+    this.group.updateMatrixWorld(true);
+    const c = new THREE.Box3().setFromObject(node).getCenter(new THREE.Vector3());
+    const want = this.turn.worldToLocal(at.clone()), got = this.turn.worldToLocal(c.clone());
+    const dx = want.x - got.x, dz = want.z - got.z;
+    if (Math.hypot(dx, dz) > 1) return null;  // a node that far off is not the one the mark means
+    this.world.position.x += dx; this.world.position.z += dz;
+    this.group.updateMatrixWorld(true);
+    return { node: name, moved: +Math.hypot(dx, dz).toFixed(3) };
+  }
+
   /** The room props a person can use here: marks with `uses` (BnB #3910 8095), each {mark, node, clip, prop, label}. */
   uses() {
     const main = this.doc && mainMark(this.doc);
