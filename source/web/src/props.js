@@ -100,7 +100,9 @@ export class Props {
     vrm.scene.add(this.floor);
     this.floor.quaternion.copy(vrm.scene.quaternion).invert();
     // For tests on a real page: each prop, whether it shows, where it is and where its bone is.
-    window.__propsBody = () => ({ hash: this.hash, store: this.store });
+    window.__propsBody = () => ({ hash: this.hash, store: this.store, flip: this.flip, meta: vrm.meta?.metaVersion });
+    window.__flipProps = (on) => { this.flip = on; for (const h of this.held.values()) if (h.frame?.parent && h.frame.parent !== this.floor) h.frame.rotation.set(0, on ? Math.PI : 0, 0); };
+    window.__bone = (b) => vrm.humanoid?.getNormalizedBoneNode(b)?.getWorldPosition(new THREE.Vector3()).toArray().map((v) => +v.toFixed(4)) || null;
     window.__props = () => [...this.held].map(([n, h]) => {
       const w = (o) => (o ? o.getWorldPosition(new THREE.Vector3()).toArray().map((v) => +v.toFixed(4)) : null);
       return { name: n, loaded: !!h.frame, visible: !!h.frame?.visible, bone: h.at?.bone || null,

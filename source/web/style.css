@@ -99,3 +99,7 @@ body.render #app, body.render #gate { display: none !important; }
 #meet-pages { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
 #meet-open { display: inline-block; margin: 6px 0; }
 #voice-pick.wanted { outline: 3px solid var(--pf-highlight); outline-offset: 2px; }
+
+#pointing { display: flex; align-items: center; gap: 8px; padding: 6px 10px; margin: 0 0 6px; border: 1px solid #22d3ee; border-radius: 8px; color: #a5f3fc; font-size: 13px; background: rgba(8, 47, 73, 0.6); }
+#pointing[hidden] { display: none; }
+#pointing button { background: none; border: 0; color: inherit; cursor: pointer; padding: 0 4px; }

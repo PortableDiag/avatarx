@@ -12,6 +12,7 @@ import { VR } from './vr.js';
 import { Meeting, OwnerBody } from './meet.js';
 import { openMic, keepMic, mics, loudest } from './mic.js';
 import { makeShadow, placeShadow } from './shadow.js';
+import { pick, pointingWords, marker } from './pick.js';
 import { wearLook } from './look.js';
 import { attach as puppetAttach, connect as puppetConnect } from './vendor/bnb-puppet-1.1.0.js';
 
@@ -173,6 +174,41 @@ $('amb-vol').value = ambVol;
 $('amb-mute').checked = ambMute;
 $('amb-vol').addEventListener('input', () => { ambVol = Number($('amb-vol').value); localStorage.setItem('avatarx.ambVol', ambVol); if (ambMute && ambVol > 0) { ambMute = false; $('amb-mute').checked = false; localStorage.setItem('avatarx.ambMute', '0'); } ambLevel(); });
 $('amb-mute').addEventListener('change', () => { ambMute = $('amb-mute').checked; localStorage.setItem('avatarx.ambMute', ambMute ? '1' : '0'); ambLevel(); });
+
+// --- pointing: a click, tap or VR trigger on part of the room; the agent hears what it is with the next words ---
+let pointed = null;
+const pointRay = new THREE.Raycaster();
+function setPointed(p) {
+  pointed = p ? { ...p, t: performance.now() } : null;
+  $('pointing').hidden = !p;
+  if (!p) return;
+  $('pointing-what').textContent = p.what === 'agent' ? `Pointing at ${p.label}` : p.label ? `Pointing at: ${p.label}` : 'Pointing there';
+  const m = marker(scene, p.at);
+  setTimeout(() => { scene.remove(m); m.geometry.dispose(); m.material.dispose(); }, 2500);
+  vrNote('pointed', p.node || p.what || (p.yaw !== undefined ? `yaw ${p.yaw} pitch ${p.pitch}` : 'a part with no name'));
+  // In a voice call, the voice hears it at once: "can you see this?" needs no second step.
+  if (call?.dc?.readyState === 'open') call.dc.send(JSON.stringify({ type: 'conversation.item.create', item: { type: 'message', role: 'system', content: [{ type: 'input_text', text: `The owner is pointing: ${pointingWords(p)}` }] } }));
+}
+// The pointing as words ahead of the owner's next message, once; stale after two minutes.
+function takePointing() {
+  const p = pointed && performance.now() - pointed.t < 120000 ? pointed : null;
+  setPointed(null);
+  return p ? pointingWords(p) + ' ' : '';
+}
+$('pointing-x').addEventListener('click', () => setPointed(null));
+window.__pointAt = (x, y) => { pointRay.setFromCamera(new THREE.Vector2(x, y), camera); const p = pick(pointRay, { set: stageSet, body: vrm?.scene, agent: status?.agent }); if (p) setPointed(p); return p; };  // tests too
+{
+  let down = null;
+  canvas.addEventListener('pointerdown', (e) => { down = { x: e.clientX, y: e.clientY, t: performance.now() }; });
+  canvas.addEventListener('pointerup', (e) => {
+    if (!down || renderer.xr.isPresenting) return;
+    const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y), dt = performance.now() - down.t;
+    down = null;
+    if (moved > 6 || dt > 500) return;  // a drag turns the view; only a plain click or tap points
+    const r = canvas.getBoundingClientRect();
+    window.__pointAt(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+  });
+}
 
 function showSet(doc) {
   const key = doc ? JSON.stringify(doc) : '';
@@ -912,7 +948,8 @@ $('say').addEventListener('submit', async (e) => {
   if (!text) return;
   $('text').value = ''; $('text').style.height = 'auto';
   addMsg('user', text);
-  if (meeting.on) { meeting.owner(text, { gaze: meeting.gazeNow() }); return; }
+  const said = takePointing() + text;
+  if (meeting.on) { meeting.owner(said, { gaze: meeting.gazeNow() }); return; }
   stopSpeech();
   speech.buffer = '';
   thinking = true;
@@ -920,7 +957,7 @@ $('say').addEventListener('submit', async (e) => {
   $('busy').hidden = false; $('busy').textContent = `${status.agent} is thinking…`;
   let bubble = null;
   try {
-    const r = await fetch('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
+    const r = await fetch('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: said }) });
     if (!r.ok) {
       const v = await r.json().catch(() => ({}));
       if (r.status === 401) showGate();
@@ -1253,7 +1290,7 @@ async function onVoiceEvent(e) {
     let output;
     try {
       const a = JSON.parse(e.arguments || '{}');
-      output = (await api('POST', '/api/ask', { text: a.text || '' })).text;
+      output = (await api('POST', '/api/ask', { text: takePointing() + (a.text || '') })).text;
     } catch (err) { output = `Could not reach the agent: ${err.message}`; }
     thinking = false;
     $('busy').hidden = true;
@@ -1405,6 +1442,7 @@ $('meet-join-yes').addEventListener('click', async () => {
 resize();
 vr = new VR({
   renderer, scene, camera,
+  onPoint: (ray) => { const p = pick(ray, { set: stageSet, body: vrm?.scene, agent: status?.agent }); if (p) setPointed(p); },
   onEnter: () => {
     $(vr.ar ? 'ar' : 'vr').textContent = vr.ar ? 'Exit AR' : 'Exit VR'; if (window.__avatar) { window.__avatar.vr = true; window.__avatar.ar = !!vr.ar; }
     // In AR your own room is the room: the set steps aside.

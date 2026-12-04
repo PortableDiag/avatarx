@@ -6,8 +6,8 @@ import * as THREE from 'three';
 const PANEL_W = 0.9, PANEL_H = 0.75, PX = 720, PY = 600;
 
 export class VR {
-  constructor({ renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn }) {
-    Object.assign(this, { renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn });
+  constructor({ renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint }) {
+    Object.assign(this, { renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint });
     this.away = 0; this.turning = false;
     this.hands = [0, 1].map(() => ({ track: [], side: 0, turns: [], patted: 0 }));
     this.quiet = 0;
@@ -128,7 +128,9 @@ export class VR {
     if (now - (this.lastPress || 0) < 350) return;
     this.lastPress = now;
     const b = this.hit(con);
-    if (b) { b.fn(); this.lastDrawn = ''; }
+    if (b) { b.fn(); this.lastDrawn = ''; return; }
+    // Not on the panel: the trigger points at whatever the ray meets in the room.
+    this.onPoint?.(this.raycaster);
   }
 
   hit(con) {
