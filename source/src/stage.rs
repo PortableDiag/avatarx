@@ -235,6 +235,24 @@ fn dances(data: &Path, a: &store::Avatar) -> Vec<Value> {
         .collect()
 }
 
+/// Every looping clip this body may play, for a meeting's guests placed on a room's marks (0.4.57): a seat's seated
+/// loop, a pole routine, a dance. Unlike `dances`, clips that need a pole or a seat are in: the room has them.
+fn loops(data: &Path, a: &store::Avatar) -> Vec<Value> {
+    let info = info(data);
+    store::animations(data)
+        .iter()
+        .filter(|n| info[n.as_str()]["loop"] == true && !["-in", "-out", "-once"].iter().any(|e| n.ends_with(e)) && a.refuses(n).is_none())
+        .filter_map(|n| {
+            let (p, fitted) = clip_for(data, n, &a.sha256)?;
+            let (sha, seconds) = look(&p)?;
+            (seconds > 0.0).then(|| json!({
+                "clip": n, "sha256": sha, "url": format!("/stage/v1/clips/{n}?sha={sha}"), "seconds": (seconds * 1000.0).round() / 1000.0,
+                "dance": info[n.as_str()]["dance"] == true, "fitted": fitted, "tempo": tempo_of(&info[n.as_str()]),
+            }))
+        })
+        .collect()
+}
+
 /// A number from the store's clip info, inside a sane range.
 fn num(v: &Value, lo: f64, hi: f64) -> Option<f64> {
     v.as_f64().filter(|f| f.is_finite() && *f >= lo && *f <= hi)
@@ -329,6 +347,7 @@ pub fn state(data: &Path, agent: &str, st: &store::State, lent_ok: bool) -> Valu
         "look": a.map(|a| a.look.clone()).unwrap_or(Value::Null),
         "dances": a.map(|a| dances(data, a)).unwrap_or_default(),
         "moves": a.map(|a| moves(data, a)).unwrap_or_default(),
+        "loops": a.map(|a| loops(data, a)).unwrap_or_default(),
         "set": set, "sets": places(data), "choreography": null,
     })
 }
@@ -349,7 +368,8 @@ pub fn file(data: &Path, st: &store::State, lent_ok: bool, path: &str, sha: &str
             let a = body(st, lent_ok)?;
             let d = dances(data, a);
             let m = moves(data, a);
-            d.iter().chain(m.iter()).find(|d| d["clip"] == n && d["sha256"] == sha)?;
+            let l = loops(data, a);
+            d.iter().chain(m.iter()).chain(l.iter()).find(|d| d["clip"] == n && d["sha256"] == sha)?;
             clip_for(data, n, &a.sha256).map(|(p, _)| p)
         }
     }
@@ -374,6 +394,32 @@ mod tests {
             std::fs::create_dir_all(d.join(f)).unwrap();
         }
         d
+    }
+
+    #[test]
+    fn loops_carry_seats_and_poles_for_guests_and_are_served() {
+        let d = dir();
+        std::fs::write(d.join("avatars/a.vrm"), b"the body").unwrap();
+        let a = store::Avatar { id: "a".into(), sha256: store::file_sha256(&d.join("avatars/a.vrm")).unwrap(), blocked: json!({ "clips": ["rude-loop"], "reason": "no" }), ..Default::default() };
+        let st = store::State { active: Some("a".into()), avatars: vec![a], ..Default::default() };
+        for n in ["pole-dance", "seated-idle-loop", "seated-idle-loop-in", "wave", "rude-loop", "groove"] {
+            std::fs::write(d.join(format!("animations/{n}.vrma")), vrma(3.2)).unwrap();
+        }
+        receive_info(&d, &json!({
+            "pole-dance": { "dance": true, "loop": true, "bpm": 100 }, "seated-idle-loop": { "dance": false, "loop": true },
+            "seated-idle-loop-in": { "dance": false, "loop": false }, "wave": { "dance": false, "loop": false },
+            "rude-loop": { "dance": false, "loop": true }, "groove": { "dance": true, "loop": true },
+        })).unwrap();
+        let s = state(&d, "X", &st, false);
+        let names: Vec<_> = s["loops"].as_array().unwrap().iter().map(|x| x["clip"].as_str().unwrap().to_string()).collect();
+        assert_eq!(names.len(), 3, "looping clips only, none the body refuses, no -in: {names:?}");
+        for n in ["pole-dance", "seated-idle-loop", "groove"] { assert!(names.iter().any(|x| x == n), "{n}"); }
+        assert!(s["dances"].as_array().unwrap().iter().all(|x| x["clip"] != "pole-dance"), "the pole stays out of the dances a music player picks");
+        let pole = s["loops"].as_array().unwrap().iter().find(|x| x["clip"] == "pole-dance").unwrap();
+        assert_eq!(pole["tempo"]["bpm"], json!(100.0));
+        let sha = pole["sha256"].as_str().unwrap();
+        assert!(file(&d, &st, false, "/stage/v1/clips/pole-dance", sha).is_some(), "a loop's file is served");
+        assert!(file(&d, &st, false, "/stage/v1/clips/rude-loop", sha).is_none(), "one the body refuses is not");
     }
 
     #[test]

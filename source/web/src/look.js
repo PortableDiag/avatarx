@@ -91,3 +91,44 @@ export function wearLook(vrm, look) {
   out.apply = () => { for (const t of targets) t.o.morphTargetInfluences[t.i] = t.w; };
   return out;
 }
+
+// A garment made as one open sheet (a low shoe's collar, a sleeve's cuff, a skirt's hem) shows its inside only from
+// the other side: drawn one-sided, that side is skipped and the room shows through (#4784 20: the cheer
+// sneakers' collar). Every opaque or cut-out mesh of a body with open edges (an edge only one triangle uses) is
+// drawn on both sides; a closed one is left as made (its inside is never seen), and so are blended ones (eyes, brows:
+// their order is the model's).
+export function closeOpenShells(vrm) {
+  let n = 0;
+  vrm.scene.traverse((o) => {
+    if (!o.isMesh || !o.geometry?.index) return;
+    const mats = [].concat(o.material);
+    if (mats.every((m) => m.side === THREE.DoubleSide || m.transparent || m.isOutline || m.side === THREE.BackSide)) return;
+    const idx = o.geometry.index.array, pos = o.geometry.attributes.position;
+    if (!pos) return;
+    // Vertices at one place are one vertex (a seam splits them for its UVs or normals, not as an edge).
+    const key = new Map(), id = new Uint32Array(pos.count);
+    for (let i = 0; i < pos.count; i++) {
+      const k = `${Math.round(pos.getX(i) * 1e4)},${Math.round(pos.getY(i) * 1e4)},${Math.round(pos.getZ(i) * 1e4)}`;
+      let v = key.get(k);
+      if (v === undefined) { v = key.size; key.set(k, v); }
+      id[i] = v;
+    }
+    const groups = o.geometry.groups.length ? o.geometry.groups : [{ start: 0, count: idx.length, materialIndex: 0 }];
+    for (const g of groups) {
+      const m = mats[g.materialIndex ?? 0];
+      if (!m || m.side === THREE.DoubleSide || m.transparent || m.isOutline || m.side === THREE.BackSide) continue;  // an outline shell is drawn from behind only
+      const edges = new Map();
+      for (let t = g.start; t < g.start + g.count; t += 3) {
+        for (let e = 0; e < 3; e++) {
+          const a = id[idx[t + e]], b = id[idx[t + ((e + 1) % 3)]];
+          const k = a < b ? a * 4294967296 + b : b * 4294967296 + a;
+          edges.set(k, (edges.get(k) || 0) + 1);
+        }
+      }
+      let open = 0;
+      for (const c of edges.values()) if (c === 1) open++;
+      if (open) { m.side = THREE.DoubleSide; m.needsUpdate = true; n++; }
+    }
+  });
+  return n;
+}

@@ -8,8 +8,9 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
-import { Motion, parseClip, ArmIK } from './motion.js';
-import { wearLook } from './look.js';
+import { Motion, parseClip, ArmIK, POLE_CLIP } from './motion.js';
+import { fitState, fitUse } from './fit.js';
+import { wearLook, closeOpenShells } from './look.js';
 import { lighten, capTextures, textureBudget } from './lite.js';
 import { openMic } from './mic.js';
 import { makeShadow, placeShadow } from './shadow.js';
@@ -135,8 +136,73 @@ export class Meeting {
     this.members.forEach((m, i) => { m.seat = s[i]; });
     const own = this.self();
     if (own.vrm) { own.vrm.scene.position.set(0, 0, 0); }
-    for (const m of this.members) if (m.vrm) { m.vrm.scene.position.set(m.seat.x, 0, m.seat.z); m.vrm.scene.rotation.y = m.seat.yaw; }
+    for (const m of this.members) if (m.vrm && !m.spot) { m.vrm.scene.position.set(m.seat.x, 0, m.seat.z); m.vrm.scene.rotation.y = m.seat.yaw; }
     for (const m of this.members) if (m.plate && m.seat) m.plate.position.set(m.seat.x, 1.45, m.seat.z);
+  }
+
+  // --- a room's marks (0.4.57, BnB #3910 8204): the owner puts a guest on one: on the pole, a dance mark, a seat --------
+
+  /** The loop a guest plays on a mark: the mark's own clip (as the guest has it), else on a dance mark one of its
+   * dances (one with a tempo first, a different one per guest), else none: it stands there. */
+  loopFor(m, s) {
+    const has = (c) => (m.loops?.has(c) ? c : m.loops?.has(`bnb-${c}`) ? `bnb-${c}` : '');
+    if (s.uses?.clip) return has(s.uses.clip);
+    if (!s.use.includes('dance')) return '';
+    const ds = [...(m.loops?.values() || [])].filter((d) => d.dance && !POLE_CLIP.test(d.clip));
+    ds.sort((a, b) => (b.tempo ? 1 : 0) - (a.tempo ? 1 : 0));
+    const i = Math.max(0, this.members.indexOf(m));
+    return ds.length ? ds[i % ds.length].clip : '';
+  }
+
+  /** Puts a guest on a room's mark (null: back in the line). False when it is not here, the mark is not, or the
+   * guest lacks the mark's clip (nothing is faked). */
+  async putOn(m, mark) {
+    if (!m || m.own || !m.vrm) return false;
+    if (!mark) {
+      m.spot = null; m.fit = null;
+      m.motion.roomPole = false;
+      await m.motion.useIdle('');
+      this.place();
+      return true;
+    }
+    const s = this.spotOf?.(mark);
+    if (!s) return false;
+    const clip = this.loopFor(m, s);
+    if (s.uses?.clip && !clip) return false;
+    for (const o of this.members) if (o !== m && o.spot?.mark === mark) await this.putOn(o, null);  // one body to a mark
+    const u = s.uses || {};
+    m.spot = { mark, clip, pole: POLE_CLIP.test(clip) && u.node ? u.node : '', poleAt: null,
+      use: { play: clip, seat: typeof u.seat_height_m === 'number' ? u.seat_height_m : null, reach: typeof u.reach_height_m === 'number' ? u.reach_height_m : null,
+        perch: /perch/.test(clip) || s.use.includes('perch') } };
+    m.fit = fitState();
+    m.fit.seatObj = u.node ? this.nodeObject?.(u.node) : null;
+    m.motion.roomPole = !!m.spot.pole;
+    await m.motion.useIdle(clip);
+    if (m.spot?.pole && m.spot.clip === clip) {
+      // Where this body's hands meet the pole over the routine as it plays (Motion.polePoint), in its own space.
+      const raw = await m.motion.boneClip(clip);
+      const v = m.vrm, keep = [v.scene.position.clone(), v.scene.rotation.y];
+      v.scene.position.set(0, 0, 0); v.scene.rotation.y = 0; v.scene.updateMatrixWorld(true);
+      m.spot.poleAt = m.motion.polePoint(new THREE.AnimationClip(raw.name, raw.duration, m.motion.loopTracks(raw, true)));
+      v.scene.position.copy(keep[0]); v.scene.rotation.y = keep[1];
+    }
+    this.report('meet_spot', `${m.name}: ${mark} ${clip || '(standing)'}`);
+    return true;
+  }
+
+  /** Every frame: a guest on a mark stands where the mark is now (the room moves when the page's own body changes
+   * mark); at a pole, so its hands meet the room's pole. */
+  stand(m) {
+    const s = this.spotOf?.(m.spot.mark), v = m.vrm;
+    if (!s || !v) return;
+    v.scene.rotation.y = s.yaw;
+    v.scene.position.copy(s.pos);
+    const c = m.spot.pole && m.spot.poleAt && this.nodeCentre?.(m.spot.pole);
+    if (c) {
+      const k = v.scene.scale.x, [x, z] = m.spot.poleAt, cy = Math.cos(s.yaw), sy = Math.sin(s.yaw);
+      v.scene.position.x = c.x - k * (x * cy + z * sy);
+      v.scene.position.z = c.z - k * (-x * sy + z * cy);
+    }
   }
 
   // --- moves: facing someone, and two-person clips (a handshake, a high five) ----------------------------------
@@ -274,6 +340,7 @@ export class Meeting {
     m.voiceOk = !!st.voice;
     m.dances = new Map((st.stage?.dances || []).map((d) => [d.clip, d.sha256]));
     m.moves = new Map((st.stage?.moves || []).map((d) => [d.clip, d]));
+    m.loops = new Map((st.stage?.loops || []).map((d) => [d.clip, d]));  // 0.4.57: seated loops, pole routines, dances
     const a = st.stage?.avatar;
     // Its page answered but shows no body (or its body will not come): it joins as a name plate, still in the talk.
     const bodiless = (why) => { m.present = true; m.error = why; this.plate(m); this.addMsg('note', `${m.agent} joined without a body (${why}): it can still talk.`); this.report('meet_guest_bodiless', `${m.name}: ${why}`); };
@@ -291,6 +358,7 @@ export class Meeting {
     if (!v) throw new Error('its body has no VRM data');
     VRMUtils.rotateVRM0(v);
     v.scene.traverse((o) => { o.frustumCulled = false; });
+    closeOpenShells(v);
     wearLook(v, st.stage.look);
     m.target = new THREE.Object3D();
     if (v.lookAt) v.lookAt.target = m.target;
@@ -305,10 +373,11 @@ export class Meeting {
     this.place();
     m.motion.update(0, 0, { x: 0, y: 0 });
     v.update(0);
+    this.arrived?.(m);
   }
 
   async clip(m, name) {
-    const sha = m.dances?.get(name) || m.moves?.get(name)?.sha256;
+    const sha = m.dances?.get(name) || m.moves?.get(name)?.sha256 || m.loops?.get(name)?.sha256;
     if (!sha) throw new Error(`${m.agent} has no ${name}`);
     const r = await fetch(`/api/meet/g/${m.name}/file?path=/stage/v1/clips/${encodeURIComponent(name)}&sha=${sha}`);
     if (!r.ok) throw new Error(`the host answered ${r.status}`);
@@ -338,6 +407,7 @@ export class Meeting {
       this.stepGlide(m, dt);
       if (m.own || !m.vrm) continue;
       const v = m.vrm;
+      if (m.spot) this.stand(m);
       placeShadow(m.shadow, v);
       let level = m.analyser ? levelOf(m.analyser, m.levels) : 0;
       if (level === 0 && performance.now() < (m.textMouthUntil || 0)) level = 0.25 + 0.2 * Math.abs(Math.sin(performance.now() / 90));
@@ -353,6 +423,7 @@ export class Meeting {
         look = { x: Math.atan2(d.x, d.z) * 1.6, y: Math.atan2(d.y, Math.hypot(d.x, d.z)) * 2 };
       }
       m.motion.update(dt, m.mouth, look);
+      if (m.spot) fitUse(m.fit, v, m.motion, m.spot.use, dt);  // a seat's height, a control's reach: as the page's own body
       const em = v.expressionManager;
       if (em) {
         if (m.presets.has('blink')) {
@@ -622,7 +693,8 @@ export class Meeting {
   snapshot() {
     return { on: this.on, id: this.id, floor: this.floor, voice: !!this.voice, followed: this.followed,
       members: this.members.map((m) => ({ name: m.name, agent: m.agent, loaded: m.own ? !!this.self().vrm : !!m.vrm, present: !!m.present, error: m.error || null,
-        seat: m.seat, scale: m.vrm ? m.vrm.scene.scale.x : 1, rest: m.own ? this.restHeight(this.self().vrm) : this.restHeight(m.vrm), moves: [...this.movesOf(m).keys()], moving: !!m.moving, clip: this.motionOf(m)?.clip?.name || null, clipT: this.motionOf(m)?.clip?.t ?? null, voice: !!m.rt?.open, speaking: !!m.speaking, at: m.vrm ? m.vrm.scene.position.toArray() : null, yaw: m.vrm?.scene.rotation.y ?? null })) };
+        seat: m.seat, scale: m.vrm ? m.vrm.scene.scale.x : 1, rest: m.own ? this.restHeight(this.self().vrm) : this.restHeight(m.vrm), moves: [...this.movesOf(m).keys()], moving: !!m.moving, clip: this.motionOf(m)?.clip?.name || null, clipT: this.motionOf(m)?.clip?.t ?? null, voice: !!m.rt?.open, speaking: !!m.speaking, at: m.vrm ? m.vrm.scene.position.toArray() : null, yaw: m.vrm?.scene.rotation.y ?? null,
+        spot: m.spot ? { mark: m.spot.mark, clip: m.spot.clip, pole: m.spot.pole || null } : null, idle: m.own ? null : m.motion?.idleName || null, inTime: m.own ? null : m.motion?.inTime || null, seatFit: m.fit?.seatInfo || null })) };
   }
 }
 
@@ -647,6 +719,7 @@ export class OwnerBody {
     if (!v || id !== this.id) { VRMUtils.deepDispose(g.scene); return; }
     VRMUtils.rotateVRM0(v);
     v.scene.traverse((o) => { o.frustumCulled = false; });
+    closeOpenShells(v);
     wearLook(v, look);
     v.scene.updateMatrixWorld(true);
     const hum = v.humanoid;

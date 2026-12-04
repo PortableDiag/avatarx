@@ -284,6 +284,31 @@ export class StageSet {
     return m;
   }
 
+  /** Where a mark is now, in the page's world: its floor point and the way it faces (yaw, radians), for a body put
+   * there (a meeting's guest, 0.4.57). Follows the room as it is placed now (the mark stood on, a pole fit, VR's turn). */
+  spotOf(id) {
+    const m = this.doc?.marks.find((x) => x.id === id);
+    if (!m || !this.world) return null;
+    this.group.updateMatrixWorld(true);
+    const pos = this.world.localToWorld(new THREE.Vector3(m.position[0], this.floor + raised(m, this.floor), m.position[2]));
+    const f = (m.facing_deg || 0) * RAD, dir = new THREE.Vector3(Math.sin(f), 0, Math.cos(f)).transformDirection(this.world.matrixWorld);
+    return { mark: id, pos, yaw: Math.atan2(dir.x, dir.z), uses: m.uses || null, use: m.use || [] };
+  }
+
+  /** A named node of the room, or null. */
+  nodeObject(name) {
+    let node = null;
+    if (name) this.world?.traverse((o) => { if (!node && ((o.userData?.name ?? o.name) === name || o.name === name)) node = o; });
+    return node;
+  }
+
+  /** A named node's middle in the page's world, or null. */
+  nodeCentre(name) {
+    let node = null;
+    this.world?.traverse((o) => { if (!node && ((o.userData?.name ?? o.name) === name || o.name === name)) node = o; });
+    return node ? new THREE.Box3().setFromObject(node).getCenter(new THREE.Vector3()) : null;
+  }
+
   /** Moves the room along the floor so the middle of a named node (a pole) is at `at` (a world point beside the body):
    * the body stays where it is and plays its clip as made. Undone by the next standAt. Returns the move, or null. */
   fitNode(name, at) {

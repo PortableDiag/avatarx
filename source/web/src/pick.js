@@ -39,16 +39,85 @@ export function pick(raycaster, { set, body, agent }) {
   const useNodes = new Map((doc.marks || []).filter((m) => m.uses?.node).map((m) => [m.uses.node, m.id]));
   let use = null;
   for (let x = h.object; x && x !== set.group && !use; x = x.parent) use = useNodes.get(x.userData?.name ?? x.name) || useNodes.get(x.name) || null;
-  const node = named(h.object, set.group, doc.labels);
-  if (!node) return { set: doc.id, title: doc.title, at, ...(use && { use }) };
-  const l = doc.labels?.[node];
-  return { set: doc.id, title: doc.title, node, label: l?.label || node.replace(/[_-]+/g, ' '), about: l?.about || '', at, ...(use && { use }) };
+  let node = named(h.object, set.group, doc.labels);
+  // A part with no label of its own (a wall, the room's shell: #4784 26): the labelled thing nearest the point,
+  // within NEAR (a porthole in the wall, a screen on it); else the surface, by what its name says, in the room. A raw
+  // mesh name is never told as if it were a thing.
+  const part = node;
+  if (!node || !doc.labels?.[node]) {
+    const near = nearestLabelled(set, doc.labels, h.point) || behind(set, doc.labels, raycaster.ray);
+    if (near) {
+      node = near;
+      if (!use) use = useNodes.get(near) || null;
+    }
+  }
+  // The room's mark the point is on (a dance spot on a stage, a seat): within 0.7 m along the floor, about its height.
+  // What can be put there is offered on it (#4784 35/39).
+  const mark = use || markNear(set, doc, h.point);
+  if (mark) use = use || null;
+  const l = node && doc.labels?.[node];
+  if (!l) {
+    const surface = surfaceOf(part);
+    return { set: doc.id, title: doc.title, ...(part && { part }), ...(surface && { label: surface, surface: true }), at, ...(use && { use }), ...(mark && { mark }) };
+  }
+  return { set: doc.id, title: doc.title, node, label: l.label || node.replace(/[_-]+/g, ' '), about: l.about || '', at, ...(part !== node && part && { part }), ...(use && { use }), ...(mark && { mark }) };
+}
+
+const NEAR = 0.6;
+function markNear(set, doc, point) {
+  let best = null, bestD = 0.7;
+  for (const m of doc.marks || []) {
+    const s = set.spotOf?.(m.id);
+    if (!s || Math.abs(point.y - s.pos.y) > 0.5) continue;
+    const d = Math.hypot(point.x - s.pos.x, point.z - s.pos.z);
+    if (d < bestD) { bestD = d; best = m.id; }
+  }
+  return best;
+}
+const box = new THREE.Box3();
+// The labelled node whose bounds come nearest the point (0 inside them), within NEAR metres; null if none.
+function nearestLabelled(set, labels, point) {
+  if (!labels || !set.world) return null;
+  let best = null, bestD = NEAR;
+  set.world.traverse((o) => {
+    const n = o.userData?.name ?? o.name;
+    if (!n || !labels[n] || o === set.world) return;
+    box.setFromObject(o);
+    if (box.isEmpty()) return;
+    const d = box.distanceToPoint(point);
+    if (d < bestD) { bestD = d; best = n; }
+  });
+  return best;
+}
+// The first labelled node whose bounds the ray passes through, even past what it met (a planet seen through a
+// porthole in the wall); null if none.
+const hitAt = new THREE.Vector3();
+function behind(set, labels, ray) {
+  if (!labels || !set.world) return null;
+  let best = null, bestD = Infinity;
+  set.world.traverse((o) => {
+    const n = o.userData?.name ?? o.name;
+    if (!n || !labels[n] || o === set.world) return;
+    box.setFromObject(o);
+    if (box.isEmpty() || !ray.intersectBox(box, hitAt)) return;
+    const d = hitAt.distanceTo(ray.origin);
+    if (d < bestD) { bestD = d; best = n; }
+  });
+  return best;
+}
+
+// The kind of surface a part's name says it is (wall_right, floor, ceiling...), as words; null if it says none.
+function surfaceOf(name) {
+  const w = (name || '').toLowerCase();
+  for (const [k, words] of [[/wall/, 'wall'], [/floor|ground/, 'floor'], [/ceil|roof/, 'ceiling'], [/door/, 'door'], [/window|glass/, 'window']]) if (k.test(w)) return words;
+  return null;
 }
 
 /** The pointing, as words the owner might have said, ahead of what they did say. */
 export function pointingWords(p) {
   if (!p) return '';
   if (p.what === 'agent') return '(I am pointing at you.)';
+  if (p.label && p.surface) return `(I am pointing at the ${p.label} of the ${p.title}.)`;
   if (p.label) return `(I am pointing at the ${p.label} in the ${p.title}${p.about ? `: ${p.about}` : ''}.)`;
   if (p.yaw !== undefined) {
     const side = Math.abs(p.yaw) < 30 ? 'ahead' : Math.abs(p.yaw) > 150 ? 'behind us' : p.yaw > 0 ? 'to the right' : 'to the left';

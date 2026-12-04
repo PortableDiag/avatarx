@@ -19,6 +19,7 @@ const wob = (t, f, a) => Math.sin(t * f) * a;
 // to rest each frame before the clip goes on: a bone the clip held still for a frame (or all along,
 // as fingers and twist bones often are) was left at rest. That flipped a facing-away dance to the
 // front for single frames and bent held bones out of the clip's shape.
+const GROUND_SAMPLES = 24;
 function sampler(clip, root) {
   const parts = clip.tracks.map((t) => {
     const dot = t.name.lastIndexOf('.');
@@ -347,6 +348,14 @@ export class Motion {
     this.rest = new Map();
     this.touched = new Set();
     this.hipsRest = this.node('hips')?.position.clone();
+    // Each foot and toe bone's height at rest, in the body's own units: the soles are on the floor then.
+    {
+      const root = vrm.scene, p = new THREE.Vector3();
+      root.updateMatrixWorld(true);
+      this.soleRest = ['leftFoot', 'rightFoot', 'leftToes', 'rightToes'].map((n) => this.hum.getRawBoneNode(n)).filter(Boolean)
+        .map((b) => [b, root.worldToLocal(b.getWorldPosition(p)).y]);
+      if (this.soleRest.length < 2) this.soleRest = null;
+    }
     this.idleSample = null;
     this.idleT = 0;
     this.idleDur = 0;
@@ -431,6 +440,31 @@ export class Motion {
     });
   }
 
+  // The same tracks, grounded (#4784 10/30/31/40/42: re-centred on the standing height, a soft-kneed idle floated
+  // 6-8 cm and a floor sit stayed at standing height with the legs folded up): the clip is played over one pass on
+  // this body, and the hips go down (or up) by however far the lowest sole stays off the floor at its lowest.
+  // A sole is where a foot or toe bone is, less its height at rest (soles on the floor at rest).
+  groundedTracks(clip, travel) {
+    const tracks = this.loopTracks(clip, travel);
+    const hipsName = this.node('hips')?.name, hips = tracks.find((t) => t.name === `${hipsName}.position`);
+    if (!hips || !this.soleRest) return tracks;
+    const root = this.vrm.scene, sample = sampler(new THREE.AnimationClip(clip.name, clip.duration, tracks), root);
+    const p = new THREE.Vector3();
+    let low = Infinity;
+    for (let i = 0; i < GROUND_SAMPLES; i++) {
+      sample((clip.duration * i) / GROUND_SAMPLES);
+      this.hum.update();
+      root.updateMatrixWorld(true);
+      for (const [b, rest] of this.soleRest) low = Math.min(low, root.worldToLocal(b.getWorldPosition(p)).y - rest);
+    }
+    for (const b of Object.keys(this.hum?.humanBones || {})) this.touched.add(b);
+    if (!Number.isFinite(low) || Math.abs(low) < 0.003) return tracks;
+    const drop = THREE.MathUtils.clamp(low, -0.3, 1.2);
+    this.groundDrop = +drop.toFixed(3);
+    const v = Float32Array.from(hips.values, (x, i) => (i % 3 === 1 ? x - drop : x));
+    return tracks.map((t) => (t === hips ? new THREE.VectorKeyframeTrack(t.name, t.times, v) : t));
+  }
+
   // The talk loop (a store clip like talk-loop): it plays while the agent speaks, blended over the
   // standing pose, and fades back when it stops (operator, 2026-11-11). No clip: nothing changes.
   async useTalk(name) {
@@ -438,7 +472,7 @@ export class Motion {
     if (!name) { this.talkSample = null; return; }
     const clip = await this.boneClip(name);
     if (this.talkName !== name) return;
-    this.talkSample = sampler(new THREE.AnimationClip(clip.name, clip.duration, this.loopTracks(clip, false)), this.vrm.scene);
+    this.talkSample = sampler(new THREE.AnimationClip(clip.name, clip.duration, this.groundedTracks(clip, false)), this.vrm.scene);
     this.talkT = 0;
     this.talkDur = clip.duration;
   }
@@ -450,7 +484,7 @@ export class Motion {
     if (!name) return;
     const clip = await this.boneClip(name);
     if (this.idleName !== name) return;
-    const tracks = this.loopTracks(clip, POLE_CLIP.test(name));
+    const tracks = this.groundedTracks(clip, POLE_CLIP.test(name));
     this.idleSample = sampler(new THREE.AnimationClip(clip.name, clip.duration, tracks), this.vrm.scene);
     this.idleT = 0;
     this.idleDur = clip.duration;

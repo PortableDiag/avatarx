@@ -226,6 +226,9 @@ export class Props {
         // Shown from a quarter in and kept to a tenth out, so a weight hovering near one line never flickers.
         if (a.weight < (shown ? 0.1 : 0.25)) continue;
         at = this.placementFor(p, a.name);
+        // A stand-in piece of furniture (the seated clip's chair) is for open ground: on a room's own seat it is
+        // dropped (#4784 104: a red chair appeared through the Board Room's). stand_in from the store; "chair" until then.
+        if (at && this.roomSeat && (p.stand_in === 'seat' || (!p.stand_in && /^(chair|stool|seat)$/.test(p.name)))) at = null;
         // The pack's own rule: a placement marked when "performance" shows only in a performance video.
         if (at && at.when === 'performance' && !this.performance) at = null;
         // show: [on, off] seconds into the clip: only then (a hand closing on it in an -in clip, opening in -out).

@@ -6,6 +6,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 import { unzipSync } from 'three/examples/jsm/libs/fflate.module.js';
 import { Motion, forgetClip, GESTURES, setClipBody, music as music_, POLE_CLIP } from './motion.js';
+import { fitState, fitUse } from './fit.js';
 import { StageSet, fitDistance } from './set.js';
 import { Sound, Music } from './sound.js';
 import { lighten, capTextures, textureBudget, loadStarted, loadHeld } from './lite.js';
@@ -14,7 +15,7 @@ import { Meeting, OwnerBody } from './meet.js';
 import { openMic, keepMic, mics, loudest } from './mic.js';
 import { makeShadow, placeShadow } from './shadow.js';
 import { pick, pointingWords, marker } from './pick.js';
-import { wearLook } from './look.js';
+import { wearLook, closeOpenShells } from './look.js';
 import { attach as puppetAttach, connect as puppetConnect } from './vendor/bnb-puppet-1.1.0.js';
 
 const $ = (id) => document.getElementById(id);
@@ -218,6 +219,8 @@ addEventListener('pointerdown', () => { if (sound.start()) musicChanged(); }, { 
 
 // --- pointing: a click, tap or VR trigger on part of the room; the agent hears what it is with the next words ---
 let pointed = null;
+let vrMenu = null;  // { mark, items }: who to put on a pointed mark, in the headset's panel
+window.__vrMenu = () => vrMenu && vrMenu.items.map((c) => c.label);
 const pointRay = new THREE.Raycaster();
 // Room props (BnB #3910 8095): a mark with `uses` is a thing in the room to use in place (a chair, a deck, a mic on a
 // stand). Using it moves the room so that mark is where the body stands, and its clip plays as the idle until "Stand
@@ -238,6 +241,7 @@ function useRoom(id) {
     const u = roomUses().find((x) => x.mark === id || x.node === id);
     if (!u) return false;
     roomUse = u;
+    for (const m of meeting.members) if (m.spot?.mark === u.mark) meeting.putOn(m, null);  // one body to a mark
     // A move under way (a dance the agent was asked for) fades out: the prop's own loop is what plays there now.
     if (u.play && motion?.clip && !motion.clip.hold) motion.clip.total = Math.min(motion.clip.total, motion.clip.t + 0.6);
     seatFit.sign = 0; seatFit.t = 0; reachFit.t = 0;
@@ -272,133 +276,217 @@ async function fitPole(u) {
 }
 // For the tests: how far the nearer hand is from a room node's vertical axis, median over `seconds` of the routine
 // (a whole pass: one second of a 38 s routine is one moment of it).
-window.__grip = async (name, seconds = motion?.idleDur || 5) => {
+window.__grip = async (name, seconds = motion?.idleDur || 5, who = 'self') => {
   let node = null;
   stageSet.world?.traverse((o) => { if (!node && (o.userData?.name ?? o.name) === name) node = o; });
-  if (!node || !vrm) return null;
+  const m = who === 'self' ? null : meeting.member(who), body = m ? m.vrm : vrm;
+  if (m) seconds = m.motion?.idleDur || seconds;
+  if (!node || !body) return null;
   const d = [], c = new THREE.Vector3(), p = new THREE.Vector3();
   const end = performance.now() + seconds * 1000;
   while (performance.now() < end) {
     await new Promise((r) => requestAnimationFrame(r));
     new THREE.Box3().setFromObject(node).getCenter(c);
     d.push(Math.min(...['left', 'right'].map((s) => {
-      const b = vrm.humanoid.getRawBoneNode(`${s}MiddleProximal`) || vrm.humanoid.getRawBoneNode(`${s}Hand`);
+      const b = body.humanoid.getRawBoneNode(`${s}MiddleProximal`) || body.humanoid.getRawBoneNode(`${s}Hand`);
       b.getWorldPosition(p); return Math.hypot(p.x - c.x, p.z - c.z);
     })));
   }
   d.sort((x, y) => x - y);
   return d[d.length >> 1];
 };
-// A seat's own height (uses.seat_height_m, BnB #3910 8149): the seated clip was made on one body over one seat, so
-// on this body over this seat the hips go to seat + 0.2246 × its standing hip height, then both thighs swing down
-// (at most 15°) and the knees back by as much, until the heels are on the floor. The pose is rebuilt from rest
-// every frame, so this never stacks.
-const seatFit = { dy: null, t: 0, a: 0, sign: 0 };
-const seatQ = new THREE.Quaternion(), seatX = new THREE.Vector3(1, 0, 0), seatV = new THREE.Vector3();
+// A room prop's fit for the page's own body (fit.js; a meeting's guests have their own).
+const ownFit = fitState(), seatFit = ownFit.seat, reachFit = ownFit.reach;
 function fitSeat(dt) {
-  const u = roomUse, seat = u?.seat == null ? NaN : +u.seat;
-  if (u?.reach != null && vrm && motion && !motion.clip && motion.idleName === u.play) fitReach(dt, +u.reach); else { reachFit.t = 0; window.__reachFit = null; }
-  if (!u || !(seat >= 0 && seat <= 2) || !vrm || !motion || motion.clip || motion.idleName !== u.play) { seatFit.dy = null; seatFit.t = 0; window.__seatFit = null; return; }
-  const node = (n) => vrm.humanoid.getNormalizedBoneNode(n);
-  const hips = node('hips'), legs = ['left', 'right'].map((s) => [node(`${s}UpperLeg`), node(`${s}LowerLeg`), node(`${s}Foot`)]);
-  if (!hips || !motion.hipsRest || legs.some((l) => l.some((b) => !b))) return;
-  const k = vrm.scene.scale.y, base = vrm.scene.position.y;
-  const standHips = motion.hipsRest.y * k;
-  // The ankle's height standing: the rest pose's leg, straight down.
-  const ankle = (motion.hipsRest.y + legs[0][0].position.y + legs[0][1].position.y + legs[0][2].position.y) * k;
-  vrm.scene.updateMatrixWorld(true);
-  const at = (b) => b.getWorldPosition(seatV).y - base;
-  // Where the clip puts the hips, measured over its first moments, then held: the clip's own breathing stays.
-  if (seatFit.t < 0.4) {
-    // The mean over those moments: one frame of a clip that moves is not where it sits.
-    if (!seatFit.t) { seatFit.sum = 0; seatFit.n = 0; }
-    seatFit.t += Math.max(dt, 1e-3);
-    seatFit.sum += at(hips); seatFit.n += 1;
-    seatFit.dy = (seat + 0.2246 * standHips - seatFit.sum / seatFit.n) / k;
-  }
-  hips.position.y += seatFit.dy;
-  hips.updateMatrixWorld(true);
-  const foot = () => Math.min(...legs.map((l) => at(l[2])));
-  const bend = (a) => { for (const [up, low] of legs) { up.quaternion.premultiply(seatQ.setFromAxisAngle(seatX, a)); low.quaternion.premultiply(seatQ.setFromAxisAngle(seatX, -a)); } hips.updateMatrixWorld(true); };
-  if (u.perch) { seatFit.a = 0; window.__seatFit = { dy: +(seatFit.dy * k).toFixed(3), deg: 0, heel: +(foot() - ankle).toFixed(3), hips: +at(hips).toFixed(3), perch: true }; return; }
-  // Which way lowers the feet, on this rig in this pose: asked every frame (on the first ones the clip is still
-  // blending in from standing, where either way lifts the foot).
-  { const f0 = foot(); bend(0.05); const f1 = foot(); bend(-0.05); seatFit.sign = f1 < f0 ? 1 : -1; }
-  let a = 0;
-  const step = (0.5 * Math.PI) / 180, max = (15 * Math.PI) / 180;
-  while (foot() > ankle + 0.005 && a < max) { bend(seatFit.sign * step); a += step; }
-  seatFit.a = a;
-  window.__seatFit = { dy: +(seatFit.dy * k).toFixed(3), deg: +((a * 180) / Math.PI).toFixed(1), heel: +(foot() - ankle).toFixed(3), hips: +at(hips).toFixed(3) };
+  ownFit.seatObj = roomUse?.node ? stageSet.nodeObject(roomUse.node) : null;
+  if (motion?.props) motion.props.roomSeat = !!(roomUse?.node && roomUse.seat != null);
+  fitUse(ownFit, vrm, motion, roomUse, dt);
+  window.__seatFit = ownFit.seatInfo;
+  window.__reachFit = ownFit.reachInfo;
 }
-// A control's own height (uses.reach_height_m, BnB #3910 8166): the clip's hands, measured over its first moments,
-// are moved up or down together so they meet the control there; the clip's own hand motion stays, as offsets. Each
-// arm reaches by two-bone IK, the elbow bending the way the clip had it, a little out and down; each hand keeps the
-// turn the clip gave it.
-const reachFit = { t: 0, sum: 0, n: 0, dy: 0 };
-const ik = { s: new THREE.Vector3(), e: new THREE.Vector3(), h: new THREE.Vector3(), t: new THREE.Vector3(), d: new THREE.Vector3(), p: new THREE.Vector3(), w: new THREE.Vector3(),
-  q: new THREE.Quaternion(), qa: new THREE.Quaternion(), qh: new THREE.Quaternion(), qp: new THREE.Quaternion() };
-function aimBone(bone, from, to, want) {
-  // Turn `bone` (in world) so the direction from..to becomes from..want.
-  const a = ik.d.copy(to).sub(from).normalize(), b = ik.w.copy(want).sub(from).normalize();
-  if (a.lengthSq() < 1e-8 || b.lengthSq() < 1e-8) return;
-  ik.q.setFromUnitVectors(a, b);
-  bone.getWorldQuaternion(ik.qa); bone.parent.getWorldQuaternion(ik.qp);
-  bone.quaternion.copy(ik.qp.invert().multiply(ik.q.multiply(ik.qa)));
-  bone.updateMatrixWorld(true);
+// Who a tap on a room's place is for (0.4.57, BnB #3910 8204): the page's own agent (its room props, as before), a
+// meeting's guest (on the pole, a dance mark, a seat), or you (a viewer seat: the camera at its eyes, facing the stage).
+let placing = 'self';
+function viewerSeats() {
+  return (stageSet.doc?.marks || []).filter((m) => (m.use || []).includes('viewer')).map((m) => ({ mark: m.id, label: m.uses?.label || stageSet.doc.labels?.[m.id]?.label || m.id.replace(/[-_]+/g, ' ') }));
 }
-function fitReach(dt, reach) {
-  const node = (n) => vrm.humanoid.getNormalizedBoneNode(n);
-  const arms = ['left', 'right'].map((s) => [s, node(`${s}UpperArm`), node(`${s}LowerArm`), node(`${s}Hand`)]);
-  const hips = node('hips');
-  if (!hips || arms.some((a) => a.slice(1).some((b) => !b))) return;
-  vrm.scene.updateMatrixWorld(true);
-  const base = vrm.scene.position.y;
-  const handY = () => arms.reduce((t, a) => t + a[3].getWorldPosition(ik.h).y - base, 0) / 2;
-  if (reachFit.t < 0.4) {
-    if (!reachFit.t) { reachFit.sum = 0; reachFit.n = 0; }
-    reachFit.t += Math.max(dt, 1e-3);
-    reachFit.sum += handY(); reachFit.n += 1;
-    reachFit.dy = reach - reachFit.sum / reachFit.n;
+function guestPlaces(m) {
+  const out = [];
+  for (const mk of stageSet.doc?.marks || []) {
+    const s = stageSet.spotOf(mk.id);
+    if (!s || mk.id === roomUse?.mark || mk.id === stageSet.mark?.id) continue;  // where the page's own body is
+    const clip = meeting.loopFor(m, s);
+    if (mk.uses?.clip ? !clip : !(mk.use || []).some((x) => x === 'dance' || x === 'stand')) continue;
+    const what = mk.uses?.label || stageSet.doc.labels?.[mk.id]?.label || mk.id.replace(/[-_]+/g, ' ');
+    out.push({ mark: mk.id, label: mk.uses?.clip ? what : `${clip ? 'dance' : 'stand'} on ${what}` });
   }
-  const hq = hips.getWorldQuaternion(ik.qp).clone();
-  let worst = 0;
-  for (const [side, up, low, hand] of arms) {
-    const S = up.getWorldPosition(ik.s).clone(), E = low.getWorldPosition(ik.e).clone(), H = hand.getWorldPosition(ik.h).clone();
-    const T = H.clone().add(new THREE.Vector3(0, reachFit.dy, 0));
-    const a = S.distanceTo(E), b = E.distanceTo(H);
-    let d = S.distanceTo(T);
-    const dir = T.clone().sub(S).normalize();
-    d = Math.min(Math.max(d, Math.abs(a - b) + 1e-4), (a + b) * 0.999);
-    const x = (a * a - b * b + d * d) / (2 * d), h = Math.sqrt(Math.max(0, a * a - x * x));
-    // The bend: the clip's own elbow, nudged out (the body's side) and down.
-    const out = new THREE.Vector3(side === 'left' ? 1 : -1, 0, 0).applyQuaternion(hq);
-    const pole = E.clone().sub(S).addScaledVector(dir, -E.clone().sub(S).dot(dir)).normalize().multiplyScalar(1).addScaledVector(out, 0.35).add(new THREE.Vector3(0, -0.35, 0));
-    pole.addScaledVector(dir, -pole.dot(dir)).normalize();
-    const want = S.clone().addScaledVector(dir, x).addScaledVector(pole, h);
-    const turn = hand.getWorldQuaternion(new THREE.Quaternion());
-    aimBone(up, S, E, want);
-    const E2 = low.getWorldPosition(new THREE.Vector3()), H2 = hand.getWorldPosition(new THREE.Vector3());
-    aimBone(low, E2, H2, S.clone().addScaledVector(dir, d));
-    // The hand as the clip turned it, in the world.
-    hand.parent.getWorldQuaternion(ik.qp);
-    hand.quaternion.copy(ik.qp.invert().multiply(turn));
-    hand.updateMatrixWorld(true);
-    worst = Math.max(worst, hand.getWorldPosition(ik.h).distanceTo(T));
-  }
-  window.__reachFit = { dy: +reachFit.dy.toFixed(3), hands: +handY().toFixed(3), err: +worst.toFixed(3) };
+  return out;
 }
 function fillRoomUses() {
   const us = roomUses(), box = $('room-uses');
-  box.hidden = !us.length;
-  const key = JSON.stringify([us.map((u) => [u.mark, u.label]), roomUse?.mark || '']);
+  const guests = meeting.on && stageSet.doc ? meeting.members.filter((m) => !m.own && m.vrm) : [];
+  const seats = viewerSeats();
+  if (placing !== 'self' && placing !== 'me' && !guests.some((g) => g.name === placing)) placing = 'self';
+  if (placing === 'me' && !seats.length) placing = 'self';
+  const who = guests.length || seats.length ? [['self', status?.agent || 'Agent'], ...guests.map((g) => [g.name, g.agent]), ...(seats.length ? [['me', 'You']] : [])] : [];
+  const g = guests.find((x) => x.name === placing);
+  const places = placing === 'self' ? us.map((u) => ({ ...u, on: roomUse?.mark === u.mark, go: () => useRoom(roomUse?.mark === u.mark ? 'none' : u.mark) }))
+    : placing === 'me' ? seats.map((x) => ({ ...x, label: `watch from ${x.label}`, on: ownerSeat === x.mark, go: () => takeSeat(ownerSeat === x.mark ? null : x.mark) }))
+    : guestPlaces(g).map((x) => ({ ...x, on: g.spot?.mark === x.mark, go: () => meeting.putOn(g, g.spot?.mark === x.mark ? null : x.mark).then(() => { box.dataset.key = ''; fillRoomUses(); }) }));
+  const back = placing === 'self' ? (roomUse ? [['Stand up', () => useRoom('none')]] : [])
+    : placing === 'me' ? (ownerSeat ? [['Leave the seat', () => takeSeat(null)]] : [])
+    : g?.spot ? [['Back in line', () => meeting.putOn(g, null).then(() => { box.dataset.key = ''; fillRoomUses(); })]] : [];
+  box.hidden = !places.length && !who.length;
+  const key = JSON.stringify([who, placing, places.map((u) => [u.mark, u.label, u.on]), back.map((b) => b[0])]);
   if (box.dataset.key === key) return;  // the state comes often: a button kept is a button that can be pressed
   box.dataset.key = key;
-  box.replaceChildren(...us.map((u) => {
-    const b = button(roomUse?.mark === u.mark ? `${u.label} ✓` : u.label, () => useRoom(roomUse?.mark === u.mark ? 'none' : u.mark));
-    b.classList.toggle('on', roomUse?.mark === u.mark);
+  const chips = who.map(([id, name]) => {
+    const b = button(name, () => { placing = id; box.dataset.key = ''; fillRoomUses(); });
+    b.classList.add('who'); b.classList.toggle('on', placing === id);
     return b;
-  }), ...(roomUse ? [button('Stand up', () => useRoom('none'))] : []));
+  });
+  box.replaceChildren(...chips, ...places.map((u) => {
+    const b = button(u.on ? `${u.label} ✓` : u.label, u.go);
+    b.classList.toggle('on', !!u.on);
+    return b;
+  }), ...back.map(([t, f]) => button(t, f)));
 }
+// You on a viewer seat (BnB #3910 8204): on a screen the camera sits at the seat's eye height and looks the way the
+// seat faces (at the stage), and can still be turned; in a headset you are put on the seat, facing the same way.
+let ownerSeat = null;
+function takeSeat(mark) {
+  ownerSeat = mark || null;
+  window.__ownerSeat = ownerSeat;
+  if (!ownerSeat) { orbited = false; camera.fov = FOV; camera.updateProjectionMatrix(); controls.minDistance = 0.4; if (renderer.xr.isPresenting) vr?.home(); else { freeControls(); if (stageSet.limits) stageSet.clampControls(controls); placeCamera(); } }
+  else seatCamera();
+  $('room-uses').dataset.key = '';
+  fillRoomUses();
+  return true;
+}
+function seatCamera() {
+  const s = ownerSeat && stageSet.spotOf(ownerSeat);
+  if (!s) { ownerSeat = null; return false; }
+  const sits = (s.use || []).includes('viewer') || (s.use || []).includes('sit');
+  const seat = typeof s.uses?.seat_height_m === 'number' ? s.uses.seat_height_m : 0.45;
+  const dir = new THREE.Vector3(Math.sin(s.yaw), 0, Math.cos(s.yaw));
+  if (renderer.xr.isPresenting && vr?.rig) {
+    vr.rig.position.copy(s.pos);
+    vr.rig.rotation.set(0, s.yaw + Math.PI, 0);  // the rig looks down -Z
+    return true;
+  }
+  const eye = s.pos.clone().add(new THREE.Vector3(0, sits ? seat + 0.78 : 1.55, 0));  // a seated person's eyes over the cushion; standing, a person's
+  orbited = true;
+  Object.assign(controls, { minDistance: 0.05, maxDistance: 3, minAzimuthAngle: -Infinity, maxAzimuthAngle: Infinity, minPolarAngle: 0.2, maxPolarAngle: Math.PI - 0.2 });
+  // Looking at the stage: the room's dance/pole mark the seat faces most nearly, at a standing body's chest; else
+  // straight ahead and level. The target a short step from the eyes, so turning turns about them.
+  let look = dir.clone();
+  let best = Math.cos(Math.PI / 4);
+  for (const mk of stageSet.doc?.marks || []) {
+    if (!(mk.use || []).some((x) => x === 'dance' || x === 'pole')) continue;
+    const p = stageSet.spotOf(mk.id)?.pos;
+    if (!p) continue;
+    const to = p.clone().add(new THREE.Vector3(0, 1.15, 0)).sub(eye), flat = Math.hypot(to.x, to.z);
+    const c = flat > 0.3 ? (to.x * dir.x + to.z * dir.z) / flat : -1;
+    if (c > best) { best = c; look = to.normalize(); }
+  }
+  controls.target.copy(eye).addScaledVector(look, 0.6);
+  camera.position.copy(eye);
+  camera.fov = Math.max(FOV, 55); camera.updateProjectionMatrix();  // a person's view from a seat, the whole stage in it
+  camera.clearViewOffset();
+  controls.update();
+  window.__seatCam = { eye: eye.toArray().map((x) => +x.toFixed(3)), yaw: +s.yaw.toFixed(3) };
+  return true;
+}
+window.__takeSeat = takeSeat;
+// Who can be put on a room's mark (#4784 35/39): the page's agent (a use the room offers it), each meeting guest with
+// the mark's clip, and you (a viewer seat: sitting there; any other mark: standing there). Each with what it does.
+function placeChoices(mark) {
+  const out = [], label = (id) => stageSet.doc?.labels?.[id]?.label || stageSet.doc?.marks.find((m) => m.id === id)?.uses?.label || id.replace(/[-_]+/g, ' ');
+  const u = roomUses().find((x) => x.mark === mark), agent = status?.agent || 'Agent';
+  if (u) out.push({ who: 'self', label: roomUse?.mark === mark ? `${agent}: stand up` : `${agent}: ${u.label}`, fn: () => useRoom(roomUse?.mark === mark ? 'none' : mark) });
+  if (meeting.on) for (const g of meeting.members.filter((m) => !m.own && m.vrm)) {
+    const p = guestPlaces(g).find((x) => x.mark === mark);
+    if (p || g.spot?.mark === mark) out.push({ who: g.name, label: g.spot?.mark === mark ? `${g.agent}: back in line` : `${g.agent}: ${p.label}`, fn: () => meeting.putOn(g, g.spot?.mark === mark ? null : mark).then(() => { $('room-uses').dataset.key = ''; fillRoomUses(); }) });
+  }
+  const m = stageSet.doc?.marks.find((x) => x.id === mark);
+  if (m) out.push({ who: 'me', label: ownerSeat === mark ? 'Me: leave' : (m.use || []).includes('viewer') ? `Me: sit at ${label(mark)}` : `Me: stand at ${label(mark)}`, fn: () => takeSeat(ownerSeat === mark ? null : mark) });
+  return out;
+}
+window.__placeChoices = (mark) => placeChoices(mark).map((c) => ({ who: c.who, label: c.label }));
+window.__placeAs = (mark, who) => { const c = placeChoices(mark).find((x) => x.who === who); return c ? (c.fn(), true) : false; };
+// Tests: how far each thigh's middle is above what is under it in the room (a seat's cushion), and that part's name.
+// Tests: each sole's height over the ground under it (the room's surface, else the page's floor at 0).
+window.__feetGap = () => {
+  if (!vrm) return null;
+  const rc = new THREE.Raycaster(), meshes = [];
+  vrm.scene.traverse((o) => { if (o.isMesh && o.visible) { meshes.push(o); o.geometry.boundingBox = null; if (o.isSkinnedMesh) { o.boundingSphere = null; o.boundingBox = null; } } });
+  return ['left', 'right'].map((side) => {
+    const f = vrm.humanoid.getRawBoneNode(`${side}Foot`)?.getWorldPosition(new THREE.Vector3());
+    if (!f) return null;
+    rc.set(f.clone().setY(f.y + 0.3), new THREE.Vector3(0, -1, 0)); rc.far = 3;
+    const g = stageSet.world ? rc.intersectObject(stageSet.world, true)[0] : null;
+    const ground = g ? g.point.y : 0;
+    rc.set(new THREE.Vector3(f.x, ground - 0.5, f.z), new THREE.Vector3(0, 1, 0)); rc.far = 1.5;
+    const sole = rc.intersectObjects(meshes, false)[0];
+    return { ground: +ground.toFixed(3), on: g?.object.name || null, sole: sole ? +sole.point.y.toFixed(3) : null, foot: +f.y.toFixed(3), scale: +vrm.scene.scale.x.toFixed(3), bodyY: +vrm.scene.position.y.toFixed(3), worldY: +(stageSet.world?.getWorldPosition(new THREE.Vector3()).y ?? 0).toFixed(3) };
+  });
+};
+// Tests: how far the lowest sole is off the ground under the body (bones less their rest height, as Motion grounds).
+window.__soleGap = () => {
+  if (!vrm || !motion?.soleRest) return null;
+  const k = vrm.scene.scale.y, p = new THREE.Vector3(), rc = new THREE.Raycaster();
+  let low = Infinity, at = null;
+  for (const [b, rest] of motion.soleRest) { b.getWorldPosition(p); const y = p.y - rest * k; if (y < low) { low = y; at = p.clone(); } }
+  rc.set(at.clone().setY(at.y + 0.5), new THREE.Vector3(0, -1, 0)); rc.far = 3;
+  const g = stageSet.world ? rc.intersectObject(stageSet.world, true).find((h) => !/beam|light|ray/i.test(h.object.name)) : null;
+  return { sole: +low.toFixed(3), ground: +(g ? g.point.y : 0).toFixed(3), gap: +(low - (g ? g.point.y : 0)).toFixed(3), drop: motion.groundDrop ?? null, idle: motion.idleName || null, scale: +k.toFixed(3) };
+};
+window.__thighGap = () => {
+  if (!vrm || !stageSet.world) return null;
+  const rc = new THREE.Raycaster();
+  return ['left', 'right'].map((side) => {
+    const a = vrm.humanoid.getRawBoneNode(`${side}UpperLeg`)?.getWorldPosition(new THREE.Vector3()), b = vrm.humanoid.getRawBoneNode(`${side}LowerLeg`)?.getWorldPosition(new THREE.Vector3());
+    if (!a || !b) return null;
+    const mid = a.lerp(b, 0.5);
+    rc.set(mid, new THREE.Vector3(0, -1, 0)); rc.far = 2;
+    const h = rc.intersectObject(stageSet.world, true)[0];
+    return h ? { gap: +h.distance.toFixed(3), on: h.object.name, y: +mid.y.toFixed(3) } : null;
+  });
+};
+// Tests: the camera at a bone of the page's own body, from `dist` metres at the given height (world), facing it.
+window.__lookAtBone = (bone, dist = 0.6, eyeY = 1.55) => {
+  const b = vrm?.humanoid.getRawBoneNode(bone);
+  if (!b) return false;
+  const c = b.getWorldPosition(new THREE.Vector3()), fwd = new THREE.Vector3(0, 0, 1).applyQuaternion(vrm.scene.quaternion);
+  orbited = true;
+  Object.assign(controls, { minDistance: 0, maxDistance: 100, minAzimuthAngle: -Infinity, maxAzimuthAngle: Infinity, minPolarAngle: 0, maxPolarAngle: Math.PI });
+  const flat = Math.sqrt(Math.max(0.01, dist * dist - (eyeY - c.y) ** 2));
+  camera.position.set(c.x + fwd.x * flat, eyeY, c.z + fwd.z * flat);
+  controls.target.copy(c); controls.update();
+  return true;
+};
+window.__sides = (meshName, double) => { let k = 0; vrm?.scene.traverse((o) => { if (o.isMesh && (o.name === meshName || o.parent?.name === meshName)) for (const m of [].concat(o.material)) { m.side = double ? THREE.DoubleSide : THREE.FrontSide; m.needsUpdate = true; k++; } }); return k; };
+// Whether a seated body's shins are under its seat (a ray straight up from mid-shin meets the seat's node), per leg.
+window.__shinsUnder = (who = 'self') => {
+  const m = who === 'self' ? null : meeting.member(who), body = m ? m.vrm : vrm, u = m ? m.spot && stageSet.spotOf(m.spot.mark)?.uses : roomUse;
+  let node = null;
+  stageSet.world?.traverse((o) => { if (!node && u?.node && ((o.userData?.name ?? o.name) === u.node)) node = o; });
+  if (!body || !node) return null;
+  const rc = new THREE.Raycaster();
+  return ['left', 'right'].map((side) => {
+    const k = body.humanoid.getRawBoneNode(`${side}LowerLeg`)?.getWorldPosition(new THREE.Vector3()), f = body.humanoid.getRawBoneNode(`${side}Foot`)?.getWorldPosition(new THREE.Vector3());
+    const nk = body.humanoid.getNormalizedBoneNode(`${side}LowerLeg`)?.getWorldPosition(new THREE.Vector3());
+    if (!k || !f) return null;
+    const mid = k.clone().lerp(f, 0.5);
+    rc.set(mid, new THREE.Vector3(0, 1, 0)); rc.far = 0.6;
+    const hit = rc.intersectObject(node, true)[0];
+    return { under: !!hit, gap: hit ? +hit.distance.toFixed(3) : null, knee: k.toArray().map((x) => +x.toFixed(3)), nknee: nk?.toArray().map((x) => +x.toFixed(3)) };
+  });
+};
+window.__spotOf = (id) => { const s = stageSet.spotOf(id); return s && { pos: s.pos.toArray().map((x) => +x.toFixed(3)), yaw: +s.yaw.toFixed(3) }; };
+// Where the camera looks now, as a unit vector, and where it is: a viewer seat must face the stage.
+window.__view = () => { const d = new THREE.Vector3(); camera.getWorldDirection(d); return { at: camera.position.toArray(), dir: d.toArray() }; };
+window.__place = (who, mark) => { const m = meeting.member(who); return m ? meeting.putOn(m, mark) : Promise.resolve(false); };
 window.__useRoom = useRoom;  // tests too
 window.__pointAtNode = (name) => {
   const o = stageSet.group?.getObjectByName(name);
@@ -416,15 +504,20 @@ function setPointed(p) {
   $('pointing').hidden = !p;
   if (!p) return;
   $('pointing-what').textContent = p.what === 'agent' ? `Pointing at ${p.label}` : p.label ? `Pointing at: ${p.label}` : 'Pointing there';
-  const u = p.use && roomUses().find((x) => x.mark === p.use);
-  $('pointing-use').hidden = !u;
-  if (u) $('pointing-use').textContent = roomUse?.mark === u.mark ? 'Stand up' : `Use: ${u.label}`;
-  if (u && roomUse?.mark === u.mark) p.use = 'none';
+  const choices = p.mark ? placeChoices(p.mark) : [];
+  $('pointing-use').hidden = true;
+  $('pointing-who').replaceChildren(...choices.map((c) => button(c.label, () => { setPointed(null); c.fn(); })));
+  $('pointing-who').hidden = !choices.length;
   const m = marker(scene, p.at);
   setTimeout(() => { scene.remove(m); m.geometry.dispose(); m.material.dispose(); }, 2500);
-  vrNote('pointed', p.node || p.what || (p.yaw !== undefined ? `yaw ${p.yaw} pitch ${p.pitch}` : 'a part with no name'));
+  vrNote('pointed', [p.label, p.node || p.part || p.what || (p.yaw !== undefined ? `yaw ${p.yaw} pitch ${p.pitch}` : 'a part with no name')].filter(Boolean).join(' | '));
   // In a voice call, the voice hears it at once: "can you see this?" needs no second step.
-  if (call?.dc?.readyState === 'open') call.dc.send(JSON.stringify({ type: 'conversation.item.create', item: { type: 'message', role: 'system', content: [{ type: 'input_text', text: `The owner is pointing: ${pointingWords(p)}` }] } }));
+  if (call?.dc?.readyState === 'open') {
+    // In a headset the trigger is the whole question (#4784 26: "nothing happened"): the agent answers in a few
+    // words, once it and the owner are quiet. On a screen the point waits for the owner's words.
+    const item = { type: 'message', role: 'system', content: [{ type: 'input_text', text: `The owner is pointing: ${pointingWords(p)}` }] };
+    voiceSay(call, item, renderer.xr.isPresenting ? { type: 'response.create', response: { instructions: 'The owner just pointed at something with the trigger. In one short sentence, say what it is, as you see it; ask what they want with it only if it is not clear.' } } : null);
+  }
 }
 // The pointing as words ahead of the owner's next message, once; stale after two minutes.
 function takePointing() {
@@ -452,6 +545,9 @@ function showSet(doc) {
   if (key === setNow.key) return;
   setNow.key = key;
   roomUse = null; window.__roomUse = null;
+  // Another room: your seat and the guests' places were this room's.
+  ownerSeat = null; window.__ownerSeat = null;
+  for (const m of meeting.members) if (m.spot) meeting.putOn(m, null);
   playAmbience(doc);
   const ticket = ++setNow.ticket;
   const settle = () => {
@@ -530,6 +626,7 @@ addEventListener('pointermove', (e) => { lastPointer = performance.now(); pointe
 
 function placeCamera() {
   if (renderer.xr.isPresenting) return;
+  if (ownerSeat && seatCamera()) return;
   const zoom = state && !RENDER ? state.zoom : 1;
   const narrow = camera.aspect < 0.8 && !RENDER ? 1.25 : 1;
   // Zooming in aims at the face, so it never crops the head.
@@ -635,6 +732,7 @@ async function loadAvatar(id) {
     // the hair flies up and sideways (2026-11-05, BotsAndBorgs models, physics off or on). It only saves a little.
     VRMUtils.rotateVRM0(v);
     v.scene.traverse((o) => { o.frustumCulled = false; });
+    window.__openShells = closeOpenShells(v);  // an open garment drawn on both sides (#4784 20)
     scene.add(v.scene);
     vrm = v;
     // A lent body may carry the owner's saved look (colours, shape keys) from his locker.
@@ -801,7 +899,7 @@ function animate() {
     const hips = vrm?.humanoid?.getNormalizedBoneNode('hips')?.getWorldPosition(new THREE.Vector3());
     stageSet.bands = sound.bands;
     stageSet.update(renderer.xr.isPresenting ? renderer.xr.getCamera() : camera, hips, framing.top || 1.6, renderer.xr.isPresenting, dt);
-    if (controls && !renderer.xr.isPresenting) stageSet.clampControls(controls);
+    if (controls && !renderer.xr.isPresenting && !ownerSeat) stageSet.clampControls(controls);  // a viewer seat is outside the set's camera arc
   }
   if (controls && !renderer.xr.isPresenting) controls.update();
   if (!skipDraw) renderer.render(scene, camera);
@@ -927,10 +1025,21 @@ function fillGestures() {
 }
 // The idle clip the owner picked, if any. The built-in casual stance is the default.
 // The talk loop the agent owns, if any: a clip named talk-loop (or ending in -talk-loop).
-function pickTalk() {
+// A talk loop plays only over an idle of its own posture (#4784 46: a seated agent stood up to talk): standing
+// talk-loop (or another -talk-loop that names no posture), seated-talk-loop, floor-sit-talk-loop, perch-talk-loop. No
+// loop for the posture (or a pole, a dance): none, and the body talks with its face and hands only.
+function postureOf(name) {
+  const n = (name || '').toLowerCase();
+  return /floor/.test(n) ? 'floor' : /perch/.test(n) ? 'perch' : /seat|sit|chair|bench|sofa|couch/.test(n) ? 'seated' : POLE_CLIP.test(n) ? 'pole' : 'standing';
+}
+const TALK_FOR = { seated: 'seated-talk-loop', floor: 'floor-sit-talk-loop', perch: 'perch-talk-loop' };
+function pickTalk(idle = motion?.idleName) {
   if (!motion) return;
   const names = (state?.animations || []).filter((n) => !refused(n));
-  const name = names.find((n) => n === 'talk-loop') || names.find((n) => n.endsWith('-talk-loop')) || '';
+  const want = postureOf(idle), has = (n) => (names.includes(n) ? n : names.includes(`bnb-${n}`) ? `bnb-${n}` : '');
+  const name = want === 'standing' ? (names.find((n) => n === 'talk-loop') || names.find((n) => n.endsWith('-talk-loop') && postureOf(n) === 'standing') || '')
+    : has(TALK_FOR[want] || '');
+  window.__talkPick = { idle: idle || '', posture: want, talk: name };
   if (motion.talkName === name) return;
   motion.useTalk(name).catch((err) => report('motion_failed', `talk loop ${name}: ${err.message}`));
 }
@@ -941,8 +1050,8 @@ function refused(name) {
   return clips.includes(name) || clips.includes(name.replace(/^bnb-/, ''));
 }
 function pickIdle() {
-  pickTalk();
   const idle = roomUse?.play ? roomUse.play : refused(state?.idle || '') ? '' : state?.idle || '';
+  pickTalk(idle);
   if (!motion || motion.idleName === idle) return;
   motion.useIdle(idle).catch((err) => addMsg('error', `That idle did not play: ${err.message}`));
 }
@@ -1538,8 +1647,11 @@ async function onVoiceEvent(e) {
   // A reply under way: a tool's answer waits for it to end (the owner may speak again while the agent thinks, and the
   // service starts that reply itself), instead of asking for a second one ("conversation_already_has_active_response").
   if (call && e.type === 'response.created') call.replying = true;
+  // The owner speaking: what the agent has to say waits until they stop (it talked over them as answers came in).
+  if (call && e.type === 'input_audio_buffer.speech_started') call.hearing = true;
+  if (call && e.type === 'input_audio_buffer.speech_stopped') { call.hearing = false; setTimeout(() => flushSay(call), 700); }
   if (call && e.type === 'response.done' && e.response?.status === 'cancelled') call.cut = (call.cut || 0) + 1;
-  if (call && e.type === 'response.done') { call.replying = false; const next = call.afterReply || []; call.afterReply = []; next.forEach((f) => f()); }
+  if (call && e.type === 'response.done') { call.replying = false; flushSay(call); }
   // Already answering (the owner spoke again as a reply began): the new turn waits for it; nothing failed.
   if (e.type === 'error' && e.error?.code === 'conversation_already_has_active_response') return;
   if (e.type === 'error') { report('voice_error', e.error?.code || e.error?.type || 'error'); addMsg('error', e.error?.message || 'voice error'); }
@@ -1556,12 +1668,24 @@ async function onVoiceEvent(e) {
 // Now ask_agent is answered at once, the asks go to the agent one at a time in order, a repeat of one still under
 // way is not sent again, and each answer is spoken as it arrives.
 const asks = { queue: [], running: null };
+const QUICK_MS = 4000;
 window.__asks = () => ({ running: asks.running?.text || null, queued: asks.queue.map((q) => q.text) });
 const askKey = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+// Something for the voice to say: now if it is quiet, else after its own reply ends and the owner has stopped
+// speaking. after: the response to ask for, or null (the item is added; the voice speaks on the next reply).
 function voiceSay(c, item, after) {
-  const go = () => { if (call === c && c.dc?.readyState === 'open') { c.dc.send(JSON.stringify({ type: 'conversation.item.create', item })); c.dc.send(JSON.stringify(after)); } };
-  if (c.replying) (c.afterReply ||= []).push(go); else go();
+  const go = () => { if (call === c && c.dc?.readyState === 'open') { c.dc.send(JSON.stringify({ type: 'conversation.item.create', item })); if (after) c.dc.send(JSON.stringify(after)); } };
+  if (c.replying || c.hearing || c.afterReply?.length) { (c.afterReply ||= []).push({ go, speaks: !!after }); flushSay(c); } else { go(); if (after) c.replying = true; }
 }
+function flushSay(c) {
+  // In order; one that asks for a reply goes, and the rest wait for that reply to end.
+  while (c && !c.replying && !c.hearing && c.afterReply?.length) {
+    const x = c.afterReply.shift();
+    x.go();
+    if (x.speaks) { c.replying = true; break; }  // set now: response.created comes a moment later
+  }
+}
+window.__voiceWaits = () => ({ replying: !!call?.replying, hearing: !!call?.hearing, waiting: call?.afterReply?.length || 0 });
 function askAgent(c, callId, text) {
   const name = status.agent;
   const key = askKey(text);
@@ -1570,9 +1694,15 @@ function askAgent(c, callId, text) {
   const output = dup
     ? `Already asked ${name} that; it is still working on it. Do not ask again: the answer comes by itself.`
     : `Sent to ${name}${ahead ? `, after ${ahead} earlier request${ahead > 1 ? 's' : ''}` : ''}. Its answer comes by itself when it is done. Say in a few words that you are on it and keep talking with them meanwhile; never ask again for the same thing and never guess the answer.`;
-  if (c?.dc?.readyState === 'open') voiceSay(c, { type: 'function_call_output', call_id: callId, output }, { type: 'response.create' });
-  if (dup || !key) return;
-  asks.queue.push({ text, key, c });
+  if (dup || !key) { if (c?.dc?.readyState === 'open') voiceSay(c, { type: 'function_call_output', call_id: callId, output }, { type: 'response.create' }); return; }
+  // The tool's answer goes in at once, but the voice says "on it" only if the agent takes longer than QUICK: a quick
+  // answer is then the one reply (two replies per ask was most of a tour's 335 replies to 179 turns).
+  const job = { text, key, c, filler: null };
+  if (c?.dc?.readyState === 'open') {
+    voiceSay(c, { type: 'function_call_output', call_id: callId, output }, null);
+    job.filler = setTimeout(() => { job.filler = null; if (asks.running === job || asks.queue.includes(job)) voiceSay(c, { type: 'message', role: 'system', content: [{ type: 'input_text', text: 'The agent is still working on it.' }] }, { type: 'response.create', response: { instructions: 'In a few words, say you are on it; do not guess the answer.' } }); }, QUICK_MS);
+  }
+  asks.queue.push(job);
   pumpAsks();
 }
 async function pumpAsks() {
@@ -1583,6 +1713,7 @@ async function pumpAsks() {
   let answer, failed = false;
   try { answer = (await api('POST', '/api/ask', { text: job.text })).text; } catch (err) { answer = err.message; failed = true; }
   asks.running = null;
+  if (job.filler) { clearTimeout(job.filler); job.filler = null; }
   thinking = !!asks.queue.length;
   $('busy').hidden = !asks.queue.length;
   lastVoice = performance.now();
@@ -1740,8 +1871,10 @@ vr = new VR({
     const p = pick(ray, { set: stageSet, body: vrm?.scene, agent: status?.agent });
     if (!p) return;
     // In a headset there is no button to press: the trigger on a room prop uses it (again: stands up).
-    if (p.use && roomUses().some((x) => x.mark === p.use)) { useRoom(roomUse?.mark === p.use ? 'none' : p.use); return; }
+    const choices = p.mark ? placeChoices(p.mark) : [];
+    if (choices.length === 1) { choices[0].fn(); return; }  // one thing to do: the trigger does it
     setPointed(p);
+    if (choices.length) { vrMenu = { mark: p.mark, items: choices }; vr.lastDrawn = ''; }
   },
   onEnter: () => {
     vr.floorFor(BACKGROUNDS[state?.background] !== undefined ? state.background : 'picture');
@@ -1756,7 +1889,7 @@ vr = new VR({
     if (stageSet.group) stageSet.group.visible = true;
     placeCamera(); resize();
   },
-  actions: () => [
+  actions: () => vrMenu ? [...vrMenu.items.map((c) => ({ label: c.label, fn: () => { vrMenu = null; c.fn(); } })), { label: 'Cancel', fn: () => { vrMenu = null; } }] : [
     ...(meeting.on ? [{ label: meetStarting ? 'Connecting' : meeting.voice ? 'Stop' : 'Talk', fn: meetVoice }, { label: 'Leave', fn: toggleMeeting }]
       : [{ label: talkStarting ? 'Connecting' : call ? 'Stop' : 'Talk', fn: () => (talkStarting ? null : call ? stopTalk() : startTalk()) }, ...(meetGuests.length ? [{ label: 'Meet', fn: toggleMeeting }] : [])]),
     ...(call ? [{ label: call.muted ? 'Unmute' : 'Mute', fn: () => setMute(!call.muted) }] : []),
@@ -1942,6 +2075,19 @@ const meeting = new Meeting({
   scene, renderer, camera, api, addMsg, report,
   self: () => ({ vrm, motion, agent: status?.agent || 'Agent' }),
   viewer: () => (renderer.xr.isPresenting ? 1.6 : camera.position.z),
+  spotOf: (id) => stageSet.spotOf(id),
+  nodeCentre: (n) => stageSet.nodeCentre(n),
+  nodeObject: (n) => stageSet.nodeObject(n),
+  // A guest who arrives while this page's agent sits in a room takes the nearest free seat it can sit on (#4784 106:
+  // the line-up arc put guests through the Board Room's table). Standing, or no room: the arc.
+  arrived: (m) => {
+    if (!stageSet.doc || roomUse?.seat == null) return;
+    const host = stageSet.spotOf(roomUse.mark)?.pos;
+    const taken = new Set([roomUse.mark, ...meeting.members.filter((x) => x.spot).map((x) => x.spot.mark)]);
+    const seats = guestPlaces(m).filter((x) => !taken.has(x.mark) && (stageSet.doc.marks.find((k) => k.id === x.mark)?.use || []).includes('sit'))
+      .map((x) => ({ ...x, d: host ? stageSet.spotOf(x.mark).pos.distanceTo(host) : 0 })).sort((a, b) => a.d - b.d);
+    if (seats[0]) meeting.putOn(m, seats[0].mark).then(() => { $('room-uses').dataset.key = ''; fillRoomUses(); });
+  },
 });
 // The one you look at in VR, else none.
 meeting.gazeNow = () => {
@@ -2011,6 +2157,7 @@ $('meet-invite').addEventListener('click', () => makeInvite($('meet-host').value
 async function toggleMeeting() {
   if (meeting.on) {
     await meeting.stop();
+    fillRoomUses();  // the guests' places go with them
     $('meet').textContent = 'Meeting'; $('meet').classList.remove('on');
     $('talk').textContent = 'Talk'; $('talk').classList.remove('on');
     frameModel();
@@ -2021,6 +2168,7 @@ async function toggleMeeting() {
   $('meet').disabled = true;
   try {
     await meeting.start();
+    fillRoomUses();  // in a room, the guests can be put on its marks
     $('meet').textContent = 'Leave'; $('meet').classList.add('on');
     // Step back until the whole arc fits across the screen.
     const half = Math.atan(Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * camera.aspect);
