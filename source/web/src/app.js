@@ -3,6 +3,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { Reflector } from 'three/examples/jsm/objects/Reflector.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 import { unzipSync } from 'three/examples/jsm/libs/fflate.module.js';
 import { Motion, forgetClip, GESTURES, setClipBody, music as music_, POLE_CLIP } from './motion.js';
@@ -251,6 +252,49 @@ function pictureMaterial(file, aspect) {
   picCache.set(key, mat);
   return mat;
 }
+// Mirrors (owner 2026-12-05): a room's mirror (a node named mirror, mirror_0...) reflects for real, so in VR the
+// owner sees his own body only there. A mirror sees what photos see (your body, the plain twin of a body shown in
+// detail) and not what only your eyes see. Only mirrors near you draw (each one is the room drawn again).
+const mirrors = [];
+const MIRROR_NEAR = 9;
+function dropMirrors() {
+  for (const m of mirrors) { m.r.parent?.remove(m.r); m.r.getRenderTarget().dispose(); m.r.dispose(); m.orig.visible = true; }
+  mirrors.length = 0;
+}
+function setupMirrors() {
+  dropMirrors();
+  if (RENDER || !stageSet.world) return 0;
+  const found = [];
+  stageSet.world.traverse((o) => { if (o.isMesh && /^mirror(_\d+)?$/i.test(o.userData?.name || o.name) && found.length < 4) found.push(o); });
+  stageSet.world.updateMatrixWorld(true);
+  for (const o of found) {
+    const box = new THREE.Box3().setFromObject(o), size = box.getSize(new THREE.Vector3()), c = box.getCenter(new THREE.Vector3());
+    // Its face: the thinnest side of its box; facing the middle of the room.
+    const axis = size.x <= size.y && size.x <= size.z ? 'x' : size.z <= size.y ? 'z' : 'y';
+    const n = new THREE.Vector3(); n[axis] = c[axis] > 0 ? -1 : 1;
+    const g = o.geometry.attributes.normal;
+    if (g) { const avg = new THREE.Vector3(); for (let i = 0; i < Math.min(g.count, 64); i++) avg.add(new THREE.Vector3().fromBufferAttribute(g, i)); avg.transformDirection(o.matrixWorld); if (Math.abs(avg[axis]) > 0.5) n[axis] = Math.sign(avg[axis]); }
+    const w = axis === 'x' ? size.z : size.x, h = axis === 'y' ? size.z : size.y;
+    if (w < 0.2 || h < 0.2) continue;
+    const px = Math.min(1024, Math.round(512 * Math.max(1, w / h)));
+    const r = new Reflector(new THREE.PlaneGeometry(w, h), { textureWidth: px, textureHeight: Math.max(64, Math.round(px * h / w)), color: 0xdddddd, clipBias: 0.003 });
+    r.position.copy(c).addScaledVector(n, 0.004);
+    r.lookAt(r.position.clone().add(n));
+    const own = r.getReflectionCamera.bind(r);
+    r.getReflectionCamera = (cam) => { const rc = own(cam); rc.layers.mask = cam.layers.mask; rc.layers.disable(OWNER_ONLY); rc.layers.enable(CAMERA_ONLY); return rc; };
+    scene.add(r);
+    mirrors.push({ r, orig: o, at: c });
+  }
+  return mirrors.length;
+}
+function stepMirrors(eye) {
+  for (const m of mirrors) {
+    const near = m.at.distanceTo(eye) < MIRROR_NEAR;
+    m.r.visible = near; m.orig.visible = !near;
+  }
+}
+window.__mirrors = () => mirrors.map((m) => ({ name: m.orig.name, visible: m.r.visible, at: m.at.toArray().map((x) => +x.toFixed(2)) }));
+
 function showPictures() {
   const doc = stageSet.doc;
   if (!doc) { picMat.clear(); return 0; }
@@ -708,6 +752,7 @@ function showSet(doc) {
     adventure.start(doc);  // an escape room starts in its start state
     if (film.el.src) filmChanged();  // a film playing goes on this room's screens
     picMat.clear(); showPictures();  // the owner's pictures in this room's frames
+    setupMirrors();
     $('room-uses').dataset.key = ''; fillRoomUses();
     scene.background = new THREE.Color(0x000000);
     settle();
@@ -1060,6 +1105,7 @@ function animate() {
   if (meeting.on) meeting.update(dt, head || camera.position);
   holdSeatEyes(dt);
   ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, xrHands());
+  if (mirrors.length) stepMirrors(head || camera.position);
   if (vrm) {
     // Looking: at the headset in VR, else at the pointer, or idly about.
     const lookOn = state?.look_at_you !== false;

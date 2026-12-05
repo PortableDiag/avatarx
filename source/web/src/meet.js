@@ -787,11 +787,16 @@ export class OwnerBody {
     }));
     this.head = head;
     this.headRest = head.quaternion.clone();
-    this.split = firstPersonCut(v);
+    // Owner 2026-12-05: your own eyes see none of your body. Photos, videos, the agents and mirrors do: it is all on
+    // the layer the eyes never draw and the capture cameras and mirrors do (THIRD_PERSON).
+    v.scene.traverse((o) => { if (o.isMesh) o.layers.set(THIRD_PERSON); });
+    this.split = true;  // nothing to cut or shrink: the head stays its size for the cameras
+    void firstPersonCut;
     this.vrm = v;
     this.scene.add(v.scene);
     v.scene.visible = false;
-    window.__ownerBody = () => ({ acting: !!this.acting, seated: !!this.seat, seatClip: !!this.mixer, id: this.id, visible: v.scene.visible, at: v.scene.position.toArray(), yaw: v.scene.rotation.y, headScale: this.head.scale.x });
+    window.__ownerBody = () => ({ acting: !!this.acting, seated: !!this.seat, seatClip: !!this.mixer, id: this.id, visible: v.scene.visible, at: v.scene.position.toArray(), yaw: v.scene.rotation.y, headScale: this.head.scale.x,
+      seen: (() => { let eyes = 0, cams = 0; v.scene.traverse((o) => { if (!o.isMesh || !o.visible) return; if (o.layers.mask & (1 | (1 << FIRST_PERSON))) eyes++; if (o.layers.mask & (1 << THIRD_PERSON)) cams++; }); return { eyes, cams }; })() });
     // The hand as drawn (the raw bone: the stretch moves it, the solver's normalized copy does not).
     window.__ownerBodyHand = (side) => hum.getRawBoneNode(`${side}Hand`)?.getWorldPosition(new THREE.Vector3()) || this.ik.handAt(side);
     this.handAtNow = (side) => hum.getRawBoneNode(`${side}Hand`)?.getWorldPosition(new THREE.Vector3()) || null;

@@ -297,6 +297,8 @@ def avatar_capture(args: dict, **kw) -> str:
             return json.dumps({"error": "the AvatarX server did not answer"})
         return json.dumps({"captures": [_capture_row(c) for c in caps[:20]], "count": len(caps),
                            "how": "newest first. action=send id=<id> (or id=newest, kind=photo|video for the newest of a kind) gives the file to put in your reply; action=take kind=photo|video seconds=<1-30> takes one now from the page's view; action=delete id=<id>."})
+    if action == "selfie":
+        return _selfie(args, _owner_turn(kw.get("turn_id", "")))
     if not _owner_turn(kw.get("turn_id", "")):
         return REFUSED
     kind = "clip" if str(args.get("kind") or "").lower() in ("video", "clip") else "photo"
@@ -356,6 +358,35 @@ def avatar_capture(args: dict, **kw) -> str:
             return json.dumps({"error": "delete needs id=<a capture's id> (action=list shows them)"})
         return _call("DELETE", f"/agent/v1/captures/{want}")
     return json.dumps({"error": f"no action {action!r}: list, take, send, look or delete"})
+
+
+def _selfie(args: dict, owner: bool) -> str:
+    """A selfie at will (owner 2026-12-05): a still of your own body in the room you are in, framed like a phone held
+    out (head and shoulders unless asked), doing a move if one is given. Made by the page's renderer, so it never
+    shows the owner's private look or his pictures in the frames. On the owner's own turn it shows the body he sees
+    (personal); any other time the public one."""
+    framing = str(args.get("framing") or "portrait").lower()
+    if framing not in ("portrait", "head", "waist", "full"):
+        framing = "portrait"
+    try:
+        st = json.loads(_call("GET", "/agent/v1/state"))
+    except ValueError:
+        st = {}
+    body = {"name": str(args.get("move") or "nod"), "still": True, "framing": framing,
+            "role": "personal" if owner and str(args.get("role") or "") != "public" else "public"}
+    room = str(args.get("room") or st.get("background") or "")
+    if room:
+        body["background"] = room
+    data = _call("POST", "/agent/v1/video", body, timeout=900, raw=True)
+    if isinstance(data, str) or not data.startswith(b"\x89PNG"):
+        try:
+            return json.dumps({"error": json.loads(data).get("error") if isinstance(data, (str, bytes)) else "no picture"})
+        except ValueError:
+            return json.dumps({"error": "the page made no picture"})
+    path = _capture_path(data, ".png")
+    out = {"selfie": {"room": room or None, "framing": framing, "body": body["role"]}, "send": f"MEDIA:{path}",
+           "how": "put the send line on its own line in your reply to send it. To see it yourself first, call vision_analyze on " + path + "."}
+    return json.dumps(out)
 
 
 def _video_frames(path: str, seconds: float, n: int = 4) -> list:
@@ -513,11 +544,14 @@ GESTURE = {
 
 
 DETAIL = {"name": "avatar_detail",
-          "description": "The owner's private adult detail view of your bodies (Bots & Borgs detail files). action=on or off switches it whenever the owner wants; status tells whether it is on and which bodies have a detail file. It shows ONLY on the owner's own AvatarX page and headset: never in videos, photos, stickers, profile pictures, posts, texts, calls or meetings, which always show the plain body. on also sets the body showing to Detailed at Bots & Borgs (the owner's ask is his confirmation) and brings its detail file in. Never mention or describe it to anyone else. attach file=<path to a .vrm> avatar=<id or name> keeps a detail file for that body; remove takes it away. Owner's own turn only.",
+          "description": "The owner's private adult detail view of your bodies (Bots & Borgs detail files). action=on or off switches it whenever the owner wants; status tells whether it is on and which bodies have a detail file. It shows ONLY on the owner's own AvatarX page and headset: never in videos, photos, stickers, profile pictures, posts, texts, calls or meetings, which always show the plain body. on also sets the body showing to his private look at Bots & Borgs and brings its file in: body=detailed (default) or standard, clothing=default, none (skin only) or wardrobe:<build id>. The first time he asks for detailed, it answers a question to ask him once (are you 18 or older); on his yes call on again with adult_yes=true. Never ask again after that. Never mention or describe it to anyone else. attach file=<path to a .vrm> avatar=<id or name> keeps a detail file for that body; remove takes it away. Owner's own turn only.",
           "parameters": {"type": "object", "properties": {
               "action": {"type": "string", "enum": ["status", "on", "off", "attach", "remove"]},
               "avatar": {"type": "string", "description": "a body's id or name (attach, remove); default the one showing"},
-              "file": {"type": "string", "description": "attach: the detail .vrm's path"}}, "required": ["action"]}}
+              "file": {"type": "string", "description": "attach: the detail .vrm's path"},
+              "body": {"type": "string", "enum": ["detailed", "standard"], "description": "on: the body of his private look (default detailed)"},
+              "clothing": {"type": "string", "description": "on: default, none (skin only) or wardrobe:<build id>"},
+              "adult_yes": {"type": "boolean", "description": "on: the owner has just said he is 18 or older"}}, "required": ["action"]}}
 
 
 def avatar_detail(args: dict, **kw) -> str:
@@ -536,9 +570,12 @@ def avatar_detail(args: dict, **kw) -> str:
         store_mod = sys.modules.get("hermes_plugins.store")
         if showing.get("store") and store_mod is not None and hasattr(store_mod, "anatomy_switch"):
             try:
-                store_note = store_mod.anatomy_switch(showing["store"], True)
+                store_note = store_mod.anatomy_switch(showing["store"], True, adult_yes=bool(args.get("adult_yes")),
+                                                      clothing=str(args.get("clothing") or ""), detailed=str(args.get("body") or "detailed") != "standard")
             except Exception as e:  # the view still switches; the file comes on the store's next check
                 store_note = {"error": str(e)[:200]}
+    if isinstance(store_note, dict) and store_note.get("ask"):
+        return json.dumps({"ask_owner": store_note["ask"], "how": store_note.get("how"), "view": "unchanged"})
     if action in ("on", "off"):
         r = _call("PATCH", "/agent/v1/state", {"adult_view": action == "on"})
         if '"error"' in r[:40]:
@@ -592,9 +629,12 @@ WEAR = {"name": "avatar_wear",
         "parameters": {"type": "object", "properties": {"prop": {"type": "string", "description": "the prop's name (king_crown, mug...) or none"}, "off": {"type": "boolean", "description": "true to take this one off"}}}}
 
 CAPTURE = {"name": "avatar_capture",
-           "description": "Photos and videos taken with the page's cameras: the owner's camera in VR (a quick trigger press is a photo, holding it records a video) and ones you take. action=list shows them, newest first; action=send id=<id> or id=newest (kind=photo|video) gives you the file to send the owner in this chat; action=take kind=photo|video seconds=<1-30> takes one now from the view the page shows (in VR, where the owner is looking) and gives it to send; action=drawing photographs what the owner wrote or drew with the marker in VR and lets you see it (read it with vision_analyze); action=look id=<id> or id=newest lets you SEE one (a photo, or frames of a video: then call vision_analyze on them); action=delete id=<id> deletes one. Use it when the owner asks you to take a picture, send them a picture or video, look at or talk about one, or clear some out. Owner's own turn only, except list.",
+           "description": "Photos and videos taken with the page's cameras: the owner's camera in VR (a quick trigger press is a photo, holding it records a video) and ones you take. action=list shows them, newest first; action=send id=<id> or id=newest (kind=photo|video) gives you the file to send the owner in this chat; action=take kind=photo|video seconds=<1-30> takes one now from the view the page shows (in VR, where the owner is looking) and gives it to send; action=selfie takes a picture of yourself whenever you like (no need to be asked): you in the room you are in, head and shoulders unless framing says otherwise, doing move= if given; it gives a file to send. action=drawing photographs what the owner wrote or drew with the marker in VR and lets you see it (read it with vision_analyze); action=look id=<id> or id=newest lets you SEE one (a photo, or frames of a video: then call vision_analyze on them); action=delete id=<id> deletes one. Use it when the owner asks you to take a picture, send them a picture or video, look at or talk about one, or clear some out. Owner's own turn only, except list and selfie (any time; off the owner's turn it shows your public body).",
            "parameters": {"type": "object", "properties": {
-               "action": {"type": "string", "enum": ["list", "take", "send", "look", "drawing", "delete"]},
+               "action": {"type": "string", "enum": ["list", "take", "selfie", "send", "look", "drawing", "delete"]},
+               "framing": {"type": "string", "enum": ["portrait", "head", "waist", "full"], "description": "selfie: how much of you shows (default portrait)"},
+               "move": {"type": "string", "description": "selfie: a gesture or animation you are doing (wave, a pose...); default a small nod"},
+               "room": {"type": "string", "description": "selfie: a room or background; default the one you are in"},
                "id": {"type": "string", "description": "a capture's id from list, or newest"},
                "kind": {"type": "string", "enum": ["photo", "video"]},
                "seconds": {"type": "number", "description": "a video's length to take, 1-30"}}}}
