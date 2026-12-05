@@ -442,6 +442,8 @@ fn handle(app: &App, req: tiny_http::Request) {
         ("POST", "/agent/v1/expression") => expression(app, req),
         ("POST", "/agent/v1/gesture") | ("POST", "/api/gesture") => gesture(app, req),
         ("POST", "/agent/v1/use") => room_use(app, req),
+        ("POST", "/agent/v1/wear") | ("POST", "/api/wear") => wear(app, req),
+        ("POST", "/agent/v1/grab") | ("POST", "/api/grab") => grab(app, req),
         ("POST", "/agent/v1/video") => video(app, req),
         ("GET", p) if p.starts_with("/render/") => render_link(app, req, p),
         ("GET", p) if p.starts_with("/api/render/") && p.ends_with("/audio") => render_audio(app, req, p),
@@ -1272,6 +1274,67 @@ fn gesture(app: &App, mut req: tiny_http::Request) {
     send(req, 200, done)
 }
 
+/// Wear a prop until it is taken off (#4784 96): `{"prop": name}` puts it on, `{"prop": name, "off": true}`
+/// takes that one off, `{"prop": "none"}` takes everything off. The page plays the prop's put_on / take_off clip
+/// when the store gave one and this agent has it, and keeps the prop on its bone whatever plays meanwhile.
+fn wear(app: &App, mut req: tiny_http::Request) {
+    let v = match read_json(&mut req) {
+        Ok(v) => v,
+        Err(e) => return err(req, 400, &e),
+    };
+    let asked = v["prop"].as_str().unwrap_or("").trim().to_string();
+    let list = store::props(&app.data);
+    let mut worn = app.store.lock().unwrap().state.worn.clone();
+    let words = |s: &str| s.to_lowercase().replace(['-', '_'], " ");
+    if asked.eq_ignore_ascii_case("none") {
+        worn.clear();
+    } else {
+        let Some(p) = list.iter().find(|p| p["name"].as_str().is_some_and(|n| n == asked || words(n) == words(&asked))) else {
+            let have: Vec<&str> = list.iter().filter_map(|p| p["name"].as_str()).collect();
+            return err(req, 400, &format!("no prop {asked:?}: one of {}", have.join(", ")));
+        };
+        let name = p["name"].as_str().unwrap_or("").to_string();
+        if v["off"].as_bool() == Some(true) {
+            worn.retain(|n| n != &name);
+        } else if !worn.contains(&name) {
+            worn.push(name);
+        }
+    }
+    let r = app.store.lock().unwrap().apply(store::Patch { worn: Some(worn.clone()), ..Default::default() });
+    if let Err(e) = r {
+        return err(req, 400, &e);
+    }
+    log("worn", &worn.join(","));
+    broadcast(app, json!({ "type": "state" }));
+    send(req, 200, json!({ "ok": true, "worn": worn }))
+}
+
+/// Pick up a thing in the room showing now (set.json grabbables: the Night Train's newspaper, mug, book): `{"thing":
+/// node or label}` puts it in the agent's hand at the set's grip; `"none"` puts everything down.
+fn grab(app: &App, mut req: tiny_http::Request) {
+    let v = match read_json(&mut req) {
+        Ok(v) => v,
+        Err(e) => return err(req, 400, &e),
+    };
+    let asked = v["thing"].as_str().unwrap_or("").trim().to_string();
+    if asked.eq_ignore_ascii_case("none") {
+        broadcast(app, json!({ "type": "grab", "thing": "none" }));
+        return send(req, 200, json!({ "ok": true, "thing": "none" }));
+    }
+    let bg = app.store.lock().unwrap().state.background.clone();
+    let list: Vec<Value> = store::sets(&app.data).into_iter().find(|x| x["id"].as_str() == Some(bg.as_str()))
+        .and_then(|d| d["grabbables"].as_array().cloned()).unwrap_or_default();
+    let w = |s: &str| s.to_lowercase().replace(['-', '_'], " ").trim_start_matches("the ").trim().to_string();
+    let Some(g) = list.iter().find(|g| g["node"].as_str().is_some_and(|n| n == asked || w(n) == w(&asked)) || g["label"].as_str().is_some_and(|l| w(l) == w(&asked))) else {
+        let have: Vec<&str> = list.iter().filter_map(|g| g["label"].as_str().or(g["node"].as_str())).collect();
+        return err(req, 400, &if have.is_empty() { "nothing in the room showing now can be picked up".to_string() } else { format!("no {asked:?} to pick up here: one of {}", have.join(", ")) });
+    };
+    let node = g["node"].as_str().unwrap_or("").to_string();
+    log("grab", &node);
+    broadcast(app, json!({ "type": "grab", "thing": node }));
+    send(req, 200, json!({ "ok": true, "thing": node, "use_clip": g["use_clip"] }))
+}
+
 /// Use a room prop in the set showing now (sit in its chair, play its deck): `{"mark": id}`, or `"none"` to stand up.
 /// The page moves there and plays the mark's clip until told otherwise.
 fn room_use(app: &App, mut req: tiny_http::Request) {
@@ -2085,7 +2148,7 @@ mod tests {
 
     #[test]
     fn the_agent_key_reaches_only_its_own_routes() {
-        for p in ["/agent/v1/state", "/agent/v1/expression", "/agent/v1/gesture", "/agent/v1/avatars", "/agent/v1/animations", "/agent/v1/video", "/agent/v1/props", "/agent/v1/sets", "/agent/v1/clip-info", "/agent/v1/stage-key", "/agent/v1/use"] {
+        for p in ["/agent/v1/state", "/agent/v1/expression", "/agent/v1/gesture", "/agent/v1/avatars", "/agent/v1/animations", "/agent/v1/video", "/agent/v1/props", "/agent/v1/sets", "/agent/v1/clip-info", "/agent/v1/stage-key", "/agent/v1/use", "/agent/v1/wear", "/agent/v1/grab"] {
             assert_eq!(access("POST", p), Access::AgentKey);
         }
         for p in ["/api/sessions", "/api/password", "/api/logout"] {

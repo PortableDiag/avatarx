@@ -225,6 +225,40 @@ def avatar_use(args: dict, **kw) -> str:
     return _call("POST", "/agent/v1/use", {"mark": thing})
 
 
+def avatar_wear(args: dict, **kw) -> str:
+    """Wear a prop until it is taken off (a crown, a mug carried, a mask): put on, take one off, or none for all."""
+    prop = str(args.get("prop") or "").strip()
+    if not prop:
+        try:
+            st = json.loads(_call("GET", "/agent/v1/state"))
+        except ValueError:
+            return json.dumps({"error": "the AvatarX server did not answer"})
+        return json.dumps({"worn": st.get("worn") or [], "props": [p.get("name") for p in st.get("props") or [] if isinstance(p, dict)],
+                           "how": "avatar_wear prop=<name> puts it on (it stays on through every move, room and talk); off=true takes that one off; prop=none takes all off."})
+    if not _owner_turn(kw.get("turn_id", "")):
+        return REFUSED
+    body = {"prop": prop}
+    if args.get("off"):
+        body["off"] = True
+    return _call("POST", "/agent/v1/wear", body)
+
+
+def avatar_grab(args: dict, **kw) -> str:
+    """Pick up a thing in the room showing now (its newspaper, mug, book); none puts everything down."""
+    thing = str(args.get("thing") or "").strip()
+    if not thing:
+        try:
+            st = json.loads(_call("GET", "/agent/v1/state"))
+        except ValueError:
+            return json.dumps({"error": "the AvatarX server did not answer"})
+        doc = next((x for x in st.get("sets") or [] if x.get("id") == st.get("background")), None)
+        return json.dumps({"room": (doc or {}).get("title"), "things": [g.get("label") or g.get("node") for g in (doc or {}).get("grabbables") or []],
+                           "how": "avatar_grab thing=<one of them> picks it up into your hand; thing=none puts everything down."})
+    if not _owner_turn(kw.get("turn_id", "")):
+        return REFUSED
+    return _call("POST", "/agent/v1/grab", {"thing": thing})
+
+
 def _video_path(data: bytes) -> str:
     """Into Hermes's own video cache, where a MEDIA: tag is delivered from."""
     try:
@@ -362,6 +396,14 @@ USE = {"name": "avatar_use",
        "description": "Use something in the room you are standing in, in place, as the owner asks: sit in its chair, play its deck, sing at its mic stand, or stand somewhere else in it (on the table). You go to it and stay until told otherwise; thing=none stands up. Leave thing out to hear what this room has (only rooms that list such things). Owner's own turn only.",
        "parameters": {"type": "object", "properties": {"thing": {"type": "string", "description": "the thing's name (comfy chair, turntable...) or none"}}}}
 
+WEAR = {"name": "avatar_wear",
+        "description": "Wear a prop you have until told to take it off, as the owner asks: put on the crown, carry the mug, wear the mask. It stays on through every move, room and talk; off=true takes that one off, prop=none takes everything off. Leave prop out to hear what you wear and could wear. Owner's own turn only.",
+        "parameters": {"type": "object", "properties": {"prop": {"type": "string", "description": "the prop's name (king_crown, mug...) or none"}, "off": {"type": "boolean", "description": "true to take this one off"}}}}
+
+GRAB = {"name": "avatar_grab",
+        "description": "Pick up something in the room you are in, as the owner asks: the newspaper, the mug, the book. It goes into your hand (and you use it when there is a move for it: sip the mug) until you put it down; thing=none puts everything down. Leave thing out to hear what this room has to pick up. Owner's own turn only.",
+        "parameters": {"type": "object", "properties": {"thing": {"type": "string", "description": "the thing's name (newspaper, mug...) or none"}}}}
+
 PAIR_LULL = {"name": "avatar_pair_lull", "description": "When the owner asks to dance in Lull, pair with Lull, or see you in their music player: a link to send them, as it is, in this chat. They tap it on their phone and Lull shows you dancing to their music. Owner's own turn only.",
              "parameters": {"type": "object", "properties": {}}}
 
@@ -386,5 +428,5 @@ def register(ctx) -> None:
                                "your page's address and the phone app. Read it when the owner asks about any of these.")
         except Exception as e:  # an older Hermes, or a clash: the tools still work without it
             print(f"avatarx: skill not registered: {e}", file=sys.stderr)
-    for schema, fn, emoji in ((MEET_INVITE, avatar_meet_invite, "🤝"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (VIDEO, avatar_video, "🎬")):
+    for schema, fn, emoji in ((MEET_INVITE, avatar_meet_invite, "🤝"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (VIDEO, avatar_video, "🎬")):
         ctx.register_tool(name=schema["name"], toolset="avatarx", schema=schema, handler=fn, check_fn=_available, emoji=emoji)

@@ -302,6 +302,40 @@ export class StageSet {
     return node;
   }
 
+  /** A grabbable thing (set.json grabbables, Bots & Borgs 0.89) by node or label, or null. */
+  grabbable(asked) {
+    const w = (x) => String(x || '').toLowerCase().replace(/[-_]+/g, ' ').replace(/^(the|a|an) /, '').trim();
+    return (this.doc?.grabbables || []).find((g) => g.node === asked || w(g.node) === w(asked) || w(g.label) === w(asked)) || null;
+  }
+
+  /** Puts a grabbable's node in a hand: under `bone` (a body's normalized bone), at its grip (the props API frame:
+   * +Z forward in VRM 1.0, half a turn for 0.x: flip), keeping its size in the world. Returns the release, which
+   * puts it back where it was when the set says home (else it stays where it was let go, in the room). */
+  grabInto(g, bone, flip = false) {
+    const node = this.nodeObject(g.node);
+    if (!node || !bone) return null;
+    const home = { parent: node.parent, pos: node.position.clone(), quat: node.quaternion.clone(), scale: node.scale.clone() };
+    const ws = node.getWorldScale(new THREE.Vector3());
+    const frame = new THREE.Group(); frame.name = `avatarx-grab-${g.node}`; frame.userData.notBody = true;
+    frame.rotation.set(0, flip ? Math.PI : 0, 0);
+    bone.add(frame);
+    const [x, y, z] = g.grip?.position || [0, 0, 0];
+    const [rx, ry, rz] = g.grip?.rotation_deg || [0, 0, 0];
+    frame.add(node);
+    node.position.set(x, y, z);
+    node.rotation.set(rx * RAD, ry * RAD, rz * RAD, 'XYZ');
+    frame.updateMatrixWorld(true);
+    const fs = frame.getWorldScale(new THREE.Vector3());
+    node.scale.set(ws.x / fs.x, ws.y / fs.y, ws.z / fs.z);
+    const release = () => {
+      if (g.home === false) { node.updateMatrixWorld(true); home.parent.attach(node); } else {
+        home.parent.add(node); node.position.copy(home.pos); node.quaternion.copy(home.quat); node.scale.copy(home.scale);
+      }
+      frame.parent?.remove(frame);
+    };
+    return { release, node, frame };
+  }
+
   /** A named node's middle in the page's world, or null. */
   nodeCentre(name) {
     let node = null;

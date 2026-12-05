@@ -81,6 +81,8 @@ export class Props {
     this.hash = null;     // the worn VRM's sha256, for per-body fits
     this.store = null;    // the worn body's store name ("racer-blue"), for props the store says do not fit it
     this.performance = false;  // a performance video: talk loops may bring their props
+    this.worn = [];       // props worn until taken off (state.worn): on their bone whatever plays
+    this.wornCache = new Map();
     // A VRM 0.x model faces -Z in its own (and its normalized bones') space; VRM 1.0 faces +Z. Placements
     // are written for 1.0, so on a 0.x model a bone prop's frame turns half a circle first.
     this.flip = vrm.meta?.metaVersion === '0';
@@ -206,6 +208,25 @@ export class Props {
     return null;
   }
 
+  // Where a worn prop sits: the store's keep_on (its loop placement less the clip-only parts), this body's family
+  // seat over it; without keep_on (a prop saved before it), its looping clip's placement, else its first clip's.
+  wornAt(p) {
+    const key = `${p.name}@${p.rev}@${this.hash}@${this.store}`;
+    if (this.wornCache.has(key)) return this.wornCache.get(key);
+    const strip = (x) => { if (!x) return null; const { show, when, prop_anim, put_on, take_off, broad, ...rest } = x; return rest; };
+    let at = null;
+    if (p.keep_on?.placement) {
+      const seat = this.store && Object.values(p.families || {}).find((f) => f.bodies?.includes(this.store));
+      if (seat) { const { bodies, ...own } = seat; at = { ...strip(p.keep_on.placement), ...own }; } else at = strip(p.keep_on.placement);
+    } else {
+      const names = Object.keys(p.clips || {});
+      const pick = names.find((n) => /loop/.test(n)) || names[0];
+      at = pick ? strip(this.placementFor(p, pick)) : null;
+    }
+    this.wornCache.set(key, at);
+    return at;
+  }
+
   // Does a prop take this clip's place for the built-in pole?
   replacesPole(clip) {
     const p = this.list.find((x) => x.name === 'pole');
@@ -234,6 +255,13 @@ export class Props {
         // show: [on, off] seconds into the clip: only then (a hand closing on it in an -in clip, opening in -out).
         if (at && Array.isArray(at.show) && typeof a.t === 'number' && (a.t < at.show[0] || a.t > at.show[1])) at = null;
         if (at) { by = a; break; }
+      }
+      // Worn (#4784 96): no clip of its own placing it now, so it sits where it is worn, unless its put-on or
+      // take-off clip is playing: that clip's own placement (its show window) is the hand bringing it there.
+      if (!at && this.worn.includes(p.name)) {
+        const own = [p.keep_on?.put_on, p.keep_on?.take_off].filter(Boolean);
+        const busy = own.length && active.some((a) => a.weight > 0.1 && clipKeys(a.name).some((k) => own.includes(k)));
+        if (!busy) at = this.wornAt(p);
       }
       // The build this placement names, when it is here; else the prop's own model.
       const h = (at?.file && mine.find((x) => x.file === at.file)) || base;

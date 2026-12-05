@@ -587,6 +587,7 @@ function setBackground(name) {
   // A video can ask for its own background; the page's setting stays as it is.
   if (RENDER && renderJob?.background) name = renderJob.background;
   const set = (state.sets || []).find((x) => x.id === name);
+  if (grabs.size && stageSet.doc?.id !== set?.id) { for (const h of grabs.values()) h.frame.parent?.remove(h.frame); grabs.clear(); }  // the old room's things go with it
   showSet(set);
   if (set) return;
   vr?.floorFor(BACKGROUNDS[name] !== undefined ? name : 'picture');
@@ -737,6 +738,7 @@ async function loadAvatar(id) {
     vrm = v;
     // A lent body may carry the owner's saved look (colours, shape keys) from his locker.
     wornLook = wearLook(v, state?.avatars?.find((a) => a.id === id)?.look);
+    releaseGrabs();  // a thing in the old body's hand goes back to the room
     motion?.props?.dispose();
     // Clips fitted to this body play in place of the shipped ones (and are refetched when it changes).
     bodyId = id;
@@ -744,6 +746,7 @@ async function loadAvatar(id) {
     motion = new Motion(v);
     motion.props.setBody(state?.avatars?.find((a) => a.id === id));
     motion.props.sync(state?.props);
+    motion.props.worn = [...(state?.worn || [])];
     pickIdle();
     // At a room's pole, a new body has its own hands: the room is put back on the mark and fitted to them.
     if (roomUse && POLE_CLIP.test(roomUse.play || '')) { stageSet.standAt(roomUse.mark); motion.roomPole = true; setTimeout(() => fitPole(roomUse), 0); }
@@ -916,6 +919,7 @@ function applyState() {
   fillGestures();
   motion?.props.setBody(state.avatars?.find((a) => a.id === vrmId));
   motion?.props.sync(state.props);
+  wearNow();
   pickIdle();
   fillVoices();
   fill($('background'), state.backgrounds, state.background, Object.fromEntries((state.sets || []).map((x) => [x.id, x.title])));
@@ -1055,6 +1059,41 @@ function pickIdle() {
   if (!motion || motion.idleName === idle) return;
   motion.useIdle(idle).catch((err) => addMsg('error', `That idle did not play: ${err.message}`));
 }
+// Things the agent picks up from the room (set.json grabbables): in its hand at the set's grip until put down; its
+// use_clip plays when it has it (the mug: mug-sip-idle). none puts everything down. A room change drops them.
+const grabs = new Map();  // node name -> {release, node, frame}
+function releaseGrabs() { for (const h of grabs.values()) h.release(); grabs.clear(); }
+function grab(thing) {
+  if (!thing || thing === 'none') { releaseGrabs(); return; }
+  const g = stageSet.grabbable(thing);
+  if (!g || !vrm || grabs.has(g.node)) return;
+  const bone = vrm.humanoid?.getNormalizedBoneNode(g.grip?.bone || 'rightHand');
+  // One thing per hand: what the hand held goes back first.
+  for (const [n, h] of grabs) if ((stageSet.grabbable(n)?.grip?.bone || 'rightHand') === (g.grip?.bone || 'rightHand')) { h.release(); grabs.delete(n); }
+  const held = stageSet.grabInto(g, bone, vrm.meta?.metaVersion === '0');
+  if (!held) { report('grab_failed', g.node); return; }
+  grabs.set(g.node, held);
+  const c = g.use_clip && (state.animations || []).find((a) => a === g.use_clip || a === `bnb-${g.use_clip}`);
+  if (c) playGesture(c, 8);
+}
+window.__grab = (t) => grab(t);
+window.__grabs = () => [...grabs].map(([n, h]) => ({ node: n, bone: h.frame.parent?.name || null, at: h.node.getWorldPosition(new THREE.Vector3()).toArray(), boneAt: h.frame.parent?.getWorldPosition(new THREE.Vector3()).toArray() || null }));
+
+// Worn props (state.worn): a prop put on plays its put_on clip first when this agent has it, one taken off its
+// take_off clip (the clip's own placement shows the hand bringing it there or away); on a page just opened, none.
+let wornSeen = null;
+function wearNow() {
+  const now = [...(state?.worn || [])];
+  if (motion?.props) motion.props.worn = now;
+  const before = wornSeen;
+  wornSeen = now;
+  if (!before || !motion) return;
+  const has = (c) => c && (state.animations || []).find((a) => a === c || a === `bnb-${c}`);
+  const keep = (n) => (state.props || []).find((p) => p.name === n)?.keep_on || {};
+  for (const n of now.filter((x) => !before.includes(x))) { const c = has(keep(n).put_on); if (c) playGesture(c); }
+  for (const n of before.filter((x) => !now.includes(x))) { const c = has(keep(n).take_off); if (c) playGesture(c); }
+}
+window.__worn = () => ({ worn: motion?.props?.worn || [], shown: (window.__props?.() || []).filter((x) => x.visible).map((x) => x.name) });
 function playGesture(name, seconds) {
   if (refused(name)) return;
   window.__lastGesture = name;
@@ -1263,6 +1302,7 @@ function connectEvents() {
       window.__lastExpression = e.name;
     }
     if (e.type === 'gesture') playGesture(e.name, e.seconds);
+    if (e.type === 'grab') grab(e.thing);
     if (e.type === 'use' && !RENDER) { if (!useRoom(e.mark)) report('room_use', `${e.mark}: not here, or its clip is missing`); }
   };
 }

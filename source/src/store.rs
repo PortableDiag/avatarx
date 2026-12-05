@@ -92,6 +92,10 @@ pub struct State {
     /// it ({ws, token, rig, vrm_sha256, expires, id}). The page shows that avatar moving as the agent streams.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub puppet: BTreeMap<String, serde_json::Value>,
+    /// Props worn until taken off (a crown, a mug carried): they stay on through every clip, room and talk
+    /// (#4784 96). Prop names, in the order put on.
+    #[serde(default)]
+    pub worn: Vec<String>,
 }
 
 /// The audiences an avatar can be assigned to, as the store names them (Bots & Borgs #2951 250).
@@ -121,6 +125,7 @@ impl Default for State {
             avatars: vec![],
             roles: BTreeMap::new(),
             puppet: BTreeMap::new(),
+            worn: vec![],
         }
     }
 }
@@ -197,6 +202,8 @@ pub struct Patch {
     pub blocked: Option<BTreeMap<String, serde_json::Value>>,
     /// Avatar id -> its puppet viewer token (null clears it).
     pub puppet: Option<BTreeMap<String, serde_json::Value>>,
+    /// The props worn now (names of props there are); [] takes them all off.
+    pub worn: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -304,6 +311,22 @@ impl Store {
                 return Err(format!("no clip {i:?}"));
             }
             self.state.idle = i;
+        }
+        if let Some(w) = p.worn {
+            let have: Vec<String> = props(&self.dir).iter().filter_map(|x| x["name"].as_str().map(String::from)).collect();
+            let mut next: Vec<String> = vec![];
+            for n in w {
+                if !have.contains(&n) {
+                    return Err(format!("worn: no prop {n:?}"));
+                }
+                if !next.contains(&n) {
+                    next.push(n);
+                }
+            }
+            if next.len() > 8 {
+                return Err("worn: at most 8 props at once".into());
+            }
+            self.state.worn = next;
         }
         if let Some(m) = p.puppet {
             for (id, v) in &m {
@@ -636,7 +659,13 @@ fn check_set(v: &serde_json::Value) -> Result<(), String> {
     if !v["title"].as_str().is_some_and(|t| (1..=60).contains(&t.chars().count()) && !t.chars().any(char::is_control)) {
         return Err("set.json: title is text, 1 to 60".into());
     }
-    let marks = v["marks"].as_array().filter(|m| (1..=16).contains(&m.len())).ok_or("set.json: 1 to 16 marks")?;
+    // 1 to 16 ordinary marks, plus up to 64 viewer seats (use has both "sit" and "viewer"): a cinema's every seat
+    // (Bots & Borgs set_check, #4784 129).
+    let marks = v["marks"].as_array().filter(|m| {
+        let viewer = m.iter().filter(|k| k["use"].as_array().is_some_and(|u| u.iter().any(|x| x == "sit") && u.iter().any(|x| x == "viewer"))).count();
+        let other = m.len() - viewer;
+        (1..=16).contains(&other) && viewer <= 64 || (1..=16).contains(&m.len())
+    }).ok_or("set.json: 1 to 16 marks, plus up to 64 viewer seats")?;
     for m in marks {
         let mark = m["id"].as_str().and_then(set_id).ok_or("set.json: a mark has an id")?;
         let place = m["position"].as_array().is_some_and(|p| p.len() == 3 && p.iter().all(|n| num(n, -100.0, 100.0)));
@@ -1166,7 +1195,30 @@ pub fn parse_attach(text: &str) -> Result<serde_json::Value, String> {
             families.insert(name.chars().take(64).collect(), one);
         }
     }
-    Ok(serde_json::json!({ "clips": clips, "fits": fits, "unsupported": unsupported, "families": families }))
+    // keep_on (Bots & Borgs 0.88): how the prop is worn once put on, whatever plays: {slot, placements: {standard,
+    // broad?}, put_on?, take_off?} (put_on/take_off may also sit in the placement, as the store sends them).
+    let mut keep_on = serde_json::Value::Null;
+    if let Some(k) = o.get("keep_on").filter(|k| !k.is_null()) {
+        let pl = k.get("placements").or_else(|| k.get("placement")).ok_or("keep_on needs placements")?;
+        let main = pl.get("standard").or_else(|| pl.get("broad")).unwrap_or(pl);
+        let mut out = serde_json::json!({ "placement": placement(main, None, "keep_on")? });
+        if let Some(b) = pl.get("broad").filter(|_| pl.get("standard").is_some()) {
+            out["broad"] = placement(b, None, "keep_on broad")?;
+        }
+        let slot = k.get("slot").and_then(|x| x.as_str()).unwrap_or("");
+        if ["head", "hand_right", "hand_left", "body"].contains(&slot) {
+            out["slot"] = serde_json::json!(slot);
+        }
+        for f in ["put_on", "take_off"] {
+            if let Some(c) = k.get(f).or_else(|| main.get(f)).and_then(|x| x.as_str()).and_then(clean_name) {
+                out[f] = serde_json::json!(c);
+            }
+        }
+        keep_on = out;
+    }
+    // stand_in: "seat" | "table": furniture a clip brings for open ground, dropped where a room's own seat is used.
+    let stand_in = o.get("stand_in").and_then(|x| x.as_str()).filter(|x| ["seat", "table"].contains(x)).map(|x| serde_json::json!(x)).unwrap_or(serde_json::Value::Null);
+    Ok(serde_json::json!({ "clips": clips, "fits": fits, "unsupported": unsupported, "families": families, "keep_on": keep_on, "stand_in": stand_in }))
 }
 
 /// Store a prop's model (a .glb, not an avatar or a clip) or its attach.json, told apart by content.
@@ -1260,7 +1312,7 @@ pub fn props(dir: &std::path::Path) -> Vec<serde_json::Value> {
                     files.insert(f.to_string(), serde_json::json!(format!("{}-{}", s.0, s.1)));
                 }
             }
-            Some(serde_json::json!({ "name": n, "rev": format!("{}-{}-{}-{}", a.0, a.1, b.0, b.1), "clips": attach["clips"], "fits": attach["fits"], "files": files, "unsupported": attach["unsupported"], "families": attach["families"] }))
+            Some(serde_json::json!({ "name": n, "rev": format!("{}-{}-{}-{}", a.0, a.1, b.0, b.1), "clips": attach["clips"], "fits": attach["fits"], "files": files, "unsupported": attach["unsupported"], "families": attach["families"], "keep_on": attach["keep_on"], "stand_in": attach["stand_in"] }))
         })
         .collect()
 }
@@ -1617,6 +1669,26 @@ mod tests {
             "front_deg": -30, "eye_height_m": 1.5, "ground_radius_m": 12, "marks": [{ "id": "main", "use": ["stand"], "position": [0, 0, 0], "facing_deg": 0, "clear_radius_m": 2 }],
             "camera": { "main": { "arc_deg": [-180, 180], "distance_m": [2, 5], "height_m": [0.8, 2] } }, "env_hdr": null,
             "lights": [{ "type": "directional", "color": "#ffeecc", "intensity": 2, "at_deg": [150, 9] }] })
+    }
+
+    #[test]
+    fn a_cinema_carries_viewer_seats_past_sixteen_marks() {
+        let mut doc = set_doc("cinema", b"x");
+        let seat = |i: usize, u: &[&str]| serde_json::json!({ "id": format!("seat-{i}"), "use": u, "position": [i as f64 * 0.6, 0, 3], "facing_deg": 180, "clear_radius_m": 0.3 });
+        let mut marks = vec![doc["marks"][0].clone()];
+        marks.extend((0..36).map(|i| seat(i, &["sit", "viewer"])));
+        for i in 0..66 {
+            doc["camera"][format!("seat-{i}")] = doc["camera"]["main"].clone();
+        }
+        doc["marks"] = serde_json::json!(marks);
+        assert!(check_set(&doc).is_ok(), "{:?}", check_set(&doc));
+        marks.extend((36..66).map(|i| seat(i, &["sit", "viewer"])));
+        doc["marks"] = serde_json::json!(marks.clone());
+        assert!(check_set(&doc).is_err(), "65 viewer seats is over the cap");
+        let mut plain = vec![doc["marks"][0].clone()];
+        plain.extend((0..16).map(|i| seat(i, &["sit"])));
+        doc["marks"] = serde_json::json!(plain);
+        assert!(check_set(&doc).is_err(), "17 ordinary marks is over the cap");
     }
 
     #[test]

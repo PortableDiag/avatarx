@@ -1,7 +1,7 @@
 name: avatarx
 label: AvatarX (the agent's 3D body)
 kind: standalone
-version: 0.2.19
+version: 0.2.20
 description: >
   avatar_state, avatar_set, avatar_expression and avatar_gesture: the agent looks at and changes its AvatarX page:
   its avatar, mood, background and zoom. Only in a turn the owner started; never the password or
