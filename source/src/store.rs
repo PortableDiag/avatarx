@@ -36,6 +36,10 @@ pub struct Avatar {
     /// Only such a body may the agent remove (when the owner unlinks) or show to one contact.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub link: String,
+    /// Uploaded by the agent (its key), not the owner. With `store` set (only the store plugin sets it) it counts
+    /// as the agent's too. The agent may remove such a body once a newer one of the same name is there (#2119 752).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_agent: bool,
     /// A lent body's saved look from the owner's locker ({colors, morphs, pieces}), worn by the page.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub look: serde_json::Value,
@@ -46,6 +50,19 @@ pub struct Avatar {
 }
 
 impl Avatar {
+    /// The agent may remove this body: one lent through a store link, or an older copy of a body the agent uploaded
+    /// itself (a newer one of the same name is on the page), never the body showing or one an audience sees, and
+    /// never the owner's own upload.
+    pub fn agent_may_remove(&self, st: &State) -> bool {
+        if !self.link.is_empty() {
+            return true;
+        }
+        let mine = self.by_agent || !self.store.is_empty();
+        let in_use = st.active.as_deref() == Some(self.id.as_str()) || st.roles.values().any(|r| r == &self.id);
+        let newer = st.avatars.iter().any(|o| o.id != self.id && o.name == self.name);
+        mine && !in_use && newer
+    }
+
     /// Why this body does not play a clip, if it is blocked for it. A clip put on under a bnb- name is the same clip.
     pub fn refuses(&self, clip: &str) -> Option<String> {
         let plain = clip.strip_prefix("bnb-").unwrap_or(clip);
@@ -1617,6 +1634,23 @@ mod tests {
         v.extend(b"JSON");
         v.extend(json.as_bytes());
         v
+    }
+
+    #[test]
+    fn the_agent_removes_only_its_own_older_copies() {
+        let av = |id: &str, name: &str, store: &str, by_agent: bool| Avatar { id: id.into(), name: name.into(), store: store.into(), by_agent, ..Default::default() };
+        let mut st = State { avatars: vec![av("new", "Racer Blue", "racer-blue", true), av("old", "Racer Blue", "racer-blue", false), av("own", "Mine", "", false),
+            av("own2", "Mine", "", false), av("solo", "Packet", "", true)], active: Some("new".into()), ..Default::default() };
+        let may = |st: &State, id: &str| st.avatars.iter().find(|a| a.id == id).unwrap().agent_may_remove(st);
+        assert!(may(&st, "old"), "an older store copy with a newer one of its name");
+        assert!(!may(&st, "new"), "never the body showing");
+        assert!(!may(&st, "own2") && !may(&st, "own"), "never the owner's own uploads");
+        assert!(!may(&st, "solo"), "never the only one of its name");
+        st.roles.insert("public".into(), "old".into());
+        assert!(!may(&st, "old"), "never one an audience sees");
+        st.roles.clear();
+        st.avatars.push(Avatar { id: "lent".into(), name: "L".into(), link: "lnk".into(), ..Default::default() });
+        assert!(may(&st, "lent"), "a lent body, as before");
     }
 
     #[test]

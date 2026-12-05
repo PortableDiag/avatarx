@@ -528,7 +528,8 @@ fn handle(app: &App, req: tiny_http::Request) {
         }
         ("POST", "/api/tts") => tts(app, req),
         ("POST", "/api/client-log") => client_log(req),
-        ("POST", "/api/avatars") | ("POST", "/agent/v1/avatars") => upload(app, req, &url),
+        ("POST", "/api/avatars") => upload(app, req, &url, false),
+        ("POST", "/agent/v1/avatars") => upload(app, req, &url, true),
         ("POST", "/api/backgrounds") | ("POST", "/agent/v1/backgrounds") => upload_background(app, req, &url),
         ("GET", p) if p.starts_with("/api/backgrounds/") && p.ends_with("/file") => {
             let n = p.trim_start_matches("/api/backgrounds/").trim_end_matches("/file");
@@ -699,10 +700,13 @@ fn handle(app: &App, req: tiny_http::Request) {
         ("DELETE", p) if p.starts_with("/api/avatars/") || p.starts_with("/agent/v1/avatars/") => {
             let agent = p.starts_with("/agent/v1/");
             let id = p.trim_start_matches("/api/avatars/").trim_start_matches("/agent/v1/avatars/").to_string();
-            // The agent may remove only a body lent through a store link (the owner unlinked it); every
-            // other avatar is the owner's to remove, from a signed-in page.
-            if agent && !app.store.lock().unwrap().state.avatars.iter().any(|a| a.id == id && !a.link.is_empty()) {
-                return err(req, 403, "the agent removes only a body lent through a store link");
+            // The agent may remove a body lent through a store link (the owner unlinked it), or an older copy of one it
+            // uploaded itself (Avatar::agent_may_remove); every other avatar is the owner's to remove, from a signed-in page.
+            if agent {
+                let st = app.store.lock().unwrap();
+                if !st.state.avatars.iter().any(|a| a.id == id && a.agent_may_remove(&st.state)) {
+                    return err(req, 403, "the agent removes only a lent body or an older copy of one it uploaded, never the body showing or the owner's own");
+                }
             }
             let r = app.store.lock().unwrap().remove_avatar(&id);
             match r {
@@ -1718,7 +1722,7 @@ fn upload_background(app: &App, mut req: tiny_http::Request, url: &str) {
     }
 }
 
-fn upload(app: &App, mut req: tiny_http::Request, url: &str) {
+fn upload(app: &App, mut req: tiny_http::Request, url: &str, by_agent: bool) {
     let name = query_name(url).unwrap_or_else(|| "avatar".into());
     let name: String = name.trim_end_matches(".vrm").chars().filter(|c| !c.is_control()).take(80).collect();
     let replace = query_replace(url);
@@ -1728,7 +1732,7 @@ fn upload(app: &App, mut req: tiny_http::Request, url: &str) {
             // ?store=racer-blue: the store body this is (the store plugin says so), for props it does not fit.
             let store = query_param(url, "store").and_then(|b| store::store_body(&b)).unwrap_or_default();
             let link = query_param(url, "link").and_then(|l| store::link_id(&l)).unwrap_or_default();
-            let mut a = Avatar { id, name, size, voice: String::new(), sha256: String::new(), store, link, ..Default::default() };
+            let mut a = Avatar { id, name, size, voice: String::new(), sha256: String::new(), store, link, by_agent, ..Default::default() };
             let r = match &replace {
                 Some(old) => app.store.lock().unwrap().replace_avatar(old, a.clone()).map(|_| ()),
                 None => app.store.lock().unwrap().add_avatar(a.clone()),
