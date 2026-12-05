@@ -1180,7 +1180,7 @@ function animate() {
     if (controls && !renderer.xr.isPresenting && !ownerSeat) stageSet.clampControls(controls);  // a viewer seat is outside the set's camera arc
   }
   if (controls && !renderer.xr.isPresenting) controls.update();
-  if (!skipDraw) renderer.render(scene, camera);
+  if (!skipDraw) renderer.render(scene, lensCam() || camera);
 }
 
 // --- state and settings --------------------------------------------------
@@ -2407,12 +2407,34 @@ async function pumpAsks() {
 }
 
 // --- start ---------------------------------------------------------------
+// A render through a held prop's own camera (the BnB camera phone's front_lens or rear_lens, #4784 280): the glTF
+// camera node in the prop the body holds now, with its own field of view; the page's camera until it is in hand.
+let lensWanted = '';
+function lensCam() {
+  if (!lensWanted) return null;
+  for (const h of motion.props.held.values()) {
+    if (!h.obj || !h.frame?.visible) continue;
+    let cam = null;
+    h.obj.traverse((o) => { if (!cam && o.isCamera && (o.name === lensWanted || o.parent?.name === lensWanted)) cam = o; });
+    if (!cam) continue;
+    if (!cam.userData.ready) {
+      cam.aspect = camera.aspect; cam.near = Math.min(cam.near || 0.05, 0.05); cam.updateProjectionMatrix();
+      cam.layers.mask = camera.layers.mask; cam.layers.enable(CAMERA_ONLY); cam.layers.disable(OWNER_ONLY);
+      cam.userData.ready = true;
+    }
+    return cam;
+  }
+  return null;
+}
+window.__lens = () => ({ wanted: lensWanted, found: !!lensCam() });
+
 async function renderMain() {
   document.body.classList.add('render');
   const done = (error) => fetch(`/api/render/${RENDER}/done`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ error: error || '' }) });
   try {
     const job = await api('GET', `/api/render/${RENDER}`);
     renderJob = job;
+    lensWanted = job.lens || '';
     renderer.setAnimationLoop(null);
     renderer.setPixelRatio(1);
     renderer.setSize(job.width, job.height, false);

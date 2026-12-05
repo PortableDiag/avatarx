@@ -44,6 +44,11 @@ pub struct Job {
     /// not necessarily the page's own.
     pub avatar: String,
     pub role: String,
+    /// A still taken through a held prop's camera (BnB camera phone, #4784 280): the glTF camera node to draw from
+    /// (front_lens, rear_lens), empty for the page's own camera; and when, in seconds from the move's start (its
+    /// clips.json shutter_at).
+    pub lens: String,
+    pub shutter: f64,
 }
 
 pub const FRAMINGS: &[&str] = &["full", "waist", "head", "portrait"];
@@ -127,9 +132,11 @@ pub fn mux(cfg: &Config, video: &Path, audio: &Path, out: &Path) -> Result<(), S
 
 /// One square frame of a finished video, as a PNG (a still for a profile picture): taken early in the move, while
 /// the body still stands as it rests, cropped to the middle square and sized to 1024.
-pub fn still(cfg: &Config, video: &Path, out: &Path) -> Result<(), String> {
+/// `at`: the frame's time in the video (a lens shot is taken at its shutter, the move's start being 0.3 s in).
+pub fn still(cfg: &Config, video: &Path, out: &Path, at: f64) -> Result<(), String> {
+    let at = format!("{at:.3}");
     let o = Command::new("nice")
-        .args(["-n", "19", &cfg.ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", "0.15", "-i"])
+        .args(["-n", "19", &cfg.ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", &at, "-i"])
         .arg(video)
         .args(["-frames:v", "1", "-vf", "crop='min(iw,ih)':'min(iw,ih)',scale=1024:1024:flags=lanczos", "-y"])
         .arg(out)

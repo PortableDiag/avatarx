@@ -172,7 +172,7 @@ pub fn receive_info(data: &Path, v: &Value) -> Result<usize, String> {
     Ok(m.len())
 }
 
-fn info(data: &Path) -> Value {
+pub fn info(data: &Path) -> Value {
     std::fs::read(data.join("clip-info.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({}))
 }
 

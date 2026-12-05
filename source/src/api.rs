@@ -1078,10 +1078,19 @@ fn video(app: &App, mut req: tiny_http::Request) {
         Ok(c) => c,
         Err(e) => return err(req, 500, &e),
     };
+    // Through a held prop's lens (the camera phone): front_lens or rear_lens, at the move's shutter (asked, else its
+    // clip info's first shutter_at, else the middle of its first hold window).
+    let lens = v["lens"].as_str().filter(|l| ["front_lens", "rear_lens"].contains(l)).unwrap_or("").to_string();
+    let shutter = if lens.is_empty() { 0.0 } else {
+        let ci = crate::stage::info(&app.data);
+        let c = &ci[name.as_str()];
+        v["at"].as_f64().or_else(|| c["shutter_at"][0].as_f64())
+            .or_else(|| Some((c["hold"][0][0].as_f64()? + c["hold"][0][1].as_f64()?) / 2.0)).unwrap_or(1.0).clamp(0.0, 30.0)
+    };
     let (tx, rx) = channel();
     *app.render.lock().unwrap() = Some(render::Job {
         id: id.clone(), name: name.clone(), token: Some(token.clone()), session: None, ffmpeg_in: ff.stdin.take(), frames: 0, done: tx,
-        audio: audio.clone(), framing, background, performance, avatar: avatar.clone(), role: role.clone(),
+        audio: audio.clone(), framing, background, performance, avatar: avatar.clone(), role: role.clone(), lens: lens.clone(), shutter,
         size: if still { (render::STILL, render::STILL) } else { (render::WIDTH, render::HEIGHT) },
     });
     log("video start", &format!("{name} role={role} avatar={avatar}"));
@@ -1129,7 +1138,7 @@ fn video(app: &App, mut req: tiny_http::Request) {
     let made = if audio.is_some() { &voiced } else { &out };
     let png = dir.join(format!("{id}.still.png"));
     let bytes = if still {
-        result.and_then(|_| render::still(&app.cfg, &out, &png)).and_then(|_| std::fs::read(&png).map_err(|e| e.to_string()))
+        result.and_then(|_| render::still(&app.cfg, &out, &png, if lens.is_empty() { 0.15 } else { 0.3 + shutter })).and_then(|_| std::fs::read(&png).map_err(|e| e.to_string()))
     } else {
         result.and_then(|_| std::fs::read(made).map_err(|e| e.to_string()))
     };
@@ -1231,7 +1240,7 @@ fn render_job(app: &App, req: tiny_http::Request, path: &str) {
         Some(j) => {
             let v = json!({ "name": j.name, "fps": FPS, "width": j.size.0, "height": j.size.1, "max_seconds": MAX_SECONDS,
                 "audio": j.audio.is_some(), "audio_delay_ms": AUDIO_DELAY_MS, "framing": j.framing, "background": j.background, "performance": j.performance,
-                "avatar": j.avatar, "role": j.role });
+                "avatar": j.avatar, "role": j.role, "lens": j.lens, "shutter": j.shutter });
             drop(slot);
             send(req, 200, v)
         }

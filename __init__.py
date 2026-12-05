@@ -360,6 +360,26 @@ def avatar_capture(args: dict, **kw) -> str:
     return json.dumps({"error": f"no action {action!r}: list, take, send, look or delete"})
 
 
+def _phone_fits(st: dict, role: str) -> bool:
+    """Does the body the selfie shows hold the camera phone? Its own fit says so, else the pack's list of bodies it
+    does not fit (a hand too small for the full-size phone, #4784 280) says not."""
+    aid = (st.get("role_avatars") or {}).get(role) or st.get("active")
+    a = next((x for x in st.get("avatars") or [] if x.get("id") == aid), {})
+    p = next((x for x in st.get("props") or [] if x.get("name") == "camera_phone"), None)
+    if not p:
+        return False
+    keys = ("phone-selfie", "bnb-phone-selfie")
+    fit = ((p.get("fits") or {}).get(a.get("sha256") or "") or {})
+    if fit.get("unsupported"):
+        return False
+    if any(k in (fit.get("clips") or {}) for k in keys):
+        return True
+    for u in p.get("unsupported") or []:
+        if a.get("store") and a["store"] in (u.get("bodies") or []) and (not u.get("clips") or any(k in u["clips"] for k in keys)):
+            return False
+    return any(k in (p.get("clips") or {}) for k in keys)
+
+
 def _selfie(args: dict, owner: bool) -> str:
     """A selfie at will (owner 2026-12-05): a still of your own body in the room you are in, framed like a phone held
     out (head and shoulders unless asked), doing a move if one is given. Made by the page's renderer, so it never
@@ -374,6 +394,14 @@ def _selfie(args: dict, owner: bool) -> str:
         st = {}
     body = {"name": str(args.get("move") or "nod"), "still": True, "framing": framing,
             "role": "personal" if owner and str(args.get("role") or "") != "public" else "public"}
+    # With the Bots & Borgs camera phone (#4784 280): a real selfie, the phone held out and the picture taken
+    # through its front lens at the thumb's tap. Without it, the page's camera, framed like one.
+    have = set(st.get("animations") or [])
+    phone = next((n for n in ("phone-selfie", "bnb-phone-selfie") if n in have), None)
+    if phone and not _phone_fits(st, body["role"]):
+        phone = None  # this body cannot hold the phone (no fit for it): the page's camera, framed like a selfie
+    if phone and not args.get("move"):
+        body.update({"name": phone, "lens": "front_lens"})
     room = str(args.get("room") or st.get("background") or "")
     if room:
         body["background"] = room
@@ -384,7 +412,7 @@ def _selfie(args: dict, owner: bool) -> str:
         except ValueError:
             return json.dumps({"error": "the page made no picture"})
     path = _capture_path(data, ".png")
-    out = {"selfie": {"room": room or None, "framing": framing, "body": body["role"]}, "send": f"MEDIA:{path}",
+    out = {"selfie": {"room": room or None, "framing": "through the phone's front lens" if body.get("lens") else framing, "body": body["role"]}, "send": f"MEDIA:{path}",
            "how": "put the send line on its own line in your reply to send it. To see it yourself first, call vision_analyze on " + path + "."}
     return json.dumps(out)
 

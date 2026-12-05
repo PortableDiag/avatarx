@@ -631,7 +631,7 @@ export class Motion {
     if (this.clip) active.push({ name: this.clip.name, weight: clipWeight, t: this.clip.t % this.clip.duration });
     if (!this.propsClipOnly && this.talkName && this.talkSample) active.push({ name: this.talkName, weight: this.talkW, t: this.talkT });
     if (!this.propsClipOnly && this.idleOn && this.idleName) active.push({ name: this.idleName, weight: 1 - clipWeight - this.talkW, t: this.idleT });
-    try { this.props.update(active, dt); } catch (err) { /* a prop never stops the body */ }
+    try { this.props.update(active, dt); } catch (err) { if (window.__propErr !== err.message) { window.__propErr = err.message; console.warn('props:', err.stack || err.message); } }  // a prop never stops the body
     this.pole.visible = !!this.clip?.pole && !this.roomPole && !this.props.replacesPole(this.clip.name);  // a room's own pole stands in for it
     // A standing clip plays as it was made: nothing in code moves the body over it.
     const life = (1 - clipWeight) * (this.idleOn ? 0 : 1) * (1 - this.talkW);

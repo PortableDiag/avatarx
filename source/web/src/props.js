@@ -105,6 +105,7 @@ export class Props {
     window.__propsBody = () => ({ hash: this.hash, store: this.store, flip: this.flip, meta: vrm.meta?.metaVersion });
     window.__flipProps = (on) => { this.flip = on; for (const h of this.held.values()) if (h.frame?.parent && h.frame.parent !== this.floor) h.frame.rotation.set(0, on ? Math.PI : 0, 0); };
     window.__bone = (b) => vrm.humanoid?.getNormalizedBoneNode(b)?.getWorldPosition(new THREE.Vector3()).toArray().map((v) => +v.toFixed(4)) || null;
+    window.__propsWhy = (prop, clip) => { const p = this.list.find((x) => x.name === prop); return p && { arms: this.arms, hash: (this.hash || '').slice(0, 12), store: this.store, unsupported: this.unsupported(p, clip), at: !!this.placementFor(p, clip), roomSeat: !!this.roomSeat, hasClip: !!p.clips?.[clip] }; };
     window.__props = () => [...this.held].map(([n, h]) => {
       const w = (o) => (o ? o.getWorldPosition(new THREE.Vector3()).toArray().map((v) => +v.toFixed(4)) : null);
       return { name: n, loaded: !!h.frame, visible: !!h.frame?.visible, bone: h.at?.bone || null,
