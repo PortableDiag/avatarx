@@ -9,7 +9,7 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 const DEG = Math.PI / 180;
 const cache = new Map();  // "name@rev" -> Promise<{root, animations}>
 
-function loadModel(name, rev, file = null) {
+export function loadModel(name, rev, file = null) {
   const key = `${name}~${file || ''}@${rev}`;
   const q = file ? `?file=${encodeURIComponent(file)}` : '';
   if (!cache.has(key)) {

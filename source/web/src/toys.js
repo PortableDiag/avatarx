@@ -1,0 +1,121 @@
+// Toys for your hands in VR, made here (no files): a flashlight, a marker that draws in the air, an instant camera
+// whose photos come out as prints, and a plush bear. Each is { obj, label, use?(on), update?(dt, ctx), bounce? }.
+// The trigger uses the one in that hand. Store props come to hand too (hands.js); this is what the page adds.
+import * as THREE from 'three';
+
+const mat = (color, extra = {}) => new THREE.MeshStandardMaterial({ color, roughness: 0.6, ...extra });
+
+export const TOYS = [
+  { id: 'flashlight', label: 'Flashlight' },
+  { id: 'marker', label: 'Marker' },
+  { id: 'camera', label: 'Camera' },
+  { id: 'bear', label: 'Plush bear' },
+];
+
+export function makeToy(id, ctx) {
+  if (id === 'flashlight') return flashlight();
+  if (id === 'marker') return marker(ctx);
+  if (id === 'camera') return camera(ctx);
+  if (id === 'bear') return bear();
+  return null;
+}
+
+// Pointing along -Z, as a controller does: the light shines where the hand points.
+function flashlight() {
+  const obj = new THREE.Group();
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.016, 0.16, 16), mat(0x222831, { metalness: 0.6 }));
+  body.rotation.x = Math.PI / 2;
+  const head = new THREE.Mesh(new THREE.CylinderGeometry(0.027, 0.019, 0.04, 16), mat(0x30363f, { metalness: 0.7 }));
+  head.rotation.x = Math.PI / 2; head.position.z = -0.095;
+  const lens = new THREE.Mesh(new THREE.CircleGeometry(0.024, 16), new THREE.MeshBasicMaterial({ color: 0xfff6d8 }));
+  lens.position.z = -0.116; lens.rotation.y = Math.PI;
+  const light = new THREE.SpotLight(0xfff1d0, 12, 14, 0.38, 0.45, 1.6);
+  light.position.z = -0.12;
+  const target = new THREE.Object3D(); target.position.z = -2;
+  light.target = target;
+  obj.add(body, head, lens, light, target);
+  let on = true;
+  return { obj, label: 'flashlight', use(press) { if (!press) return; on = !on; light.visible = on; lens.material.color.set(on ? 0xfff6d8 : 0x333333); } };
+}
+
+// Hold the trigger to draw: dots every 4 mm from the tip, a new colour each stroke. ctx.ink(): where strokes go.
+function marker(ctx) {
+  const obj = new THREE.Group();
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(0.009, 0.009, 0.13, 12), mat(0xf5f5f5));
+  body.rotation.x = Math.PI / 2;
+  const tip = new THREE.Mesh(new THREE.ConeGeometry(0.008, 0.02, 12), mat(0xff3b6b));
+  tip.rotation.x = -Math.PI / 2; tip.position.z = -0.075;
+  obj.add(body, tip);
+  const COLORS = [0xff3b6b, 0x22d3ee, 0xfacc15, 0x4ade80, 0xa78bfa, 0xfb923c];
+  let stroke = null, n = 0, last = null, c = 0;
+  const at = new THREE.Vector3();
+  return {
+    obj, label: 'marker',
+    use(press) {
+      if (press) {
+        const color = COLORS[c++ % COLORS.length];
+        tip.material.color.set(color);
+        stroke = new THREE.InstancedMesh(new THREE.SphereGeometry(0.005, 6, 6), new THREE.MeshBasicMaterial({ color }), 4000);
+        stroke.count = 0; stroke.frustumCulled = false; stroke.userData.ink = true;
+        ctx.ink().add(stroke); n = 0; last = null;
+      } else stroke = null;
+    },
+    update() {
+      if (!stroke) return;
+      tip.getWorldPosition(at);
+      const local = stroke.parent.worldToLocal(at.clone());
+      if (last && local.distanceTo(last) < 0.004) return;
+      // Fill the gap from the last dot, so a fast stroke stays a line.
+      const steps = last ? Math.min(40, Math.ceil(local.distanceTo(last) / 0.004)) : 1;
+      for (let k = 1; k <= steps && n < 4000; k++) {
+        const p = last ? last.clone().lerp(local, k / steps) : local;
+        stroke.setMatrixAt(n++, new THREE.Matrix4().makeTranslation(p.x, p.y, p.z));
+      }
+      stroke.count = n; stroke.instanceMatrix.needsUpdate = true;
+      last = local;
+    },
+  };
+}
+
+// The trigger takes a photo of what the lens sees; it comes out of the top as a print you can take and throw.
+function camera(ctx) {
+  const obj = new THREE.Group();
+  obj.add(new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.085, 0.06), mat(0xe9e4da)));
+  const lens = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.026, 0.025, 20), mat(0x15171c, { metalness: 0.5 }));
+  lens.rotation.x = Math.PI / 2; lens.position.z = -0.04;
+  const flash = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.015, 0.005), new THREE.MeshBasicMaterial({ color: 0xbfbfbf }));
+  flash.position.set(0.035, 0.03, -0.031);
+  obj.add(lens, flash);
+  const eye = new THREE.PerspectiveCamera(55, 4 / 3, 0.05, 80);
+  eye.position.z = -0.06; eye.rotation.y = 0; obj.add(eye);
+  return {
+    obj, label: 'camera',
+    use(press) {
+      if (!press) return;
+      flash.material.color.set(0xffffff); setTimeout(() => flash.material.color.set(0xbfbfbf), 120);
+      const tex = ctx.snap(eye);
+      if (!tex) return;
+      const print = new THREE.Group();
+      print.add(new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.12, 0.002), mat(0xfafafa)));
+      const pic = new THREE.Mesh(new THREE.PlaneGeometry(0.088, 0.066), new THREE.MeshBasicMaterial({ map: tex, toneMapped: false }));
+      pic.position.set(0, 0.012, 0.0015);
+      print.add(pic);
+      ctx.print(print, obj);
+    },
+  };
+}
+
+function bear() {
+  const obj = new THREE.Group();
+  const fur = mat(0x9a6b45, { roughness: 1 }), snout = mat(0xd9b48f, { roughness: 1 }), dark = mat(0x1c120c);
+  const ball = (r, m, x, y, z, sx = 1, sy = 1, sz = 1) => { const b = new THREE.Mesh(new THREE.SphereGeometry(r, 16, 12), m); b.position.set(x, y, z); b.scale.set(sx, sy, sz); obj.add(b); return b; };
+  ball(0.075, fur, 0, 0, 0, 1, 1.15, 0.9);          // body
+  ball(0.06, fur, 0, 0.11, 0);                        // head
+  ball(0.022, fur, -0.045, 0.16, 0); ball(0.022, fur, 0.045, 0.16, 0);   // ears
+  ball(0.025, snout, 0, 0.1, 0.05, 1, 0.8, 0.8);     // snout
+  ball(0.008, dark, 0, 0.108, 0.07);                  // nose
+  ball(0.007, dark, -0.022, 0.128, 0.05); ball(0.007, dark, 0.022, 0.128, 0.05);  // eyes
+  ball(0.028, fur, -0.075, 0.02, 0.01, 1, 1.4, 1); ball(0.028, fur, 0.075, 0.02, 0.01, 1, 1.4, 1);  // arms
+  ball(0.03, fur, -0.04, -0.08, 0.03, 1, 1, 1.3); ball(0.03, fur, 0.04, -0.08, 0.03, 1, 1, 1.3);   // legs
+  return { obj, label: 'plush bear', bounce: 0.15 };
+}

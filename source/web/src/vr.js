@@ -6,8 +6,9 @@ import * as THREE from 'three';
 const PANEL_W = 0.9, PANEL_H = 0.75, PX = 720, PY = 600;
 
 export class VR {
-  constructor({ renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint }) {
-    Object.assign(this, { renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint });
+  constructor({ renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint, onGrab, onRelease, onUse }) {
+    Object.assign(this, { renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint, onGrab, onRelease, onUse });
+    this.lastHand = 1;
     this.away = 0; this.turning = false;
     this.hands = [0, 1].map(() => ({ track: [], side: 0, turns: [], patted: 0 }));
     this.quiet = 0;
@@ -89,7 +90,12 @@ export class VR {
       ray.scale.z = 3;
       con.add(ray);
       con.userData.ray = ray;
-      con.addEventListener('selectstart', () => this.press(con));
+      // The trigger: a toy held in that hand uses it (unless the ray is on the panel); else press or point.
+      con.addEventListener('selectstart', () => { this.lastHand = i; if (!this.hit(con) && this.onUse?.(i, this.gripOf(i), true)) { con.userData.using = true; return; } this.press(con); });
+      con.addEventListener('selectend', () => { if (con.userData.using) { con.userData.using = false; this.onUse?.(i, this.gripOf(i), false); } });
+      // The grip button: take a thing (onGrab), let go of it (onRelease).
+      con.addEventListener('squeezestart', () => this.onGrab?.(i, this.gripOf(i), this.rayFrom(con)));
+      con.addEventListener('squeezeend', () => this.onRelease?.(i, this.gripOf(i)));
       this.rig.add(con);
       const grip = this.renderer.xr.getControllerGrip(i);
       // A plain marker: the browser's own controller models come from a CDN the page's policy refuses.
@@ -157,6 +163,17 @@ export class VR {
     this.onPoint?.(this.raycaster);
   }
 
+  // What a hand holds things in: the controller's grip pose, else the controller.
+  gripOf(i) { const g = this.renderer.xr.getControllerGrip(i); return g.visible ? g : this.controllers[i]; }
+
+  // The controller's own ray, for things pointed at.
+  rayFrom(con) {
+    const r = new THREE.Raycaster(), m = new THREE.Matrix4().extractRotation(con.matrixWorld);
+    r.ray.origin.setFromMatrixPosition(con.matrixWorld);
+    r.ray.direction.set(0, 0, -1).applyMatrix4(m);
+    return r;
+  }
+
   hit(con) {
     const m = new THREE.Matrix4().extractRotation(con.matrixWorld);
     this.raycaster.ray.origin.setFromMatrixPosition(con.matrixWorld);
@@ -204,7 +221,9 @@ export class VR {
     g.beginPath(); g.roundRect(0, 0, PX, PY, 24); g.fill();
     g.font = '26px system-ui, sans-serif';
     g.textBaseline = 'top';
-    let y = PY - 110;
+    // Buttons in rows of up to 5 (a menu of things has many), from the bottom up; the chat above them.
+    const per = acts.length <= 6 ? Math.max(1, acts.length) : 5, rows = Math.ceil(acts.length / per);
+    let y = PY - 110 - (rows - 1) * 72;
     for (const l of lines.slice().reverse()) {
       const wrapped = wrap(g, l.text, PX - 60).slice(-5);
       y -= wrapped.length * 32 + 12;
@@ -213,20 +232,21 @@ export class VR {
       wrapped.forEach((t, i) => g.fillText(t, 30, y + i * 32));
     }
     this.buttons = [];
-    let x = 24;
-    const w = (PX - 48 - (acts.length - 1) * 12) / acts.length;
-    for (const a of acts) {
-      const b = { x, y: PY - 84, w, h: 62, label: a.label, fn: a.fn };
+    for (const [k, a] of acts.entries()) {
+      const row = Math.floor(k / per), col = k % per, inRow = Math.min(per, acts.length - row * per);
+      const w = (PX - 48 - (inRow - 1) * 12) / inRow, x = 24 + col * (w + 12);
+      const b = { x, y: PY - 84 - (rows - 1 - row) * 72, w, h: 62, label: a.label, fn: a.fn };
       this.buttons.push(b);
       g.fillStyle = this.hover?.label === a.label ? '#22D3EE' : '#1E2942';
       g.beginPath(); g.roundRect(b.x, b.y, b.w, b.h, 12); g.fill();
       g.fillStyle = this.hover?.label === a.label ? '#05070D' : '#E6EDF7';
       g.textAlign = 'center';
       g.font = '600 26px system-ui, sans-serif';
-      g.fillText(a.label, b.x + b.w / 2, b.y + 17);
+      const fit = Math.min(26, Math.floor(26 * (b.w - 12) / Math.max(1, g.measureText(a.label).width)));
+      if (fit < 26) g.font = `600 ${Math.max(14, fit)}px system-ui, sans-serif`;
+      g.fillText(a.label, b.x + b.w / 2, b.y + 17 + (26 - Math.max(14, Math.min(26, fit))) / 2);
       g.textAlign = 'left';
       g.font = '26px system-ui, sans-serif';
-      x += w + 12;
     }
     this.tex.needsUpdate = true;
   }

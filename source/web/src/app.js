@@ -17,6 +17,9 @@ import { makeShadow, placeShadow } from './shadow.js';
 import { pick, pointingWords, marker } from './pick.js';
 import { Adventure } from './adventure.js';
 import { Film } from './film.js';
+import { Hands } from './hands.js';
+import { TOYS, makeToy } from './toys.js';
+import { loadModel } from './props.js';
 import { wearLook, closeOpenShells } from './look.js';
 import { attach as puppetAttach, connect as puppetConnect } from './vendor/bnb-puppet-1.1.0.js';
 
@@ -613,6 +616,7 @@ function setBackground(name) {
   // A video can ask for its own background; the page's setting stays as it is.
   if (RENDER && renderJob?.background) name = renderJob.background;
   const set = (state.sets || []).find((x) => x.id === name);
+  if (stageSet.doc?.id !== set?.id) hands?.clear();
   if (grabs.size && stageSet.doc?.id !== set?.id) { for (const h of grabs.values()) h.frame.parent?.remove(h.frame); grabs.clear(); }  // the old room's things go with it
   showSet(set);
   if (set) return;
@@ -854,6 +858,7 @@ function animate() {
   sound.step(dt);
   music_.beat = sound.beat;
   const head = vr?.update(dt) || null;
+  hands.step(dt);
   fitToViewer(head);
   // In AR your own floor is the floor: no patch of ours on it.
   placeShadow(ownShadow, vrm, !vr?.ar && !stageSet.shadow);  // a set draws its own under this body
@@ -1092,7 +1097,7 @@ const adventure = new Adventure({
   say: (t) => addMsg('note', t),
   tell: (t) => { if (call?.dc?.readyState === 'open') voiceSay(call, { type: 'message', role: 'system', content: [{ type: 'input_text', text: t }] }, { type: 'response.create', response: { instructions: 'React to that in one short, lively sentence, as their partner in the escape room; do not give the answer away.' } }); },
   grab: (node) => grab(node),
-  place: (node) => { const h = grabs.get(node); if (h) { h.release(); grabs.delete(node); } for (const o of stageSet.nodesNamed(node)) o.visible = false; },
+  place: (node) => { const h = grabs.get(node); if (h) { h.release(); grabs.delete(node); } hands.drop(node); for (const o of stageSet.nodesNamed(node)) o.visible = false; },
 });
 window.__adventure = () => adventure.snapshot();
 window.__adventureHint = () => adventure.hint();
@@ -1107,6 +1112,66 @@ function adventurePoint(p) {
   return false;
 }
 
+// Your hands in VR on the room's things: grab, carry, throw, hand to the agent (hands.js).
+const hands = new Hands({
+  set: stageSet,
+  scene,
+  agentHand: () => vrm?.humanoid?.getNormalizedBoneNode('rightHand') || null,
+  ownerAt: () => (renderer.xr.isPresenting ? new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld).add(new THREE.Vector3(0, -0.35, 0)) : null),
+  caught: (label) => tellAgent(`The owner threw you the ${label} and you caught it${/ball/i.test(label) ? '; you throw it back to them in a moment' : ''}.`),
+  agentNode: (n) => grabs.get(n)?.node || null,
+  fromAgent: (n) => { const h = grabs.get(n); if (h) { h.release(); grabs.delete(n); } },
+  toAgent: (n) => grab(n),
+  agentAt: () => vrm?.humanoid?.getNormalizedBoneNode('chest')?.getWorldPosition(new THREE.Vector3()) || null,
+  took: (n) => adventure.took(n),
+  buzz: (i) => vr?.buzz?.(i, 0.4, 40),
+});
+window.__hands = () => hands.snapshot();
+// What happens in VR with the agent, told to its voice so it plays along (one short line, out loud).
+function tellAgent(t) {
+  if (call?.dc?.readyState === 'open') voiceSay(call, { type: 'message', role: 'system', content: [{ type: 'input_text', text: t }] }, { type: 'response.create', response: { instructions: 'React to that in one short, playful sentence.' } });
+}
+// The toys' ways into the room: where marker ink goes, a photo from a camera's lens, a print let out.
+const toyCtx = {
+  ink: () => hands.room(),
+  snap: (eye) => {
+    const rt = new THREE.WebGLRenderTarget(640, 480); rt.texture.colorSpace = THREE.SRGBColorSpace;
+    const xrOn = renderer.xr.enabled, was = renderer.getRenderTarget();
+    eye.updateMatrixWorld(true);
+    renderer.xr.enabled = false;
+    try { renderer.setRenderTarget(rt); renderer.render(scene, eye); } finally { renderer.setRenderTarget(was); renderer.xr.enabled = xrOn; }
+    photos++;
+    return rt.texture;
+  },
+  print: (print, from) => {
+    const at = from.localToWorld(new THREE.Vector3(0, 0.07, 0)), up = new THREE.Vector3(0, 1.2, 0).add(new THREE.Vector3(0, 0, -0.4).transformDirection(from.matrixWorld));
+    print.quaternion.copy(from.getWorldQuaternion(new THREE.Quaternion()));
+    hands.addLoose(print, 'photo', at, up);
+    tellAgent('The owner just took a photo with the instant camera.');
+  },
+};
+let photos = 0;
+window.__photos = () => photos;
+// The Things menu in VR: the page's toys and every store prop this agent has, into the hand that pressed.
+function thingsMenu(page = 0) {
+  const props = (state?.props || []).filter((p) => p.name !== 'chair' && p.name !== 'desk');
+  const per = 8, pages = Math.max(1, Math.ceil(props.length / per));
+  const into = (fn) => () => fn(vr.lastHand ?? 1, vr.gripOf(vr.lastHand ?? 1));
+  const items = [
+    ...(page === 0 ? TOYS.map((t) => ({ label: t.label, fn: into((i, grip) => { const toy = makeToy(t.id, toyCtx); if (toy) hands.spawn(i, grip, toy.obj, toy.label, toy); }) })) : []),
+    ...props.slice(page * per, page * per + per).map((p) => ({ label: p.name.replace(/[_-]+/g, ' '), fn: into((i, grip) => spawnProp(p, i, grip)) })),
+    ...(pages > 1 ? [{ label: 'More', fn: () => { vrMenu = { items: thingsMenu((page + 1) % pages) }; vr.lastDrawn = ''; } }] : []),
+    ...(hands.loose.length ? [{ label: 'Put away', fn: () => { hands.putAway(); clearInk(); } }] : []),
+  ];
+  return items;
+}
+function spawnProp(p, i, grip) {
+  loadModel(p.name, p.rev).then((m) => hands.spawn(i, grip, m.root.clone(true), p.name.replace(/[_-]+/g, ' '))).catch((e) => report('prop_failed', `${p.name}: ${e.message}`));
+}
+function clearInk() { const dead = []; hands.room().traverse((o) => { if (o.userData.ink) dead.push(o); }); for (const o of dead) { o.parent.remove(o); o.geometry.dispose(); o.material.dispose(); } }
+window.__things = (page = 0) => thingsMenu(page).map((x) => x.label);
+window.__thing = (label) => { const x = [0, 1, 2, 3, 4, 5].flatMap((pg) => thingsMenu(pg)).find((t) => t.label === label); if (x) x.fn(); return !!x; };
+
 // Things the agent picks up from the room (set.json grabbables): in its hand at the set's grip until put down; its
 // use_clip plays when it has it (the mug: mug-sip-idle). none puts everything down. A room change drops them.
 const grabs = new Map();  // node name -> {release, node, frame}
@@ -1118,6 +1183,7 @@ function grab(thing) {
   const bone = vrm.humanoid?.getNormalizedBoneNode(g.grip?.bone || 'rightHand');
   // One thing per hand: what the hand held goes back first.
   for (const [n, h] of grabs) if ((stageSet.grabbable(n)?.grip?.bone || 'rightHand') === (g.grip?.bone || 'rightHand')) { h.release(); grabs.delete(n); }
+  hands.drop(g.node);  // out of your hand or the air first: the agent takes it from its place
   const held = stageSet.grabInto(g, bone, vrm.meta?.metaVersion === '0');
   if (!held) { report('grab_failed', g.node); return; }
   grabs.set(g.node, held);
@@ -1956,6 +2022,9 @@ $('meet-join-yes').addEventListener('click', async () => {
 resize();
 vr = new VR({
   renderer, scene, camera,
+  onGrab: (i, grip, ray) => hands.grab(i, grip, ray),
+  onRelease: (i, grip) => hands.release(grip),
+  onUse: (i, grip, on) => hands.use(grip, on),
   onPoint: (ray) => {
     const p = pick(ray, { set: stageSet, body: vrm?.scene, agent: status?.agent });
     if (!p || adventurePoint(p)) return;
@@ -1983,6 +2052,7 @@ vr = new VR({
       : [{ label: talkStarting ? 'Connecting' : call ? 'Stop' : 'Talk', fn: () => (talkStarting ? null : call ? stopTalk() : startTalk()) }, ...(meetGuests.length ? [{ label: 'Meet', fn: toggleMeeting }] : [])]),
     ...(call ? [{ label: call.muted ? 'Unmute' : 'Mute', fn: () => setMute(!call.muted) }] : []),
     ...(state?.sets?.length ? [{ label: 'Room', fn: nextRoom }] : [{ label: 'Nod', fn: () => playGesture('nod') }]),
+    { label: 'Things', fn: () => { vrMenu = { items: thingsMenu(0) }; vr.lastDrawn = ''; } },
     { label: `Size ${vrSize}x`, fn: nextVrSize },
     { label: 'Exit', fn: () => vr.exit() },
   ],
