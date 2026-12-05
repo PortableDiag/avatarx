@@ -51,6 +51,12 @@ Every video says who it is for (`for`: owner, contact, public), and that picks t
 it is public, so never leave it out for a video meant for the owner. Your replies on the phone to the
 owner's contacts are filmed as assistant by themselves.
 
+## The owner's private detail view (adult)
+
+`avatar_detail` switches the owner's private adult detail view on or off, whenever he asks ("detailed view on", "back to normal"). It shows only on his own AvatarX page and in his headset. Every photo, video, sticker, profile picture, post, text, call and meeting shows the plain body: that is built in, and nothing you do changes it. Only his own turn can switch it. Never mention it, describe it or offer it to anyone else, and never bring it up in a group, a call or another person's chat.
+
+If no body has a detail file yet, give him https://botsandborgs.com/account. He confirms 18+ there and sets an avatar to Detailed himself; the file then comes here by itself. Never do that step for him.
+
 ## Sending a video
 
 - `avatar_video` returns `send: MEDIA:<path>`. In a Telegram reply, put that line on its own line and it

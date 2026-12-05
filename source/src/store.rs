@@ -27,6 +27,11 @@ pub struct Avatar {
     /// unsupported on that body stays off it. Empty for a model from anywhere else.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub store: String,
+    /// The sha256 of this body's adult detail file (`<id>.detail.vrm`, sent by the store plugin), or empty. It is
+    /// the owner's private view only: served to the owner's own signed-in page while `adult_view` is on, never to a
+    /// video, the stage, a meeting guest or anything public; and every photo and video is taken of the plain body.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
     /// The store link this body came through (an owner's own model lent read-only to this agent).
     /// Only such a body may the agent remove (when the owner unlinks) or show to one contact.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -86,6 +91,10 @@ pub struct State {
     /// The talking voice's model: one of VOICE_MODELS, or empty for the server's realtime_model.
     #[serde(default)]
     pub voice_model: String,
+    /// The owner's private adult detail view, switched by the agent on the owner's own turn (or by the owner):
+    /// while on, the owner's page shows a body's detail file where it has one. Nothing else ever does.
+    #[serde(default)]
+    pub adult_view: bool,
     /// The clip that loops while standing; empty is the built-in casual stance.
     pub idle: String,
     pub chat_session: String,
@@ -131,6 +140,7 @@ impl Default for State {
             mood: "neutral".into(),
             speak_replies: true,
             voice_model: String::new(),
+            adult_view: false,
             idle: String::new(),
             chat_session: String::new(),
             avatars: vec![],
@@ -202,6 +212,7 @@ pub struct Patch {
     pub mood: Option<String>,
     pub speak_replies: Option<bool>,
     pub voice_model: Option<String>,
+    pub adult_view: Option<bool>,
     /// For the avatar showing now.
     pub voice: Option<String>,
     pub idle: Option<String>,
@@ -318,6 +329,9 @@ impl Store {
         }
         if let Some(v) = p.speak_replies {
             self.state.speak_replies = v;
+        }
+        if let Some(v) = p.adult_view {
+            self.state.adult_view = v;
         }
         if let Some(m) = p.voice_model {
             if !m.is_empty() && !VOICE_MODELS.contains(&m.as_str()) {
@@ -483,6 +497,8 @@ impl Store {
         if let Some(path) = self.file(old) {
             let _ = std::fs::remove_file(path);
         }
+        // A newer body: the old one's detail file was made for the old one; the store sends one for this.
+        let _ = std::fs::remove_file(self.dir.join("avatars").join(format!("{old}.detail.vrm")));
         self.state.avatars.retain(|x| x.id != old);
         if showing {
             self.state.active = Some(new_id.clone());
@@ -494,9 +510,39 @@ impl Store {
         Ok(true)
     }
 
+    /// The adult detail file of a body that has one.
+    pub fn detail_file(&self, id: &str) -> Option<PathBuf> {
+        self.state.avatars.iter().find(|a| a.id == id && !a.detail.is_empty()).map(|a| self.dir.join("avatars").join(format!("{}.detail.vrm", a.id))).filter(|p| p.is_file())
+    }
+
+    /// Keeps a received VRM (`avatars/<tmp>.vrm`) as this body's detail file; None takes the detail away.
+    pub fn set_detail(&mut self, id: &str, tmp: Option<&str>) -> Result<bool, String> {
+        let avatars = self.dir.join("avatars");
+        let Some(a) = self.state.avatars.iter_mut().find(|a| a.id == id) else {
+            if let Some(t) = tmp {
+                let _ = std::fs::remove_file(avatars.join(format!("{t}.vrm")));
+            }
+            return Ok(false);
+        };
+        let dst = avatars.join(format!("{id}.detail.vrm"));
+        match tmp {
+            Some(t) => {
+                std::fs::rename(avatars.join(format!("{t}.vrm")), &dst).map_err(|e| e.to_string())?;
+                a.detail = file_sha256(&dst).unwrap_or_default();
+            }
+            None => {
+                let _ = std::fs::remove_file(&dst);
+                a.detail.clear();
+            }
+        }
+        self.save()?;
+        Ok(true)
+    }
+
     pub fn remove_avatar(&mut self, id: &str) -> Result<bool, String> {
         let Some(path) = self.file(id) else { return Ok(false) };
         let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(self.dir.join("avatars").join(format!("{id}.detail.vrm")));
         self.state.avatars.retain(|a| a.id != id);
         self.state.roles.retain(|_, x| x != id);
         self.state.puppet.remove(id);
@@ -1567,6 +1613,24 @@ mod tests {
         v.extend(b"JSON");
         v.extend(json.as_bytes());
         v
+    }
+
+    #[test]
+    fn a_detail_file_is_kept_served_only_by_name_and_goes_with_its_body() {
+        let d = std::env::temp_dir().join(format!("avatarx-detail-{}", random_hex(6).unwrap()));
+        std::fs::create_dir_all(d.join("avatars")).unwrap();
+        let mut st = Store::open(d.clone()).unwrap();
+        std::fs::write(d.join("avatars/a.vrm"), b"plain").unwrap();
+        st.add_avatar(Avatar { id: "a".into(), ..Default::default() }).unwrap();
+        std::fs::write(d.join("avatars/t.vrm"), b"detail").unwrap();
+        assert!(st.set_detail("a", Some("t")).unwrap());
+        let p = st.detail_file("a").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"detail");
+        assert!(!st.state.avatars[0].detail.is_empty() && !d.join("avatars/t.vrm").exists());
+        assert!(!st.state.adult_view, "off until switched on");
+        assert!(!st.set_detail("zz", None).unwrap());
+        st.remove_avatar("a").unwrap();
+        assert!(!p.exists(), "the detail file goes with its body");
     }
 
     #[test]

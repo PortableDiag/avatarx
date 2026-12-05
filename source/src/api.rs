@@ -672,6 +672,27 @@ fn handle(app: &App, req: tiny_http::Request) {
             send(req, 200, json!({ "ok": true }))
         }
         ("GET", p) if p.starts_with("/api/avatars/") && p.ends_with("/file") => avatar_file(app, req, p),
+        ("GET", p) if p.starts_with("/api/avatars/") && p.ends_with("/detail") => detail_file(app, req, p, session_id.as_deref()),
+        (m @ ("POST" | "DELETE"), p) if p.starts_with("/agent/v1/avatars/") && p.ends_with("/detail") => {
+            let id = p.trim_start_matches("/agent/v1/avatars/").trim_end_matches("/detail").to_string();
+            let mut req = req;
+            let tmp = if m == "POST" {
+                match store::receive_vrm(&app.data, &mut req.as_reader()) {
+                    Ok((t, _)) => Some(t),
+                    Err(e) => return err(req, 400, &e),
+                }
+            } else {
+                None
+            };
+            match app.store.lock().unwrap().set_detail(&id, tmp.as_deref()) {
+                Ok(true) => {}
+                Ok(false) => return err(req, 404, "no such avatar"),
+                Err(e) => return err(req, 500, &e),
+            }
+            log(if m == "POST" { "avatar detail added" } else { "avatar detail removed" }, &id);
+            broadcast(app, json!({ "type": "state" }));
+            send(req, 200, json!({ "ok": true, "avatar": id }))
+        }
         ("DELETE", p) if p.starts_with("/api/avatars/") || p.starts_with("/agent/v1/avatars/") => {
             let agent = p.starts_with("/agent/v1/");
             let id = p.trim_start_matches("/api/avatars/").trim_start_matches("/agent/v1/avatars/").to_string();
@@ -1410,7 +1431,6 @@ fn capture_ask(app: &App, mut req: tiny_http::Request) {
     };
     log("capture asked", &format!("{kind} {seconds}s {request}"));
     broadcast(app, json!({ "type": "capture", "kind": kind, "seconds": seconds, "request": request }));
-    let kind = if kind == "ink" { "photo" } else { kind };
     let until = std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds + 25.0);
     while std::time::Instant::now() < until {
         if let Some(meta) = crate::captures::list(&app.data).into_iter().find(|m| m["request"] == request.as_str()) {
@@ -1718,6 +1738,30 @@ fn stage(app: &App, req: tiny_http::Request, path: &str, url: &str, lent: bool) 
         Ok(f) => {
             let mut r = with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", "application/octet-stream")).with_header(tag);
             r = if lent { r.with_header(h("Cache-Control", "no-store")).with_header(h("X-Avatarx-Lent", "1")) } else { r.with_header(h("Cache-Control", "private, no-cache")) };
+            let _ = req.respond(r);
+        }
+        Err(e) => err(req, 500, &e.to_string()),
+    }
+}
+
+/// A body's adult detail file: to the owner's own signed-in page only, and only while adult_view is on. Never to a
+/// video's render page (its session is the render's), never cached, never on the stage or meeting routes.
+fn detail_file(app: &App, req: tiny_http::Request, path: &str, session: Option<&str>) {
+    let id = path.trim_start_matches("/api/avatars/").trim_end_matches("/detail");
+    if session.is_none_or(|s| app.auth.lock().unwrap().is_render(s)) {
+        return err(req, 403, "not for a video");
+    }
+    let (on, file) = {
+        let st = app.store.lock().unwrap();
+        (st.state.adult_view, st.detail_file(id))
+    };
+    if !on {
+        return err(req, 403, "the detail view is off");
+    }
+    let Some(p) = file else { return err(req, 404, "this body has no detail file") };
+    match std::fs::File::open(&p) {
+        Ok(f) => {
+            let r = with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", "model/gltf-binary")).with_header(h("Cache-Control", "no-store"));
             let _ = req.respond(r);
         }
         Err(e) => err(req, 500, &e.to_string()),

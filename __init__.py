@@ -511,6 +511,61 @@ GESTURE = {
 }
 
 
+DETAIL = {"name": "avatar_detail",
+          "description": "The owner's private adult detail view of your bodies (Bots & Borgs detail files). action=on or off switches it whenever the owner wants; status tells whether it is on and which bodies have a detail file. It shows ONLY on the owner's own AvatarX page and headset: never in videos, photos, stickers, profile pictures, posts, texts, calls or meetings, which always show the plain body. Never mention or describe it to anyone else. attach file=<path to a .vrm> avatar=<id or name> keeps a detail file for that body; remove takes it away. Owner's own turn only.",
+          "parameters": {"type": "object", "properties": {
+              "action": {"type": "string", "enum": ["status", "on", "off", "attach", "remove"]},
+              "avatar": {"type": "string", "description": "a body's id or name (attach, remove); default the one showing"},
+              "file": {"type": "string", "description": "attach: the detail .vrm's path"}}, "required": ["action"]}}
+
+
+def avatar_detail(args: dict, **kw) -> str:
+    if not _owner_turn(kw.get("turn_id", "")):
+        return REFUSED
+    action = str(args.get("action") or "status")
+    if action in ("on", "off"):
+        r = _call("PATCH", "/agent/v1/state", {"adult_view": action == "on"})
+        if '"error"' in r[:40]:
+            return r
+    try:
+        st = json.loads(_call("GET", "/agent/v1/state"))
+    except ValueError:
+        return json.dumps({"error": "the AvatarX server did not answer"})
+    avatars = st.get("avatars") or []
+    if action in ("attach", "remove"):
+        want = str(args.get("avatar") or st.get("active") or "")
+        a = next((x for x in avatars if x.get("id") == want), None) or next((x for x in avatars if str(x.get("name", "")).lower() == want.lower()), None)
+        if not a:
+            return json.dumps({"error": f"no body {want!r}: one of " + ", ".join(x.get("name", "") for x in avatars)})
+        if action == "remove":
+            r = _call("DELETE", f"/agent/v1/avatars/{a['id']}/detail")
+        else:
+            path = os.path.expanduser(str(args.get("file") or ""))
+            if not path.lower().endswith(".vrm") or not os.path.isfile(path):
+                return json.dumps({"error": "file: the path of a .vrm"})
+            with open(path, "rb") as f:
+                data = f.read()
+            url = _env("AVATARX_URL", "http://127.0.0.1:8795").rstrip("/") + f"/agent/v1/avatars/{a['id']}/detail"
+            req = urllib.request.Request(url, method="POST", data=data, headers={"Authorization": "Bearer " + _env("AVATARX_KEY"), "Content-Type": "model/gltf-binary"})
+            cert = _env("AVATARX_CERT")
+            ctx = ssl.create_default_context(cafile=cert) if cert else (ssl._create_unverified_context() if url.startswith(("https://127.", "https://localhost")) else None)
+            try:
+                with urllib.request.urlopen(req, timeout=120, context=ctx) as resp:
+                    r = resp.read().decode()
+            except urllib.error.HTTPError as e:
+                r = e.read().decode() or json.dumps({"error": f"HTTP {e.code}"})
+            except OSError as e:
+                r = json.dumps({"error": f"the AvatarX server is not reachable: {e}"})
+        if '"error"' in r[:40]:
+            return r
+        st = json.loads(_call("GET", "/agent/v1/state"))
+        avatars = st.get("avatars") or []
+    return json.dumps({"on": bool(st.get("adult_view")), "with_detail": [x.get("name") for x in avatars if x.get("detail")],
+                       "showing_has_detail": any(x.get("id") == st.get("active") and x.get("detail") for x in avatars),
+                       "note": "only the owner's own page shows it; photos and videos keep the plain body",
+                       **({} if any(x.get("detail") for x in avatars) else {"how": "no body has a detail file yet. The owner turns it on himself at https://botsandborgs.com/account (18+ and, per avatar, Detailed); the store then sends the file and it lands here by itself. Give him that link; never do it for him."})})
+
+
 USE = {"name": "avatar_use",
        "description": "Use something in the room you are standing in, in place, as the owner asks: sit in its chair, play its deck, sing at its mic stand, or stand somewhere else in it (on the table). You go to it and stay until told otherwise; thing=none stands up. Leave thing out to hear what this room has (only rooms that list such things). Owner's own turn only.",
        "parameters": {"type": "object", "properties": {"thing": {"type": "string", "description": "the thing's name (comfy chair, turntable...) or none"}}}}
@@ -555,5 +610,5 @@ def register(ctx) -> None:
                                "your page's address and the phone app. Read it when the owner asks about any of these.")
         except Exception as e:  # an older Hermes, or a clash: the tools still work without it
             print(f"avatarx: skill not registered: {e}", file=sys.stderr)
-    for schema, fn, emoji in ((MEET_INVITE, avatar_meet_invite, "🤝"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (CAPTURE, avatar_capture, "📷"), (VIDEO, avatar_video, "🎬")):
+    for schema, fn, emoji in ((MEET_INVITE, avatar_meet_invite, "🤝"), (DETAIL, avatar_detail, "🔒"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (CAPTURE, avatar_capture, "📷"), (VIDEO, avatar_video, "🎬")):
         ctx.register_tool(name=schema["name"], toolset="avatarx", schema=schema, handler=fn, check_fn=_available, emoji=emoji)

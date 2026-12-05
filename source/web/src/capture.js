@@ -14,6 +14,7 @@ export class Shooter {
 
   // The camera's view now, in a canvas (the scene drawn once more, outside the headset's own view).
   draw(cam, [w, h], canvas = null, scene = this.scene) {
+    this.prep?.();  // a private body's plain twin takes its pose first
     const rt = new THREE.WebGLRenderTarget(w, h); rt.texture.colorSpace = THREE.SRGBColorSpace;
     const xrOn = this.renderer.xr.enabled, was = this.renderer.getRenderTarget();
     const aspect = cam.aspect;

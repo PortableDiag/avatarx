@@ -145,6 +145,14 @@ const BACKGROUNDS = { nebula: 0x0b1020, dusk: 0x2a1a3a, studio: 0x8a93a3, black:
 let vrm = null;
 let motion = null;
 let vrmId = null;
+// The owner's private adult detail view (state.adult_view, a body's detail file): which file is showing ('' plain),
+// and the plain twin that photos and videos see instead (layer 10), posed like it before each one is drawn.
+let vrmDetail = '', twin = null, twinFor = '';
+const OWNER_ONLY = 9, CAMERA_ONLY = 10;
+function detailWanted(id) {
+  const a = state?.avatars?.find((x) => x.id === id);
+  return !RENDER && state?.adult_view && a?.detail ? a.detail : '';
+}
 let loading = 0;
 let framing = { y: 1.3, dist: 2.2 };
 const presets = new Set();
@@ -792,9 +800,62 @@ async function wirePuppet(id) {
   }
 }
 let wornLookJson = 'null';
+async function parseVrm(raw, id, look) {
+  const loader = new GLTFLoader();
+  loader.register((p) => new VRMLoaderPlugin(p));
+  const lite = lighten(raw, { look, budget: textureBudget({ render: !!RENDER }) / 2 ** (RENDER ? 0 : loadStarted(id)) });
+  loader.register(capTextures(lite.caps));
+  const gltf = await loader.parseAsync(lite.data, '');
+  const v = gltf.userData.vrm;
+  if (!v) throw new Error('this file has no VRM data');
+  VRMUtils.rotateVRM0(v);
+  v.scene.traverse((o) => { o.frustumCulled = false; });
+  return v;
+}
+
+function dropTwin() {
+  if (twin) { scene.remove(twin.scene); VRMUtils.deepDispose(twin.scene); }
+  twin = null; twinFor = '';
+}
+
+// The plain body beside the detail one, seen only by the cameras that take photos and videos.
+async function loadTwin(id) {
+  if (twinFor === id && twin) return;
+  dropTwin(); twinFor = id;
+  try {
+    const raw = await new THREE.FileLoader().setResponseType('arraybuffer').loadAsync(`/api/avatars/${id}/file`);
+    const look = state?.avatars?.find((a) => a.id === id)?.look;
+    const v = await parseVrm(raw, id, look);
+    if (twinFor !== id || !vrmDetail) { VRMUtils.deepDispose(v.scene); return; }
+    wearLook(v, look);
+    v.scene.traverse((o) => o.layers.set(CAMERA_ONLY));
+    scene.add(v.scene);
+    twin = v;
+  } catch (e) { report('detail_twin', e.message); }
+}
+
+// Before a photo or a video frame: the twin takes the detail body's place, pose and face.
+function poseTwin() {
+  if (!vrmDetail || !vrm) return;
+  if (!twin) return;  // not loaded yet: the photo shows no body rather than the private one
+  twin.scene.position.copy(vrm.scene.position); twin.scene.quaternion.copy(vrm.scene.quaternion); twin.scene.scale.copy(vrm.scene.scale);
+  for (const [name, node] of Object.entries(vrm.humanoid.humanBones)) {
+    const from = vrm.humanoid.getNormalizedBoneNode(name), to = twin.humanoid.getNormalizedBoneNode(name);
+    if (from && to) { to.quaternion.copy(from.quaternion); if (name === 'hips') to.position.copy(from.position); }
+    void node;
+  }
+  const em = vrm.expressionManager, te = twin.expressionManager;
+  if (em && te) for (const n of Object.keys(te.expressionMap)) te.setValue(n, em.getValue(n) ?? 0);
+  twin.update(1 / 30);
+}
+window.__detail = () => ({ showing: vrmDetail ? vrmDetail.slice(0, 12) : '', twin: !!twin, open: vrm ? (() => { const l = []; vrm.scene.traverse((o) => { if (o.isMesh && o.layers.mask === 1) l.push(`${o.name}<${o.parent?.name}`); }); return l.slice(0, 8); })() : [], layers: vrm ? [...new Set((() => { const l = []; vrm.scene.traverse((o) => { if (o.isMesh) l.push(o.layers.mask); }); return l; })())] : [] });
+
 async function loadAvatar(id) {
-  if (id === vrmId) return;
+  const want = detailWanted(id);
+  if (id === vrmId && want === vrmDetail) return;
   vrmId = id;
+  vrmDetail = want;
+  if (!want) dropTwin();
   const ticket = ++loading;
   if (vrm) { scene.remove(vrm.scene); VRMUtils.deepDispose(vrm.scene); vrm = null; motion = null; wornLook = null; }
   puppetConn?.close(); puppetConn = null; puppet = null; puppetFor = null;
@@ -811,9 +872,11 @@ async function loadAvatar(id) {
   const failed = RENDER ? 0 : loadStarted(id);
   try {
     const file = new THREE.FileLoader().setResponseType('arraybuffer');
-    let raw = await file.loadAsync(`/api/avatars/${id}/file`, (ev) => {
-      if (ticket === loading && ev.total) $('load-note').textContent = `Loading the avatar… ${Math.round(ev.loaded / ev.total * 100)}%`;
-    });
+    const progress = (ev) => { if (ticket === loading && ev.total) $('load-note').textContent = `Loading the avatar… ${Math.round(ev.loaded / ev.total * 100)}%`; };
+    let raw = null;
+    // The detail file when the owner's private view is on (the server gives it to his own page only), else the body.
+    if (want) raw = await file.loadAsync(`/api/avatars/${id}/detail`, progress).catch((e) => { report('detail_refused', e.message); vrmDetail = ''; return null; });
+    if (!raw) raw = await file.loadAsync(`/api/avatars/${id}/file`, progress);
     if (ticket !== loading) return;
     const lite = lighten(raw, { look: state?.avatars?.find((a) => a.id === id)?.look, budget: textureBudget({ render: !!RENDER }) / 2 ** failed });
     raw = null;
@@ -830,6 +893,8 @@ async function loadAvatar(id) {
     VRMUtils.rotateVRM0(v);
     v.scene.traverse((o) => { o.frustumCulled = false; });
     window.__openShells = closeOpenShells(v);  // an open garment drawn on both sides (#4784 20)
+    // The detail body is for the owner's eyes only: no photo or video camera sees it (they see the twin).
+    if (vrmDetail) { v.scene.traverse((o) => o.layers.set(OWNER_ONLY)); loadTwin(id); }
     scene.add(v.scene);
     vrm = v;
     // A lent body may carry the owner's saved look (colours, shape keys) from his locker.
@@ -1256,6 +1321,7 @@ function tellAgent(t) {
 // Photos and videos kept on the server (#4784 165-170): the camera toy's and the agent's.
 const shooter = new Shooter({
   renderer, scene,
+  prep: () => poseTwin(),
   // A video's sound: the room (ambience, music, a film that may be tapped), the agent's voice, your mic.
   audio: () => sound.mix([ambience, ...(music.el.dataset.tapped ? [music.el] : []), ...(film.el.src && !film.el.crossOrigin ? [film.el] : [])], [$('voice').srcObject, call?.mic]),
   note: (k, t) => report(k, t),

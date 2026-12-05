@@ -138,6 +138,11 @@ impl Auth {
         Ok(())
     }
 
+    /// A video's render page (made by the render link, never by a login).
+    pub fn is_render(&self, id: &str) -> bool {
+        self.sessions.iter().any(|s| s.id == id && s.ip == "render")
+    }
+
     pub fn new_session(&mut self, ip: &str, agent: &str) -> Result<String, String> {
         self.new_login(ip, agent, false)
     }
@@ -210,6 +215,15 @@ mod tests {
         let d = std::env::temp_dir().join(format!("avatarx-auth-{}", random_hex(6).unwrap()));
         std::fs::create_dir_all(&d).unwrap();
         Auth::open(d, 30).unwrap()
+    }
+
+    #[test]
+    fn a_video_render_session_is_told_apart_from_a_login() {
+        let mut a = tmp();
+        let r = a.new_session("render", "avatarx render").unwrap();
+        let o = a.new_login("203.0.113.5", "Brave", false).unwrap();
+        let (r, o) = (a.check(&r).unwrap(), a.check(&o).unwrap());
+        assert!(a.is_render(&r) && !a.is_render(&o) && !a.is_render("nobody"));
     }
 
     #[test]
