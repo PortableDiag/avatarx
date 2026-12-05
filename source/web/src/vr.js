@@ -6,8 +6,8 @@ import * as THREE from 'three';
 const PANEL_W = 0.9, PANEL_H = 0.75, PX = 720, PY = 600;
 
 export class VR {
-  constructor({ renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint, onGrab, onRelease, onUse }) {
-    Object.assign(this, { renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint, onGrab, onRelease, onUse });
+  constructor({ renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint, onGrab, onRelease, onUse, onNote }) {
+    Object.assign(this, { renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint, onGrab, onRelease, onUse, onNote });
     this.lastHand = 1;
     this.away = 0; this.turning = false;
     this.hands = [0, 1].map(() => ({ track: [], side: 0, turns: [], patted: 0 }));
@@ -163,8 +163,27 @@ export class VR {
     this.lastPress = now;
     const b = this.hit(con);
     if (b) { b.fn(); this.lastDrawn = ''; return; }
+    // Move armed (the panel's Move): the trigger on a floor takes you there (#4784 233).
+    if (this.moving) { this.moving = false; this.lastDrawn = ''; if (this.goTo(this.raycaster)) return; }
     // Not on the panel: the trigger points at whatever the ray meets in the room.
     this.onPoint?.(this.raycaster);
+  }
+
+  // Takes you (the headset) to the floor the ray meets, if it meets one within 15 m; false if not.
+  goTo(ray) {
+    const room = this.around?.();
+    if (!room) return false;
+    const first = ray.intersectObject(room, true)[0];
+    const hit = first && first.distance < 15 && first.face && first.face.normal.clone().transformDirection(first.object.matrixWorld).y > 0.7 ? first : null;
+    if (!hit) { this.onNote?.('vr_move', 'no floor where pointed'); return false; }
+    const head = new THREE.Vector3().setFromMatrixPosition(this.renderer.xr.getCamera().matrixWorld);
+    const want = new THREE.Vector3(hit.point.x - head.x, 0, hit.point.z - head.z);
+    // The first thing the ray meets must be that floor (a wall in the way stops it), so no clamp: the stick's walk
+    // limit would stop a jump at the table in between.
+    const step = want;
+    this.rig.position.add(step.applyAxisAngle(new THREE.Vector3(0, 1, 0), -(this.pivot?.rotation.y || 0)));
+    this.onNote?.('vr_move', `to ${hit.point.toArray().map((v) => v.toFixed(2)).join(' ')}`);
+    return true;
   }
 
   // What a hand holds things in: the controller's grip pose, else the controller.
@@ -193,8 +212,10 @@ export class VR {
     if (!session) return;
     for (const src of session.inputSources) {
       const axes = src.gamepad?.axes;
-      if (!axes || axes.length < 4) continue;
-      const x = axes[2], y = axes[3];
+      if (!axes || axes.length < 2) continue;
+      // The thumbstick (2, 3), else a touchpad (0, 1): PC controllers report theirs on either (#4784 233).
+      const stick = axes.length >= 4 && Math.hypot(axes[2], axes[3]) > 0.05;
+      const x = stick ? axes[2] : axes[0], y = stick ? axes[3] : axes[1];
       if (src.handedness === 'left' && Math.hypot(x, y) > 0.2) {
         // From the matrix itself: getWorldDirection works it out again without the rig's and the room's turn.
         const e = this.renderer.xr.getCamera().matrixWorld.elements;

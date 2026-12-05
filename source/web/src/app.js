@@ -384,8 +384,19 @@ function fillRoomUses() {
 // You on a viewer seat (BnB #3910 8204): on a screen the camera sits at the seat's eye height and looks the way the
 // seat faces (at the stage), and can still be turned; in a headset you are put on the seat, facing the same way.
 let ownerSeat = null;
+// Seated in VR: where your eyes stay, whether you stand or sit down in the room you are really in (#4784 232: he sat
+// down after taking the seat, and his eyes went into the cushion). Followed slowly, so a nod is still a nod.
+let seatEyes = null;
+function holdSeatEyes(dt) {
+  if (seatEyes == null || !ownerSeat || !renderer.xr.isPresenting || !vr?.rig) return;
+  const eye = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld).y;
+  const off = seatEyes - eye;
+  if (Math.abs(off) > 0.12) vr.rig.position.y += off * Math.min(1, dt * 1.5);
+}
+window.__seatEyes = () => seatEyes;
 function takeSeat(mark) {
   ownerSeat = mark || null;
+  if (!ownerSeat) seatEyes = null;
   window.__ownerSeat = ownerSeat;
   if (!ownerSeat) ownerBody.sit(null);
   if (!ownerSeat) { orbited = false; camera.fov = FOV; camera.updateProjectionMatrix(); controls.minDistance = 0.4; if (renderer.xr.isPresenting) vr?.home(); else { freeControls(); if (stageSet.limits) stageSet.clampControls(controls); placeCamera(); } }
@@ -407,9 +418,14 @@ function seatCamera() {
       // Your eyes where a seated person's are, standing or sitting where you are; your body sits on the seat.
       const local = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld).y - vr.rig.position.y;
       vr.rig.position.y = s.pos.y + seat + 0.78 - local;
+      seatEyes = s.pos.y + seat + 0.78;
       const u = roomUses().find((x) => x.mark === ownerSeat);
-      ownerBody.sit({ pos: s.pos.clone(), yaw: s.yaw, height: seat, clip: u?.play || s.uses?.play || null });
-    } else ownerBody.sit(null);
+      // The cushion's top, measured: straight down onto the room, a little behind the mark (where you sit back).
+      const back = s.pos.clone().add(new THREE.Vector3(Math.sin(s.yaw), 0, Math.cos(s.yaw)).multiplyScalar(-0.08));
+      const hit = stageSet.world ? new THREE.Raycaster(back.clone().setY(s.pos.y + seat + 0.5), new THREE.Vector3(0, -1, 0), 0, seat + 0.5 + 0.2).intersectObject(stageSet.world, true)[0] : null;
+      const top = hit && hit.point.y > s.pos.y + 0.15 ? hit.point.y : null;
+      ownerBody.sit({ pos: s.pos.clone(), yaw: s.yaw, height: seat, top, clip: u?.play || s.uses?.play || null });
+    } else { ownerBody.sit(null); seatEyes = null; }
     return true;
   }
   const eye = s.pos.clone().add(new THREE.Vector3(0, sits ? seat + 0.78 : 1.55, 0));  // a seated person's eyes over the cushion; standing, a person's
@@ -484,6 +500,8 @@ window.__soleGap = () => {
   const g = stageSet.world ? rc.intersectObject(stageSet.world, true).find((h) => !/beam|light|ray/i.test(h.object.name)) : null;
   return { sole: +low.toFixed(3), ground: +(g ? g.point.y : 0).toFixed(3), gap: +(low - (g ? g.point.y : 0)).toFixed(3), drop: motion.groundDrop ?? null, idle: motion.idleName || null, scale: +k.toFixed(3) };
 };
+// Tests: the room's surface straight under a world point (the top of a cushion), or null.
+window.__surfaceUnder = (x, y, z) => { const rc = new THREE.Raycaster(new THREE.Vector3(x, y + 0.3, z), new THREE.Vector3(0, -1, 0), 0, 2); const h = stageSet.world ? rc.intersectObject(stageSet.world, true)[0] : null; return h ? +h.point.y.toFixed(3) : null; };
 window.__thighGap = () => {
   if (!vrm || !stageSet.world) return null;
   const rc = new THREE.Raycaster();
@@ -907,6 +925,7 @@ function animate() {
   // In AR your own floor is the floor: no patch of ours on it.
   placeShadow(ownShadow, vrm, !vr?.ar && !stageSet.shadow);  // a set draws its own under this body
   if (meeting.on) meeting.update(dt, head || camera.position);
+  holdSeatEyes(dt);
   ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, xrHands());
   if (vrm) {
     // Looking: at the headset in VR, else at the pointer, or idly about.
@@ -1189,6 +1208,17 @@ const hands = new Hands({
     return { position: (at.position || [0, 0, 0]).map((v) => v * k), rotation: (at.rotation || [0, 0, 0]).map((v) => v * D), scale: (at.scale || 1) * k, flip: vrm?.meta?.metaVersion === '0' };
   },
   agentHeld: () => postHeld(),
+  // Your trigger on a held store prop with a move: your body does it, the prop in its hand (#4784 235).
+  propUse: (grip, x) => {
+    const p = (state?.props || []).find((q) => q.name === x.prop);
+    const names = Object.keys(p?.clips || {});
+    const main = names.find((n) => !/-(in|out|once)$/.test(n));
+    if (!main || !renderer.xr.isPresenting || !ownerBody.vrm) return false;
+    const clip = names.includes(`${main}-once`) ? `${main}-once` : main;
+    const place = p.clips[clip] || p.clips[main];
+    ownerBody.act(clip, x.node, place).then((ok) => vrNote('owner_act', `${x.prop}: ${clip}${ok ? '' : ' (did not play)'}`));
+    return true;
+  },
   ownerAt: () => (renderer.xr.isPresenting ? new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld).add(new THREE.Vector3(0, -0.35, 0)) : null),
   caught: (label) => tellAgent(`The owner threw you the ${label} and you caught it${/ball/i.test(label) ? '; you throw it back to them in a moment' : ''}.`),
   agentNode: (n) => grabs.get(n)?.node || null,
@@ -1221,6 +1251,8 @@ function tellAgent(t) {
 // Photos and videos kept on the server (#4784 165-170): the camera toy's and the agent's.
 const shooter = new Shooter({
   renderer, scene,
+  // A video's sound: the room (ambience, music, a film that may be tapped), the agent's voice, your mic.
+  audio: () => sound.mix([ambience, ...(music.el.dataset.tapped ? [music.el] : []), ...(film.el.src && !film.el.crossOrigin ? [film.el] : [])], [$('voice').srcObject, call?.mic]),
   note: (k, t) => report(k, t),
   upload: async (blob, meta) => {
     const q = new URLSearchParams({ by: meta.by || 'owner', set: stageSet.doc?.id || '', request: meta.request || '', seconds: meta.seconds || '' });
@@ -2365,10 +2397,12 @@ vr = new VR({
     ...(state?.sets?.length ? [{ label: 'Room', fn: nextRoom }] : [{ label: 'Nod', fn: () => playGesture('nod') }]),
     { label: 'Things', fn: () => { vrMenu = { items: thingsMenu(0) }; vr.lastDrawn = ''; } },
     { label: 'Photos', fn: () => { vrMenu = { items: capturesMenu() }; vr.lastDrawn = ''; } },
+    { label: vr?.moving ? 'Point at floor' : 'Move', fn: () => { vr.moving = !vr.moving; vr.lastDrawn = ''; } },
     { label: `Size ${vrSize}x`, fn: nextVrSize },
     { label: 'Exit', fn: () => vr.exit() },
   ],
   walk: (at, step) => stageSet.walk(at, step),
+  onNote: (k, t) => vrNote(k, t),
   doorstep: () => stageSet.doorstep(),
   around: () => stageSet.group,
   // Standing or talking it turns; in a move, on a chair, the floor or the pole it stays as the clip has it.

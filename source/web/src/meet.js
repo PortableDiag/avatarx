@@ -791,11 +791,12 @@ export class OwnerBody {
     this.vrm = v;
     this.scene.add(v.scene);
     v.scene.visible = false;
-    window.__ownerBody = () => ({ seated: !!this.seat, seatClip: !!this.mixer, id: this.id, visible: v.scene.visible, at: v.scene.position.toArray(), yaw: v.scene.rotation.y, headScale: this.head.scale.x });
+    window.__ownerBody = () => ({ acting: !!this.acting, seated: !!this.seat, seatClip: !!this.mixer, id: this.id, visible: v.scene.visible, at: v.scene.position.toArray(), yaw: v.scene.rotation.y, headScale: this.head.scale.x });
     // The hand as drawn (the raw bone: the stretch moves it, the solver's normalized copy does not).
     window.__ownerBodyHand = (side) => hum.getRawBoneNode(`${side}Hand`)?.getWorldPosition(new THREE.Vector3()) || this.ik.handAt(side);
     this.handAtNow = (side) => hum.getRawBoneNode(`${side}Hand`)?.getWorldPosition(new THREE.Vector3()) || null;
     window.__ownerBodyHips = () => v.humanoid.getRawBoneNode('hips')?.getWorldPosition(new THREE.Vector3()).toArray() || null;
+    window.__ownerBodySeat = () => this.seat && { pos: this.seat.pos.toArray(), height: this.seat.height, clip: this.seat.clip, mixer: !!this.mixer, sceneY: v.scene.position.y, normHips: v.humanoid.getNormalizedBoneNode('hips').getWorldPosition(new THREE.Vector3()).toArray() };
     window.__ownerBodyArms = () => { const k = v.scene.scale.x, f = this.armStretch || 1, s = this.ik.sides.right, sh = s?.up.getWorldPosition(new THREE.Vector3()); return s && { reach: +((s.l1 + s.l2) * k * f).toFixed(3), stretch: +f.toFixed(2), shoulder: sh.toArray().map((x) => +x.toFixed(3)), scale: +k.toFixed(3), eyes: +this.eyes.toFixed(3) }; };
   }
 
@@ -803,6 +804,36 @@ export class OwnerBody {
     if (this.vrm) { this.scene.remove(this.vrm.scene); VRMUtils.deepDispose(this.vrm.scene); }
     this.vrm = null;
     this.seat = null; this.mixer = null;
+  }
+
+  // Your body does a held prop's move (#4784 235: the foam finger's cheer): the clip once, the prop moved from your
+  // controller into the body's hand where the prop's data puts it, and back when it ends. place: { bone, position,
+  // rotation (deg), scale }.
+  async act(clip, node, place) {
+    const v = this.vrm;
+    if (!v || this.acting || this.seat) return false;
+    let c;
+    try { c = await loadClip(clip); } catch { return false; }
+    if (!c.vrma || this.vrm !== v) return false;
+    const mixer = new THREE.AnimationMixer(v.scene), a = mixer.clipAction(createVRMAnimationClip(c.vrma, v));
+    a.setLoop(THREE.LoopOnce, 1); a.clampWhenFinished = false; a.play();
+    const bone = v.humanoid.getRawBoneNode(place?.bone || 'rightHand');
+    const was = node && { parent: node.parent, pos: node.position.clone(), quat: node.quaternion.clone(), scale: node.scale.clone() };
+    if (node && bone) {
+      bone.add(node);
+      node.position.fromArray(place?.position || [0, 0, 0]);
+      node.rotation.set(...(place?.rotation || [0, 0, 0]).map((d) => d * Math.PI / 180));
+      node.scale.setScalar((place?.scale || 1) / (v.scene.scale.x || 1));
+    }
+    this.actMixer = mixer;
+    this.acting = { until: performance.now() + a.getClip().duration * 1000, node, was };
+    return true;
+  }
+
+  endAct() {
+    const x = this.acting;
+    this.acting = null; this.actMixer?.stopAllAction(); this.actMixer = null;
+    if (x?.node && x.was?.parent) { x.was.parent.add(x.node); x.node.position.copy(x.was.pos); x.node.quaternion.copy(x.was.quat); x.node.scale.copy(x.was.scale); }
   }
 
   // You on a room's seat (#4784 223): the body sits there, facing as the seat does, in the seat's own clip (else the
@@ -835,7 +866,10 @@ export class OwnerBody {
     const hips = v.humanoid.getNormalizedBoneNode('hips');
     if (hips && this.mixer) {
       const hy = hips.getWorldPosition(new THREE.Vector3()).y;
-      v.scene.position.y += st.pos.y + st.height + 0.08 * scale - hy;
+      // On the cushion as the room has it (#4784 232: the declared height put him inside a booth's cushion); the
+      // declared height only when nothing is under the seat.
+      const top = st.top ?? st.pos.y + st.height;
+      v.scene.position.y += top + 0.09 * scale - hy;
       v.scene.updateMatrixWorld(true);
     }
     const bodyQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, st.yaw, 0));
@@ -858,6 +892,8 @@ export class OwnerBody {
     if (!xrCam) { v.scene.visible = false; return; }
     v.scene.visible = true;
     if (this.seat) return this.updateSeated(dt, xrCam, hands);
+    // A prop's move (act): the clip leads the arms until it ends.
+    if (this.acting && performance.now() > this.acting.until) this.endAct();
     const eye = new THREE.Vector3().setFromMatrixPosition(xrCam.matrixWorld);
     const q = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().extractRotation(xrCam.matrixWorld));
     const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
@@ -886,6 +922,7 @@ export class OwnerBody {
     this.head.quaternion.copy(bodyQ.invert().multiply(q).multiply(flip)).multiply(this.headRest);
     // Your eyes see a copy with nothing above the neck (firstPersonCut); a body that could not be cut has its head shrunk.
     if (!this.split) this.head.scale.setScalar(0.001);
+    if (this.acting) { this.actMixer.update(dt); v.update(dt); return; }
     ['left', 'right'].forEach((side, i) => {
       const at = hands?.[i];
       if (!at) return;

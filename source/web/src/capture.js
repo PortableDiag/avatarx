@@ -63,13 +63,18 @@ export class Shooter {
     const canvas = Object.assign(document.createElement('canvas'), { width: CLIP[0], height: CLIP[1] });
     this.draw(camFn(), CLIP, canvas);
     const stream = canvas.captureStream(FPS);
-    const type = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find((t) => MediaRecorder.isTypeSupported(t));
-    const mr = new MediaRecorder(stream, type ? { mimeType: type, videoBitsPerSecond: 2_500_000 } : undefined);
+    // With the sound: the room, the agent's voice and your mic, as heard (#4784: a clip came out silent).
+    const audio = this.audio?.() || null;
+    for (const t of audio?.stream.getAudioTracks() || []) stream.addTrack(t);
+    const sound = !!audio?.live;
+    const type = [...(sound ? ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus'] : []), 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find((t) => MediaRecorder.isTypeSupported(t));
+    const mr = new MediaRecorder(stream, type ? { mimeType: type, videoBitsPerSecond: 2_500_000, audioBitsPerSecond: 96_000 } : undefined);
     const parts = [];
     mr.ondataavailable = (e) => { if (e.data?.size) parts.push(e.data); };
-    const rec = { mr, canvas, camFn, meta, t0: performance.now(), next: 0, max: Math.min(MAX_CLIP, seconds) };
+    const rec = { mr, canvas, camFn, meta, sound, t0: performance.now(), next: 0, max: Math.min(MAX_CLIP, seconds) };
     rec.done = new Promise((res) => {
       mr.onstop = async () => {
+        audio?.stop();
         const secs = (performance.now() - rec.t0) / 1000;
         const blob = new Blob(parts, { type: 'video/webm' });
         res(blob.size ? await this.upload(blob, { ...meta, seconds: secs.toFixed(1) }).catch((e) => { this.note?.('capture_failed', e.message); return null; }) : null);

@@ -58,6 +58,22 @@ export class Sound {
     return true;
   }
 
+  /** What a video hears (#4784: clips had no sound): the room's own sound (every element routed here, `els` tapped
+   *  first) and live streams (the agent's voice, your mic), mixed into one track. stop() unhooks it. */
+  mix(els = [], streams = []) {
+    if (!this.start()) return null;
+    const out = this.ctx.createMediaStreamDestination(), hooked = [];
+    for (const el of els) if (el && !this.srcs.has(el)) {
+      try { const s = this.ctx.createMediaElementSource(el); s.connect(this.ctx.destination); this.srcs.set(el, s); } catch { /* not tappable */ }
+    }
+    for (const s of this.srcs.values()) { s.connect(out); hooked.push(s); }
+    for (const st of streams) {
+      if (!st?.getAudioTracks?.().length) continue;
+      try { const s = this.ctx.createMediaStreamSource(st); s.connect(out); hooked.push(s); } catch { /* ended */ }
+    }
+    return { stream: out.stream, live: hooked.length, stop: () => { for (const s of hooked) try { s.disconnect(out); } catch { /* gone */ } } };
+  }
+
   /** Every frame: the bands, smoothed. */
   step(dt) {
     const b = this.bands;

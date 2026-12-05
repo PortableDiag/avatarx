@@ -47,7 +47,7 @@ export class Hands {
     this.loose.push(x);
     grip.add(obj);
     obj.position.set(0, 0, -0.04);
-    this.held.set(grip, { g: x.g, node: obj, samples: [], snap: null, toy });
+    this.held.set(grip, { g: x.g, node: obj, samples: [], snap: null, toy, prop });
     this.h.buzz?.(i);
     return true;
   }
@@ -67,7 +67,8 @@ export class Hands {
   // The trigger on a held toy uses it (draw, light, photo). False when that hand holds no toy that does something.
   use(grip, on) {
     const x = grip && this.held.get(grip);
-    if (!x?.toy?.use) return false;
+    // A store prop with a move of its own (foam finger: the cheer): your body does it (#4784 235).
+    if (!x?.toy?.use) return !!(x?.prop && on && this.h.propUse?.(grip, x));
     x.toy.use(on);
     return true;
   }
