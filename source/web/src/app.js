@@ -606,10 +606,15 @@ function showSet(doc) {
   const key = doc ? JSON.stringify(doc) : '';
   if (key === setNow.key) return;
   setNow.key = key;
+  // The same room, a newer file (the store swapped it while you are in it, #4784 246): it reloads where you are; you
+  // stay where you stand. Another room: your seat and the guests' places were that room's, and you start at its door.
+  const same = !!doc && stageSet.doc?.id === doc.id;
+  setNow.same = same;
   roomUse = null; window.__roomUse = null;
-  // Another room: your seat and the guests' places were this room's.
-  ownerSeat = null; window.__ownerSeat = null;
-  for (const m of meeting.members) if (m.spot) meeting.putOn(m, null);
+  if (!same) {
+    ownerSeat = null; window.__ownerSeat = null;
+    for (const m of meeting.members) if (m.spot) meeting.putOn(m, null);
+  }
   playAmbience(doc);
   const ticket = ++setNow.ticket;
   const settle = () => {
@@ -617,7 +622,7 @@ function showSet(doc) {
     camera.fov = FOV;
     camera.updateProjectionMatrix();
     if (controls && !stageSet.doc) freeControls();
-    if (vr) { if (vr.ar) vr.roomShown = !stageSet.doc; else vr.room.visible = !stageSet.doc; if (renderer.xr.isPresenting) vr.home(); }
+    if (vr) { if (vr.ar) vr.roomShown = !stageSet.doc; else vr.room.visible = !stageSet.doc; if (renderer.xr.isPresenting && !setNow.same) vr.home(); }
     window.__set = stageSet.doc ? { id: stageSet.doc.id, kind: stageSet.doc.kind, shaders: stageSet.shaderNotes || [] } : null;
     for (const n of stageSet.shaderNotes || []) if (n.error) report('set_shader', `${stageSet.doc.id} ${n.node}: ${n.error}`.slice(0, 200));
     fillRoomUses();
