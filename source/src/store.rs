@@ -71,6 +71,9 @@ pub fn file_sha256(path: &std::path::Path) -> Option<String> {
     Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// The talking voice's models the owner may pick in Settings (the full one, and the cheaper mini).
+pub const VOICE_MODELS: &[&str] = &["gpt-realtime-2.1", "gpt-realtime-2.1-mini"];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
@@ -80,6 +83,9 @@ pub struct State {
     pub look_at_you: bool,
     pub mood: String,
     pub speak_replies: bool,
+    /// The talking voice's model: one of VOICE_MODELS, or empty for the server's realtime_model.
+    #[serde(default)]
+    pub voice_model: String,
     /// The clip that loops while standing; empty is the built-in casual stance.
     pub idle: String,
     pub chat_session: String,
@@ -124,6 +130,7 @@ impl Default for State {
             look_at_you: true,
             mood: "neutral".into(),
             speak_replies: true,
+            voice_model: String::new(),
             idle: String::new(),
             chat_session: String::new(),
             avatars: vec![],
@@ -194,6 +201,7 @@ pub struct Patch {
     pub look_at_you: Option<bool>,
     pub mood: Option<String>,
     pub speak_replies: Option<bool>,
+    pub voice_model: Option<String>,
     /// For the avatar showing now.
     pub voice: Option<String>,
     pub idle: Option<String>,
@@ -310,6 +318,12 @@ impl Store {
         }
         if let Some(v) = p.speak_replies {
             self.state.speak_replies = v;
+        }
+        if let Some(m) = p.voice_model {
+            if !m.is_empty() && !VOICE_MODELS.contains(&m.as_str()) {
+                return Err(format!("voice_model is one of {}, or empty for the server's own", VOICE_MODELS.join(", ")));
+            }
+            self.state.voice_model = m;
         }
         if let Some(i) = p.idle {
             if !i.is_empty() && !animations(&self.dir).contains(&i) {

@@ -116,8 +116,9 @@ body.render #app, body.render #gate { display: none !important; }
 #pointing button { background: none; border: 0; color: inherit; cursor: pointer; padding: 0 4px; }
 
 /* Captures: a row each, its picture, when and who, and what to do with it. */
-.captures { display: flex; flex-direction: column; gap: 8px; max-height: 320px; overflow-y: auto; }
-.captures .cap { display: flex; gap: 8px; align-items: center; }
-.captures .cap img, .captures .cap video { width: 96px; height: 72px; object-fit: cover; border-radius: 6px; background: #000; }
-.captures .cap .what { flex: 1; font-size: 13px; }
+.captures { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; max-height: 520px; overflow-y: auto; }
+.captures .cap { display: flex; flex-direction: column; gap: 4px; background: #111a2c; border-radius: 8px; padding: 6px; }
+.captures .cap img, .captures .cap video { width: 100%; aspect-ratio: 4 / 3; height: auto; object-fit: cover; border-radius: 6px; background: #000; cursor: zoom-in; }
+.captures .cap .what { font-size: 12px; opacity: 0.8; }
+.captures .cap .acts { display: flex; flex-wrap: wrap; gap: 4px; }
 .captures .cap button, .captures .cap a { font-size: 12px; padding: 4px 8px; }

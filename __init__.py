@@ -299,6 +299,16 @@ def avatar_capture(args: dict, **kw) -> str:
     if not _owner_turn(kw.get("turn_id", "")):
         return REFUSED
     kind = "clip" if str(args.get("kind") or "").lower() in ("video", "clip") else "photo"
+    # What the owner wrote or drew with the marker in VR: a photo framed on the strokes, to look at (#4784 218).
+    if action in ("drawing", "ink", "read"):
+        try:
+            meta = json.loads(_call("POST", "/agent/v1/capture", {"kind": "ink"}, timeout=40))
+        except ValueError:
+            return json.dumps({"error": "the AvatarX server did not answer"})
+        if meta.get("error"):
+            return json.dumps(meta)
+        args = {"id": meta.get("id")}
+        action = "look"
     if action == "take":
         seconds = max(1.0, min(30.0, float(args.get("seconds") or 5)))
         try:
@@ -510,9 +520,9 @@ WEAR = {"name": "avatar_wear",
         "parameters": {"type": "object", "properties": {"prop": {"type": "string", "description": "the prop's name (king_crown, mug...) or none"}, "off": {"type": "boolean", "description": "true to take this one off"}}}}
 
 CAPTURE = {"name": "avatar_capture",
-           "description": "Photos and videos taken with the page's cameras: the owner's camera in VR (a quick trigger press is a photo, holding it records a video) and ones you take. action=list shows them, newest first; action=send id=<id> or id=newest (kind=photo|video) gives you the file to send the owner in this chat; action=take kind=photo|video seconds=<1-30> takes one now from the view the page shows (in VR, where the owner is looking) and gives it to send; action=look id=<id> or id=newest lets you SEE one (a photo, or frames of a video: then call vision_analyze on them); action=delete id=<id> deletes one. Use it when the owner asks you to take a picture, send them a picture or video, look at or talk about one, or clear some out. Owner's own turn only, except list.",
+           "description": "Photos and videos taken with the page's cameras: the owner's camera in VR (a quick trigger press is a photo, holding it records a video) and ones you take. action=list shows them, newest first; action=send id=<id> or id=newest (kind=photo|video) gives you the file to send the owner in this chat; action=take kind=photo|video seconds=<1-30> takes one now from the view the page shows (in VR, where the owner is looking) and gives it to send; action=drawing photographs what the owner wrote or drew with the marker in VR and lets you see it (read it with vision_analyze); action=look id=<id> or id=newest lets you SEE one (a photo, or frames of a video: then call vision_analyze on them); action=delete id=<id> deletes one. Use it when the owner asks you to take a picture, send them a picture or video, look at or talk about one, or clear some out. Owner's own turn only, except list.",
            "parameters": {"type": "object", "properties": {
-               "action": {"type": "string", "enum": ["list", "take", "send", "look", "delete"]},
+               "action": {"type": "string", "enum": ["list", "take", "send", "look", "drawing", "delete"]},
                "id": {"type": "string", "description": "a capture's id from list, or newest"},
                "kind": {"type": "string", "enum": ["photo", "video"]},
                "seconds": {"type": "number", "description": "a video's length to take, 1-30"}}}}

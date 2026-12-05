@@ -13,7 +13,7 @@ export class Shooter {
   }
 
   // The camera's view now, in a canvas (the scene drawn once more, outside the headset's own view).
-  draw(cam, [w, h], canvas = null) {
+  draw(cam, [w, h], canvas = null, scene = this.scene) {
     const rt = new THREE.WebGLRenderTarget(w, h); rt.texture.colorSpace = THREE.SRGBColorSpace;
     const xrOn = this.renderer.xr.enabled, was = this.renderer.getRenderTarget();
     const aspect = cam.aspect;
@@ -25,12 +25,12 @@ export class Shooter {
     cam.layers.enable(10); cam.layers.disable(9);
     // The headset's own furniture (the panel, the rays, the hand dots) is not in the picture.
     const hidden = [];
-    this.scene.traverse((o) => { if (o.userData.ui && o.visible) hidden.push(o); });
+    scene.traverse((o) => { if (o.userData.ui && o.visible) hidden.push(o); });
     for (const o of hidden) o.visible = false;
     this.renderer.xr.enabled = false;
     try {
       this.renderer.setRenderTarget(rt);
-      this.renderer.render(this.scene, cam);
+      this.renderer.render(scene, cam);
       this.renderer.readRenderTargetPixels(rt, 0, 0, w, h, px);
     } finally {
       this.renderer.setRenderTarget(was); this.renderer.xr.enabled = xrOn;
@@ -48,8 +48,8 @@ export class Shooter {
   }
 
   // A photo: kept on the server; returns { texture (for a print), meta }.
-  async photo(cam, meta = {}) {
-    const { canvas, rt } = this.draw(cam, PHOTO);
+  async photo(cam, meta = {}, scene = undefined) {
+    const { canvas, rt } = this.draw(cam, PHOTO, null, scene);
     const blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.9));
     const kept = blob ? await this.upload(blob, meta).catch((e) => { this.note?.('capture_failed', e.message); return null; }) : null;
     return { texture: rt.texture, meta: kept };

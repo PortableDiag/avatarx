@@ -8,7 +8,8 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
-import { Motion, parseClip, ArmIK, POLE_CLIP } from './motion.js';
+import { Motion, parseClip, ArmIK, POLE_CLIP, loadClip } from './motion.js';
+import { createVRMAnimationClip } from '@pixiv/three-vrm-animation';
 import { fitState, fitUse } from './fit.js';
 import { wearLook, closeOpenShells } from './look.js';
 import { lighten, capTextures, textureBudget } from './lite.js';
@@ -790,15 +791,64 @@ export class OwnerBody {
     this.vrm = v;
     this.scene.add(v.scene);
     v.scene.visible = false;
-    window.__ownerBody = () => ({ id: this.id, visible: v.scene.visible, at: v.scene.position.toArray(), yaw: v.scene.rotation.y, headScale: this.head.scale.x });
+    window.__ownerBody = () => ({ seated: !!this.seat, seatClip: !!this.mixer, id: this.id, visible: v.scene.visible, at: v.scene.position.toArray(), yaw: v.scene.rotation.y, headScale: this.head.scale.x });
     // The hand as drawn (the raw bone: the stretch moves it, the solver's normalized copy does not).
     window.__ownerBodyHand = (side) => hum.getRawBoneNode(`${side}Hand`)?.getWorldPosition(new THREE.Vector3()) || this.ik.handAt(side);
+    this.handAtNow = (side) => hum.getRawBoneNode(`${side}Hand`)?.getWorldPosition(new THREE.Vector3()) || null;
+    window.__ownerBodyHips = () => v.humanoid.getRawBoneNode('hips')?.getWorldPosition(new THREE.Vector3()).toArray() || null;
     window.__ownerBodyArms = () => { const k = v.scene.scale.x, f = this.armStretch || 1, s = this.ik.sides.right, sh = s?.up.getWorldPosition(new THREE.Vector3()); return s && { reach: +((s.l1 + s.l2) * k * f).toFixed(3), stretch: +f.toFixed(2), shoulder: sh.toArray().map((x) => +x.toFixed(3)), scale: +k.toFixed(3), eyes: +this.eyes.toFixed(3) }; };
   }
 
   drop() {
     if (this.vrm) { this.scene.remove(this.vrm.scene); VRMUtils.deepDispose(this.vrm.scene); }
     this.vrm = null;
+    this.seat = null; this.mixer = null;
+  }
+
+  // You on a room's seat (#4784 223): the body sits there, facing as the seat does, in the seat's own clip (else the
+  // given one); your hands and head still lead its arms and head. null stands you up (the body under the headset).
+  async sit(seat) {
+    this.mixer?.stopAllAction(); this.mixer = null;
+    this.seat = seat || null;
+    const v = this.vrm;
+    if (!seat || !v) return;
+    if (seat.clip) {
+      try {
+        const c = await loadClip(seat.clip);
+        if (this.seat !== seat || this.vrm !== v || !c.vrma) return;
+        this.mixer = new THREE.AnimationMixer(v.scene);
+        this.mixer.clipAction(createVRMAnimationClip(c.vrma, v)).play();
+      } catch { /* no clip: the body still sits there, legs as they are */ }
+    }
+  }
+
+  updateSeated(dt, xrCam, hands) {
+    const v = this.vrm, st = this.seat;
+    const q = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().extractRotation(xrCam.matrixWorld));
+    const scale = this.seatScale || (this.seatScale = v.scene.scale.x || 1);
+    v.scene.scale.setScalar(scale);
+    v.scene.position.copy(st.pos);
+    v.scene.rotation.set(0, st.yaw, 0);
+    this.mixer?.update(dt);
+    v.scene.updateMatrixWorld(true);
+    // The hips on the cushion: the clip's hips height is for its own seat; this one's is st.height.
+    const hips = v.humanoid.getNormalizedBoneNode('hips');
+    if (hips && this.mixer) {
+      const hy = hips.getWorldPosition(new THREE.Vector3()).y;
+      v.scene.position.y += st.pos.y + st.height + 0.08 * scale - hy;
+      v.scene.updateMatrixWorld(true);
+    }
+    const bodyQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, st.yaw, 0));
+    const flip = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, Math.PI, 0));
+    this.head.quaternion.copy(bodyQ.invert().multiply(q).multiply(flip)).multiply(this.headRest);
+    if (!this.split) this.head.scale.setScalar(0.001);
+    ['left', 'right'].forEach((side, i) => {
+      const at = hands?.[i];
+      if (!at) return;
+      const hint = new THREE.Vector3(side === 'left' ? 0.6 : -0.6, -1, -0.4).applyAxisAngle(new THREE.Vector3(0, 1, 0), st.yaw);
+      this.ik.solve(side, { at, off: [0, 0, 0], elbow: hint.toArray() }, 1);
+    });
+    v.update(dt);
   }
 
   // xrCam: the headset's camera; hands: [left, right] world positions or null.
@@ -807,6 +857,7 @@ export class OwnerBody {
     if (!v) return;
     if (!xrCam) { v.scene.visible = false; return; }
     v.scene.visible = true;
+    if (this.seat) return this.updateSeated(dt, xrCam, hands);
     const eye = new THREE.Vector3().setFromMatrixPosition(xrCam.matrixWorld);
     const q = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().extractRotation(xrCam.matrixWorld));
     const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
@@ -815,6 +866,7 @@ export class OwnerBody {
     const back = new THREE.Vector3(Math.sin(yaw), 0, Math.cos(yaw)).multiplyScalar(-0.1);
     const scale = THREE.MathUtils.clamp(eye.y / this.eyes, 0.6, 1.4);
     v.scene.scale.setScalar(scale);
+    this.seatScale = scale;
     // The arm solver sizes the arms by the body's own scale (motion.js ArmIK); the stretch makes them the wearer's.
     const side0 = this.ik.sides.right || this.ik.sides.left;
     const f = side0 ? THREE.MathUtils.clamp((0.4 * eye.y) / ((side0.l1 + side0.l2) * scale), 1, 1.7) : 1;

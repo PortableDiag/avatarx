@@ -214,9 +214,12 @@ export class VR {
   }
 
   draw() {
-    const acts = this.actions();
-    const lines = this.lines();
-    const stamp = JSON.stringify([acts.map((a) => a.label), lines, this.hover?.label]);
+    const all = this.actions();
+    // Buttons with a picture (a photo, a video's frame) are tiles in a grid at the top, 3 to a row (#4784 216: names
+    // told him nothing); the rest are the usual buttons below.
+    const tiles = all.filter((a) => a.image), acts = all.filter((a) => !a.image);
+    const lines = tiles.length ? [] : this.lines();
+    const stamp = JSON.stringify([all.map((a) => [a.label, !!a.image?.complete || !!a.image?.width]), lines, this.hover?.label]);
     if (stamp === this.lastDrawn) return;
     this.lastDrawn = stamp;
     const g = this.ctx;
@@ -236,6 +239,23 @@ export class VR {
       wrapped.forEach((t, i) => g.fillText(t, 30, y + i * 32));
     }
     this.buttons = [];
+    const TW = (PX - 48 - 2 * 12) / 3, TH = Math.round(TW * 0.75);
+    for (const [k, a] of tiles.slice(0, 6).entries()) {
+      const b = { x: 24 + (k % 3) * (TW + 12), y: 24 + Math.floor(k / 3) * (TH + 40), w: TW, h: TH + 30, label: a.label, fn: a.fn };
+      this.buttons.push(b);
+      g.fillStyle = this.hover?.label === a.label ? '#22D3EE' : '#1E2942';
+      g.beginPath(); g.roundRect(b.x - 4, b.y - 4, b.w + 8, b.h + 8, 12); g.fill();
+      const img = a.image, iw = img.naturalWidth || img.videoWidth || img.width, ih = img.naturalHeight || img.videoHeight || img.height;
+      if (iw && ih) {
+        const k2 = Math.min(TW / iw, TH / ih), dw = iw * k2, dh = ih * k2;
+        try { g.drawImage(img, b.x + (TW - dw) / 2, b.y + (TH - dh) / 2, dw, dh); } catch { /* not drawable yet */ }
+      }
+      if (a.badge) { g.fillStyle = 'rgba(0,0,0,0.6)'; g.beginPath(); g.roundRect(b.x + 6, b.y + 6, 70, 28, 8); g.fill(); g.fillStyle = '#fff'; g.font = '600 18px system-ui, sans-serif'; g.fillText(a.badge, b.x + 12, b.y + 11); }
+      g.fillStyle = this.hover?.label === a.label ? '#05070D' : '#E6EDF7';
+      g.font = '18px system-ui, sans-serif'; g.textAlign = 'center';
+      g.fillText(a.caption || a.label, b.x + TW / 2, b.y + TH + 6);
+      g.textAlign = 'left'; g.font = '26px system-ui, sans-serif';
+    }
     for (const [k, a] of acts.entries()) {
       const row = Math.floor(k / per), col = k % per, inRow = Math.min(per, acts.length - row * per);
       const w = (PX - 48 - (inRow - 1) * 12) / inRow, x = 24 + col * (w + 12);

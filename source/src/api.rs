@@ -1398,7 +1398,8 @@ fn capture_ask(app: &App, mut req: tiny_http::Request) {
         Ok(v) => v,
         Err(e) => return err(req, 400, &e),
     };
-    let kind = if v["kind"].as_str() == Some("clip") || v["kind"].as_str() == Some("video") { "clip" } else { "photo" };
+    // ink: a photo of what the owner drew with the marker, framed on the strokes (#4784 218).
+    let kind = match v["kind"].as_str() { Some("clip" | "video") => "clip", Some("ink" | "marker" | "drawing") => "ink", _ => "photo" };
     let seconds = if kind == "clip" { v["seconds"].as_f64().unwrap_or(5.0).clamp(1.0, 30.0) } else { 0.0 };
     if app.subs.lock().unwrap().is_empty() {
         return err(req, 409, "no page is open to take it: the owner opens the AvatarX page (or is in VR) first");
@@ -1409,6 +1410,7 @@ fn capture_ask(app: &App, mut req: tiny_http::Request) {
     };
     log("capture asked", &format!("{kind} {seconds}s {request}"));
     broadcast(app, json!({ "type": "capture", "kind": kind, "seconds": seconds, "request": request }));
+    let kind = if kind == "ink" { "photo" } else { kind };
     let until = std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds + 25.0);
     while std::time::Instant::now() < until {
         if let Some(meta) = crate::captures::list(&app.data).into_iter().find(|m| m["request"] == request.as_str()) {
@@ -1964,6 +1966,12 @@ fn voice_session_for(app: &App, req: tiny_http::Request, note: Option<String>) {
         moves_said(&store::animations(&app.data), s.state.active.as_ref().and_then(|id| s.state.avatars.iter().find(|a| &a.id == id)))
     };
     let mut body = voice_body(&app.cfg, &voice, &moves);
+    // The owner's pick in Settings › Voice model, else the server's realtime_model.
+    let picked = app.store.lock().unwrap().state.voice_model.clone();
+    if !picked.is_empty() {
+        body["session"]["model"] = json!(picked);
+    }
+    let model = body["session"]["model"].as_str().unwrap_or(&app.cfg.realtime_model).to_string();
     if note.is_none() {
         let rooms: Vec<String> = store::sets(&app.data).iter().filter_map(|s| s["title"].as_str().map(str::to_string)).collect();
         add_room_tool(&mut body, &rooms);
@@ -1985,8 +1993,8 @@ fn voice_session_for(app: &App, req: tiny_http::Request, note: Option<String>) {
                 if value.is_empty() {
                     return err(req, 502, "OpenAI sent no session key");
                 }
-                log("voice session", &format!("voice={voice}"));
-                send(req, 200, json!({ "value": value, "model": app.cfg.realtime_model }))
+                log("voice session", &format!("voice={voice} model={model}"));
+                send(req, 200, json!({ "value": value, "model": model }))
             }
             Err(e) => err(req, 502, &e.to_string()),
         },

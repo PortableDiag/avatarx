@@ -59,6 +59,13 @@
     <h3>Voice</h3>
     <label for="voice-pick">Voice of the avatar showing</label><select id="voice-pick"></select>
     <p id="voice-note" class="note"></p>
+    <label for="voice-model">Talking model</label>
+    <select id="voice-model">
+      <option value="">The server's default</option>
+      <option value="gpt-realtime-2.1">Best: gpt-realtime-2.1</option>
+      <option value="gpt-realtime-2.1-mini">Cheaper: gpt-realtime-2.1-mini</option>
+    </select>
+    <p class="note">For talking (Talk and in VR). The mini costs much less per minute; its voice and understanding are a little weaker. It applies from the next Talk.</p>
     <label for="mic-pick">Microphone</label><select id="mic-pick"></select>
     <div class="row"><button id="mic-test" type="button">Test microphone</button><meter id="mic-level" min="0" max="64" value="0" style="flex:1"></meter></div>
     <p id="mic-note" class="note"></p>

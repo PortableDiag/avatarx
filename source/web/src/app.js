@@ -387,6 +387,7 @@ let ownerSeat = null;
 function takeSeat(mark) {
   ownerSeat = mark || null;
   window.__ownerSeat = ownerSeat;
+  if (!ownerSeat) ownerBody.sit(null);
   if (!ownerSeat) { orbited = false; camera.fov = FOV; camera.updateProjectionMatrix(); controls.minDistance = 0.4; if (renderer.xr.isPresenting) vr?.home(); else { freeControls(); if (stageSet.limits) stageSet.clampControls(controls); placeCamera(); } }
   else seatCamera();
   $('room-uses').dataset.key = '';
@@ -396,12 +397,19 @@ function takeSeat(mark) {
 function seatCamera() {
   const s = ownerSeat && stageSet.spotOf(ownerSeat);
   if (!s) { ownerSeat = null; return false; }
-  const sits = (s.use || []).includes('viewer') || (s.use || []).includes('sit');
+  const sits = seatMark(stageSet.doc?.marks.find((x) => x.id === ownerSeat));
   const seat = typeof s.uses?.seat_height_m === 'number' ? s.uses.seat_height_m : 0.45;
   const dir = new THREE.Vector3(Math.sin(s.yaw), 0, Math.cos(s.yaw));
   if (renderer.xr.isPresenting && vr?.rig) {
     vr.rig.position.copy(s.pos);
     vr.rig.rotation.set(0, s.yaw + Math.PI, 0);  // the rig looks down -Z
+    if (sits) {
+      // Your eyes where a seated person's are, standing or sitting where you are; your body sits on the seat.
+      const local = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld).y - vr.rig.position.y;
+      vr.rig.position.y = s.pos.y + seat + 0.78 - local;
+      const u = roomUses().find((x) => x.mark === ownerSeat);
+      ownerBody.sit({ pos: s.pos.clone(), yaw: s.yaw, height: seat, clip: u?.play || s.uses?.play || null });
+    } else ownerBody.sit(null);
     return true;
   }
   const eye = s.pos.clone().add(new THREE.Vector3(0, sits ? seat + 0.78 : 1.55, 0));  // a seated person's eyes over the cushion; standing, a person's
@@ -430,6 +438,11 @@ function seatCamera() {
 window.__takeSeat = takeSeat;
 // Who can be put on a room's mark (#4784 35/39): the page's agent (a use the room offers it), each meeting guest with
 // the mark's clip, and you (a viewer seat: sitting there; any other mark: standing there). Each with what it does.
+// A mark you can sit on: a viewer's seat, or one the agent sits on (#4784 223: "I should be able to sit in one too").
+function seatMark(m) {
+  const u = m?.uses || {};
+  return (m?.use || []).some((x) => x === 'viewer' || x === 'sit') || typeof u.seat_height_m === 'number' || /sit|seat|chair|stool|bench|sofa|couch/i.test(`${u.play || ''} ${u.node || ''}`);
+}
 function placeChoices(mark) {
   const out = [], label = (id) => stageSet.doc?.labels?.[id]?.label || stageSet.doc?.marks.find((m) => m.id === id)?.uses?.label || id.replace(/[-_]+/g, ' ');
   const u = roomUses().find((x) => x.mark === mark), agent = status?.agent || 'Agent';
@@ -439,7 +452,7 @@ function placeChoices(mark) {
     if (p || g.spot?.mark === mark) out.push({ who: g.name, label: g.spot?.mark === mark ? `${g.agent}: back in line` : `${g.agent}: ${p.label}`, fn: () => meeting.putOn(g, g.spot?.mark === mark ? null : mark).then(() => { $('room-uses').dataset.key = ''; fillRoomUses(); }) });
   }
   const m = stageSet.doc?.marks.find((x) => x.id === mark);
-  if (m) out.push({ who: 'me', label: ownerSeat === mark ? 'Me: leave' : (m.use || []).includes('viewer') ? `Me: sit at ${label(mark)}` : `Me: stand at ${label(mark)}`, fn: () => takeSeat(ownerSeat === mark ? null : mark) });
+  if (m) out.push({ who: 'me', label: ownerSeat === mark ? 'Me: leave' : seatMark(m) ? `Me: sit at ${label(mark)}` : `Me: stand at ${label(mark)}`, fn: () => takeSeat(ownerSeat === mark ? null : mark) });
   return out;
 }
 window.__placeChoices = (mark) => placeChoices(mark).map((c) => ({ who: c.who, label: c.label }));
@@ -980,6 +993,7 @@ function applyState() {
   $('zoom').value = state.zoom;
   $('look').checked = state.look_at_you;
   $('speak').checked = state.speak_replies;
+  $('voice-model').value = state.voice_model || '';
   fillGestures();
   motion?.props.setBody(state.avatars?.find((a) => a.id === vrmId));
   motion?.props.sync(state.props);
@@ -1198,8 +1212,10 @@ function postHeld() {
   api('POST', '/api/held', { held: list }).catch(() => { heldSent = null; });
 }
 // What happens in VR with the agent, told to its voice so it plays along (one short line, out loud).
+// Something that happened (a photo taken, a thing handed over): the voice knows it, and speaks of it only when the
+// owner next speaks (a reply of its own for each cost a reply each; the owner asked for fewer, 2026-12-04).
 function tellAgent(t) {
-  if (call?.dc?.readyState === 'open') voiceSay(call, { type: 'message', role: 'system', content: [{ type: 'input_text', text: t }] }, { type: 'response.create', response: { instructions: 'React to that in one short, playful sentence.' } });
+  if (call?.dc?.readyState === 'open') voiceSay(call, { type: 'message', role: 'system', content: [{ type: 'input_text', text: t }] }, null);
 }
 // The toys' ways into the room: where marker ink goes, a photo from a camera's lens, a print let out.
 // Photos and videos kept on the server (#4784 165-170): the camera toy's and the agent's.
@@ -1235,13 +1251,15 @@ async function capturesChanged() {
   if (box) {
     box.replaceChildren(...captures.slice(0, 40).map((c) => {
       const row = document.createElement('div'); row.className = 'cap';
-      const pic = c.kind === 'clip' ? Object.assign(document.createElement('video'), { src: `/api/captures/${c.id}`, preload: 'metadata', controls: true, muted: true }) : Object.assign(document.createElement('img'), { src: `/api/captures/${c.id}`, alt: capName(c), loading: 'lazy' });
+      const pic = c.kind === 'clip' ? Object.assign(document.createElement('video'), { src: `/api/captures/${c.id}#t=0.5`, preload: 'metadata', controls: true, muted: true }) : Object.assign(document.createElement('img'), { src: `/api/captures/${c.id}`, alt: capName(c), loading: 'lazy' });
       const what = document.createElement('span'); what.className = 'what'; what.textContent = `${capName(c)} · ${c.by === 'agent' ? status.agent || 'agent' : 'you'}${c.set ? ` · ${c.set}` : ''}`;
       const dl = Object.assign(document.createElement('a'), { href: `/api/captures/${c.id}`, download: c.file, textContent: 'Save', className: 'button' });
       const send = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Send to me' }); send.onclick = () => askSend(c);
       const look = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Show the agent' }); look.onclick = () => askLook(c);
       const del = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Delete' }); del.onclick = () => deleteCapture(c);
-      row.append(pic, what, dl, send, look, del);
+      const acts = document.createElement('div'); acts.className = 'acts'; acts.append(dl, send, look, del);
+      if (c.kind !== 'clip') pic.onclick = () => window.open(`/api/captures/${c.id}`, '_blank');
+      row.append(pic, what, acts);
       return row;
     }));
     if (!captures.length) box.textContent = 'None yet: in VR, Things › Camera (a quick trigger press takes a photo, holding it records a video).';
@@ -1257,10 +1275,27 @@ function capturesMenu(from = 'panel', page = 0) {
   if (!captures.length) return [{ label: 'No photos yet', fn: () => {} }, back];
   const per = 6, pages = Math.ceil(captures.length / per);
   const again = (items) => { vrMenu = { items }; vr.lastDrawn = ''; };
-  return [...captures.slice(page * per, page * per + per).map((c) => ({ label: capName(c), fn: () => again([
-    { label: 'View', fn: () => viewCapture(c) }, { label: 'Send to me', fn: () => askSend(c) }, { label: 'Show agent', fn: () => askLook(c) }, { label: 'Delete', fn: () => deleteCapture(c) },
+  return [...captures.slice(page * per, page * per + per).map((c) => ({ label: capName(c), image: thumbOf(c), badge: c.kind === 'clip' ? `▶ ${Math.round(c.seconds || 0)}s` : '', caption: capWhen(c), fn: () => again([
+    { label: 'View', image: thumbOf(c), caption: 'View in your hand', fn: () => viewCapture(c) }, { label: 'Send to me', fn: () => askSend(c) }, { label: 'Show agent', fn: () => askLook(c) }, { label: 'Delete', fn: () => deleteCapture(c) },
     { label: 'Back', fn: () => again(capturesMenu(from, page)) }]) })),
     ...(pages > 1 ? [{ label: `More ${page + 1}/${pages}`, fn: () => again(capturesMenu(from, (page + 1) % pages)) }] : []), back];
+}
+// A capture's picture for the VR panel: the photo, or a video's first frame; the panel is drawn again once it is in.
+const thumbs = new Map();
+function thumbOf(c) {
+  if (thumbs.has(c.id)) return thumbs.get(c.id);
+  const redraw = () => { if (vr) vr.lastDrawn = ''; };
+  let el;
+  if (c.kind === 'clip') {
+    const v = Object.assign(document.createElement('video'), { src: `/api/captures/${c.id}#t=0.5`, muted: true, preload: 'auto', playsInline: true });
+    el = document.createElement('canvas'); el.width = 0;
+    v.addEventListener('seeked', () => { el.width = v.videoWidth; el.height = v.videoHeight; el.getContext('2d').drawImage(v, 0, 0); redraw(); }, { once: true });
+    v.addEventListener('loadeddata', () => { try { v.currentTime = Math.min(0.5, (v.duration || 1) / 2); } catch { /* no seek */ } }, { once: true });
+  } else {
+    el = new Image(); el.onload = redraw; el.src = `/api/captures/${c.id}`;
+  }
+  thumbs.set(c.id, el);
+  return el;
 }
 let viewing = 0;
 window.__viewing = () => viewing;
@@ -1287,6 +1322,49 @@ function viewCapture(c) {
     v.addEventListener('loadedmetadata', () => { done(new THREE.VideoTexture(v), v.videoWidth / v.videoHeight); v.play().catch(() => { v.muted = true; v.play().catch(() => {}); }); }, { once: true });
   } else new THREE.TextureLoader().load(url, (t) => done(t, t.image.width / t.image.height), undefined, (e) => report('capture_failed', `view: ${e?.message || 'did not load'}`));
 }
+// What the owner drew with the marker, framed: a camera on the strokes from the side the owner stands (#4784 218),
+// or null when nothing is drawn.
+function inkCamera() {
+  const box = new THREE.Box3();
+  let n = 0;
+  hands.room().traverse((o) => { if (o.userData.ink && o.count) { o.computeBoundingBox?.(); if (o.boundingBox) { box.union(o.boundingBox.clone().applyMatrix4(o.matrixWorld)); n += o.count; } } });
+  if (!n || box.isEmpty()) return null;
+  const mid = box.getCenter(new THREE.Vector3()), size = box.getSize(new THREE.Vector3());
+  const eye = renderer.xr.isPresenting ? new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld) : camera.position.clone();
+  // Look at the drawing along its flattest axis, from the owner's side of it.
+  const axis = size.x <= size.y && size.x <= size.z ? new THREE.Vector3(1, 0, 0) : size.z <= size.y ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(0, 1, 0);
+  if (axis.dot(eye.clone().sub(mid)) < 0) axis.negate();
+  const c = new THREE.PerspectiveCamera(40, 4 / 3, 0.02, 50);
+  const span = Math.max(size.x, size.y, size.z, 0.2);
+  c.position.copy(mid).addScaledVector(axis, span * 1.6 + 0.15);
+  if (Math.abs(axis.y) > 0.9) c.up.set(0, 0, -1);
+  c.lookAt(mid);
+  c.updateMatrixWorld(true);
+  return c;
+}
+window.__inkCamera = () => !!inkCamera();
+// The strokes alone, dark on a white page, framed tight, so the writing reads (the room and the bodies stay out).
+function inkShot() {
+  const cam = inkCamera();
+  if (!cam) return null;
+  const page = new THREE.Scene();
+  page.background = new THREE.Color(0xffffff);
+  hands.room().traverse((o) => {
+    if (!o.userData.ink || !o.count) return;
+    const m = new THREE.InstancedMesh(o.geometry, new THREE.MeshBasicMaterial({ color: new THREE.Color(o.material.color).multiplyScalar(0.55) }), o.count);
+    m.count = o.count; m.instanceMatrix = o.instanceMatrix; m.frustumCulled = false;
+    m.matrixAutoUpdate = false; m.matrix.copy(o.matrixWorld); m.matrixWorld.copy(o.matrixWorld);
+    page.add(m);
+  });
+  // Tighter than the room photo: the drawing fills the frame.
+  const dir = cam.getWorldDirection(new THREE.Vector3()), box = new THREE.Box3();
+  page.traverse((o) => { if (o.isInstancedMesh) { o.computeBoundingBox(); box.union(o.boundingBox.clone().applyMatrix4(o.matrixWorld)); } });
+  const mid = box.getCenter(new THREE.Vector3()), size = box.getSize(new THREE.Vector3());
+  const span = Math.max(0.15, Math.hypot(size.x, size.y, size.z));
+  cam.position.copy(mid).addScaledVector(dir, -(span / 2) / Math.tan(THREE.MathUtils.degToRad(cam.fov / 2)) * 1.15);
+  cam.lookAt(mid); cam.updateMatrixWorld(true);
+  return { cam, scene: page };
+}
 // The view the page shows now, as a camera: in VR your eyes (the left one), else the page's own camera.
 function viewCamera() {
   if (!renderer.xr.isPresenting) return camera;
@@ -1298,6 +1376,7 @@ function viewCamera() {
 // The agent's ask for a photo or a video (avatar_capture take): from the view shown now, kept with its ask's id.
 async function captureFor(e) {
   const meta = { by: 'agent', request: e.request };
+  if (e.kind === 'ink') { const ink = inkShot(); await shooter.photo(ink?.cam || viewCamera(), meta, ink?.scene); return; }
   vrNote('capture', `${e.kind} for the agent`);
   if (e.kind === 'clip') { if (!shooter.startClip(viewCamera, meta, e.seconds || 5)) report('capture_failed', 'already recording'); return; }
   await shooter.photo(viewCamera(), meta);
@@ -1347,6 +1426,7 @@ function clearInk() { const dead = []; hands.room().traverse((o) => { if (o.user
 window.__vrMenuClear = () => { vrMenu = null; if (vr) vr.lastDrawn = ""; };
 window.__things = (page = 0) => thingsMenu(page).map((x) => x.label);
 window.__thing = (label) => { const x = [0, 1, 2, 3, 4, 5].flatMap((pg) => thingsMenu(pg)).find((t) => t.label === label); if (x) x.fn(); return !!x; };
+window.__vrOpen = (label) => { if (label === 'Photos') { vrMenu = { items: capturesMenu() }; if (vr) vr.lastDrawn = ''; return true; } return false; };
 
 // Things the agent picks up from the room (set.json grabbables): in its hand at the set's grip until put down; its
 // use_clip plays when it has it (the mug: mug-sip-idle). none puts everything down. A room change drops them.
@@ -1452,6 +1532,7 @@ $('look').addEventListener('change', () => patch({ look_at_you: $('look').checke
 $('idle-pick').addEventListener('change', () => patch({ idle: $('idle-pick').value }));
 for (const r of ['public', 'assistant']) $(`role-${r}`).addEventListener('change', () => patch({ roles: { [r]: $(`role-${r}`).value } }));
 $('voice-pick').addEventListener('change', () => { if ($('voice-pick').value) { speech.errored = false; $('voice-pick').classList.remove('wanted'); patch({ voice: $('voice-pick').value }); } });
+$('voice-model').addEventListener('change', () => patch({ voice_model: $('voice-model').value }).catch((e) => addMsg('error', e.message)));
 $('speak').addEventListener('change', () => { if (!$('speak').checked) stopSpeech(); patch({ speak_replies: $('speak').checked }); });
 // Your own motions: a .vrma, an .fbx, or a .zip with any number of them. A zip is opened here, so the
 // server only ever sees the clips themselves and checks each one.
@@ -1963,14 +2044,28 @@ function talkHealth(c) {
     const track = c.mic.getAudioTracks()[0];
     // The counts that say how a call went: turns heard, replies begun, finished and cut off, words transcribed.
     const k = (n) => kinds[n] || 0;
-    const ev = `heard ${k('input_audio_buffer.speech_started')}, transcribed ${k('conversation.item.input_audio_transcription.completed')}, replies ${k('response.created')}, cut ${c.cut || 0}, folded ${c.folded || 0}, held ${c.held || 0}, waiting ${c.afterReply?.length || 0}, tools ${k('response.function_call_arguments.done')}`;
+    const ev = `heard ${k('input_audio_buffer.speech_started')}, transcribed ${k('conversation.item.input_audio_transcription.completed')}, replies ${k('response.created')}, cut ${c.cut || 0}, trimmed ${c.trimmed || 0}, folded ${c.folded || 0}, held ${c.held || 0}, waiting ${c.afterReply?.length || 0}, tools ${k('response.function_call_arguments.done')}`;
     vrNote('talk_health', `${when}: mic${c.mic.getAudioTracks()[0] !== firstTrack ? ' (switched)' : ''} "${(track?.label || '?').slice(0, 40)}" ${track?.readyState}${track?.muted ? ' muted' : ''}${track?.enabled === false ? ' off' : ''}, peak ${peak}/128, ${ctx?.state || 'no ctx'}, channel ${c.dc?.readyState}, reply audio ${$('voice').paused ? 'paused' : 'playing'}, events ${ev || 'none'}`);
   };
   setTimeout(() => { if (call === c) send('20 s'); }, 20000);
   c.health = () => { clearInterval(timer); ctx?.close(); send('end'); };
 }
+// The voice keeps the recent turns only: every reply re-reads the whole conversation (its audio too), so a 40-minute
+// talk cost more with each reply (2026-12-04: 540 replies over 2 h 15 min). The agent keeps the full memory.
+const KEEP_ITEMS = Number(localStorage.getItem('avatarx.keepItems')) || 24;  // the setting is for tests
+function trimVoice(c, e) {
+  const it = e.item;
+  if (!c || !it?.id || !/^conversation\.item\.(added|created)$/.test(e.type)) return;
+  (c.items ||= []).push(it.id);
+  while (c.items.length > KEEP_ITEMS) {
+    const old = c.items.shift();
+    if (c.dc?.readyState === 'open') c.dc.send(JSON.stringify({ type: 'conversation.item.delete', item_id: old }));
+    c.trimmed = (c.trimmed || 0) + 1;
+  }
+}
 async function onVoiceEvent(e) {
   window.__voice?.events.push(e.type);
+  trimVoice(call, e);
   if (call?.kinds) call.kinds[e.type] = (call.kinds[e.type] || 0) + 1;
   if (call && e.type === 'input_audio_buffer.speech_started') call.heard = true;
   if (/speech_started|speech_stopped|response\.(created|done)|output_audio/.test(e.type)) lastVoice = performance.now();
@@ -1991,6 +2086,8 @@ async function onVoiceEvent(e) {
   if (call && e.type === 'response.done') { call.replying = false; flushSay(call); }
   // Already answering (the owner spoke again as a reply began): the new turn waits for it; nothing failed.
   if (e.type === 'error' && e.error?.code === 'conversation_already_has_active_response') return;
+  // An item already gone (trimmed twice, or never kept) is not a failure worth showing.
+  if (e.type === 'error' && (e.error?.param === 'item_id' || /item.*(not found|does not exist)/i.test(e.error?.message || ''))) { if (call) call.trimMiss = (call.trimMiss || 0) + 1; return; }
   if (e.type === 'error') { report('voice_error', e.error?.code || e.error?.type || 'error'); addMsg('error', e.error?.message || 'voice error'); }
   // A room is the page's own to change: at once, never queued behind the agent's turn (#4784 206).
   if (e.type === 'response.function_call_arguments.done' && e.name === 'go_to_room') {
@@ -2013,7 +2110,7 @@ async function onVoiceEvent(e) {
 // Now ask_agent is answered at once, the asks go to the agent one at a time in order, a repeat of one still under
 // way is not sent again, and each answer is spoken as it arrives.
 const asks = { queue: [], running: null };
-const QUICK_MS = 4000;
+const QUICK_MS = 12000;  // a "still on it" only for an answer that takes a while (fewer replies, 2026-12-04)
 window.__asks = () => ({ running: asks.running?.text || null, queued: asks.queue.map((q) => q.text) });
 const askKey = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 // Something for the voice to say: now if it is quiet, else after its own reply ends and the owner has stopped
@@ -2261,7 +2358,7 @@ vr = new VR({
     if (stageSet.group) stageSet.group.visible = true;
     placeCamera(); resize();
   },
-  actions: () => vrMenu ? [...vrMenu.items.map((c) => ({ label: c.label, fn: () => { vrMenu = null; c.fn(); } })), { label: 'Cancel', fn: () => { vrMenu = null; } }] : [
+  actions: () => vrMenu ? [...vrMenu.items.map((c) => ({ ...c, fn: () => { vrMenu = null; c.fn(); } })), { label: 'Cancel', fn: () => { vrMenu = null; } }] : [
     ...(meeting.on ? [{ label: meetStarting ? 'Connecting' : meeting.voice ? 'Stop' : 'Talk', fn: meetVoice }, { label: 'Leave', fn: toggleMeeting }]
       : [{ label: talkStarting ? 'Connecting' : call ? 'Stop' : 'Talk', fn: () => (talkStarting ? null : call ? stopTalk() : startTalk()) }, ...(meetGuests.length ? [{ label: 'Meet', fn: toggleMeeting }] : [])]),
     ...(call ? [{ label: call.muted ? 'Unmute' : 'Mute', fn: () => setMute(!call.muted) }] : []),
@@ -2359,6 +2456,7 @@ $('vr').addEventListener('click', async () => {
     let raw = 0; const count = () => { raw++; if (renderer.xr.getSession() === session && raw < 100000) session.requestAnimationFrame(count); };
     session?.requestAnimationFrame(count);
     const layer = session?.renderState.layers?.length ? 'projection layer' : session?.renderState.baseLayer ? 'XRWebGLLayer' : 'no layer';
+    handSeen.n = 0; handSeen.t = 0;
     vrNote('vr_started', `session in ${ms()} ms, ${session?.visibilityState}, try ${window.__vrRetried ? 2 : 1}`);
     setTimeout(() => {
       if (renderer.xr.getSession() !== session) return;
@@ -2385,15 +2483,48 @@ $('ar').addEventListener('click', () => {
 
 // --- meetings (meet.js): your other agents in this room ------------------
 // Where each of your hands is in VR, by side: the input source's own handedness, else the order they came in.
+// Your hands, [left, right], in the world: read from the headset this frame, by each source's own handedness (the
+// grip, else the hand's wrist, else the pointer). #4784 200/215: on a PC headset the arms stayed out in front and
+// stiff; three's controller slots need not match inputSources' order, and a hand's joints can keep a stale pose.
+const handSeen = { t: 0, n: 0 };
 function xrHands() {
-  const session = renderer.xr.getSession();
+  const session = renderer.xr.getSession(), frame = renderer.xr.getFrame?.(), ref = renderer.xr.getReferenceSpace?.();
   if (!session || !vr) return [null, null];
-  const out = [null, null];
-  [...session.inputSources].forEach((src, i) => {
-    const at = vr.handAt(i);
-    const side = src.handedness === 'left' ? 0 : src.handedness === 'right' ? 1 : i;
-    if (at && side < 2) out[side] = at;
-  });
+  const out = [null, null], how = [null, null];
+  const parent = vr.camera?.parent || vr.rig;
+  parent?.updateMatrixWorld?.();
+  if (frame && ref) {
+    for (const src of session.inputSources) {
+      const side = src.handedness === 'left' ? 0 : src.handedness === 'right' ? 1 : -1;
+      if (side < 0 || out[side]) continue;
+      let pose = null, kind = '';
+      if (src.gripSpace) { pose = frame.getPose(src.gripSpace, ref); kind = 'grip'; }
+      if (!pose && src.hand?.get?.('wrist') && frame.getJointPose) { pose = frame.getJointPose(src.hand.get('wrist'), ref); kind = 'wrist'; }
+      if (!pose && src.targetRaySpace) { pose = frame.getPose(src.targetRaySpace, ref); kind = 'ray'; }
+      if (!pose) continue;
+      const p = pose.transform.position;
+      const at = new THREE.Vector3(p.x, p.y, p.z);
+      if (parent) at.applyMatrix4(parent.matrixWorld);
+      out[side] = at; how[side] = kind;
+    }
+  }
+  // No frame to read (between frames): three's objects, as before.
+  if (!out[0] && !out[1]) {
+    [...session.inputSources].forEach((src, i) => {
+      const at = i < 2 ? vr.handAt(i) : null;
+      const side = src.handedness === 'left' ? 0 : src.handedness === 'right' ? 1 : i;
+      if (at && side < 2 && !out[side]) { out[side] = at; how[side] = 'three'; }
+    });
+  }
+  // What the body follows, in the log: every 15 s for the first two minutes of a session.
+  const now = performance.now();
+  if (handSeen.n < 8 && now - handSeen.t > 15000) {
+    handSeen.t = now; handSeen.n++;
+    const eye = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
+    const srcs = [...session.inputSources].map((s) => `${s.handedness}${s.gripSpace ? '+grip' : ''}${s.hand ? '+hand' : ''}`).join(' ');
+    const gap = (i) => { const h = ownerBody?.handAtNow?.(i ? 'right' : 'left'); return h && out[i] ? h.distanceTo(out[i]).toFixed(2) : '-'; };
+    vrNote('owner_hands', `sources [${srcs}] | left ${how[0] || 'none'} ${out[0] ? out[0].distanceTo(eye).toFixed(2) + ' m from eyes' : ''}, gap ${gap(0)} | right ${how[1] || 'none'} ${out[1] ? out[1].distanceTo(eye).toFixed(2) + ' m from eyes' : ''}, gap ${gap(1)} | body ${ownerBody?.vrm ? 'on' : 'none'}${ownerBody?.armStretch ? ' stretch ' + ownerBody.armStretch.toFixed(2) : ''}`);
+  }
   return out;
 }
 // In VR and AR the avatars stand as tall as you (from the headset's height; sitting, a standing adult is assumed),
