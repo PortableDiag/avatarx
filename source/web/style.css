@@ -114,3 +114,10 @@ body.render #app, body.render #gate { display: none !important; }
 #pointing #pointing-who button { padding: 4px 10px; border: 1px solid #22d3ee; border-radius: 14px; background: rgba(8, 47, 73, 0.7); color: #a5f3fc; }
 #pointing { flex-wrap: wrap; }
 #pointing button { background: none; border: 0; color: inherit; cursor: pointer; padding: 0 4px; }
+
+/* Captures: a row each, its picture, when and who, and what to do with it. */
+.captures { display: flex; flex-direction: column; gap: 8px; max-height: 320px; overflow-y: auto; }
+.captures .cap { display: flex; gap: 8px; align-items: center; }
+.captures .cap img, .captures .cap video { width: 96px; height: 72px; object-fit: cover; border-radius: 6px; background: #000; }
+.captures .cap .what { flex: 1; font-size: 13px; }
+.captures .cap button, .captures .cap a { font-size: 12px; padding: 4px 8px; }

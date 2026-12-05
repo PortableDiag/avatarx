@@ -233,7 +233,7 @@ def avatar_wear(args: dict, **kw) -> str:
             st = json.loads(_call("GET", "/agent/v1/state"))
         except ValueError:
             return json.dumps({"error": "the AvatarX server did not answer"})
-        return json.dumps({"worn": st.get("worn") or [], "props": [p.get("name") for p in st.get("props") or [] if isinstance(p, dict)],
+        return json.dumps({"worn": st.get("worn") or [], "in_hands": st.get("held") or [], "props": [p.get("name") for p in st.get("props") or [] if isinstance(p, dict)],
                            "how": "avatar_wear prop=<name> puts it on (it stays on through every move, room and talk); off=true takes that one off; prop=none takes all off."})
     if not _owner_turn(kw.get("turn_id", "")):
         return REFUSED
@@ -253,10 +253,87 @@ def avatar_grab(args: dict, **kw) -> str:
             return json.dumps({"error": "the AvatarX server did not answer"})
         doc = next((x for x in st.get("sets") or [] if x.get("id") == st.get("background")), None)
         return json.dumps({"room": (doc or {}).get("title"), "things": [g.get("label") or g.get("node") for g in (doc or {}).get("grabbables") or []],
-                           "how": "avatar_grab thing=<one of them> picks it up into your hand; thing=none puts everything down."})
+                           "in_hands": st.get("held") or [],
+                           "how": "in_hands is what you hold now (things you picked up and things the owner handed you, by hand). avatar_grab thing=<one of the room's things> picks it up into your hand; thing=none puts everything down."})
     if not _owner_turn(kw.get("turn_id", "")):
         return REFUSED
     return _call("POST", "/agent/v1/grab", {"thing": thing})
+
+
+def _capture_path(data: bytes, ext: str) -> str:
+    """A capture into Hermes's own media cache (a MEDIA: tag is delivered from there): photos as images, videos as videos."""
+    try:
+        from gateway.platforms import base
+        if ext in (".jpg", ".png"):
+            return base.cache_image_from_bytes(data, ext)
+        return base.cache_video_from_bytes(data, ext)
+    except Exception:
+        import time
+        d = os.path.join(os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes"), "cache", "images" if ext in (".jpg", ".png") else "videos")
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, f"avatarx_capture_{int(time.time() * 1000)}{ext}")
+        with open(p, "wb") as f:
+            f.write(data)
+        return p
+
+
+def _capture_row(c: dict) -> dict:
+    import time
+    row = {"id": c.get("id"), "kind": "video" if c.get("kind") == "clip" else "photo", "by": c.get("by"), "room": c.get("set") or None,
+           "taken": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(c.get("taken_at") or 0)))}
+    if c.get("seconds"):
+        row["seconds"] = c["seconds"]
+    return row
+
+
+def avatar_capture(args: dict, **kw) -> str:
+    """Photos and videos from the page's cameras (#4784 165-170): take one, list them, send one to the owner, delete one."""
+    action = str(args.get("action") or "list").strip().lower()
+    if action == "list":
+        try:
+            caps = json.loads(_call("GET", "/agent/v1/captures")).get("captures") or []
+        except ValueError:
+            return json.dumps({"error": "the AvatarX server did not answer"})
+        return json.dumps({"captures": [_capture_row(c) for c in caps[:20]], "count": len(caps),
+                           "how": "newest first. action=send id=<id> (or id=newest, kind=photo|video for the newest of a kind) gives the file to put in your reply; action=take kind=photo|video seconds=<1-30> takes one now from the page's view; action=delete id=<id>."})
+    if not _owner_turn(kw.get("turn_id", "")):
+        return REFUSED
+    kind = "clip" if str(args.get("kind") or "").lower() in ("video", "clip") else "photo"
+    if action == "take":
+        seconds = max(1.0, min(30.0, float(args.get("seconds") or 5)))
+        try:
+            meta = json.loads(_call("POST", "/agent/v1/capture", {"kind": kind, "seconds": seconds}, timeout=seconds + 40))
+        except ValueError:
+            return json.dumps({"error": "the AvatarX server did not answer"})
+        if meta.get("error"):
+            return json.dumps(meta)
+        args = {"id": meta.get("id")}
+        action = "send"
+    if action in ("send", "get"):
+        want = str(args.get("id") or "newest").strip()
+        try:
+            caps = json.loads(_call("GET", "/agent/v1/captures")).get("captures") or []
+        except ValueError:
+            return json.dumps({"error": "the AvatarX server did not answer"})
+        if want in ("newest", "latest", "last", ""):
+            pick = next((c for c in caps if not args.get("kind") or c.get("kind") == kind), None)
+        else:
+            pick = next((c for c in caps if c.get("id") == want), None)
+        if not pick:
+            return json.dumps({"error": f"no capture {want!r}" if want not in ("newest", "latest", "last", "") else "there are no captures yet", "captures": [_capture_row(c) for c in caps[:10]]})
+        data = _call("GET", f"/agent/v1/captures/{pick['id']}", timeout=120, raw=True)
+        if isinstance(data, str):
+            return data
+        ext = "." + str(pick.get("file") or "x.jpg").rsplit(".", 1)[-1]
+        path = _capture_path(data, ext)
+        return json.dumps({"capture": _capture_row(pick), "send": f"MEDIA:{path}",
+                           "how": "put the send line on its own line in your reply: the owner gets the file in this chat."})
+    if action == "delete":
+        want = str(args.get("id") or "").strip()
+        if not want:
+            return json.dumps({"error": "delete needs id=<a capture's id> (action=list shows them)"})
+        return _call("DELETE", f"/agent/v1/captures/{want}")
+    return json.dumps({"error": f"no action {action!r}: list, take, send or delete"})
 
 
 def _video_path(data: bytes) -> str:
@@ -400,8 +477,16 @@ WEAR = {"name": "avatar_wear",
         "description": "Wear a prop you have until told to take it off, as the owner asks: put on the crown, carry the mug, wear the mask. It stays on through every move, room and talk; off=true takes that one off, prop=none takes everything off. Leave prop out to hear what you wear and could wear. Owner's own turn only.",
         "parameters": {"type": "object", "properties": {"prop": {"type": "string", "description": "the prop's name (king_crown, mug...) or none"}, "off": {"type": "boolean", "description": "true to take this one off"}}}}
 
+CAPTURE = {"name": "avatar_capture",
+           "description": "Photos and videos taken with the page's cameras: the owner's camera in VR (a quick trigger press is a photo, holding it records a video) and ones you take. action=list shows them, newest first; action=send id=<id> or id=newest (kind=photo|video) gives you the file to send the owner in this chat; action=take kind=photo|video seconds=<1-30> takes one now from the view the page shows (in VR, where the owner is looking) and gives it to send; action=delete id=<id> deletes one. Use it when the owner asks you to take a picture, send them a picture or video, or clear some out. Owner's own turn only, except list.",
+           "parameters": {"type": "object", "properties": {
+               "action": {"type": "string", "enum": ["list", "take", "send", "delete"]},
+               "id": {"type": "string", "description": "a capture's id from list, or newest"},
+               "kind": {"type": "string", "enum": ["photo", "video"]},
+               "seconds": {"type": "number", "description": "a video's length to take, 1-30"}}}}
+
 GRAB = {"name": "avatar_grab",
-        "description": "Pick up something in the room you are in, as the owner asks: the newspaper, the mug, the book. It goes into your hand (and you use it when there is a move for it: sip the mug) until you put it down; thing=none puts everything down. Leave thing out to hear what this room has to pick up. Owner's own turn only.",
+        "description": "Pick up something in the room you are in, as the owner asks: the newspaper, the mug, the book. It goes into your hand (and you use it when there is a move for it: sip the mug) until you put it down; thing=none puts everything down. Leave thing out to hear what this room has to pick up and what you hold now (in_hands, by hand: also what the owner handed you in VR; check it when they say you are holding something). Owner's own turn only.",
         "parameters": {"type": "object", "properties": {"thing": {"type": "string", "description": "the thing's name (newspaper, mug...) or none"}}}}
 
 PAIR_LULL = {"name": "avatar_pair_lull", "description": "When the owner asks to dance in Lull, pair with Lull, or see you in their music player: a link to send them, as it is, in this chat. They tap it on their phone and Lull shows you dancing to their music. Owner's own turn only.",
@@ -428,5 +513,5 @@ def register(ctx) -> None:
                                "your page's address and the phone app. Read it when the owner asks about any of these.")
         except Exception as e:  # an older Hermes, or a clash: the tools still work without it
             print(f"avatarx: skill not registered: {e}", file=sys.stderr)
-    for schema, fn, emoji in ((MEET_INVITE, avatar_meet_invite, "🤝"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (VIDEO, avatar_video, "🎬")):
+    for schema, fn, emoji in ((MEET_INVITE, avatar_meet_invite, "🤝"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (CAPTURE, avatar_capture, "📷"), (VIDEO, avatar_video, "🎬")):
         ctx.register_tool(name=schema["name"], toolset="avatarx", schema=schema, handler=fn, check_fn=_available, emoji=emoji)

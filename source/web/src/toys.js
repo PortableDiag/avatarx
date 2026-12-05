@@ -77,7 +77,8 @@ function marker(ctx) {
   };
 }
 
-// The trigger takes a photo of what the lens sees; it comes out of the top as a print you can take and throw.
+// A quick trigger press takes a photo of what the lens sees: kept (Captures) and out of the top as a print you can
+// take and throw. Held, it records a video while held (a red light on it), kept when let go (#4784 169).
 function camera(ctx) {
   const obj = new THREE.Group();
   obj.add(new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.085, 0.06), mat(0xe9e4da)));
@@ -88,12 +89,12 @@ function camera(ctx) {
   obj.add(lens, flash);
   const eye = new THREE.PerspectiveCamera(55, 4 / 3, 0.05, 80);
   eye.position.z = -0.06; eye.rotation.y = 0; obj.add(eye);
-  return {
-    obj, label: 'camera',
-    use(press) {
-      if (!press) return;
-      flash.material.color.set(0xffffff); setTimeout(() => flash.material.color.set(0xbfbfbf), 120);
-      const tex = ctx.snap(eye);
+  const red = new THREE.Mesh(new THREE.SphereGeometry(0.006, 8, 6), new THREE.MeshBasicMaterial({ color: 0x441111 }));
+  red.position.set(-0.045, 0.034, -0.031); obj.add(red);
+  let hold = null, recording = false;
+  const photo = () => {
+    flash.material.color.set(0xffffff); setTimeout(() => flash.material.color.set(0xbfbfbf), 120);
+    Promise.resolve(ctx.photo(eye)).then((tex) => {
       if (!tex) return;
       const print = new THREE.Group();
       print.add(new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.12, 0.002), mat(0xfafafa)));
@@ -101,6 +102,18 @@ function camera(ctx) {
       pic.position.set(0, 0.012, 0.0015);
       print.add(pic);
       ctx.print(print, obj);
+    });
+  };
+  return {
+    obj, label: 'camera',
+    use(press) {
+      if (press) {
+        clearTimeout(hold);
+        hold = setTimeout(() => { hold = null; recording = ctx.startClip(eye); if (recording) red.material.color.set(0xff2020); }, 350);
+        return;
+      }
+      if (hold) { clearTimeout(hold); hold = null; photo(); return; }
+      if (recording) { recording = false; red.material.color.set(0x441111); ctx.stopClip(); }
     },
   };
 }

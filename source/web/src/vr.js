@@ -78,6 +78,7 @@ export class VR {
     this.tex = new THREE.CanvasTexture(c);
     this.tex.colorSpace = THREE.SRGBColorSpace;
     this.panel = new THREE.Mesh(new THREE.PlaneGeometry(PANEL_W, PANEL_H), new THREE.MeshBasicMaterial({ map: this.tex, transparent: true, side: THREE.DoubleSide }));
+    this.panel.userData.ui = true;
     this.panel.position.set(0.95, 1.3, 0.55);
     this.panel.lookAt(0, 1.3, 1.5);
     this.world.add(this.panel);
@@ -88,6 +89,7 @@ export class VR {
       const con = this.renderer.xr.getController(i);
       const ray = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -1)]), new THREE.LineBasicMaterial({ color: 0x22d3ee }));
       ray.scale.z = 3;
+      ray.userData.ui = true;  // headset furniture: not in a photo (capture.js)
       con.add(ray);
       con.userData.ray = ray;
       // The trigger: a toy held in that hand uses it (unless the ray is on the panel); else press or point.
@@ -99,7 +101,9 @@ export class VR {
       this.rig.add(con);
       const grip = this.renderer.xr.getControllerGrip(i);
       // A plain marker: the browser's own controller models come from a CDN the page's policy refuses.
-      grip.add(new THREE.Mesh(new THREE.SphereGeometry(0.018, 12, 12), new THREE.MeshStandardMaterial({ color: 0xa78bfa })));
+      const dot = new THREE.Mesh(new THREE.SphereGeometry(0.018, 12, 12), new THREE.MeshStandardMaterial({ color: 0xa78bfa }));
+      dot.userData.ui = true;
+      grip.add(dot);
       this.rig.add(grip);
       return con;
     });

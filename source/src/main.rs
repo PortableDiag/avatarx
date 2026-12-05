@@ -7,6 +7,7 @@ mod acme;
 mod agent;
 mod api;
 mod auth;
+mod captures;
 mod config;
 mod meet;
 mod relay;

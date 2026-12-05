@@ -1,0 +1,98 @@
+// Photos and videos from a camera in the scene (#4784 165-170): a view drawn into a canvas, kept on the server as a
+// JPEG or a WebM (POST /api/captures), where the owner manages them and the agent lists, fetches and sends them.
+// The camera toy in VR uses it (a quick press a photo, held a video), and so does the agent's ask for one.
+import * as THREE from 'three';
+
+const PHOTO = [1280, 960], CLIP = [640, 480], FPS = 15, MAX_CLIP = 60;
+
+export class Shooter {
+  // o: { renderer, scene, upload(blob, meta) -> Promise, note(kind, text) }
+  constructor(o) {
+    Object.assign(this, o);
+    this.rec = null;
+  }
+
+  // The camera's view now, in a canvas (the scene drawn once more, outside the headset's own view).
+  draw(cam, [w, h], canvas = null) {
+    const rt = new THREE.WebGLRenderTarget(w, h); rt.texture.colorSpace = THREE.SRGBColorSpace;
+    const xrOn = this.renderer.xr.enabled, was = this.renderer.getRenderTarget();
+    const aspect = cam.aspect;
+    if (cam.isPerspectiveCamera && Math.abs(cam.aspect - w / h) > 1e-3) { cam.aspect = w / h; cam.updateProjectionMatrix(); }
+    cam.updateMatrixWorld(true);
+    const px = new Uint8Array(w * h * 4);
+    // The headset's own furniture (the panel, the rays, the hand dots) is not in the picture.
+    const hidden = [];
+    this.scene.traverse((o) => { if (o.userData.ui && o.visible) hidden.push(o); });
+    for (const o of hidden) o.visible = false;
+    this.renderer.xr.enabled = false;
+    try {
+      this.renderer.setRenderTarget(rt);
+      this.renderer.render(this.scene, cam);
+      this.renderer.readRenderTargetPixels(rt, 0, 0, w, h, px);
+    } finally {
+      this.renderer.setRenderTarget(was); this.renderer.xr.enabled = xrOn;
+      for (const o of hidden) o.visible = true;
+      if (cam.isPerspectiveCamera && cam.aspect !== aspect) { cam.aspect = aspect; cam.updateProjectionMatrix(); }
+    }
+    const c = canvas || Object.assign(document.createElement('canvas'), { width: w, height: h });
+    const g = c.getContext('2d');
+    const img = g.createImageData(w, h);
+    // Rows come bottom first.
+    for (let y = 0; y < h; y++) img.data.set(px.subarray((h - 1 - y) * w * 4, (h - y) * w * 4), y * w * 4);
+    g.putImageData(img, 0, 0);
+    return { canvas: c, rt };
+  }
+
+  // A photo: kept on the server; returns { texture (for a print), meta }.
+  async photo(cam, meta = {}) {
+    const { canvas, rt } = this.draw(cam, PHOTO);
+    const blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.9));
+    const kept = blob ? await this.upload(blob, meta).catch((e) => { this.note?.('capture_failed', e.message); return null; }) : null;
+    return { texture: rt.texture, meta: kept };
+  }
+
+  get recording() { return !!this.rec; }
+
+  // A video of what camFn() sees from now until stopClip (at most MAX_CLIP s, or `seconds`).
+  startClip(camFn, meta = {}, seconds = MAX_CLIP) {
+    if (this.rec || typeof MediaRecorder === 'undefined') return false;
+    const canvas = Object.assign(document.createElement('canvas'), { width: CLIP[0], height: CLIP[1] });
+    this.draw(camFn(), CLIP, canvas);
+    const stream = canvas.captureStream(FPS);
+    const type = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find((t) => MediaRecorder.isTypeSupported(t));
+    const mr = new MediaRecorder(stream, type ? { mimeType: type, videoBitsPerSecond: 2_500_000 } : undefined);
+    const parts = [];
+    mr.ondataavailable = (e) => { if (e.data?.size) parts.push(e.data); };
+    const rec = { mr, canvas, camFn, meta, t0: performance.now(), next: 0, max: Math.min(MAX_CLIP, seconds) };
+    rec.done = new Promise((res) => {
+      mr.onstop = async () => {
+        const secs = (performance.now() - rec.t0) / 1000;
+        const blob = new Blob(parts, { type: 'video/webm' });
+        res(blob.size ? await this.upload(blob, { ...meta, seconds: secs.toFixed(1) }).catch((e) => { this.note?.('capture_failed', e.message); return null; }) : null);
+      };
+    });
+    mr.start(1000);
+    this.rec = rec;
+    return true;
+  }
+
+  stopClip() {
+    const r = this.rec;
+    if (!r) return null;
+    this.rec = null;
+    if (r.mr.state !== 'inactive') r.mr.stop();
+    return r.done;
+  }
+
+  // Each frame: while recording, the view is drawn FPS times a second; the length cap ends it.
+  update() {
+    const r = this.rec;
+    if (!r) return;
+    const now = performance.now();
+    if ((now - r.t0) / 1000 >= r.max) { this.stopClip(); return; }
+    if (now < r.next) return;
+    r.next = now + 1000 / FPS;
+    const { rt } = this.draw(r.camFn(), CLIP, r.canvas);
+    rt.dispose();
+  }
+}

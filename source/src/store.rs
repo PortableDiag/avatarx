@@ -96,6 +96,10 @@ pub struct State {
     /// (#4784 96). Prop names, in the order put on.
     #[serde(default)]
     pub worn: Vec<String>,
+    /// What the agent holds in its hands now, as the page shows it (#4784 172): things taken from the room and
+    /// things the owner handed over in VR. [{hand: "right"|"left", thing, from: "room"|"owner"}]; the page says.
+    #[serde(default)]
+    pub held: Vec<serde_json::Value>,
 }
 
 /// The audiences an avatar can be assigned to, as the store names them (Bots & Borgs #2951 250).
@@ -126,6 +130,7 @@ impl Default for State {
             roles: BTreeMap::new(),
             puppet: BTreeMap::new(),
             worn: vec![],
+            held: vec![],
         }
     }
 }
@@ -245,7 +250,7 @@ impl Store {
         Ok(s)
     }
 
-    fn save(&self) -> Result<(), String> {
+    pub fn save(&self) -> Result<(), String> {
         let t = serde_json::to_vec_pretty(&self.state).map_err(|e| e.to_string())?;
         write_private(&self.dir.join("state.json"), &t)
     }
@@ -1165,8 +1170,9 @@ pub fn parse_attach(text: &str) -> Result<serde_json::Value, String> {
     let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("attach.json is not JSON: {e}"))?;
     let o = v.as_object().ok_or("attach.json is an object")?;
     let clips = placements(o.get("clips"), o, "clips")?;
-    if clips.is_empty() {
-        return Err("attach.json names no clips: a prop shows only while a clip it lists plays".into());
+    // No clips is allowed only for a prop that is held or worn (keep_on): it shows once given, or in your VR hand.
+    if clips.is_empty() && o.get("keep_on").map_or(true, |k| k.is_null()) {
+        return Err("attach.json names no clips and no keep_on: a prop shows only while a clip it lists plays".into());
     }
     let mut fits = serde_json::Map::new();
     if let Some(f) = o.get("fits") {
@@ -1254,6 +1260,12 @@ pub fn parse_attach(text: &str) -> Result<serde_json::Value, String> {
     // stand_in: "seat" | "table": furniture a clip brings for open ground, dropped where a room's own seat is used.
     let stand_in = o.get("stand_in").and_then(|x| x.as_str()).filter(|x| ["seat", "table"].contains(x)).map(|x| serde_json::json!(x)).unwrap_or(serde_json::Value::Null);
     Ok(serde_json::json!({ "clips": clips, "fits": fits, "unsupported": unsupported, "families": families, "keep_on": keep_on, "stand_in": stand_in }))
+}
+
+/// A prop that is furniture (a seat or a table a clip stands on the ground), never worn: its store stand_in,
+/// or by name, unless the store gives it a way to be worn (keep_on).
+pub fn furniture(p: &serde_json::Value) -> bool {
+    p["keep_on"].is_null() && (!p["stand_in"].is_null() || p["name"].as_str().is_some_and(|n| matches!(n, "chair" | "stool" | "seat" | "desk" | "table" | "bench" | "sofa")))
 }
 
 /// Store a prop's model (a .glb, not an avatar or a clip) or its attach.json, told apart by content.
@@ -2126,6 +2138,15 @@ mod tests {
         assert!(prop_build(&d, "santa_hat", "santa_hat_sb").is_some() && prop_build(&d, "santa_hat", "../x").is_none() && prop_build(&d, "santa_hat", "santa_hat_lb").is_none());
         assert!(receive_prop(&d, "x", &mut br#"{"clips":{"a":{"file":7}}}"#.as_slice()).unwrap_err().contains("file"));
         assert!(remove_prop(&d, "santa_hat") && prop_build(&d, "santa_hat", "santa_hat_sb").is_none(), "removing a prop takes its builds");
+    }
+
+    #[test]
+    fn a_held_prop_needs_no_clips() {
+        // Bots & Borgs 0.89.3: a ball has only keep_on (held on the right palm, a grip and a hold clip).
+        let ball = r#"{"keep_on":{"slot":"hand_right","hand":"right","held":true,"placements":{"standard":{"bone":"rightHand","position":[0.02,0.05,0.03],"rotation":[0,0,0],"quaternion":[0,0,0,1],"grip":{},"hold_clip":{"clip":"prop-hold-out","file":"prop-hold-out.vrma","pack":"vrm-misc-props"}},"broad":{"bone":"rightHand","position":[0.02,0.06,0.03],"rotation":[0,0,0]}}}}"#;
+        let a = parse_attach(ball).unwrap();
+        assert_eq!(a["keep_on"]["slot"], "hand_right");
+        assert!(a["clips"].as_object().unwrap().is_empty());
     }
 
     #[test]

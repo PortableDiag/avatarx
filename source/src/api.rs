@@ -444,6 +444,29 @@ fn handle(app: &App, req: tiny_http::Request) {
         ("POST", "/agent/v1/use") => room_use(app, req),
         ("POST", "/agent/v1/wear") | ("POST", "/api/wear") => wear(app, req),
         ("POST", "/agent/v1/grab") | ("POST", "/api/grab") => grab(app, req),
+        ("POST", "/api/held") => held(app, req),
+        // Captures (#4784 165-170): the page keeps photos and videos; the agent lists, fetches, deletes and asks.
+        ("POST", "/api/captures") => capture_upload(app, req, &url),
+        ("GET", "/api/captures") | ("GET", "/agent/v1/captures") => send(req, 200, json!({ "captures": crate::captures::list(&app.data) })),
+        ("POST", "/agent/v1/capture") => capture_ask(app, req),
+        ("GET", p) if p.starts_with("/api/captures/") || p.starts_with("/agent/v1/captures/") => {
+            match crate::captures::file(&app.data, p.rsplit('/').next().unwrap_or("")).and_then(|(f, ct)| std::fs::File::open(f).ok().map(|f| (f, ct))) {
+                Some((f, ct)) => {
+                    let r = with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", &ct)).with_header(h("Cache-Control", "private, max-age=86400"));
+                    let _ = req.respond(r);
+                }
+                None => err(req, 404, "no such capture"),
+            }
+        }
+        ("DELETE", p) if p.starts_with("/api/captures/") || p.starts_with("/agent/v1/captures/") => {
+            if crate::captures::remove(&app.data, p.rsplit('/').next().unwrap_or("")) {
+                log("capture deleted", p.rsplit('/').next().unwrap_or(""));
+                broadcast(app, json!({ "type": "captures" }));
+                send(req, 200, json!({ "ok": true }))
+            } else {
+                err(req, 404, "no such capture")
+            }
+        }
         ("POST", "/agent/v1/video") => video(app, req),
         ("GET", p) if p.starts_with("/render/") => render_link(app, req, p),
         ("GET", p) if p.starts_with("/api/render/") && p.ends_with("/audio") => render_audio(app, req, p),
@@ -1304,6 +1327,10 @@ fn wear(app: &App, mut req: tiny_http::Request) {
             return err(req, 400, &format!("no prop {asked:?}: one of {}", have.join(", ")));
         };
         let name = p["name"].as_str().unwrap_or("").to_string();
+        // Furniture (a seat or a table a clip brings) is not worn: it stands where its clip has it (#4784 159).
+        if v["off"].as_bool() != Some(true) && store::furniture(p) {
+            return err(req, 400, &format!("{name} is furniture, not worn: it comes with the clips that use it (sit with a seated clip, or use a room's seat)"));
+        }
         if v["off"].as_bool() == Some(true) {
             worn.retain(|n| n != &name);
         } else if !worn.contains(&name) {
@@ -1343,6 +1370,75 @@ fn grab(app: &App, mut req: tiny_http::Request) {
     log("grab", &node);
     broadcast(app, json!({ "type": "grab", "thing": node }));
     send(req, 200, json!({ "ok": true, "thing": node, "use_clip": g["use_clip"] }))
+}
+
+/// The page keeps a capture: ?by=owner|agent&set=<room>&request=<the agent's ask>&seconds=<a video's length>.
+fn capture_upload(app: &App, mut req: tiny_http::Request, url: &str) {
+    let mut buf = Vec::new();
+    if req.as_reader().take(crate::captures::MAX_CLIP + 1).read_to_end(&mut buf).is_err() {
+        return err(req, 400, "the capture did not arrive");
+    }
+    let q = |k: &str| query_param(url, k).unwrap_or_default();
+    match crate::captures::save(&app.data, &buf, &q("by"), &q("set"), &q("request"), q("seconds").parse().ok()) {
+        Ok(meta) => {
+            log("capture", &format!("{} {} by {}", meta["kind"].as_str().unwrap_or(""), meta["id"].as_str().unwrap_or(""), meta["by"].as_str().unwrap_or("")));
+            broadcast(app, json!({ "type": "captures", "new": meta }));
+            send(req, 200, meta)
+        }
+        Err(e) => err(req, 400, &e),
+    }
+}
+
+/// The agent asks the page for a capture: {kind: "photo"|"clip", seconds?: 1-30}. The page shoots from the view it
+/// shows (in VR, where the owner's eyes are) and keeps it; this answers with it once kept, or says the page is shut.
+fn capture_ask(app: &App, mut req: tiny_http::Request) {
+    let v = match read_json(&mut req) {
+        Ok(v) => v,
+        Err(e) => return err(req, 400, &e),
+    };
+    let kind = if v["kind"].as_str() == Some("clip") || v["kind"].as_str() == Some("video") { "clip" } else { "photo" };
+    let seconds = if kind == "clip" { v["seconds"].as_f64().unwrap_or(5.0).clamp(1.0, 30.0) } else { 0.0 };
+    if app.subs.lock().unwrap().is_empty() {
+        return err(req, 409, "no page is open to take it: the owner opens the AvatarX page (or is in VR) first");
+    }
+    let request = match crate::config::random_hex(4) {
+        Ok(r) => r,
+        Err(e) => return err(req, 500, &e),
+    };
+    log("capture asked", &format!("{kind} {seconds}s {request}"));
+    broadcast(app, json!({ "type": "capture", "kind": kind, "seconds": seconds, "request": request }));
+    let until = std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds + 25.0);
+    while std::time::Instant::now() < until {
+        if let Some(meta) = crate::captures::list(&app.data).into_iter().find(|m| m["request"] == request.as_str()) {
+            return send(req, 200, meta);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    err(req, 504, "the page did not send the capture back in time")
+}
+
+/// The page tells what the agent holds now (#4784 172), so the agent's state can say: up to 4, short names.
+fn held(app: &App, mut req: tiny_http::Request) {
+    let v = match read_json(&mut req) {
+        Ok(v) => v,
+        Err(e) => return err(req, 400, &e),
+    };
+    let Some(list) = v["held"].as_array() else { return err(req, 400, "held is a list") };
+    let clean = |s: &Value, max: usize| s.as_str().map(|x| x.chars().take(max).collect::<String>()).unwrap_or_default();
+    let out: Vec<Value> = list.iter().take(4).filter_map(|h| {
+        let hand = clean(&h["hand"], 8);
+        let thing = clean(&h["thing"], 60);
+        (["right", "left"].contains(&hand.as_str()) && !thing.is_empty())
+            .then(|| json!({ "hand": hand, "thing": thing, "from": if h["from"].as_str() == Some("room") { "room" } else { "owner" } }))
+    }).collect();
+    let mut s = app.store.lock().unwrap();
+    if s.state.held != out {
+        s.state.held = out.clone();
+        let _ = s.save();
+        drop(s);
+        log("held", &out.iter().map(|h| format!("{}:{}", h["hand"].as_str().unwrap_or(""), h["thing"].as_str().unwrap_or(""))).collect::<Vec<_>>().join(","));
+    }
+    send(req, 200, json!({ "ok": true, "held": out }))
 }
 
 /// Use a room prop in the set showing now (sit in its chair, play its deck): `{"mark": id}`, or `"none"` to stand up.

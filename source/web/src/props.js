@@ -215,6 +215,8 @@ export class Props {
     if (this.wornCache.has(key)) return this.wornCache.get(key);
     const strip = (x) => { if (!x) return null; const { show, when, prop_anim, put_on, take_off, broad, ...rest } = x; return rest; };
     let at = null;
+    // Furniture is not worn (a chair stands where its clip has it, never at the hand): a saved worn chair shows nothing.
+    if (!p.keep_on && (p.stand_in || /^(chair|stool|seat|desk|table|bench|sofa)$/.test(p.name))) { this.wornCache.set(key, null); return null; }
     if (p.keep_on?.placement) {
       const seat = this.store && Object.values(p.families || {}).find((f) => f.bodies?.includes(this.store));
       if (seat) { const { bodies, ...own } = seat; at = { ...strip(p.keep_on.placement), ...own }; } else at = strip(p.keep_on.placement);

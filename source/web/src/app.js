@@ -20,6 +20,7 @@ import { Film } from './film.js';
 import { Hands } from './hands.js';
 import { TOYS, makeToy } from './toys.js';
 import { loadModel } from './props.js';
+import { Shooter } from './capture.js';
 import { wearLook, closeOpenShells } from './look.js';
 import { attach as puppetAttach, connect as puppetConnect } from './vendor/bnb-puppet-1.1.0.js';
 
@@ -321,9 +322,11 @@ window.__grip = async (name, seconds = motion?.idleDur || 5, who = 'self') => {
 };
 // A room prop's fit for the page's own body (fit.js; a meeting's guests have their own).
 const ownFit = fitState(), seatFit = ownFit.seat, reachFit = ownFit.reach;
+// On a room's own seat (a mark with a node to sit on, or a seat height): a clip's stand-in chair is not shown there.
+function onRoomSeat() { return !!(roomUse && (roomUse.seat != null || (roomUse.node && /sit|seat|chair|stool|bench|sofa|couch/i.test(`${roomUse.play} ${roomUse.node}`)))); }
 function fitSeat(dt) {
   ownFit.seatObj = roomUse?.node ? stageSet.nodeObject(roomUse.node) : null;
-  if (motion?.props) motion.props.roomSeat = !!(roomUse?.node && roomUse.seat != null);
+  if (motion?.props) motion.props.roomSeat = onRoomSeat();
   fitUse(ownFit, vrm, motion, roomUse, dt);
   window.__seatFit = ownFit.seatInfo;
   window.__reachFit = ownFit.reachInfo;
@@ -519,6 +522,7 @@ window.__pointAtNode = (name) => {
   const v = new THREE.Box3().setFromObject(o).getCenter(new THREE.Vector3()).project(camera);
   return window.__pointAt(v.x, v.y);
 };
+window.__nodeBox = (name) => { const o = stageSet.nodesNamed(name)[0]; if (!o) return null; const bb = new THREE.Box3().setFromObject(o); return [bb.min.toArray(), bb.max.toArray()].map((v) => v.map((x) => +x.toFixed(3))); };
 window.__nodeAt = (name) => { const o = stageSet.group?.getObjectByName(name); return o ? new THREE.Box3().setFromObject(o).getCenter(new THREE.Vector3()).toArray() : null; };
 window.__idle = () => motion?.idleName || '';
 window.__standHips = () => (motion?.hipsRest?.y || 0) * (vrm?.scene.scale.y || 1);
@@ -617,7 +621,7 @@ function setBackground(name) {
   if (RENDER && renderJob?.background) name = renderJob.background;
   const set = (state.sets || []).find((x) => x.id === name);
   if (stageSet.doc?.id !== set?.id) hands?.clear();
-  if (grabs.size && stageSet.doc?.id !== set?.id) { for (const h of grabs.values()) h.frame.parent?.remove(h.frame); grabs.clear(); }  // the old room's things go with it
+  if (grabs.size && stageSet.doc?.id !== set?.id) { for (const h of grabs.values()) h.frame.parent?.remove(h.frame); grabs.clear(); postHeld(); }  // the old room's things go with it
   showSet(set);
   if (set) return;
   vr?.floorFor(BACKGROUNDS[name] !== undefined ? name : 'picture');
@@ -859,6 +863,7 @@ function animate() {
   music_.beat = sound.beat;
   const head = vr?.update(dt) || null;
   hands.step(dt);
+  shooter.update();
   fitToViewer(head);
   // In AR your own floor is the floor: no patch of ours on it.
   placeShadow(ownShadow, vrm, !vr?.ar && !stageSet.shadow);  // a set draws its own under this body
@@ -897,6 +902,8 @@ function animate() {
     if (level === 0 && performance.now() < textMouthUntil) level = 0.25 + 0.2 * Math.abs(Math.sin(t * 11));
     mouthLevel += (level - mouthLevel) * Math.min(1, dt * 18);
     motion.thinkingOn = thinking;
+    // Before the props are placed this frame (#4784 168: the clip's chair flickered in as the loop turned over).
+    if (motion.props) motion.props.roomSeat = onRoomSeat();
     motion.update(dt, mouthLevel, look);
     fitSeat(dt);
     if (em) {
@@ -1097,7 +1104,7 @@ const adventure = new Adventure({
   say: (t) => addMsg('note', t),
   tell: (t) => { if (call?.dc?.readyState === 'open') voiceSay(call, { type: 'message', role: 'system', content: [{ type: 'input_text', text: t }] }, { type: 'response.create', response: { instructions: 'React to that in one short, lively sentence, as their partner in the escape room; do not give the answer away.' } }); },
   grab: (node) => grab(node),
-  place: (node) => { const h = grabs.get(node); if (h) { h.release(); grabs.delete(node); } hands.drop(node); for (const o of stageSet.nodesNamed(node)) o.visible = false; },
+  place: (node) => { const h = grabs.get(node); if (h) { h.release(); grabs.delete(node); postHeld(); } hands.drop(node); for (const o of stageSet.nodesNamed(node)) o.visible = false; },
 });
 window.__adventure = () => adventure.snapshot();
 window.__adventureHint = () => adventure.hint();
@@ -1116,33 +1123,112 @@ function adventurePoint(p) {
 const hands = new Hands({
   set: stageSet,
   scene,
-  agentHand: () => vrm?.humanoid?.getNormalizedBoneNode('rightHand') || null,
+  agentHand: (side = 'right') => vrm?.humanoid?.getNormalizedBoneNode(side === 'left' ? 'leftHand' : 'rightHand') || null,
+  // A store prop handed over sits where its own data holds it in that hand (keep_on, else its clip's placement).
+  agentPlace: (x, side) => {
+    const p = x.prop && (state?.props || []).find((q) => q.name === x.prop);
+    const at = p && motion?.props?.wornAt?.(p);
+    if (!at || at.bone !== (side === 'left' ? 'leftHand' : 'rightHand')) return null;
+    const k = at.scale_with === 'body' && at.ref_hips > 0 && motion.props.hips > 0.1 ? motion.props.hips / at.ref_hips : 1;
+    const D = Math.PI / 180;
+    return { position: (at.position || [0, 0, 0]).map((v) => v * k), rotation: (at.rotation || [0, 0, 0]).map((v) => v * D), scale: (at.scale || 1) * k, flip: vrm?.meta?.metaVersion === '0' };
+  },
+  agentHeld: () => postHeld(),
   ownerAt: () => (renderer.xr.isPresenting ? new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld).add(new THREE.Vector3(0, -0.35, 0)) : null),
   caught: (label) => tellAgent(`The owner threw you the ${label} and you caught it${/ball/i.test(label) ? '; you throw it back to them in a moment' : ''}.`),
   agentNode: (n) => grabs.get(n)?.node || null,
-  fromAgent: (n) => { const h = grabs.get(n); if (h) { h.release(); grabs.delete(n); } },
+  fromAgent: (n) => { const h = grabs.get(n); if (h) { h.release(); grabs.delete(n); postHeld(); } },
   toAgent: (n) => grab(n),
   agentAt: () => vrm?.humanoid?.getNormalizedBoneNode('chest')?.getWorldPosition(new THREE.Vector3()) || null,
   took: (n) => adventure.took(n),
   buzz: (i) => vr?.buzz?.(i, 0.4, 40),
 });
 window.__hands = () => hands.snapshot();
+// What the agent holds, room things and things handed over, told to the server so the agent's state says (#4784 172).
+let heldSent = null;
+function postHeld() {
+  const list = [
+    ...[...grabs.keys()].map((n) => ({ hand: (stageSet.grabbable(n)?.grip?.bone || 'rightHand') === 'leftHand' ? 'left' : 'right', thing: stageSet.grabbable(n)?.label || n, from: 'room' })),
+    ...[...hands.agentHolds].map(([hand, a]) => ({ hand, thing: a.x.prop || a.x.g.label, from: 'owner' })),
+  ];
+  const key = JSON.stringify(list);
+  if (key === heldSent) return;
+  heldSent = key;
+  api('POST', '/api/held', { held: list }).catch(() => { heldSent = null; });
+}
 // What happens in VR with the agent, told to its voice so it plays along (one short line, out loud).
 function tellAgent(t) {
   if (call?.dc?.readyState === 'open') voiceSay(call, { type: 'message', role: 'system', content: [{ type: 'input_text', text: t }] }, { type: 'response.create', response: { instructions: 'React to that in one short, playful sentence.' } });
 }
 // The toys' ways into the room: where marker ink goes, a photo from a camera's lens, a print let out.
+// Photos and videos kept on the server (#4784 165-170): the camera toy's and the agent's.
+const shooter = new Shooter({
+  renderer, scene,
+  note: (k, t) => report(k, t),
+  upload: async (blob, meta) => {
+    const q = new URLSearchParams({ by: meta.by || 'owner', set: stageSet.doc?.id || '', request: meta.request || '', seconds: meta.seconds || '' });
+    const r = await fetch(`/api/captures?${q}`, { method: 'POST', body: blob, headers: { 'Content-Type': blob.type || 'application/octet-stream' } });
+    const v = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(v.error || `${r.status}`);
+    return v;
+  },
+});
+window.__shooter = shooter;
+// The Captures list (Settings, and Things › Captures in VR): see, download, have the agent send, delete.
+let captures = [];
+const capWhen = (c) => new Date((c.taken_at || 0) * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+const capName = (c) => `${c.kind === 'clip' ? `Video ${c.seconds ? `${Math.round(c.seconds)}s ` : ''}` : 'Photo '}${capWhen(c)}`;
+function askSend(c) {
+  $('text').value = `Please send me this ${c.kind === 'clip' ? 'video' : 'photo'} from the camera on Telegram: capture ${c.id} (${capName(c)}).`;
+  $('say').requestSubmit();
+}
+async function deleteCapture(c) { await api('DELETE', `/api/captures/${c.id}`).catch((e) => report('capture_failed', e.message)); }
+async function capturesChanged() {
+  try { captures = (await api('GET', '/api/captures')).captures || []; } catch { return; }
+  const box = $('captures');
+  if (box) {
+    box.replaceChildren(...captures.slice(0, 40).map((c) => {
+      const row = document.createElement('div'); row.className = 'cap';
+      const pic = c.kind === 'clip' ? Object.assign(document.createElement('video'), { src: `/api/captures/${c.id}`, preload: 'metadata', controls: true, muted: true }) : Object.assign(document.createElement('img'), { src: `/api/captures/${c.id}`, alt: capName(c), loading: 'lazy' });
+      const what = document.createElement('span'); what.className = 'what'; what.textContent = `${capName(c)} · ${c.by === 'agent' ? status.agent || 'agent' : 'you'}${c.set ? ` · ${c.set}` : ''}`;
+      const dl = Object.assign(document.createElement('a'), { href: `/api/captures/${c.id}`, download: c.file, textContent: 'Save', className: 'button' });
+      const send = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Send' }); send.onclick = () => askSend(c);
+      const del = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Delete' }); del.onclick = () => deleteCapture(c);
+      row.append(pic, what, dl, send, del);
+      return row;
+    }));
+    if (!captures.length) box.textContent = 'None yet: in VR, Things › Camera (a quick trigger press takes a photo, holding it records a video).';
+  }
+  if (vr) vr.lastDrawn = '';
+}
+window.__captures = () => captures.map((c) => ({ id: c.id, kind: c.kind, by: c.by, request: c.request }));
+// In VR: the newest few, each to send or delete.
+function capturesMenu() {
+  const back = { label: 'Back', fn: () => { vrMenu = { items: thingsMenu(0) }; vr.lastDrawn = ''; } };
+  if (!captures.length) return [{ label: 'No captures yet', fn: () => {} }, back];
+  return [...captures.slice(0, 7).map((c) => ({ label: capName(c), fn: () => { vrMenu = { items: [
+    { label: 'Send to me', fn: () => askSend(c) }, { label: 'Delete', fn: () => deleteCapture(c) }, { label: 'Back', fn: () => { vrMenu = { items: capturesMenu() }; vr.lastDrawn = ''; } }] }; vr.lastDrawn = ''; } })), back];
+}
+// The view the page shows now, as a camera: in VR your eyes (the left one), else the page's own camera.
+function viewCamera() {
+  if (!renderer.xr.isPresenting) return camera;
+  const xc = renderer.xr.getCamera(), eye = xc.cameras?.[0] || xc;
+  const c = new THREE.PerspectiveCamera(70, 4 / 3, 0.05, 200);
+  eye.matrixWorld.decompose(c.position, c.quaternion, c.scale); c.scale.set(1, 1, 1);
+  return c;
+}
+// The agent's ask for a photo or a video (avatar_capture take): from the view shown now, kept with its ask's id.
+async function captureFor(e) {
+  const meta = { by: 'agent', request: e.request };
+  vrNote('capture', `${e.kind} for the agent`);
+  if (e.kind === 'clip') { if (!shooter.startClip(viewCamera, meta, e.seconds || 5)) report('capture_failed', 'already recording'); return; }
+  await shooter.photo(viewCamera(), meta);
+}
 const toyCtx = {
   ink: () => hands.room(),
-  snap: (eye) => {
-    const rt = new THREE.WebGLRenderTarget(640, 480); rt.texture.colorSpace = THREE.SRGBColorSpace;
-    const xrOn = renderer.xr.enabled, was = renderer.getRenderTarget();
-    eye.updateMatrixWorld(true);
-    renderer.xr.enabled = false;
-    try { renderer.setRenderTarget(rt); renderer.render(scene, eye); } finally { renderer.setRenderTarget(was); renderer.xr.enabled = xrOn; }
-    photos++;
-    return rt.texture;
-  },
+  photo: async (eye) => { photos++; return (await shooter.photo(eye, { by: 'owner' })).texture; },
+  startClip: (eye) => shooter.startClip(() => eye, { by: 'owner' }),
+  stopClip: () => shooter.stopClip(),
   print: (print, from) => {
     const at = from.localToWorld(new THREE.Vector3(0, 0.07, 0)), up = new THREE.Vector3(0, 1.2, 0).add(new THREE.Vector3(0, 0, -0.4).transformDirection(from.matrixWorld));
     print.quaternion.copy(from.getWorldQuaternion(new THREE.Quaternion()));
@@ -1160,13 +1246,15 @@ function thingsMenu(page = 0) {
   const items = [
     ...(page === 0 ? TOYS.map((t) => ({ label: t.label, fn: into((i, grip) => { const toy = makeToy(t.id, toyCtx); if (toy) hands.spawn(i, grip, toy.obj, toy.label, toy); }) })) : []),
     ...props.slice(page * per, page * per + per).map((p) => ({ label: p.name.replace(/[_-]+/g, ' '), fn: into((i, grip) => spawnProp(p, i, grip)) })),
+    ...(page === 0 ? [{ label: 'Captures', fn: () => { vrMenu = { items: capturesMenu() }; vr.lastDrawn = ''; } }] : []),
     ...(pages > 1 ? [{ label: 'More', fn: () => { vrMenu = { items: thingsMenu((page + 1) % pages) }; vr.lastDrawn = ''; } }] : []),
-    ...(hands.loose.length ? [{ label: 'Put away', fn: () => { hands.putAway(); clearInk(); } }] : []),
+    // Put away: everything brought out, in any room and either of you holding it, and what the agent wears (#4784 175).
+    ...(hands.loose.length || state?.worn?.length ? [{ label: 'Put away', fn: () => { hands.putAway(); clearInk(); if (state?.worn?.length) api('POST', '/api/wear', { prop: 'none' }).catch(() => {}); } }] : []),
   ];
   return items;
 }
 function spawnProp(p, i, grip) {
-  loadModel(p.name, p.rev).then((m) => hands.spawn(i, grip, m.root.clone(true), p.name.replace(/[_-]+/g, ' '))).catch((e) => report('prop_failed', `${p.name}: ${e.message}`));
+  loadModel(p.name, p.rev).then((m) => hands.spawn(i, grip, m.root.clone(true), p.name.replace(/[_-]+/g, ' '), null, p.name)).catch((e) => report('prop_failed', `${p.name}: ${e.message}`));
 }
 function clearInk() { const dead = []; hands.room().traverse((o) => { if (o.userData.ink) dead.push(o); }); for (const o of dead) { o.parent.remove(o); o.geometry.dispose(); o.material.dispose(); } }
 window.__things = (page = 0) => thingsMenu(page).map((x) => x.label);
@@ -1175,9 +1263,9 @@ window.__thing = (label) => { const x = [0, 1, 2, 3, 4, 5].flatMap((pg) => thing
 // Things the agent picks up from the room (set.json grabbables): in its hand at the set's grip until put down; its
 // use_clip plays when it has it (the mug: mug-sip-idle). none puts everything down. A room change drops them.
 const grabs = new Map();  // node name -> {release, node, frame}
-function releaseGrabs() { for (const h of grabs.values()) h.release(); grabs.clear(); }
+function releaseGrabs() { for (const h of grabs.values()) h.release(); grabs.clear(); postHeld(); }
 function grab(thing) {
-  if (!thing || thing === 'none') { releaseGrabs(); return; }
+  if (!thing || thing === 'none') { releaseGrabs(); hands.agentDrop(); return; }
   const g = stageSet.grabbable(thing);
   if (!g || !vrm || grabs.has(g.node)) return;
   const bone = vrm.humanoid?.getNormalizedBoneNode(g.grip?.bone || 'rightHand');
@@ -1187,6 +1275,7 @@ function grab(thing) {
   const held = stageSet.grabInto(g, bone, vrm.meta?.metaVersion === '0');
   if (!held) { report('grab_failed', g.node); return; }
   grabs.set(g.node, held);
+  postHeld();
   adventure.took(g.node);
   const c = g.use_clip && (state.animations || []).find((a) => a === g.use_clip || a === `bnb-${g.use_clip}`);
   if (c) playGesture(c, 8);
@@ -1197,7 +1286,10 @@ window.__grabs = () => [...grabs].map(([n, h]) => ({ node: n, bone: h.frame.pare
 // Worn props (state.worn): a prop put on plays its put_on clip first when this agent has it, one taken off its
 // take_off clip (the clip's own placement shows the hand bringing it there or away); on a page just opened, none.
 let wornSeen = null;
+let capturesLoaded = false;
 function wearNow() {
+  postHeld();
+  if (!capturesLoaded) { capturesLoaded = true; capturesChanged(); }  // the page just (re)opened or the state changed: the server hears what the agent holds now
   const now = [...(state?.worn || [])];
   if (motion?.props) motion.props.worn = now;
   const before = wornSeen;
@@ -1418,6 +1510,8 @@ function connectEvents() {
     }
     if (e.type === 'gesture') playGesture(e.name, e.seconds);
     if (e.type === 'grab') grab(e.thing);
+    if (e.type === 'capture') captureFor(e);
+    if (e.type === 'captures') { capturesChanged(); }
     if (e.type === 'use' && !RENDER) { if (!useRoom(e.mark)) report('room_use', `${e.mark}: not here, or its clip is missing`); }
   };
 }
@@ -2248,6 +2342,8 @@ const meeting = new Meeting({
     if (seats[0]) meeting.putOn(m, seats[0].mark).then(() => { $('room-uses').dataset.key = ''; fillRoomUses(); });
   },
 });
+window.__meetingObj = meeting;
+
 // The one you look at in VR, else none.
 meeting.gazeNow = () => {
   if (!renderer.xr.isPresenting) return null;

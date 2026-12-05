@@ -4,7 +4,8 @@
 // one whose set says home goes back to its place a while after it lands. Let go gently by the agent and it takes it.
 import * as THREE from 'three';
 
-const REACH = 0.3, POINT = 4, G = 9.8, HOME_AFTER = 6, PASS = 0.55, CATCH = 0.5;
+// REACH: the hand on the thing, not passing near it (#4784 183); SET: a slow let-go this far above a top sets it there.
+const REACH = 0.12, POINT = 4, SET = 0.4, SLOW = 0.9, AGAIN = 0.4, G = 9.8, HOME_AFTER = 6, PASS = 0.55, CATCH = 0.5;
 // How a loose thing flies, by what it is: a ball bounces, a balloon floats up.
 function kindOf(label) {
   const l = String(label || '').toLowerCase();
@@ -22,7 +23,7 @@ export class Hands {
     this.flying = [];        // { g, node, v, spin, r, rest, t }
     this.ray = new THREE.Raycaster();
     this.loose = [];         // things brought to hand (store props, toys): { g: {node: id, label, home: false, loose}, node, toy }
-    this.agentHas = null;    // a loose thing the agent caught: { x, t }
+    this.agentHolds = new Map();  // 'right' | 'left' -> { x, t, wrap }: loose things in the agent's hands, one a hand
   }
 
   // Where loose things live: the room showing, else the page's world.
@@ -35,11 +36,11 @@ export class Hands {
   }
 
   // Something new into this hand: a store prop's model or a toy. It stays where it is let go (no home).
-  spawn(i, grip, obj, label, toy = null) {
+  spawn(i, grip, obj, label, toy = null, prop = null) {
     if (!grip) return false;
     const was = this.held.get(grip);
     if (was) this.release(grip);
-    const x = { g: { node: `loose-${this.loose.length}-${label}`, label, home: false, loose: true }, node: obj, toy };
+    const x = { g: { node: `loose-${this.loose.length}-${label}`, label, home: false, loose: true }, node: obj, toy, prop };
     obj.userData.loose = true;
     this.loose.push(x);
     grip.add(obj);
@@ -69,12 +70,30 @@ export class Hands {
     return true;
   }
 
-  // Put away everything brought to hand, and the drawings.
+  // Put away everything brought to hand, wherever it is (your hands, the agent's, any room), and the drawings.
   putAway() {
+    for (const a of this.agentHolds.values()) a.wrap.parent?.remove(a.wrap);
     for (const x of this.loose) { x.node.parent?.remove(x.node); }
     for (const [grip, h] of this.held) if (h.g.loose) this.held.delete(grip);
     this.flying = this.flying.filter((f) => !f.g.loose);
-    this.loose = []; this.agentHas = null;
+    this.loose = [];
+    this.agentHolds.clear(); this.changed();
+  }
+
+  // What the agent holds now, told to the page (and from it to the agent's own state).
+  changed() { this.h.agentHeld?.([...this.agentHolds].map(([hand, a]) => ({ hand, thing: a.x.prop || a.x.g.label }))); }
+
+  // The agent lets go of what is in that hand (or both): it falls where it was.
+  agentDrop(side = null) {
+    for (const [k, a] of [...this.agentHolds]) {
+      if (side && k !== side) continue;
+      this.room().attach(a.x.node);
+      a.wrap.parent?.remove(a.wrap);
+      this.agentHolds.delete(k);
+      const s = new THREE.Box3().setFromObject(a.x.node).getSize(new THREE.Vector3());
+      this.flying.push({ g: a.x.g, node: a.x.node, v: new THREE.Vector3(), spin: new THREE.Vector3(), r: Math.max(0.01, Math.min(s.x, s.y, s.z) / 2), rest: 0, t: 0, k: kindOf(a.x.g.label), back: true });
+    }
+    this.changed();
   }
 
   // The node's place in the room, kept the first time a hand moves it.
@@ -91,19 +110,23 @@ export class Hands {
 
   grab(i, grip, ray) {
     if (!grip || this.held.has(grip)) return false;
+    // Just let go with this hand: a grip pressed again at once (or still half held) takes nothing.
+    if (performance.now() / 1000 - (grip.userData.letGo || 0) < AGAIN) return false;
     const at = grip.getWorldPosition(new THREE.Vector3());
     const cands = this.candidates();
     let best = null, bd = REACH;
     for (const c of cands) { const d = new THREE.Box3().setFromObject(c.node).distanceToPoint(at); if (d < bd) { bd = d; best = c; } }
     if (!best && ray) {
-      const hit = ray.intersectObjects(cands.map((c) => c.node), true).find((x) => x.distance <= POINT);
+      // Pointing is for things out of reach: one within half a metre needs the hand on it (#4784 183: a hand passing
+      // over the table with the grip held took what its ray crossed).
+      const hit = ray.intersectObjects(cands.map((c) => c.node), true).find((x) => x.distance <= POINT && x.distance > 0.5);
       if (hit) best = cands.find((c) => { for (let o = hit.object; o; o = o.parent) if (o === c.node) return true; return false; });
     }
     if (!best) return false;
     const { g } = best;
     this.flying = this.flying.filter((f) => f.node !== best.node);
     if (!g.loose && this.h.agentNode(g.node)) this.h.fromAgent(g.node);  // out of the agent's hand: it goes home, then to yours
-    if (this.agentHas?.x.node === best.node) this.agentHas = null;
+    for (const [k, a] of [...this.agentHolds]) if (a.x.node === best.node) { this.room().attach(a.x.node); a.wrap.parent?.remove(a.wrap); this.agentHolds.delete(k); this.changed(); }
     const node = g.loose ? best.node : this.h.set.nodesNamed(g.node)[0] || best.node;
     if (!g.loose) this.keepHome(node);
     const ws = node.getWorldScale(new THREE.Vector3());
@@ -125,6 +148,7 @@ export class Hands {
     const x = this.held.get(grip);
     if (!x) return false;
     this.held.delete(grip);
+    grip.userData.letGo = performance.now() / 1000;
     const { node, g } = x;
     const v = velocity(x.samples);
     const p = node.getWorldPosition(new THREE.Vector3());
@@ -135,6 +159,7 @@ export class Hands {
       this.h.toAgent(g.node);
       return true;
     }
+    if (v.length() < SLOW && this.setDown(node, g)) return true;
     this.room().attach(node);
     const s = new THREE.Box3().setFromObject(node).getSize(new THREE.Vector3());
     const spin = new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(Math.min(12, v.length() * 3));
@@ -142,15 +167,62 @@ export class Hands {
     return true;
   }
 
-  // The agent catches a loose thing: in its right hand; a ball goes back to you a moment later, in an arc.
+  // Set down (#4784 181): let go slowly over a top (a table, a seat, a counter, the floor) within SET below it, and
+  // it stands on that top under where it was, upright: a room's own thing as it stood at home, any other with only
+  // its heading kept. It stays where it was put (no going home).
+  setDown(node, g) {
+    const room = this.h.set.group || this.h.scene;
+    if (!room) return false;
+    const box = new THREE.Box3().setFromObject(node), c = box.getCenter(new THREE.Vector3());
+    this.ray.set(c, new THREE.Vector3(0, -1, 0));
+    this.ray.far = c.y - box.min.y + SET;
+    const hit = this.ray.intersectObject(room, true).find((h) => !inside(h.object, node) && seen(h.object) && h.face && !h.object.userData.beam
+      && h.face.normal.clone().transformDirection(h.object.matrixWorld).y > 0.7);
+    if (!hit) return false;
+    const want = new THREE.Quaternion();
+    const home = node.userData.home;
+    if (home && !g.loose) want.copy(home.parent.getWorldQuaternion(new THREE.Quaternion()).multiply(home.quat));
+    else { const e = new THREE.Euler().setFromQuaternion(node.getWorldQuaternion(new THREE.Quaternion()), 'YXZ'); want.setFromEuler(new THREE.Euler(0, e.y, 0, 'YXZ')); }
+    const host = this.room();
+    host.attach(node);
+    host.updateMatrixWorld(true);
+    node.quaternion.copy(host.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(want));
+    node.updateMatrixWorld(true);
+    const b2 = new THREE.Box3().setFromObject(node), c2 = b2.getCenter(new THREE.Vector3());
+    const to = new THREE.Vector3(c.x - c2.x, hit.point.y + 0.002 - b2.min.y, c.z - c2.z);
+    node.position.add(host.worldToLocal(node.getWorldPosition(new THREE.Vector3()).add(to)).sub(node.position));
+    this.flying = this.flying.filter((f) => f.node !== node);
+    node.userData.setOn = hit.object.name || true;
+    return true;
+  }
+
+  // The agent takes a loose thing: in a free hand (right first; with both full the right lets go of its own),
+  // held where the prop's own placement has it (its keep_on, else its clip's), else in the palm. A ball goes back
+  // to you a moment later, in an arc.
   catchBy(x) {
     if (!x) return;
-    const hand = this.h.agentHand?.();
-    if (!hand) return;
+    let side = ['right', 'left'].find((k) => !this.agentHolds.has(k));
+    if (!side) { side = 'right'; this.agentDrop('right'); }
+    const bone = this.h.agentHand?.(side);
+    if (!bone) return;
     this.flying = this.flying.filter((f) => f.node !== x.node);
-    hand.attach(x.node);
-    x.node.position.set(0, -0.02, 0.05);
-    this.agentHas = { x, t: 0 };
+    const ws = x.node.getWorldScale(new THREE.Vector3());
+    const wrap = new THREE.Group(), holder = new THREE.Group();
+    wrap.add(holder); bone.add(wrap); holder.add(x.node);
+    const at = this.h.agentPlace?.(x, side);
+    if (at) {
+      wrap.rotation.set(0, at.flip ? Math.PI : 0, 0);
+      holder.position.fromArray(at.position); holder.rotation.set(...at.rotation, 'XYZ'); holder.scale.setScalar(at.scale);
+      x.node.position.set(0, 0, 0); x.node.quaternion.identity(); x.node.scale.setScalar(1);
+    } else {
+      holder.position.set(side === 'left' ? 0.02 : -0.02, -0.03, 0.05);
+      x.node.position.set(0, 0, 0); x.node.quaternion.identity();
+      wrap.updateMatrixWorld(true);
+      const bs = holder.getWorldScale(new THREE.Vector3());
+      x.node.scale.set(ws.x / bs.x, ws.y / bs.y, ws.z / bs.z);
+    }
+    this.agentHolds.set(side, { x, t: 0, wrap });
+    this.changed();
     this.h.caught?.(x.g.label);
   }
 
@@ -160,12 +232,14 @@ export class Hands {
     this.flying = this.flying.filter((f) => { if (f.g.node !== name) return true; this.goHome(f.node); return false; });
   }
 
-  // A room change: what lay in the old room went with it; what is in your hands stays there.
+  // A room change: what lay in the old room goes (taken out of the scene, #4784 176); what is in your hands or
+  // the agent's stays there.
   clear() {
-    const inHand = new Set([...this.held.values()].filter((x) => x.g.loose).map((x) => x.node));
+    const kept = new Set([...[...this.held.values()].filter((x) => x.g.loose).map((x) => x.node), ...[...this.agentHolds.values()].map((a) => a.x.node)]);
     for (const [grip, x] of this.held) if (!x.g.loose) this.held.delete(grip);
-    this.loose = this.loose.filter((x) => inHand.has(x.node));
-    this.flying = []; this.agentHas = null;
+    for (const x of this.loose) if (!kept.has(x.node)) x.node.parent?.remove(x.node);
+    this.loose = this.loose.filter((x) => kept.has(x.node));
+    this.flying = [];
   }
 
   step(dt) {
@@ -176,8 +250,7 @@ export class Hands {
       if (x.snap && x.snap.t < 1) { x.snap.t = Math.min(1, x.snap.t + dt / 0.15); x.node.position.lerpVectors(x.snap.from, x.snap.to, x.snap.t); }
     }
     for (const x of this.loose) x.toy?.update?.(dt);
-    if (this.agentHas) {
-      const a = this.agentHas;
+    for (const [side, a] of [...this.agentHolds]) {
       a.t += dt;
       if (kindOf(a.x.g.label).ball && a.t > 1.6) {
         // Back to you: an arc to your chest in 0.9 s.
@@ -186,11 +259,12 @@ export class Hands {
           const p = a.x.node.getWorldPosition(new THREE.Vector3()), T = 0.9;
           const v = to.clone().sub(p).divideScalar(T); v.y += 0.5 * G * T;
           this.room().attach(a.x.node);
+          a.wrap.parent?.remove(a.wrap);
           const s = new THREE.Box3().setFromObject(a.x.node).getSize(new THREE.Vector3());
           this.flying.push({ g: a.x.g, node: a.x.node, v, spin: new THREE.Vector3(2, 1, 0), r: Math.max(0.01, Math.min(s.x, s.y, s.z) / 2), rest: 0, t: 0, k: kindOf(a.x.g.label), back: true });
           this.h.tossed?.(a.x.g.label);
+          this.agentHolds.delete(side); this.changed();
         }
-        this.agentHas = null;
       }
     }
     const room = this.h.set.group || this.h.scene;
@@ -208,7 +282,7 @@ export class Hands {
       f.v.y -= G * k.gravity * dt;
       if (k.drag) f.v.multiplyScalar(Math.max(0, 1 - k.drag * dt));
       // A loose thing that comes by the agent is caught (a ball thrown to it; not one it just threw back).
-      if (f.g.loose && !f.back && agent && p.distanceTo(agent) < CATCH && !this.agentHas) { this.catchBy(this.loose.find((l) => l.node === f.node)); continue; }
+      if (f.g.loose && !f.back && agent && p.distanceTo(agent) < CATCH && this.agentHolds.size < 2) { this.catchBy(this.loose.find((l) => l.node === f.node)); continue; }
       const step = f.v.clone().multiplyScalar(dt), len = step.length();
       let landed = false;
       if (len > 1e-5 && room) {
@@ -237,7 +311,7 @@ export class Hands {
   }
 
   snapshot() {
-    return { held: [...this.held.values()].map((x) => x.g.node), loose: this.loose.map((x) => x.g.label), agentHas: this.agentHas?.x.g.label || null, flying: this.flying.map((f) => ({ node: f.g.node, rest: +f.rest.toFixed(2), at: f.node.getWorldPosition(new THREE.Vector3()).toArray().map((v) => +v.toFixed(3)) })) };
+    return { held: [...this.held.values()].map((x) => x.g.node), loose: this.loose.map((x) => x.g.label), agentHas: [...this.agentHolds.values()].map((a) => a.x.g.label)[0] || null, agentHolds: Object.fromEntries([...this.agentHolds].map(([k, a]) => [k, a.x.g.label])), flying: this.flying.map((f) => ({ node: f.g.node, rest: +f.rest.toFixed(2), at: f.node.getWorldPosition(new THREE.Vector3()).toArray().map((v) => +v.toFixed(3)) })) };
   }
 }
 

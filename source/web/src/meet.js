@@ -110,7 +110,7 @@ export class Meeting {
     this.api('GET', '/api/meet/g/self/state').then((st) => { this.ownMoves = new Map((st.stage?.moves || []).map((d) => [d.clip, d])); }).catch(() => {});
     // A guest whose body is still coming when the owner presses Talk joins the talk as it arrives (#4784 106: Talk was
     // pressed a second after Meeting; the guest's lent body took longer, and it never heard a word).
-    const late = (m) => { if (this.voice && !m.rt && this.here(m)) this.join(m).catch((err) => this.addMsg('error', `${m.agent} has no voice here: ${err.message}`)); };
+    const late = (m) => { if (this.voice && !m.rt && this.here(m)) this.join(m).catch((err) => { this.report('meet_voice_failed', `${m.name}: ${err.message}`); this.addMsg('error', `${m.agent} has no voice here: ${err.message}`); }); };
     const loads = this.members.filter((m) => !m.own).map((m) => this.load(m).then(() => late(m), (err) => {
       m.error = err.message;
       this.addMsg('error', `${m.agent} could not join: ${err.message}`);
@@ -512,9 +512,11 @@ export class Meeting {
 
   // --- voice -------------------------------------------------------------------------------------------------------
 
-  async connect(value, model, { mic = null, onEvent }) {
+  async connect(value, model, { mic = null, onEvent, onTrack = null }) {
     const pc = new RTCPeerConnection();
     const c = { pc, dc: null, open: false };
+    // Before the answer: its track arrives while the answer is set, so a handler set after would miss it (#4784 161).
+    if (onTrack) pc.ontrack = onTrack;
     if (mic) mic.getTracks().forEach((t) => pc.addTrack(t, mic));
     else pc.addTransceiver('audio', { direction: 'recvonly' });
     c.dc = pc.createDataChannel('oai-events');
@@ -537,6 +539,7 @@ export class Meeting {
       const ears = await this.api('POST', '/api/voice/transcribe');
       this.voice.ears = await this.connect(ears.value, null, { mic, onEvent: (e) => this.onEars(e) });
       await Promise.all(this.members.filter((m) => this.here(m)).map((m) => this.join(m).catch((err) => {
+        this.report('meet_voice_failed', `${m.name}: ${err.message}`);
         const unset = /no voice yet/.test(err.message || '');
         this.addMsg('error', unset
           ? (m.own ? `${m.agent} has no voice chosen yet: pick one at the top of Settings (opened for you).` : `${m.agent} has no voice chosen yet: pick one at the top of Settings on ${m.agent}'s own page.`)
@@ -548,13 +551,20 @@ export class Meeting {
 
   async join(m) {
     const k = await this.api('POST', `/api/meet/g/${m.name}/voice`, { room: this.room(), meeting: this.id });
-    m.rt = await this.connect(k.value, k.model, { onEvent: (e) => this.onAgent(m, e) });
-    m.rt.pc.ontrack = (ev) => {
-      m.audio = new Audio(); m.audio.autoplay = true; m.audio.srcObject = ev.streams[0];
-      const an = this.voice.ctx.createAnalyser(); an.fftSize = 512;
-      this.voice.ctx.createMediaStreamSource(ev.streams[0]).connect(an);
-      m.analyser = an; m.levels = new Uint8Array(an.fftSize);
+    const onTrack = (ev) => {
+      const stream = ev.streams[0] || new MediaStream([ev.track]);
+      // An element in the page, played: the way one-to-one talk is heard, in VR too.
+      if (!m.audio) { m.audio = document.createElement('audio'); m.audio.autoplay = true; m.audio.hidden = true; m.audio.dataset.meet = m.name; document.body.appendChild(m.audio); }
+      m.audio.srcObject = stream;
+      m.audio.play().catch((err) => this.report('meet_audio_blocked', `${m.name}: ${err.name || err.message}`));
+      if (this.voice) {
+        const an = this.voice.ctx.createAnalyser(); an.fftSize = 512;
+        this.voice.ctx.createMediaStreamSource(stream).connect(an);
+        m.analyser = an; m.levels = new Uint8Array(an.fftSize);
+      }
+      this.report('meet_audio', `${m.name}: track`);
     };
+    m.rt = await this.connect(k.value, k.model, { onEvent: (e) => this.onAgent(m, e), onTrack });
     // The page hears the owner once; no agent listens on its own.
     const ready = () => this.send(m, { type: 'session.update', session: { type: 'realtime', audio: { input: { turn_detection: null } } } });
     if (m.rt.dc.readyState === 'open') { m.rt.open = true; ready(); } else m.rt.dc.addEventListener('open', ready, { once: true });
@@ -564,7 +574,7 @@ export class Meeting {
     if (!this.voice) return;
     this.voice.mic.getTracks().forEach((t) => t.stop());
     this.voice.ears?.pc.close();
-    for (const m of this.members) { m.rt?.pc.close(); m.rt = null; if (m.audio) { m.audio.srcObject = null; m.audio = null; } m.analyser = null; }
+    for (const m of this.members) { m.rt?.pc.close(); m.rt = null; if (m.audio) { m.audio.srcObject = null; m.audio.remove(); m.audio = null; } m.analyser = null; }
     this.voice.ctx.close();
     this.voice = null;
   }
