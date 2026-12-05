@@ -10,6 +10,7 @@ mod auth;
 mod captures;
 mod config;
 mod meet;
+mod pictures;
 mod relay;
 mod render;
 mod stage;

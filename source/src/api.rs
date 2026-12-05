@@ -447,6 +447,9 @@ fn handle(app: &App, req: tiny_http::Request) {
         ("POST", "/api/held") => held(app, req),
         // Captures (#4784 165-170): the page keeps photos and videos; the agent lists, fetches, deletes and asks.
         ("POST", "/api/captures") => capture_upload(app, req, &url),
+        ("GET", "/agent/v1/pictures") | ("GET", "/api/pictures") => pictures_list(app, req, &url),
+        ("POST" | "DELETE", "/agent/v1/pictures") | ("POST" | "DELETE", "/api/pictures") => pictures_set(app, req, &url),
+        ("GET", p) if p.starts_with("/api/pictures/") => picture_file(app, req, p, session_id.as_deref()),
         ("GET", "/api/captures") | ("GET", "/agent/v1/captures") => send(req, 200, json!({ "captures": crate::captures::list(&app.data) })),
         ("POST", "/agent/v1/capture") => capture_ask(app, req),
         ("GET", p) if p.starts_with("/api/captures/") || p.starts_with("/agent/v1/captures/") => {
@@ -1393,6 +1396,75 @@ fn grab(app: &App, mut req: tiny_http::Request) {
     let page_open = !app.subs.lock().unwrap().is_empty();
     broadcast(app, json!({ "type": "grab", "thing": node }));
     send(req, 200, json!({ "ok": true, "thing": node, "use_clip": g["use_clip"], "page_open": page_open }))
+}
+
+/// A room's frames and the pictures in them: ?set=<room> (default the room showing now).
+fn pictures_list(app: &App, req: tiny_http::Request, url: &str) {
+    let room = query_param(url, "set").filter(|s| !s.is_empty()).unwrap_or_else(|| app.store.lock().unwrap().state.background.clone());
+    let Some(set) = store::sets(&app.data).into_iter().find(|x| x["id"].as_str() == Some(room.as_str())) else { return err(req, 404, &format!("no room {room:?}")) };
+    let have = app.store.lock().unwrap().state.pictures.get(&room).cloned().unwrap_or_default();
+    let frames: Vec<Value> = crate::pictures::frames(&set).into_iter().map(|mut f| { f["picture"] = json!(have.get(f["node"].as_str().unwrap_or(""))); f }).collect();
+    let others: Vec<String> = store::sets(&app.data).iter().filter(|s| !crate::pictures::frames(s).is_empty()).filter_map(|s| s["id"].as_str().map(String::from)).collect();
+    send(req, 200, json!({ "room": room, "title": set["title"], "frames": frames, "rooms_with_frames": others }))
+}
+
+/// Put a picture in frames (POST, the image as the body) or take it out (DELETE): ?set=<room>&frame=<node, label or all>.
+/// The room is the one showing now unless named; the frame the room's first unless named.
+fn pictures_set(app: &App, mut req: tiny_http::Request, url: &str) {
+    let room = query_param(url, "set").filter(|s| !s.is_empty()).unwrap_or_else(|| app.store.lock().unwrap().state.background.clone());
+    let asked = query_param(url, "frame").unwrap_or_default();
+    let Some(set) = store::sets(&app.data).into_iter().find(|x| x["id"].as_str() == Some(room.as_str())) else { return err(req, 404, &format!("no room {room:?}")) };
+    let nodes = match crate::pictures::pick(&crate::pictures::frames(&set), &asked) {
+        Ok(n) => n,
+        Err(e) => return err(req, 400, &e),
+    };
+    let file = if req.method().as_str() == "POST" {
+        let mut buf = Vec::new();
+        if req.as_reader().take(crate::pictures::MAX_PICTURE + 1).read_to_end(&mut buf).is_err() {
+            return err(req, 400, "the picture did not arrive");
+        }
+        match crate::pictures::save(&app.data, &buf) {
+            Ok(f) => Some(f),
+            Err(e) => return err(req, 400, &e),
+        }
+    } else {
+        None
+    };
+    let used = {
+        let mut st = app.store.lock().unwrap();
+        let r = st.state.pictures.entry(room.clone()).or_default();
+        for n in &nodes {
+            match &file {
+                Some(f) => { r.insert(n.clone(), f.clone()); }
+                None => { r.remove(n); }
+            }
+        }
+        st.state.pictures.retain(|_, m| !m.is_empty());
+        if let Err(e) = st.save() {
+            return err(req, 500, &e);
+        }
+        st.state.pictures.values().flat_map(|m| m.values().cloned()).collect::<Vec<_>>()
+    };
+    crate::pictures::prune(&app.data, &used);
+    log(if file.is_some() { "picture put up" } else { "picture taken down" }, &format!("{room} {}", nodes.join(",")));
+    broadcast(app, json!({ "type": "state" }));
+    send(req, 200, json!({ "ok": true, "room": room, "frames": nodes, "picture": file }))
+}
+
+/// The owner's own pages only: a video or still made for others shows the room's own paintings (the owner's selfie
+/// stays off public posts).
+fn picture_file(app: &App, req: tiny_http::Request, path: &str, session: Option<&str>) {
+    if session.is_some_and(|s| app.auth.lock().unwrap().is_render(s)) {
+        return err(req, 403, "not for a video");
+    }
+    let Some((p, ct)) = crate::pictures::file(&app.data, path.trim_start_matches("/api/pictures/")) else { return err(req, 404, "no such picture") };
+    match std::fs::File::open(&p) {
+        Ok(f) => {
+            let r = with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", ct)).with_header(h("Cache-Control", "private, max-age=31536000, immutable"));
+            let _ = req.respond(r);
+        }
+        Err(e) => err(req, 500, &e.to_string()),
+    }
 }
 
 /// The page keeps a capture: ?by=owner|agent&set=<room>&request=<the agent's ask>&seconds=<a video's length>.

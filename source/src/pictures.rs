@@ -1,0 +1,132 @@
+//! Pictures in a room's frames (the owner's ask, 2026-12-05): any picture, the owner's selfie or a capture, put in a
+//! painting's place. A set names its frames: `screens` (films play there too) and `pictures` (frames only), each
+//! {node, aspect, label}. Kept as `pictures/<sha256>.<ext>`; the state holds, per room, which picture each frame has.
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+pub const MAX_PICTURE: u64 = 15 * 1024 * 1024;
+
+/// The frames of a room: its pictures, then its screens, each once.
+pub fn frames(set: &Value) -> Vec<Value> {
+    let mut out: Vec<Value> = vec![];
+    for k in ["pictures", "screens"] {
+        for f in set[k].as_array().into_iter().flatten() {
+            if f["node"].as_str().is_some_and(|n| !n.is_empty()) && !out.iter().any(|o| o["node"] == f["node"]) {
+                out.push(json!({ "node": f["node"], "label": f["label"], "aspect": f["aspect"] }));
+            }
+        }
+    }
+    out
+}
+
+/// The frames asked for: a node, a label (several frames can share one), "all", or empty for the first.
+pub fn pick(frames: &[Value], asked: &str) -> Result<Vec<String>, String> {
+    let w = |s: &str| s.to_lowercase().replace(['-', '_'], " ").trim_start_matches("the ").trim().to_string();
+    let names = |v: &[&Value]| v.iter().filter_map(|f| f["node"].as_str().map(String::from)).collect::<Vec<_>>();
+    if frames.is_empty() {
+        return Err("this room has no frames named for pictures".into());
+    }
+    let a = w(asked);
+    if a.is_empty() {
+        return Ok(names(&[&frames[0]]));
+    }
+    if a == "all" || a == "every frame" || a == "all frames" {
+        return Ok(names(&frames.iter().collect::<Vec<_>>()));
+    }
+    if let Some(f) = frames.iter().find(|f| f["node"].as_str().is_some_and(|n| n == asked || w(n) == a)) {
+        return Ok(names(&[f]));
+    }
+    let by_label: Vec<&Value> = frames.iter().filter(|f| f["label"].as_str().is_some_and(|l| w(l) == a || w(l).contains(&a))).collect();
+    if let Some(first) = by_label.first() {
+        return Ok(names(&[*first]));
+    }
+    let have: Vec<String> = frames.iter().map(|f| format!("{} ({})", f["label"].as_str().unwrap_or(""), f["node"].as_str().unwrap_or(""))).collect();
+    Err(format!("no frame {asked:?} here: one of {}", have.join(", ")))
+}
+
+pub fn dir(data: &Path) -> PathBuf {
+    data.join("pictures")
+}
+
+/// A picture's bytes kept by their sha256; the file name. JPEG, PNG or WebP only.
+pub fn save(data: &Path, bytes: &[u8]) -> Result<String, String> {
+    let ext = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "jpg"
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "png"
+    } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else {
+        return Err("a picture is a JPEG, PNG or WebP".into());
+    };
+    if bytes.len() as u64 > MAX_PICTURE {
+        return Err(format!("a picture is at most {} MB", MAX_PICTURE / 1024 / 1024));
+    }
+    use sha2::Digest;
+    let sha = format!("{:x}", sha2::Sha256::digest(bytes));
+    let name = format!("{sha}.{ext}");
+    std::fs::create_dir_all(dir(data)).map_err(|e| e.to_string())?;
+    let p = dir(data).join(&name);
+    if !p.exists() {
+        std::fs::write(&p, bytes).map_err(|e| e.to_string())?;
+    }
+    Ok(name)
+}
+
+/// A kept picture by its file name (sha256.ext, nothing else).
+pub fn file(data: &Path, name: &str) -> Option<(PathBuf, &'static str)> {
+    let (sha, ext) = name.split_once('.')?;
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let ct = match ext {
+        "jpg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        _ => return None,
+    };
+    let p = dir(data).join(name);
+    p.is_file().then_some((p, ct))
+}
+
+/// Files no room uses any more go.
+pub fn prune(data: &Path, used: &[String]) {
+    for e in std::fs::read_dir(dir(data)).into_iter().flatten().flatten() {
+        let n = e.file_name().to_string_lossy().to_string();
+        if !used.contains(&n) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_are_picked_by_node_label_or_all() {
+        let set = json!({ "pictures": [{"node": "frame_hall", "label": "hall picture", "aspect": 1.0}],
+            "screens": [{"node": "picture_left", "label": "painting over the piano", "aspect": 1.3}, {"node": "picture_right_1", "label": "painting over the sideboard"}, {"node": "frame_hall"}] });
+        let f = frames(&set);
+        assert_eq!(f.len(), 3, "each frame once");
+        assert_eq!(pick(&f, "").unwrap(), vec!["frame_hall"]);
+        assert_eq!(pick(&f, "picture-left").unwrap(), vec!["picture_left"]);
+        assert_eq!(pick(&f, "the painting over the piano").unwrap(), vec!["picture_left"]);
+        assert_eq!(pick(&f, "piano").unwrap(), vec!["picture_left"]);
+        assert_eq!(pick(&f, "all").unwrap().len(), 3);
+        assert!(pick(&f, "ceiling").unwrap_err().contains("painting over the piano"));
+        assert!(pick(&[], "").is_err());
+    }
+
+    #[test]
+    fn pictures_are_kept_by_sha_and_only_images() {
+        let d = std::env::temp_dir().join(format!("avatarx-pictures-{}", crate::config::random_hex(6).unwrap()));
+        let jpg = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3];
+        let n = save(&d, &jpg).unwrap();
+        assert!(n.ends_with(".jpg") && file(&d, &n).is_some());
+        assert!(save(&d, b"<svg>").is_err());
+        assert!(file(&d, "../../etc/passwd").is_none() && file(&d, "x.jpg").is_none());
+        prune(&d, &[]);
+        assert!(file(&d, &n).is_none());
+    }
+}

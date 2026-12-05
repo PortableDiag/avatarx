@@ -226,6 +226,68 @@ function musicChanged() {
 // A film on the room's screens (set.json screens): heard first while it plays.
 const film = new Film(sound, filmChanged);
 film.setVolume(Number(localStorage.getItem('avatarx.filmVol') ?? 0.8));
+// Pictures in the room's frames (state.pictures[room][node], src/pictures.rs): each frame's meshes show the picture,
+// cropped to the frame's aspect, in place of the baked painting; taken down, the painting comes back. A film playing
+// on a screen frame stays on top, and the picture shows again when it stops.
+const picMat = new Map();   // mesh → { orig: its own material, file: the picture shown ('' none) }
+const picCache = new Map(); // file|aspect → material
+function pictureMaterial(file, aspect) {
+  const key = `${file}|${aspect || ''}`;
+  if (picCache.has(key)) return picCache.get(key);
+  const tex = new THREE.Texture(); tex.colorSpace = THREE.SRGBColorSpace; tex.flipY = false;  // frames are glTF quads: v=0 is the top
+  const mat = new THREE.MeshBasicMaterial({ map: tex, toneMapped: false, color: 0x222222 });
+  const img = new Image();
+  img.onload = () => {
+    const a = Number(aspect) > 0 ? Number(aspect) : img.width / img.height;
+    let sw = img.width, sh = img.height;
+    if (sw / sh > a) sw = sh * a; else sh = sw / a;   // cover: the middle of the picture, the frame's shape
+    const W = Math.min(1024, Math.round(sw)), H = Math.max(1, Math.round(W / a));
+    const c = Object.assign(document.createElement('canvas'), { width: W, height: H });
+    c.getContext('2d').drawImage(img, (img.width - sw) / 2, (img.height - sh) / 2, sw, sh, 0, 0, W, H);
+    tex.image = c; tex.needsUpdate = true; mat.color.set(0xffffff); mat.needsUpdate = true;
+  };
+  img.onerror = () => report('picture_failed', file);
+  img.src = `/api/pictures/${file}`;
+  picCache.set(key, mat);
+  return mat;
+}
+function showPictures() {
+  const doc = stageSet.doc;
+  if (!doc) { picMat.clear(); return 0; }
+  const have = RENDER ? {} : state?.pictures?.[doc.id] || {};  // videos and stills for others keep the room's own paintings
+  const frames = [...(doc.pictures || []), ...(doc.screens || [])].filter((f, i, all) => f?.node && all.findIndex((g) => g?.node === f.node) === i);
+  let shown = 0;
+  for (const f of frames) {
+    const want = have[f.node] || '';
+    for (const n of stageSet.nodesNamed(f.node)) n.traverse((m) => {
+      if (!m.isMesh) return;
+      const onFilm = film.on.find((x) => x.m === m);
+      let rec = picMat.get(m);
+      if (!rec) { rec = { orig: onFilm ? onFilm.was : m.material, file: '' }; picMat.set(m, rec); }
+      if (want) shown++;
+      if (rec.file === want) return;
+      rec.file = want;
+      const mat = want ? pictureMaterial(want, f.aspect) : rec.orig;
+      if (onFilm) onFilm.was = mat; else m.material = mat;
+    });
+  }
+  return shown;
+}
+// Tests: the camera straight in front of a frame, to see its picture.
+window.__faceNode = (name, dist = 1.2) => {
+  const n = stageSet.nodesNamed(name)[0]; if (!n) return null;
+  let mesh = null; n.traverse((m) => { if (!mesh && m.isMesh) mesh = m; });
+  const box = new THREE.Box3().setFromObject(n), c = box.getCenter(new THREE.Vector3());
+  // Out of the frame's flat side, toward the middle of the room.
+  const size = box.getSize(new THREE.Vector3()), axis = size.x < size.z ? 'x' : 'z';
+  const nn = new THREE.Vector3(); nn[axis] = c[axis] > 0 ? -1 : 1; void mesh;
+  camera.position.copy(c).addScaledVector(nn, dist); camera.lookAt(c);
+  if (controls) { controls.target.copy(c); controls.update(); }
+  orbited = true;
+  return { c: c.toArray(), n: nn.toArray() };
+};
+window.__pictures = () => ({ shown: showPictures(), meshes: [...picMat.entries()].filter(([, r]) => r.file).map(([m, r]) => [m.name, r.file.slice(0, 12), m.material.map?.image?.width || 0]) });
+
 function filmChanged() {
   const on = film.playing;
   $('film-toggle').disabled = !film.el.src;
@@ -645,6 +707,7 @@ function showSet(doc) {
     if (!on) return;
     adventure.start(doc);  // an escape room starts in its start state
     if (film.el.src) filmChanged();  // a film playing goes on this room's screens
+    picMat.clear(); showPictures();  // the owner's pictures in this room's frames
     $('room-uses').dataset.key = ''; fillRoomUses();
     scene.background = new THREE.Color(0x000000);
     settle();
@@ -1078,6 +1141,7 @@ function animate() {
 function applyState() {
   music_.tempo = state.tempo || {};
   setBackground(state.background);
+  showPictures();
   if (stageSet.doc) fillRoomUses();  // a clip that came in makes its room prop usable
   $('zoom').value = state.zoom;
   $('look').checked = state.look_at_you;

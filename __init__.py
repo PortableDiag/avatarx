@@ -12,6 +12,7 @@ import os
 import ssl
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -512,7 +513,7 @@ GESTURE = {
 
 
 DETAIL = {"name": "avatar_detail",
-          "description": "The owner's private adult detail view of your bodies (Bots & Borgs detail files). action=on or off switches it whenever the owner wants; status tells whether it is on and which bodies have a detail file. It shows ONLY on the owner's own AvatarX page and headset: never in videos, photos, stickers, profile pictures, posts, texts, calls or meetings, which always show the plain body. Never mention or describe it to anyone else. attach file=<path to a .vrm> avatar=<id or name> keeps a detail file for that body; remove takes it away. Owner's own turn only.",
+          "description": "The owner's private adult detail view of your bodies (Bots & Borgs detail files). action=on or off switches it whenever the owner wants; status tells whether it is on and which bodies have a detail file. It shows ONLY on the owner's own AvatarX page and headset: never in videos, photos, stickers, profile pictures, posts, texts, calls or meetings, which always show the plain body. on also sets the body showing to Detailed at Bots & Borgs (the owner's ask is his confirmation) and brings its detail file in. Never mention or describe it to anyone else. attach file=<path to a .vrm> avatar=<id or name> keeps a detail file for that body; remove takes it away. Owner's own turn only.",
           "parameters": {"type": "object", "properties": {
               "action": {"type": "string", "enum": ["status", "on", "off", "attach", "remove"]},
               "avatar": {"type": "string", "description": "a body's id or name (attach, remove); default the one showing"},
@@ -523,6 +524,21 @@ def avatar_detail(args: dict, **kw) -> str:
     if not _owner_turn(kw.get("turn_id", "")):
         return REFUSED
     action = str(args.get("action") or "status")
+    store_note = None
+    if action == "on":
+        # The store side first (BnB store 0.93.0): the body showing is set to detailed with one call, and the store
+        # plugin pulls its detailed file into the body's private slot (never over the body).
+        try:
+            st0 = json.loads(_call("GET", "/agent/v1/state"))
+        except ValueError:
+            st0 = {}
+        showing = next((x for x in st0.get("avatars") or [] if x.get("id") == st0.get("active")), {})
+        store_mod = sys.modules.get("hermes_plugins.store")
+        if showing.get("store") and store_mod is not None and hasattr(store_mod, "anatomy_switch"):
+            try:
+                store_note = store_mod.anatomy_switch(showing["store"], True)
+            except Exception as e:  # the view still switches; the file comes on the store's next check
+                store_note = {"error": str(e)[:200]}
     if action in ("on", "off"):
         r = _call("PATCH", "/agent/v1/state", {"adult_view": action == "on"})
         if '"error"' in r[:40]:
@@ -563,7 +579,8 @@ def avatar_detail(args: dict, **kw) -> str:
     return json.dumps({"on": bool(st.get("adult_view")), "with_detail": [x.get("name") for x in avatars if x.get("detail")],
                        "showing_has_detail": any(x.get("id") == st.get("active") and x.get("detail") for x in avatars),
                        "note": "only the owner's own page shows it; photos and videos keep the plain body",
-                       **({} if any(x.get("detail") for x in avatars) else {"how": "no body has a detail file yet. The owner turns it on himself at https://botsandborgs.com/account (18+ and, per avatar, Detailed); the store then sends the file and it lands here by itself. Give him that link; never do it for him."})})
+                       **({"store": store_note} if store_note else {}),
+                       **({} if any(x.get("detail") for x in avatars) else {"how": "no body has a detail file yet: action=on with the body showing asks the store for it (Bots & Borgs avatars that have one)"})})
 
 
 USE = {"name": "avatar_use",
@@ -592,6 +609,102 @@ PAIR_LULL = {"name": "avatar_pair_lull", "description": "When the owner asks to 
 MEET_INVITE = {"name": "avatar_meet_invite", "description": "When the owner asks you to join their meetings, meet them in VR or AR with their other agents, or be added to a meeting page: a link to send them, as it is, in this chat. They tap it and their page adds you. `page`: which of their pages hosts (e.g. juno); leave it out when there is one. Owner's own turn only.",
                "parameters": {"type": "object", "properties": {"page": {"type": "string", "description": "the hosting page's name, if the owner said one"}}}}
 
+PICTURE = {"name": "avatar_picture",
+           "description": "Put a picture in a room's picture frames (the paintings on the walls), or take it down. Any picture: one the owner sent you (a selfie, a photo; pass its file path), one from the AvatarX camera (capture=newest or a capture id), a picture at an https link, or one you choose or make yourself. action=list says the room's frames (by label, e.g. 'painting over the piano') and what is in them; put needs a picture; remove takes it down and the room's own painting comes back. room: a room id (default the one showing now); frame: a frame's label or name, or all (default the room's first). Shows on the owner's own page and headset; videos and stills made for others keep the room's own paintings. Owner's own turn only.",
+           "parameters": {"type": "object", "properties": {
+               "action": {"type": "string", "enum": ["list", "put", "remove"]},
+               "file": {"type": "string", "description": "put: a picture's file path (JPEG, PNG or WebP; other kinds are converted when possible)"},
+               "capture": {"type": "string", "description": "put: an AvatarX camera photo, newest or its id"},
+               "url": {"type": "string", "description": "put: an https link to a picture"},
+               "room": {"type": "string", "description": "a room id; default the room showing now"},
+               "frame": {"type": "string", "description": "a frame's label or name, or all; default the room's first"}}, "required": ["action"]}}
+
+
+def _picture_bytes(args: dict):
+    """The picture to put up, as JPEG/PNG/WebP bytes, or an error string."""
+    data = None
+    if args.get("capture"):
+        want = str(args["capture"]).strip()
+        try:
+            caps = json.loads(_call("GET", "/agent/v1/captures")).get("captures") or []
+        except ValueError:
+            return "the AvatarX server did not answer"
+        photos = [c for c in caps if c.get("kind") == "photo"]
+        pick = photos[0] if want in ("newest", "latest", "last", "") and photos else next((c for c in photos if c.get("id") == want), None)
+        if not pick:
+            return f"no photo capture {want!r}"
+        data = _call("GET", f"/agent/v1/captures/{pick['id']}", timeout=120, raw=True)
+        if isinstance(data, str):
+            return data
+    elif args.get("url"):
+        u = str(args["url"])
+        if not u.startswith("https://"):
+            return "url: an https link"
+        try:
+            with urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "avatarx-picture"}), timeout=60) as r:
+                data = r.read(16 * 1024 * 1024)
+        except (OSError, ValueError) as e:
+            return f"could not fetch that picture: {e}"
+    elif args.get("file"):
+        path = os.path.expanduser(str(args["file"]))
+        if not os.path.isfile(path):
+            return f"no file at {path}"
+        with open(path, "rb") as f:
+            data = f.read(16 * 1024 * 1024)
+    else:
+        return "put needs a picture: file, capture or url"
+    ok = data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n" or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+    if ok and len(data) <= 14 * 1024 * 1024:
+        return data
+    try:  # HEIC, GIF, BMP... or too big: a JPEG of it, at most 2048 px
+        from PIL import Image, ImageOps
+        import io
+        im = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
+        im.thumbnail((2048, 2048))
+        out = io.BytesIO(); im.save(out, "JPEG", quality=90)
+        return out.getvalue()
+    except Exception:
+        pass
+    try:  # no PIL here: ffmpeg makes the JPEG
+        import subprocess, tempfile
+        with tempfile.TemporaryDirectory() as t:
+            src, out = os.path.join(t, "in"), os.path.join(t, "out.jpg")
+            with open(src, "wb") as f:
+                f.write(data)
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", src, "-frames:v", "1", "-vf", "scale='min(2048,iw)':-2", "-q:v", "3", out], timeout=60, check=True, capture_output=True)
+            with open(out, "rb") as f:
+                return f.read()
+    except Exception:
+        return "that is not a picture this can show (JPEG, PNG or WebP)"
+
+
+def avatar_picture(args: dict, **kw) -> str:
+    if not _owner_turn(kw.get("turn_id", "")):
+        return REFUSED
+    action = str(args.get("action") or "list")
+    q = urllib.parse.urlencode({("set" if k == "room" else k): str(args[k]) for k in ("room", "frame") if args.get(k)})
+    if action == "list":
+        return _call("GET", "/agent/v1/pictures" + (f"?set={urllib.parse.quote(str(args['room']))}" if args.get("room") else ""))
+    if action == "remove":
+        return _call("DELETE", "/agent/v1/pictures?" + q)
+    if action != "put":
+        return json.dumps({"error": "action: list, put or remove"})
+    data = _picture_bytes(args)
+    if isinstance(data, str):
+        return json.dumps({"error": data})
+    url = _env("AVATARX_URL", "http://127.0.0.1:8795").rstrip("/") + "/agent/v1/pictures?" + q
+    req = urllib.request.Request(url, method="POST", data=data, headers={"Authorization": "Bearer " + _env("AVATARX_KEY"), "Content-Type": "application/octet-stream"})
+    cert = _env("AVATARX_CERT")
+    ctx = ssl.create_default_context(cafile=cert) if cert else (ssl._create_unverified_context() if url.startswith(("https://127.", "https://localhost")) else None)
+    try:
+        with urllib.request.urlopen(req, timeout=120, context=ctx) as resp:
+            return resp.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.read().decode() or json.dumps({"error": f"HTTP {e.code}"})
+    except OSError as e:
+        return json.dumps({"error": f"the AvatarX server is not reachable: {e}"})
+
+
 def register(ctx) -> None:
     from . import cli as _cli
     if hasattr(ctx, "register_cli_command"):
@@ -610,5 +723,5 @@ def register(ctx) -> None:
                                "your page's address and the phone app. Read it when the owner asks about any of these.")
         except Exception as e:  # an older Hermes, or a clash: the tools still work without it
             print(f"avatarx: skill not registered: {e}", file=sys.stderr)
-    for schema, fn, emoji in ((MEET_INVITE, avatar_meet_invite, "🤝"), (DETAIL, avatar_detail, "🔒"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (CAPTURE, avatar_capture, "📷"), (VIDEO, avatar_video, "🎬")):
+    for schema, fn, emoji in ((MEET_INVITE, avatar_meet_invite, "🤝"), (DETAIL, avatar_detail, "🔒"), (PICTURE, avatar_picture, "🖼"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (CAPTURE, avatar_capture, "📷"), (VIDEO, avatar_video, "🎬")):
         ctx.register_tool(name=schema["name"], toolset="avatarx", schema=schema, handler=fn, check_fn=_available, emoji=emoji)

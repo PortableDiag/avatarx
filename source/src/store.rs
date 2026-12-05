@@ -107,6 +107,9 @@ pub struct State {
     /// it ({ws, token, rig, vrm_sha256, expires, id}). The page shows that avatar moving as the agent streams.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub puppet: BTreeMap<String, serde_json::Value>,
+    /// Pictures put in a room's frames (src/pictures.rs): room id → frame node → picture file (sha256.ext).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pictures: BTreeMap<String, BTreeMap<String, String>>,
     /// Props worn until taken off (a crown, a mug carried): they stay on through every clip, room and talk
     /// (#4784 96). Prop names, in the order put on.
     #[serde(default)]
@@ -146,6 +149,7 @@ impl Default for State {
             avatars: vec![],
             roles: BTreeMap::new(),
             puppet: BTreeMap::new(),
+            pictures: BTreeMap::new(),
             worn: vec![],
             held: vec![],
         }
