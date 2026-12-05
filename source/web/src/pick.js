@@ -23,7 +23,9 @@ export function pick(raycaster, { set, body, agent }) {
   const pool = [];
   if (body?.visible) pool.push(body);
   if (set?.group?.visible) pool.push(set.group);
-  const hits = raycaster.intersectObjects(pool, true).filter((h) => h.object.visible && h.object !== set?.shadow && !h.object.userData.beam && !h.object.userData.shadow);
+  // Seen only: a node in a hidden group (an escape room's later state) is not there to point at.
+  const seen = (o) => { for (let x = o; x; x = x.parent) if (!x.visible) return false; return true; };
+  const hits = raycaster.intersectObjects(pool, true).filter((h) => seen(h.object) && h.object !== set?.shadow && !h.object.userData.beam && !h.object.userData.shadow);
   const h = hits[0];
   if (!h) return null;
   let inBody = false;
@@ -36,6 +38,9 @@ export function pick(raycaster, { set, body, agent }) {
     const d = raycaster.ray.direction, yaw = Math.atan2(d.x, -d.z) / RAD, pitch = Math.asin(Math.max(-1, Math.min(1, d.y))) / RAD;
     return { set: doc.id, title: doc.title, yaw: Math.round(yaw), pitch: Math.round(pitch), at };
   }
+  // Every name from the part hit up to the room (a dial ring inside the dial): what an escape room acts on.
+  const chain = [];
+  for (let x = h.object; x && x !== set.group; x = x.parent) { const n = x.userData?.name ?? x.name; if (n && !chain.includes(n)) chain.push(n); }
   const useNodes = new Map((doc.marks || []).filter((m) => m.uses?.node).map((m) => [m.uses.node, m.id]));
   let use = null;
   for (let x = h.object; x && x !== set.group && !use; x = x.parent) use = useNodes.get(x.userData?.name ?? x.name) || useNodes.get(x.name) || null;
@@ -58,9 +63,9 @@ export function pick(raycaster, { set, body, agent }) {
   const l = node && doc.labels?.[node];
   if (!l) {
     const surface = surfaceOf(part);
-    return { set: doc.id, title: doc.title, ...(part && { part }), ...(surface && { label: surface, surface: true }), at, ...(use && { use }), ...(mark && { mark }) };
+    return { set: doc.id, title: doc.title, ...(part && { part }), ...(surface && { label: surface, surface: true }), at, ...(use && { use }), ...(mark && { mark }), chain };
   }
-  return { set: doc.id, title: doc.title, node, label: l.label || node.replace(/[_-]+/g, ' '), about: l.about || '', at, ...(part !== node && part && { part }), ...(use && { use }), ...(mark && { mark }) };
+  return { set: doc.id, title: doc.title, node, label: l.label || node.replace(/[_-]+/g, ' '), about: l.about || '', at, ...(part !== node && part && { part }), ...(use && { use }), ...(mark && { mark }), chain };
 }
 
 const NEAR = 0.6;

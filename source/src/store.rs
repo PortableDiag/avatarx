@@ -831,6 +831,7 @@ pub fn receive_set(dir: &std::path::Path, body: &mut dyn Read) -> Result<serde_j
     // Its sound, checked before anything is written: a refused one leaves what is there alone.
     let amb = ambience_in(&v, &files)?;
     let shaders = shaders_in(&v, &files)?;
+    let states = states_in(&v, &files)?;
     let mut v = v;
     if let Some(list) = v["shaders"].as_array_mut() {
         // Each entry keeps the name its text is stored under; one the zip lacked has none and is not drawn.
@@ -870,14 +871,48 @@ pub fn receive_set(dir: &std::path::Path, body: &mut dyn Read) -> Result<serde_j
     for (sname, text) in &shaders {
         put(sname, text)?;
     }
+    if let Some((sname, bytes)) = &states {
+        put(sname, bytes)?;
+    }
     put("set.json", &serde_json::to_vec(&v).unwrap_or_default())?;
     for f in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
         let n = f.file_name().to_string_lossy().to_string();
-        if n != "set.json" && n != name && amb.as_ref().map(|a| a.0.as_str()) != Some(n.as_str()) && !shaders.iter().any(|x| x.0 == n) {
+        if n != "set.json" && n != name && amb.as_ref().map(|a| a.0.as_str()) != Some(n.as_str()) && !shaders.iter().any(|x| x.0 == n) && states.as_ref().map(|a| a.0.as_str()) != Some(n.as_str()) {
             let _ = std::fs::remove_file(f.path());
         }
     }
     Ok(serde_json::json!({ "id": id, "title": v["title"], "kind": v["kind"], "sha256": sha }))
+}
+
+/// An escape room's later states (adventure.states_file {file, sha256}): a second self-contained .glb in the zip with
+/// the nodes that show only after a step. None when the set has none (or the zip lacks it: the room starts as it is).
+fn states_in(v: &serde_json::Value, files: &[(String, &[u8])]) -> Result<Option<(String, Vec<u8>)>, String> {
+    let f = &v["adventure"]["states_file"];
+    let Some(file) = f["file"].as_str() else { return Ok(None) };
+    let Some(bytes) = files.iter().find(|(n, _)| n == file && n != "set.json").map(|f| f.1) else { return Ok(None) };
+    use sha2::{Digest, Sha256};
+    let sha: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if !f["sha256"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(&sha)) {
+        return Err("the adventure's states file is not the one set.json names (its sha256 differs)".into());
+    }
+    if !bytes.starts_with(b"glTF") {
+        return Err("the adventure's states file is a .glb".into());
+    }
+    let text = glb_json_bytes(bytes).ok_or("the adventure's states file is not a readable .glb")?;
+    let j: serde_json::Value = serde_json::from_str(&text).map_err(|_| "the adventure's states file is not a readable .glb")?;
+    let outside = |k: &str| j[k].as_array().is_some_and(|a| a.iter().any(|b| b.get("uri").is_some()));
+    if outside("buffers") || outside("images") {
+        return Err("the adventure's states file is not self-contained".into());
+    }
+    Ok(Some((format!("states-{}.glb", &sha[..16]), bytes.to_vec())))
+}
+
+/// A set's adventure states .glb, if it has one.
+pub fn states_file(dir: &std::path::Path, id: &str) -> Option<PathBuf> {
+    let v = set_json(dir, id)?;
+    let sha = v["adventure"]["states_file"]["sha256"].as_str()?.to_ascii_lowercase();
+    let p = dir.join("sets").join(set_id(id)?).join(format!("states-{}.glb", sha.get(..16)?));
+    p.exists().then_some(p)
 }
 
 const MAX_AMBIENCE: usize = 12 * 1024 * 1024;
@@ -1466,6 +1501,15 @@ fn glb_json(path: &std::path::Path) -> Result<String, String> {
     let mut json = Vec::new();
     f.take(n).read_to_end(&mut json).map_err(|e| e.to_string())?;
     Ok(String::from_utf8_lossy(&json).into_owned())
+}
+
+/// The JSON chunk of a .glb held in memory, or None.
+fn glb_json_bytes(b: &[u8]) -> Option<String> {
+    if b.len() < 20 || &b[0..4] != b"glTF" || &b[16..20] != b"JSON" {
+        return None;
+    }
+    let n = u32::from_le_bytes([b[12], b[13], b[14], b[15]]) as usize;
+    b.get(20..20usize.checked_add(n)?).map(|j| String::from_utf8_lossy(j).into_owned())
 }
 
 /// How long a .vrma plays: the last key of its longest track.

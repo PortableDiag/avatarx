@@ -612,6 +612,16 @@ fn handle(app: &App, req: tiny_http::Request) {
                 None => err(req, 404, "this set has no sound"),
             }
         }
+        ("GET", p) if p.starts_with("/api/sets/") && p.ends_with("/states") => {
+            let n = p.trim_start_matches("/api/sets/").trim_end_matches("/states");
+            match store::states_file(&app.data, n).and_then(|p| std::fs::File::open(p).ok()) {
+                Some(f) => {
+                    let r = with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", "model/gltf-binary")).with_header(h("Cache-Control", "no-cache"));
+                    let _ = req.respond(r);
+                }
+                None => err(req, 404, "no states for that set"),
+            }
+        }
         ("GET", p) if p.starts_with("/api/sets/") && p.ends_with("/file") => {
             let n = p.trim_start_matches("/api/sets/").trim_end_matches("/file");
             match store::set_file(&app.data, n).and_then(|p| std::fs::File::open(&p).ok().map(|f| (p, f))) {

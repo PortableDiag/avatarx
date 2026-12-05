@@ -15,6 +15,8 @@ import { Meeting, OwnerBody } from './meet.js';
 import { openMic, keepMic, mics, loudest } from './mic.js';
 import { makeShadow, placeShadow } from './shadow.js';
 import { pick, pointingWords, marker } from './pick.js';
+import { Adventure } from './adventure.js';
+import { Film } from './film.js';
 import { wearLook, closeOpenShells } from './look.js';
 import { attach as puppetAttach, connect as puppetConnect } from './vendor/bnb-puppet-1.1.0.js';
 
@@ -200,13 +202,31 @@ const music = new Music(sound, musicChanged);
 music.setVolume(Number(localStorage.getItem('avatarx.musicVol') ?? 0.6));
 function musicChanged() {
   const on = music.playing;
-  ambDuck = on;
+  ambDuck = on || film?.playing;
   $('music-toggle').disabled = !music.el.src;
   $('music-toggle').textContent = on ? 'Pause' : 'Play';
   $('music-now').textContent = music.error || (music.name ? `${on ? 'Playing' : 'Paused'}: ${music.name}` : '');
   ambLevel();
-  if (sound.ctx) sound.hear(on && music.el.dataset.tapped ? music.el : ambience);
+  if (sound.ctx) sound.hear(film?.playing && !film.el.crossOrigin ? film.el : on && music.el.dataset.tapped ? music.el : ambience);
 }
+// A film on the room's screens (set.json screens): heard first while it plays.
+const film = new Film(sound, filmChanged);
+film.setVolume(Number(localStorage.getItem('avatarx.filmVol') ?? 0.8));
+function filmChanged() {
+  const on = film.playing;
+  $('film-toggle').disabled = !film.el.src;
+  $('film-toggle').textContent = on ? 'Pause' : 'Play';
+  const screens = film.show(stageSet);
+  $('film-now').textContent = film.error || (film.name ? `${on ? 'Playing' : 'Paused'}: ${film.name}${screens ? '' : ' (this room has no screen: pick one that has, like the cinema)'}` : '');
+  musicChanged();
+}
+window.__film = () => ({ playing: film.playing, name: film.name, error: film.error, screens: film.on.length, hears: sound.listen === film.el ? 'film' : null });
+$('film-vol').value = film.volume;
+$('film-vol').addEventListener('input', () => { film.setVolume(Number($('film-vol').value)); localStorage.setItem('avatarx.filmVol', film.volume); });
+$('film-file').addEventListener('change', () => { sound.start(); film.playFile($('film-file').files[0]); });
+$('film-url-go').addEventListener('click', () => { sound.start(); film.playUrl($('film-url').value.trim()); });
+$('film-toggle').addEventListener('click', () => film.toggle());
+$('film-stop').addEventListener('click', () => film.stop());
 window.__music = () => ({ playing: music.playing, name: music.name, error: music.error, ambience: ambience.volume, hears: sound.listen === music.el ? 'music' : sound.listen === ambience ? 'ambience' : null });
 window.__bands = () => ({ ...sound.bands });
 $('music-vol').value = music.volume;
@@ -248,6 +268,7 @@ function useRoom(id) {
     stageSet.standAt(u.mark);
     fitPole(u);
     vrNote('room_use', `${u.mark}: ${u.play}`);
+    adventure.atMark(u.mark);  // in an escape room, the step waiting at that mark
   }
   if (motion) motion.roomPole = !!roomUse && POLE_CLIP.test(roomUse.play || '');
   pickIdle();
@@ -333,10 +354,11 @@ function fillRoomUses() {
   const places = placing === 'self' ? us.map((u) => ({ ...u, on: roomUse?.mark === u.mark, go: () => useRoom(roomUse?.mark === u.mark ? 'none' : u.mark) }))
     : placing === 'me' ? seats.map((x) => ({ ...x, label: `watch from ${x.label}`, on: ownerSeat === x.mark, go: () => takeSeat(ownerSeat === x.mark ? null : x.mark) }))
     : guestPlaces(g).map((x) => ({ ...x, on: g.spot?.mark === x.mark, go: () => meeting.putOn(g, g.spot?.mark === x.mark ? null : x.mark).then(() => { box.dataset.key = ''; fillRoomUses(); }) }));
-  const back = placing === 'self' ? (roomUse ? [['Stand up', () => useRoom('none')]] : [])
+  const hintB = adventure.on ? [['Hint', () => addMsg('note', adventure.hint() || 'Nothing left to do here.')]] : [];
+  const back = placing === 'self' ? [...hintB, ...(roomUse ? [['Stand up', () => useRoom('none')]] : [])]
     : placing === 'me' ? (ownerSeat ? [['Leave the seat', () => takeSeat(null)]] : [])
     : g?.spot ? [['Back in line', () => meeting.putOn(g, null).then(() => { box.dataset.key = ''; fillRoomUses(); })]] : [];
-  box.hidden = !places.length && !who.length;
+  box.hidden = !places.length && !who.length && !back.length;
   const key = JSON.stringify([who, placing, places.map((u) => [u.mark, u.label, u.on]), back.map((b) => b[0])]);
   if (box.dataset.key === key) return;  // the state comes often: a button kept is a button that can be pressed
   box.dataset.key = key;
@@ -526,7 +548,7 @@ function takePointing() {
   return p ? pointingWords(p) + ' ' : '';
 }
 $('pointing-x').addEventListener('click', () => setPointed(null));
-window.__pointAt = (x, y) => { pointRay.setFromCamera(new THREE.Vector2(x, y), camera); const p = pick(pointRay, { set: stageSet, body: vrm?.scene, agent: status?.agent }); if (p) setPointed(p); return p; };  // tests too
+window.__pointAt = (x, y) => { pointRay.setFromCamera(new THREE.Vector2(x, y), camera); const p = pick(pointRay, { set: stageSet, body: vrm?.scene, agent: status?.agent }); if (p && !adventurePoint(p)) setPointed(p); return p; };  // tests too
 {
   let down = null;
   canvas.addEventListener('pointerdown', (e) => { down = { x: e.clientX, y: e.clientY, t: performance.now() }; });
@@ -565,8 +587,12 @@ function showSet(doc) {
   };
   if (!doc) { stageSet.clear(); settle(); return; }
   bg.name = '';
+  adventure.start(null);
   bg.ready = stageSet.load(doc, () => ticket === setNow.ticket).then((on) => {
     if (!on) return;
+    adventure.start(doc);  // an escape room starts in its start state
+    if (film.el.src) filmChanged();  // a film playing goes on this room's screens
+    $('room-uses').dataset.key = ''; fillRoomUses();
     scene.background = new THREE.Color(0x000000);
     settle();
   }, (e) => {
@@ -1059,6 +1085,28 @@ function pickIdle() {
   if (!motion || motion.idleName === idle) return;
   motion.useIdle(idle).catch((err) => addMsg('error', `That idle did not play: ${err.message}`));
 }
+// Escape rooms (set.json adventure): the owner turns, opens and places by pointing; the agent by using a mark or
+// picking something up. What happens is told in the chat and to the voice, so the agent plays along as a buddy.
+const adventure = new Adventure({
+  set: stageSet,
+  say: (t) => addMsg('note', t),
+  tell: (t) => { if (call?.dc?.readyState === 'open') voiceSay(call, { type: 'message', role: 'system', content: [{ type: 'input_text', text: t }] }, { type: 'response.create', response: { instructions: 'React to that in one short, lively sentence, as their partner in the escape room; do not give the answer away.' } }); },
+  grab: (node) => grab(node),
+  place: (node) => { const h = grabs.get(node); if (h) { h.release(); grabs.delete(node); } for (const o of stageSet.nodesNamed(node)) o.visible = false; },
+});
+window.__adventure = () => adventure.snapshot();
+window.__adventureHint = () => adventure.hint();
+window.__adventurePoint = (names) => adventure.pointed(names);
+window.__visibleNode = (n) => stageSet.nodesNamed(n).some((o) => { for (let x = o; x; x = x.parent) if (!x.visible) return false; return true; });
+// A point that does something in an escape room (a ring turns, the jar opens): done, no menu. A clue says its hint.
+function adventurePoint(p) {
+  if (!adventure.on || !p.chain) return false;
+  if (adventure.pointed(p.chain)) { const m = marker(scene, p.at); setTimeout(() => { scene.remove(m); m.geometry.dispose(); m.material.dispose(); }, 800); return true; }
+  const c = p.chain.map((n) => adventure.clue(n)).find(Boolean);
+  if (c) addMsg('note', c);
+  return false;
+}
+
 // Things the agent picks up from the room (set.json grabbables): in its hand at the set's grip until put down; its
 // use_clip plays when it has it (the mug: mug-sip-idle). none puts everything down. A room change drops them.
 const grabs = new Map();  // node name -> {release, node, frame}
@@ -1073,6 +1121,7 @@ function grab(thing) {
   const held = stageSet.grabInto(g, bone, vrm.meta?.metaVersion === '0');
   if (!held) { report('grab_failed', g.node); return; }
   grabs.set(g.node, held);
+  adventure.took(g.node);
   const c = g.use_clip && (state.animations || []).find((a) => a === g.use_clip || a === `bnb-${g.use_clip}`);
   if (c) playGesture(c, 8);
 }
@@ -1909,7 +1958,7 @@ vr = new VR({
   renderer, scene, camera,
   onPoint: (ray) => {
     const p = pick(ray, { set: stageSet, body: vrm?.scene, agent: status?.agent });
-    if (!p) return;
+    if (!p || adventurePoint(p)) return;
     // In a headset there is no button to press: the trigger on a room prop uses it (again: stands up).
     const choices = p.mark ? placeChoices(p.mark) : [];
     if (choices.length === 1) { choices[0].fn(); return; }  // one thing to do: the trigger does it

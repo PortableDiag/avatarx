@@ -174,7 +174,7 @@ export class StageSet {
   /** Loads a set and puts it on the stage, unless another was asked for meanwhile; the one before it goes. */
   async load(doc, wanted = () => true) {
     const url = `/api/sets/${encodeURIComponent(doc.id)}/file?v=${doc.sha256.slice(0, 12)}`;
-    const mark = mainMark(doc), group = new THREE.Group(), world = new THREE.Group(), hide = [], loops = [], shaders = [], shaderNotes = [];
+    const mark = mainMark(doc), group = new THREE.Group(), world = new THREE.Group(), hide = [], loops = [], shaders = [], shaderNotes = [], turnNodes = [];
     if (doc.kind === 'equirect') {
       const tex = await new THREE.TextureLoader().loadAsync(url);
       tex.colorSpace = THREE.SRGBColorSpace;
@@ -217,6 +217,24 @@ export class StageSet {
         o.traverse((m) => { if (m.isMesh) { m.userData.beam = true; m.renderOrder = 5; m.material.depthWrite = false; } });
       });
       world.add(room);
+      // An escape room (adventure/1): its later states' nodes come in a second file, in the same frame as the room.
+      if (doc.adventure?.states_file?.sha256) {
+        try {
+          const { scene: later } = await new GLTFLoader().loadAsync(`/api/sets/${encodeURIComponent(doc.id)}/states?v=${doc.adventure.states_file.sha256.slice(0, 12)}`);
+          later.userData.states = true;
+          world.add(later);
+        } catch { /* the room starts as it is: the steps still run, their later looks are missing */ }
+      }
+      // Turnables turn about a pivot given in the set's frame: kept in each node's parent's frame now, while the
+      // room is not placed yet (world is the set's own frame).
+      world.updateMatrixWorld(true);
+      for (const t of doc.adventure?.turnables || []) {
+        let node = null;
+        world.traverse((o) => { if (!node && ((o.userData?.name ?? o.name) === t.node || o.name === t.node)) node = o; });
+        if (!node?.parent) continue;
+        const inv = node.parent.matrixWorld.clone().invert();
+        turnNodes.push({ t, node, pivot: new THREE.Vector3(...t.pivot).applyMatrix4(inv), axis: new THREE.Vector3(...t.axis).transformDirection(inv).normalize(), pos: node.position.clone(), quat: node.quaternion.clone() });
+      }
       for (const [i, sh] of (doc.shaders || []).entries()) {
         if (!sh.stored) continue;
         const nodes = [];
@@ -266,7 +284,7 @@ export class StageSet {
     const old = this.group;
     if (!wanted()) { this.drop(group); dropShaders(shaders); return false; }
     if (old) this.clear();
-    Object.assign(this, { doc, group, hide, loops, shaders, shaderNotes, t: 0, mark, shadow, limits: doc.camera[mark.id], solid: null, world, turn, floor, raise });
+    Object.assign(this, { doc, group, hide, loops, shaders, shaderNotes, turnNodes, t: 0, mark, shadow, limits: doc.camera[mark.id], solid: null, world, turn, floor, raise });
     this.pageLights.forEach((l, i) => { l.intensity = lights.length ? 0 : this.usual[i]; });
     this.scene.add(group);
     return true;
@@ -334,6 +352,23 @@ export class StageSet {
       frame.parent?.remove(frame);
     };
     return { release, node, frame };
+  }
+
+  /** Every node of the room (both files) by its name. */
+  nodesNamed(name) {
+    const out = [];
+    if (name) this.world?.traverse((o) => { if ((o.userData?.name ?? o.name) === name || o.name === name) out.push(o); });
+    return out;
+  }
+
+  /** Sets a turnable to a position (0..positions-1): its start pose turned step_deg times that about its pivot. */
+  turnTo(name, at) {
+    const k = this.turnNodes?.find((x) => x.t.node === name);
+    if (!k) return false;
+    const q = new THREE.Quaternion().setFromAxisAngle(k.axis, (k.t.step_deg || 0) * at * RAD);
+    k.node.position.copy(k.pos).sub(k.pivot).applyQuaternion(q).add(k.pivot);
+    k.node.quaternion.copy(q).multiply(k.quat);
+    return true;
   }
 
   /** A named node's middle in the page's world, or null. */
