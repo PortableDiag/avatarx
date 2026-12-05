@@ -64,6 +64,8 @@
     <p id="mic-note" class="note"></p>
     <h3>Avatar</h3>
     <ul id="avatars"></ul>
+    <div class="row"><button id="link-locker" type="button">Link my Bots &amp; Borgs avatars</button></div>
+    <p id="link-note" class="note">Your own avatars from your Bots &amp; Borgs account (My Models), lent read-only: the agent asks for a link, you approve it in your account.</p>
     <label class="file">Upload a .vrm<input id="upload" type="file" accept=".vrm"></label>
     <p id="upload-note" class="note"></p>
     <h3>Who sees which</h3>
@@ -92,13 +94,6 @@
     <label class="check"><input id="look" type="checkbox"> Look at me</label>
     <label class="check"><input id="speak" type="checkbox"> Speak typed replies</label>
     <label for="idle-pick">Standing</label><select id="idle-pick"></select>
-    <h3>Gestures</h3>
-    <div id="gestures" class="chips"></div>
-    <h3>Motion clips</h3>
-    <ul id="clips"></ul>
-    <label class="file">Add your own: .fbx, .vrma or a .zip of them<input id="upload-clip" type="file" accept=".vrma,.fbx,.zip" multiple></label>
-    <p id="vroid-links" class="note"></p>
-    <p id="clip-note" class="note"></p>
     <h3>Chat</h3>
     <button id="new-chat" type="button">Start a new conversation</button>
     <h3>Meetings</h3>
@@ -141,6 +136,14 @@
       <button type="submit">Change password</button>
       <p id="pw-note" class="note" role="status"></p>
     </form>
+    <!-- The long lists last (the owner, 2026-12-04): every other setting above them. -->
+    <h3>Gestures</h3>
+    <div id="gestures" class="chips"></div>
+    <h3>Motion clips</h3>
+    <ul id="clips"></ul>
+    <label class="file">Add your own: .fbx, .vrma or a .zip of them<input id="upload-clip" type="file" accept=".vrma,.fbx,.zip" multiple></label>
+    <p id="vroid-links" class="note"></p>
+    <p id="clip-note" class="note"></p>
   </aside>
 </main>
 <audio id="voice" autoplay></audio>

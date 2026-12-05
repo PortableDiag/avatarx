@@ -618,7 +618,7 @@ fn handle(app: &App, req: tiny_http::Request) {
             let (n, i) = rest.split_once("/shader/").unwrap_or_default();
             match i.parse::<usize>().ok().and_then(|i| store::shader_text(&app.data, n, i)) {
                 Some(t) => {
-                    let r = with_security(tiny_http::Response::from_string(t)).with_header(h("Content-Type", "text/plain; charset=utf-8")).with_header(h("Cache-Control", "no-cache"));
+                    let r = with_security(tiny_http::Response::from_string(t)).with_header(h("Content-Type", "text/plain; charset=utf-8")).with_header(h("Cache-Control", versioned(&req)));
                     let _ = req.respond(r);
                 }
                 None => err(req, 404, "this set has no such shader"),
@@ -629,7 +629,7 @@ fn handle(app: &App, req: tiny_http::Request) {
             match store::ambience_file(&app.data, n).and_then(|p| std::fs::File::open(&p).ok().map(|f| (p, f))) {
                 Some((p, f)) => {
                     let ct = match p.extension().and_then(|e| e.to_str()) { Some("ogg") => "audio/ogg", Some("mp3") => "audio/mpeg", Some("m4a") => "audio/mp4", _ => "audio/wav" };
-                    let r = with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", ct)).with_header(h("Cache-Control", "no-cache"));
+                    let r = with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", ct)).with_header(h("Cache-Control", versioned(&req)));
                     let _ = req.respond(r);
                 }
                 None => err(req, 404, "this set has no sound"),
@@ -639,7 +639,7 @@ fn handle(app: &App, req: tiny_http::Request) {
             let n = p.trim_start_matches("/api/sets/").trim_end_matches("/states");
             match store::states_file(&app.data, n).and_then(|p| std::fs::File::open(p).ok()) {
                 Some(f) => {
-                    let r = with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", "model/gltf-binary")).with_header(h("Cache-Control", "no-cache"));
+                    let r = with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", "model/gltf-binary")).with_header(h("Cache-Control", versioned(&req)));
                     let _ = req.respond(r);
                 }
                 None => err(req, 404, "no states for that set"),
@@ -650,7 +650,7 @@ fn handle(app: &App, req: tiny_http::Request) {
             match store::set_file(&app.data, n).and_then(|p| std::fs::File::open(&p).ok().map(|f| (p, f))) {
                 Some((p, f)) => {
                     let ct = match p.extension().and_then(|e| e.to_str()) { Some("glb") => "model/gltf-binary", Some("png") => "image/png", _ => "image/jpeg" };
-                    let r = with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", ct)).with_header(h("Cache-Control", "no-cache"));
+                    let r = with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", ct)).with_header(h("Cache-Control", versioned(&req)));
                     let _ = req.respond(r);
                 }
                 None => err(req, 404, "no such set"),
@@ -1368,8 +1368,10 @@ fn grab(app: &App, mut req: tiny_http::Request) {
     };
     let node = g["node"].as_str().unwrap_or("").to_string();
     log("grab", &node);
+    // Held is what the page's body holds (state.held, #4784 188): with no page open nothing takes it up.
+    let page_open = !app.subs.lock().unwrap().is_empty();
     broadcast(app, json!({ "type": "grab", "thing": node }));
-    send(req, 200, json!({ "ok": true, "thing": node, "use_clip": g["use_clip"] }))
+    send(req, 200, json!({ "ok": true, "thing": node, "use_clip": g["use_clip"], "page_open": page_open }))
 }
 
 /// The page keeps a capture: ?by=owner|agent&set=<room>&request=<the agent's ask>&seconds=<a video's length>.
@@ -1962,6 +1964,10 @@ fn voice_session_for(app: &App, req: tiny_http::Request, note: Option<String>) {
         moves_said(&store::animations(&app.data), s.state.active.as_ref().and_then(|id| s.state.avatars.iter().find(|a| &a.id == id)))
     };
     let mut body = voice_body(&app.cfg, &voice, &moves);
+    if note.is_none() {
+        let rooms: Vec<String> = store::sets(&app.data).iter().filter_map(|s| s["title"].as_str().map(str::to_string)).collect();
+        add_room_tool(&mut body, &rooms);
+    }
     if let Some(n) = note {
         let i = body["session"]["instructions"].as_str().unwrap_or("").to_string();
         body["session"]["instructions"] = json!(format!("{n}{i}"));
@@ -2157,6 +2163,39 @@ pub fn moves_said(clips: &[String], body: Option<&store::Avatar>) -> String {
     out
 }
 
+/// Moving rooms is the page's own (#4784 206: a room asked for waited for the agent's turn): the voice names one of
+/// the rooms here with go_to_room, the page goes there at once and tells the agent afterwards.
+pub fn add_room_tool(body: &mut Value, rooms: &[String]) {
+    if rooms.is_empty() {
+        return;
+    }
+    let mut names: Vec<Value> = rooms.iter().map(|r| json!(r)).collect();
+    names.push(json!("Nebula"));
+    let i = body["session"]["instructions"].as_str().unwrap_or("").to_string();
+    body["session"]["instructions"] = json!(format!(
+        "{i}When they want to go to another room or place, call go_to_room at once with the room (never ask_agent for that):          the move happens immediately. The rooms: {}. ",
+        rooms.join(", ")
+    ));
+    if let Some(t) = body["session"]["tools"].as_array_mut() {
+        t.push(json!({
+            "type": "function",
+            "name": "go_to_room",
+            "description": "Go to one of the rooms here, now. Returns when you are there.",
+            "parameters": { "type": "object", "properties": { "room": { "type": "string", "enum": names, "description": "The room they asked for" } }, "required": ["room"] },
+        }));
+    }
+}
+
+/// A set's file asked for by its sha (?v=) never changes: the headset keeps it (#4784 206: every room change fetched
+/// the whole room again). Without one, it is checked each time.
+fn versioned(req: &tiny_http::Request) -> &'static str {
+    if req.url().split_once('?').is_some_and(|(_, q)| q.split('&').any(|kv| kv.starts_with("v=") && kv.len() > 2)) {
+        "private, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    }
+}
+
 pub fn voice_body(cfg: &Config, voice: &str, moves: &str) -> Value {
     let name = &cfg.agent_name;
     let body = if moves.is_empty() {
@@ -2314,5 +2353,16 @@ mod tests {
         assert_eq!(v["session"]["audio"]["output"]["voice"], "marin");
         assert_eq!(v["session"]["tools"].as_array().unwrap().len(), 1);
         assert_eq!(v["session"]["tools"][0]["name"], "ask_agent");
+    }
+
+    #[test]
+    fn rooms_are_the_voices_own_to_move() {
+        let mut v = voice_body(&Config::default(), "marin", "");
+        add_room_tool(&mut v, &[]);
+        assert_eq!(v["session"]["tools"].as_array().unwrap().len(), 1, "no rooms, no tool");
+        add_room_tool(&mut v, &["Night Train".into(), "Board Room".into()]);
+        let t = &v["session"]["tools"][1];
+        assert_eq!((t["name"].as_str(), t["parameters"]["properties"]["room"]["enum"].as_array().unwrap().len()), (Some("go_to_room"), 3));
+        assert!(v["session"]["instructions"].as_str().unwrap().contains("Night Train, Board Room"));
     }
 }

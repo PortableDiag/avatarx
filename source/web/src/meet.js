@@ -711,6 +711,43 @@ export class Meeting {
   }
 }
 
+// What the wearer's own eyes see of their body (#4784 199: a single-mesh Skull's face stayed in front of the eyes):
+// the VRM's first-person setup (a copy without what is weighted to the head, on layer 9, the whole on layer 10), then
+// that copy cut of every triangle above the neck as the body stands at rest, whatever its weights; a separate part
+// up there (hair, a hat) is seen by others only. The page's camera sees layer 9 and not 10; photos see 10, not 9.
+export const FIRST_PERSON = 9, THIRD_PERSON = 10;
+function firstPersonCut(v) {
+  try { v.firstPerson?.setup({ firstPersonOnlyLayer: FIRST_PERSON, thirdPersonOnlyLayer: THIRD_PERSON }); } catch { return false; }
+  v.scene.updateMatrixWorld(true);
+  const neck = v.humanoid.getRawBoneNode('neck') || v.humanoid.getRawBoneNode('head');
+  if (!neck) return false;
+  const top = neck.getWorldPosition(new THREE.Vector3()).y;
+  const p = new THREE.Vector3();
+  let cut = 0;
+  v.scene.traverse((o) => {
+    if (!o.isMesh) return;
+    const fp = o.layers.isEnabled(FIRST_PERSON), tp = o.layers.isEnabled(THIRD_PERSON), both = o.layers.isEnabled(0);
+    if (both && !fp && !tp) {
+      // A part shown to everyone: one that sits above the neck is for the others only.
+      const c = new THREE.Box3().setFromObject(o).getCenter(new THREE.Vector3());
+      if (c.y > top) o.layers.set(THIRD_PERSON);
+      return;
+    }
+    if (!fp || tp) return;
+    const g = o.geometry, pos = g.attributes.position;
+    const idx = g.index ? g.index.array : Array.from({ length: pos.count }, (_, i) => i);
+    const bind = o.isSkinnedMesh ? o.bindMatrix : o.matrixWorld;
+    const high = new Uint8Array(pos.count);
+    for (let i = 0; i < pos.count; i++) high[i] = p.fromBufferAttribute(pos, i).applyMatrix4(bind).y > top ? 1 : 0;
+    const keep = [];
+    for (let t = 0; t < idx.length; t += 3) if (!(high[idx[t]] || high[idx[t + 1]] || high[idx[t + 2]])) keep.push(idx[t], idx[t + 1], idx[t + 2]);
+    cut += (idx.length - keep.length) / 3;
+    const copy = g.clone(); copy.setIndex(keep); o.geometry = copy;
+  });
+  window.__firstPersonCut = cut;
+  return true;
+}
+
 // The owner's own body in VR: its head goes where the headset is (and is hidden from the owner's own eyes), the
 // body turns with where they face, and the hands reach for the controllers or tracked hands.
 export class OwnerBody {
@@ -740,14 +777,23 @@ export class OwnerBody {
     // The eyes' height on this body, to put the headset there.
     this.eyes = head.getWorldPosition(new THREE.Vector3()).y + 0.08;
     this.ik = new ArmIK(v, 0.12);
-    this.arms = Object.fromEntries(Object.entries(this.ik.sides).map(([k, a]) => [k, [a.l1, a.l2]]));
+    // Stylized bodies have short arms for a wearer (#4784 200: Skull 47 cm, Spacer Black 39 cm, where a person reaches
+    // about 0.4 times their eye height): the raw elbow and wrist bones are moved out along the arm to the wearer's
+    // reach, which lengthens the arm and leaves its thickness and the hand's size alone.
+    this.stretch = Object.fromEntries(['left', 'right'].map((side) => {
+      const lo = hum.getRawBoneNode(`${side}LowerArm`), ha = hum.getRawBoneNode(`${side}Hand`);
+      return [side, lo && ha ? { lo, ha, loAt: lo.position.clone(), haAt: ha.position.clone() } : null];
+    }));
     this.head = head;
     this.headRest = head.quaternion.clone();
+    this.split = firstPersonCut(v);
     this.vrm = v;
     this.scene.add(v.scene);
     v.scene.visible = false;
     window.__ownerBody = () => ({ id: this.id, visible: v.scene.visible, at: v.scene.position.toArray(), yaw: v.scene.rotation.y, headScale: this.head.scale.x });
-    window.__ownerBodyHand = (side) => this.ik.handAt(side);
+    // The hand as drawn (the raw bone: the stretch moves it, the solver's normalized copy does not).
+    window.__ownerBodyHand = (side) => hum.getRawBoneNode(`${side}Hand`)?.getWorldPosition(new THREE.Vector3()) || this.ik.handAt(side);
+    window.__ownerBodyArms = () => { const k = v.scene.scale.x, f = this.armStretch || 1, s = this.ik.sides.right, sh = s?.up.getWorldPosition(new THREE.Vector3()); return s && { reach: +((s.l1 + s.l2) * k * f).toFixed(3), stretch: +f.toFixed(2), shoulder: sh.toArray().map((x) => +x.toFixed(3)), scale: +k.toFixed(3), eyes: +this.eyes.toFixed(3) }; };
   }
 
   drop() {
@@ -769,7 +815,15 @@ export class OwnerBody {
     const back = new THREE.Vector3(Math.sin(yaw), 0, Math.cos(yaw)).multiplyScalar(-0.1);
     const scale = THREE.MathUtils.clamp(eye.y / this.eyes, 0.6, 1.4);
     v.scene.scale.setScalar(scale);
-    for (const [k, [l1, l2]] of Object.entries(this.arms)) { this.ik.sides[k].l1 = l1 * scale; this.ik.sides[k].l2 = l2 * scale; }
+    // The arm solver sizes the arms by the body's own scale (motion.js ArmIK); the stretch makes them the wearer's.
+    const side0 = this.ik.sides.right || this.ik.sides.left;
+    const f = side0 ? THREE.MathUtils.clamp((0.4 * eye.y) / ((side0.l1 + side0.l2) * scale), 1, 1.7) : 1;
+    for (const [k, st] of Object.entries(this.stretch)) {
+      if (!st || !this.ik.sides[k]) continue;
+      st.lo.position.copy(st.loAt).multiplyScalar(f); st.ha.position.copy(st.haAt).multiplyScalar(f);
+      this.ik.sides[k].lk = f;
+    }
+    this.armStretch = f;
     v.scene.position.set(eye.x + back.x, 0, eye.z + back.z);
     v.scene.rotation.set(0, yaw, 0);
     v.scene.updateMatrixWorld(true);
@@ -778,7 +832,8 @@ export class OwnerBody {
     const bodyQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, yaw, 0));
     const flip = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, Math.PI, 0));
     this.head.quaternion.copy(bodyQ.invert().multiply(q).multiply(flip)).multiply(this.headRest);
-    this.head.scale.setScalar(0.001);
+    // Your eyes see a copy with nothing above the neck (firstPersonCut); a body that could not be cut has its head shrunk.
+    if (!this.split) this.head.scale.setScalar(0.001);
     ['left', 'right'].forEach((side, i) => {
       const at = hands?.[i];
       if (!at) return;

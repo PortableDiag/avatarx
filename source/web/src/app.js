@@ -96,6 +96,8 @@ renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(28, 1, 0.05, 100);
+// The page's eyes (and the headset's) see the wearer's headless copy of their own body, not its whole (meet.js).
+camera.layers.enable(9);
 const fill0 = new THREE.HemisphereLight(0xffffff, 0x445566, 2.0);
 scene.add(fill0);
 const key = new THREE.DirectionalLight(0xffffff, 2.0);
@@ -616,6 +618,29 @@ function nextRoom() {
   const ids = [...(state.sets || []).map((x) => x.id), 'nebula'];
   patch({ background: ids[(ids.indexOf(state.background) + 1) % ids.length] }).catch((e) => addMsg('error', e.message));
 }
+// By its title (as the voice says it) or id.
+function goToRoom(room) {
+  const want = String(room).toLowerCase().trim();
+  const set = (state?.sets || []).find((x) => x.title?.toLowerCase() === want || x.id === want);
+  const id = set ? set.id : want === 'nebula' ? 'nebula' : null;
+  if (!id) return `There is no room called "${room}" here.`;
+  vrNote('room_by_voice', `${room} -> ${id}`);
+  if (state.background !== id) patch({ background: id }).catch((e) => addMsg('error', e.message));
+  return `Done: you are both in ${set?.title || 'Nebula'} now.`;
+}
+window.__goToRoom = goToRoom;
+// The room after this one in the Room button's cycle, fetched now into the browser's cache (its files are kept by
+// sha), so the next press shows it without a download (#4784 206).
+const warmed = new Set();
+function warmNextRoom() {
+  const sets = state?.sets || [];
+  const i = sets.findIndex((x) => x.id === state.background);
+  const next = sets[(i + 1) % Math.max(1, sets.length)];
+  if (!next?.sha256 || warmed.has(next.sha256) || next.id === state.background) return;
+  warmed.add(next.sha256);
+  fetch(`/api/sets/${encodeURIComponent(next.id)}/file?v=${next.sha256.slice(0, 12)}`, { priority: 'low' }).then((r) => r.arrayBuffer()).catch(() => warmed.delete(next.sha256));
+}
+window.__warmed = () => [...warmed];
 function setBackground(name) {
   // A video can ask for its own background; the page's setting stays as it is.
   if (RENDER && renderJob?.background) name = renderJob.background;
@@ -623,6 +648,7 @@ function setBackground(name) {
   if (stageSet.doc?.id !== set?.id) hands?.clear();
   if (grabs.size && stageSet.doc?.id !== set?.id) { for (const h of grabs.values()) h.frame.parent?.remove(h.frame); grabs.clear(); postHeld(); }  // the old room's things go with it
   showSet(set);
+  setTimeout(warmNextRoom, 4000);
   if (set) return;
   vr?.floorFor(BACKGROUNDS[name] !== undefined ? name : 'picture');
   if (!(state.custom_backgrounds || []).includes(name)) {
@@ -963,7 +989,9 @@ function applyState() {
   fill($('background'), state.backgrounds, state.background, Object.fromEntries((state.sets || []).map((x) => [x.id, x.title])));
   fill($('mood'), state.moods, state.mood);
   const ul = $('avatars');
-  ul.replaceChildren(...state.avatars.map((a) => {
+  // Yours (lent from your Bots & Borgs account) first, then the agent's own.
+  const yours = (a) => !!a.link;
+  ul.replaceChildren(...[...state.avatars].sort((x, y) => yours(y) - yours(x)).map((a) => {
     const li = document.createElement('li');
     li.className = a.id === state.active ? 'active' : '';
     const what = document.createElement('span');
@@ -971,7 +999,7 @@ function applyState() {
     what.textContent = a.name;
     const small = document.createElement('small');
     const roles = ['public', 'assistant'].filter((r) => state.roles?.[r] === a.id);
-    small.textContent = `${(a.size / 1048576).toFixed(1)} MB${a.id === state.active ? ' · showing' : ''}${roles.map((r) => ` · ${r}`).join('')}`;
+    small.textContent = `${yours(a) ? 'yours · ' : ''}${(a.size / 1048576).toFixed(1)} MB${a.id === state.active ? ' · showing' : ''}${roles.map((r) => ` · ${r}`).join('')}`;
     what.append(small);
     li.append(what);
     if (a.id !== state.active) li.append(button('Show', () => patch({ active: a.id })));
@@ -990,6 +1018,19 @@ function applyState() {
   loadAvatar(showId);
   wirePuppet(showId);
   applyMood();
+}
+// Asks the agent to link the owner's own avatars (its store_link): he approves in his Bots & Borgs account.
+function askLink() {
+  $('text').value = 'Please link my Bots & Borgs avatars to you (store_link request), so I can use my own avatars here.';
+  $('say').requestSubmit();
+}
+$('link-locker').addEventListener('click', askLink);
+// In VR: every body here, yours first, to show now.
+function bodiesMenu() {
+  const back = { label: 'Back', fn: () => { vrMenu = { items: thingsMenu(0) }; vr.lastDrawn = ''; } };
+  const list = [...(state?.avatars || [])].sort((x, y) => !!y.link - !!x.link).slice(0, 12);
+  return [...list.map((a) => ({ label: `${a.id === state.active ? '✓ ' : ''}${a.link ? '★ ' : ''}${a.name.replace(/ — VRM Avatar$/, '')}`, fn: () => { if (a.id !== state.active) patch({ active: a.id }); } })),
+    ...(list.some((a) => a.link) ? [] : [{ label: 'Link mine', fn: askLink }]), back];
 }
 function fillRoles() {
   for (const r of ['public', 'assistant']) {
@@ -1203,11 +1244,42 @@ async function capturesChanged() {
 }
 window.__captures = () => captures.map((c) => ({ id: c.id, kind: c.kind, by: c.by, request: c.request }));
 // In VR: the newest few, each to send or delete.
-function capturesMenu() {
-  const back = { label: 'Back', fn: () => { vrMenu = { items: thingsMenu(0) }; vr.lastDrawn = ''; } };
-  if (!captures.length) return [{ label: 'No captures yet', fn: () => {} }, back];
-  return [...captures.slice(0, 7).map((c) => ({ label: capName(c), fn: () => { vrMenu = { items: [
-    { label: 'Send to me', fn: () => askSend(c) }, { label: 'Delete', fn: () => deleteCapture(c) }, { label: 'Back', fn: () => { vrMenu = { items: capturesMenu() }; vr.lastDrawn = ''; } }] }; vr.lastDrawn = ''; } })), back];
+// Photos in VR (its own button on the panel, #4784 202): each one to view (a print in your hand, a video playing on
+// it), send to the owner or delete, as Settings › Captures does on the page.
+function capturesMenu(from = 'panel', page = 0) {
+  const back = { label: 'Back', fn: () => { vrMenu = from === 'things' ? { items: thingsMenu(0) } : null; vr.lastDrawn = ''; } };
+  if (!captures.length) return [{ label: 'No photos yet', fn: () => {} }, back];
+  const per = 6, pages = Math.ceil(captures.length / per);
+  const again = (items) => { vrMenu = { items }; vr.lastDrawn = ''; };
+  return [...captures.slice(page * per, page * per + per).map((c) => ({ label: capName(c), fn: () => again([
+    { label: 'View', fn: () => viewCapture(c) }, { label: 'Send to me', fn: () => askSend(c) }, { label: 'Delete', fn: () => deleteCapture(c) },
+    { label: 'Back', fn: () => again(capturesMenu(from, page)) }]) })),
+    ...(pages > 1 ? [{ label: `More ${page + 1}/${pages}`, fn: () => again(capturesMenu(from, (page + 1) % pages)) }] : []), back];
+}
+let viewing = 0;
+window.__viewing = () => viewing;
+window.__viewCapture = (n = 0) => captures[n] && viewCapture(captures[n]);
+// A kept photo or video as a print in your free hand (else the hand that chose it).
+function viewCapture(c) {
+  const i = [vr.lastHand ?? 1, 1 - (vr.lastHand ?? 1)].find((k) => vr.gripOf(k) && !hands.held.get(vr.gripOf(k))) ?? (vr.lastHand ?? 1);
+  const grip = vr.gripOf(i);
+  if (!grip) return;
+  const url = `/api/captures/${c.id}`;
+  const done = (tex, aspect) => {
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const w = 0.16, h = w / (aspect || 4 / 3);
+    const print = new THREE.Group();
+    print.add(new THREE.Mesh(new THREE.BoxGeometry(w + 0.012, h + 0.03, 0.002), new THREE.MeshStandardMaterial({ color: 0xfafafa, roughness: 0.6 })));
+    const pic = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: tex, toneMapped: false }));
+    pic.position.set(0, 0.008, 0.0015); print.add(pic);
+    hands.spawn(i, grip, print, 'photo');
+    print.position.set(0, 0.05, -0.08); print.rotation.set(-0.45, 0, 0);
+    viewing++;
+  };
+  if (c.kind === 'clip') {
+    const v = Object.assign(document.createElement('video'), { src: url, loop: true, muted: false, playsInline: true });
+    v.addEventListener('loadedmetadata', () => { done(new THREE.VideoTexture(v), v.videoWidth / v.videoHeight); v.play().catch(() => { v.muted = true; v.play().catch(() => {}); }); }, { once: true });
+  } else new THREE.TextureLoader().load(url, (t) => done(t, t.image.width / t.image.height), undefined, (e) => report('capture_failed', `view: ${e?.message || 'did not load'}`));
 }
 // The view the page shows now, as a camera: in VR your eyes (the left one), else the page's own camera.
 function viewCamera() {
@@ -1229,10 +1301,19 @@ const toyCtx = {
   photo: async (eye) => { photos++; return (await shooter.photo(eye, { by: 'owner' })).texture; },
   startClip: (eye) => shooter.startClip(() => eye, { by: 'owner' }),
   stopClip: () => shooter.stopClip(),
+  // The print comes into the other hand, picture toward you; with that hand full it hangs in the air just above the
+  // camera, to be taken (#4784 202: thrown out, it landed on the floor out of reach).
   print: (print, from) => {
-    const at = from.localToWorld(new THREE.Vector3(0, 0.07, 0)), up = new THREE.Vector3(0, 1.2, 0).add(new THREE.Vector3(0, 0, -0.4).transformDirection(from.matrixWorld));
-    print.quaternion.copy(from.getWorldQuaternion(new THREE.Quaternion()));
-    hands.addLoose(print, 'photo', at, up);
+    const camHand = [0, 1].find((i) => hands.held.get(vr.gripOf(i))?.node === from);
+    const free = [0, 1].find((i) => i !== camHand && vr.gripOf(i) && !hands.held.get(vr.gripOf(i)));
+    if (renderer.xr.isPresenting && free !== undefined) {
+      hands.spawn(free, vr.gripOf(free), print, 'photo');
+      print.position.set(0, 0.04, -0.07); print.rotation.set(-0.45, 0, 0);
+    } else {
+      const at = from.localToWorld(new THREE.Vector3(0, 0.12, 0.02));
+      print.quaternion.copy(from.getWorldQuaternion(new THREE.Quaternion()));
+      hands.addLoose(print, 'photo', at, new THREE.Vector3(0, 0.05, 0));
+    }
     tellAgent('The owner just took a photo with the instant camera.');
   },
 };
@@ -1246,7 +1327,7 @@ function thingsMenu(page = 0) {
   const items = [
     ...(page === 0 ? TOYS.map((t) => ({ label: t.label, fn: into((i, grip) => { const toy = makeToy(t.id, toyCtx); if (toy) hands.spawn(i, grip, toy.obj, toy.label, toy); }) })) : []),
     ...props.slice(page * per, page * per + per).map((p) => ({ label: p.name.replace(/[_-]+/g, ' '), fn: into((i, grip) => spawnProp(p, i, grip)) })),
-    ...(page === 0 ? [{ label: 'Captures', fn: () => { vrMenu = { items: capturesMenu() }; vr.lastDrawn = ''; } }] : []),
+    ...(page === 0 ? [{ label: 'Photos', fn: () => { vrMenu = { items: capturesMenu('things') }; vr.lastDrawn = ''; } }, { label: 'Bodies', fn: () => { vrMenu = { items: bodiesMenu() }; vr.lastDrawn = ''; } }] : []),
     ...(pages > 1 ? [{ label: 'More', fn: () => { vrMenu = { items: thingsMenu((page + 1) % pages) }; vr.lastDrawn = ''; } }] : []),
     // Put away: everything brought out, in any room and either of you holding it, and what the agent wears (#4784 175).
     ...(hands.loose.length || state?.worn?.length ? [{ label: 'Put away', fn: () => { hands.putAway(); clearInk(); if (state?.worn?.length) api('POST', '/api/wear', { prop: 'none' }).catch(() => {}); } }] : []),
@@ -1257,6 +1338,7 @@ function spawnProp(p, i, grip) {
   loadModel(p.name, p.rev).then((m) => hands.spawn(i, grip, m.root.clone(true), p.name.replace(/[_-]+/g, ' '), null, p.name)).catch((e) => report('prop_failed', `${p.name}: ${e.message}`));
 }
 function clearInk() { const dead = []; hands.room().traverse((o) => { if (o.userData.ink) dead.push(o); }); for (const o of dead) { o.parent.remove(o); o.geometry.dispose(); o.material.dispose(); } }
+window.__vrMenuClear = () => { vrMenu = null; if (vr) vr.lastDrawn = ""; };
 window.__things = (page = 0) => thingsMenu(page).map((x) => x.label);
 window.__thing = (label) => { const x = [0, 1, 2, 3, 4, 5].flatMap((pg) => thingsMenu(pg)).find((t) => t.label === label); if (x) x.fn(); return !!x; };
 
@@ -1875,7 +1957,7 @@ function talkHealth(c) {
     const track = c.mic.getAudioTracks()[0];
     // The counts that say how a call went: turns heard, replies begun, finished and cut off, words transcribed.
     const k = (n) => kinds[n] || 0;
-    const ev = `heard ${k('input_audio_buffer.speech_started')}, transcribed ${k('conversation.item.input_audio_transcription.completed')}, replies ${k('response.created')}, cut ${c.cut || 0}, tools ${k('response.function_call_arguments.done')}`;
+    const ev = `heard ${k('input_audio_buffer.speech_started')}, transcribed ${k('conversation.item.input_audio_transcription.completed')}, replies ${k('response.created')}, cut ${c.cut || 0}, folded ${c.folded || 0}, held ${c.held || 0}, waiting ${c.afterReply?.length || 0}, tools ${k('response.function_call_arguments.done')}`;
     vrNote('talk_health', `${when}: mic${c.mic.getAudioTracks()[0] !== firstTrack ? ' (switched)' : ''} "${(track?.label || '?').slice(0, 40)}" ${track?.readyState}${track?.muted ? ' muted' : ''}${track?.enabled === false ? ' off' : ''}, peak ${peak}/128, ${ctx?.state || 'no ctx'}, channel ${c.dc?.readyState}, reply audio ${$('voice').paused ? 'paused' : 'playing'}, events ${ev || 'none'}`);
   };
   setTimeout(() => { if (call === c) send('20 s'); }, 20000);
@@ -1904,6 +1986,14 @@ async function onVoiceEvent(e) {
   // Already answering (the owner spoke again as a reply began): the new turn waits for it; nothing failed.
   if (e.type === 'error' && e.error?.code === 'conversation_already_has_active_response') return;
   if (e.type === 'error') { report('voice_error', e.error?.code || e.error?.type || 'error'); addMsg('error', e.error?.message || 'voice error'); }
+  // A room is the page's own to change: at once, never queued behind the agent's turn (#4784 206).
+  if (e.type === 'response.function_call_arguments.done' && e.name === 'go_to_room') {
+    let room = '';
+    try { room = JSON.parse(e.arguments || '{}').room || ''; } catch { /* no room */ }
+    const out = goToRoom(room);
+    if (call?.dc?.readyState === 'open') voiceSay(call, { type: 'function_call_output', call_id: e.call_id, output: out }, { type: 'response.create', response: { instructions: 'In a few words, say where you are now.' } });
+    return;
+  }
   if (e.type === 'response.function_call_arguments.done' && e.name === 'ask_agent') {
     lastVoice = performance.now();
     let text = '';
@@ -1922,18 +2012,41 @@ window.__asks = () => ({ running: asks.running?.text || null, queued: asks.queue
 const askKey = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 // Something for the voice to say: now if it is quiet, else after its own reply ends and the owner has stopped
 // speaking. after: the response to ask for, or null (the item is added; the voice speaks on the next reply).
-function voiceSay(c, item, after) {
-  const go = () => { if (call === c && c.dc?.readyState === 'open') { c.dc.send(JSON.stringify({ type: 'conversation.item.create', item })); if (after) c.dc.send(JSON.stringify(after)); } };
-  if (c.replying || c.hearing || c.afterReply?.length) { (c.afterReply ||= []).push({ go, speaks: !!after }); flushSay(c); } else { go(); if (after) c.replying = true; }
+// tag: { job } marks a "still on it" filler of that ask, { answer: true } an agent's answer (both may be folded).
+function voiceSay(c, item, after, tag = {}) {
+  const send = (o) => { if (call === c && c.dc?.readyState === 'open') c.dc.send(JSON.stringify(o)); };
+  const go = () => { send({ type: 'conversation.item.create', item }); if (after) send(after); };
+  if (c.replying || c.hearing || c.afterReply?.length) { (c.afterReply ||= []).push({ go, item, after, speaks: !!after, tag, send }); flushSay(c); } else { go(); if (after) c.replying = true; }
 }
+// The answers that waited come out as ONE reply (#4784 203: a busy spell held five, then all five played in a row).
 function flushSay(c) {
-  // In order; one that asks for a reply goes, and the rest wait for that reply to end.
   while (c && !c.replying && !c.hearing && c.afterReply?.length) {
     const x = c.afterReply.shift();
+    if (x.tag.answer) {
+      const more = [];
+      while (c.afterReply[0]?.tag.answer) more.push(c.afterReply.shift());
+      if (more.length) {
+        for (const y of [x, ...more]) y.send({ type: 'conversation.item.create', item: y.item });
+        x.send({ type: 'response.create', response: { instructions: `${more.length + 1} answers from ${status.agent} came in together. Tell them all now in one reply, in the order they came, briefly, keeping every fact.` } });
+        vrNote('talk_folded', `${more.length + 1} answers that waited, spoken as one reply`);
+        c.folded = (c.folded || 0) + more.length;
+        c.replying = true;
+        break;
+      }
+    }
     x.go();
     if (x.speaks) { c.replying = true; break; }  // set now: response.created comes a moment later
   }
 }
+// The answer is in: a "still on it" for that ask that has not been said yet is dropped.
+function dropFiller(c, job) {
+  if (!c?.afterReply?.length) return;
+  const n = c.afterReply.length;
+  c.afterReply = c.afterReply.filter((x) => x.tag.job !== job);
+  if (c.afterReply.length < n) { c.held = (c.held || 0) + (n - c.afterReply.length); vrNote('talk_held', `dropped ${n - c.afterReply.length} "still on it" (the answer came)`); }
+}
+// Tests: the queue against a stand-in call (never a real one).
+window.__voiceQueue = (c) => { if (!call) call = c; return call === c ? { voiceSay, flushSay, dropFiller, end: () => { if (call === c) call = null; } } : null; };
 window.__voiceWaits = () => ({ replying: !!call?.replying, hearing: !!call?.hearing, waiting: call?.afterReply?.length || 0 });
 function askAgent(c, callId, text) {
   const name = status.agent;
@@ -1949,7 +2062,7 @@ function askAgent(c, callId, text) {
   const job = { text, key, c, filler: null };
   if (c?.dc?.readyState === 'open') {
     voiceSay(c, { type: 'function_call_output', call_id: callId, output }, null);
-    job.filler = setTimeout(() => { job.filler = null; if (asks.running === job || asks.queue.includes(job)) voiceSay(c, { type: 'message', role: 'system', content: [{ type: 'input_text', text: 'The agent is still working on it.' }] }, { type: 'response.create', response: { instructions: 'In a few words, say you are on it; do not guess the answer.' } }); }, QUICK_MS);
+    job.filler = setTimeout(() => { job.filler = null; if (asks.running === job || asks.queue.includes(job)) voiceSay(c, { type: 'message', role: 'system', content: [{ type: 'input_text', text: 'The agent is still working on it.' }] }, { type: 'response.create', response: { instructions: 'In a few words, say you are on it; do not guess the answer.' } }, { job }); }, QUICK_MS);
   }
   asks.queue.push(job);
   pumpAsks();
@@ -1968,9 +2081,10 @@ async function pumpAsks() {
   lastVoice = performance.now();
   const c = call;
   if (c?.dc?.readyState === 'open') {
+    dropFiller(c, job);
     const said = failed ? `${status.agent} could not be reached for "${job.text}": ${answer}` : `${status.agent} answered "${job.text}": ${answer}`;
     voiceSay(c, { type: 'message', role: 'system', content: [{ type: 'input_text', text: said }] },
-      { type: 'response.create', response: { instructions: `Tell them now, in your own natural speech and keeping every fact, what ${status.agent} answered to "${job.text}". If it failed, say so plainly.` } });
+      { type: 'response.create', response: { instructions: `Tell them now, in your own natural speech and keeping every fact, what ${status.agent} answered to "${job.text}". If it failed, say so plainly.` } }, { answer: true });
   } else if (!failed) addMsg('assistant', answer);  // the talk ended meanwhile: the answer stays in the chat
   else addMsg('error', answer);
   pumpAsks();
@@ -2147,6 +2261,7 @@ vr = new VR({
     ...(call ? [{ label: call.muted ? 'Unmute' : 'Mute', fn: () => setMute(!call.muted) }] : []),
     ...(state?.sets?.length ? [{ label: 'Room', fn: nextRoom }] : [{ label: 'Nod', fn: () => playGesture('nod') }]),
     { label: 'Things', fn: () => { vrMenu = { items: thingsMenu(0) }; vr.lastDrawn = ''; } },
+    { label: 'Photos', fn: () => { vrMenu = { items: capturesMenu() }; vr.lastDrawn = ''; } },
     { label: `Size ${vrSize}x`, fn: nextVrSize },
     { label: 'Exit', fn: () => vr.exit() },
   ],

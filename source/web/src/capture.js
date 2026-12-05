@@ -20,6 +20,9 @@ export class Shooter {
     if (cam.isPerspectiveCamera && Math.abs(cam.aspect - w / h) > 1e-3) { cam.aspect = w / h; cam.updateProjectionMatrix(); }
     cam.updateMatrixWorld(true);
     const px = new Uint8Array(w * h * 4);
+    // A photo sees bodies whole: the wearer's own head too (layer 10), not the headless copy for their eyes (9).
+    const mask = cam.layers.mask;
+    cam.layers.enable(10); cam.layers.disable(9);
     // The headset's own furniture (the panel, the rays, the hand dots) is not in the picture.
     const hidden = [];
     this.scene.traverse((o) => { if (o.userData.ui && o.visible) hidden.push(o); });
@@ -32,6 +35,7 @@ export class Shooter {
     } finally {
       this.renderer.setRenderTarget(was); this.renderer.xr.enabled = xrOn;
       for (const o of hidden) o.visible = true;
+      cam.layers.mask = mask;
       if (cam.isPerspectiveCamera && cam.aspect !== aspect) { cam.aspect = aspect; cam.updateProjectionMatrix(); }
     }
     const c = canvas || Object.assign(document.createElement('canvas'), { width: w, height: h });

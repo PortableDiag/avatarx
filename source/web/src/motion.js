@@ -175,7 +175,11 @@ function fitFbx(asset, vrm) {
 export class ArmIK {
   constructor(vrm, halfWidth) {
     this.hum = vrm.humanoid;
+    this.root = vrm.scene;
     vrm.scene.updateMatrixWorld(true);
+    // The rest pose is kept as the body itself has it (relative to its root), so a body turned since still
+    // solves right (#4784 200: the owner's own body turns with the headset, and its arms missed the hands).
+    const toBody = vrm.scene.getWorldQuaternion(new THREE.Quaternion()).invert();
     const box = new THREE.Box3().setFromObject(vrm.scene);
     this.height = Math.max(0.3, box.max.y - box.min.y);
     this.halfWidth = halfWidth;
@@ -184,13 +188,15 @@ export class ArmIK {
       const up = this.node(`${side}UpperArm`), lo = this.node(`${side}LowerArm`), ha = this.node(`${side}Hand`);
       if (!up || !lo || !ha) continue;
       const a = up.getWorldPosition(new THREE.Vector3()), b = lo.getWorldPosition(new THREE.Vector3()), c = ha.getWorldPosition(new THREE.Vector3());
+      const s0 = vrm.scene.getWorldScale(new THREE.Vector3()).x || 1;
+      const dir = (v) => v.normalize().applyQuaternion(toBody);
+      const rot = (n) => toBody.clone().multiply(n.getWorldQuaternion(new THREE.Quaternion()));
       this.sides[side] = {
-        up, lo, ha, l1: a.distanceTo(b), l2: b.distanceTo(c),
-        upDir: b.clone().sub(a).normalize(), loDir: c.clone().sub(b).normalize(),
-        upRest: up.getWorldQuaternion(new THREE.Quaternion()), loRest: lo.getWorldQuaternion(new THREE.Quaternion()),
-        haRest: ha.getWorldQuaternion(new THREE.Quaternion()), haDir: c.clone().sub(b).normalize(),
-        // The elbow's axis at rest: turning the forearm about it swings the hand forward (+z).
-        hinge: new THREE.Vector3().crossVectors(b.clone().sub(a).normalize(), new THREE.Vector3(0, 0, 1)).normalize(),
+        up, lo, ha, l1: a.distanceTo(b) / s0, l2: b.distanceTo(c) / s0,
+        upDir: dir(b.clone().sub(a)), loDir: dir(c.clone().sub(b)),
+        upRest: rot(up), loRest: rot(lo), haRest: rot(ha), haDir: dir(c.clone().sub(b)),
+        // The elbow's axis at rest: turning the forearm about it swings the hand forward (the body's +z).
+        hinge: new THREE.Vector3().crossVectors(b.clone().sub(a).normalize().applyQuaternion(toBody), new THREE.Vector3(0, 0, 1)).normalize(),
       };
     }
     this.hipsNode = this.node('hips');
@@ -215,8 +221,13 @@ export class ArmIK {
 
   // Bends the arm toward the target by weight w, and returns where the hand was asked to go.
   solve(side, spec, w) {
-    const a = this.sides[side];
-    if (!a) return null;
+    const s = this.sides[side];
+    if (!s) return null;
+    // The rest pose in the world as the body stands now (turned, and sized: lengths are the body's own times its scale).
+    const R = this.root.getWorldQuaternion(new THREE.Quaternion()), k = this.root.getWorldScale(new THREE.Vector3()).x || 1;
+    const a = { ...s, l1: s.l1 * k * (s.lk ?? 1), l2: s.l2 * k * (s.lk ?? 1),
+      upDir: s.upDir.clone().applyQuaternion(R), loDir: s.loDir.clone().applyQuaternion(R), haDir: s.haDir.clone().applyQuaternion(R),
+      hinge: s.hinge.clone().applyQuaternion(R), upRest: R.clone().multiply(s.upRest), loRest: R.clone().multiply(s.loRest), haRest: R.clone().multiply(s.haRest) };
     const T = this.target(spec.at, spec.off);
     a.up.parent.updateWorldMatrix(true, false);
     const S = a.up.getWorldPosition(new THREE.Vector3());

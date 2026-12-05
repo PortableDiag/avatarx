@@ -11,6 +11,8 @@ function kindOf(label) {
   const l = String(label || '').toLowerCase();
   if (/balloon/.test(l)) return { bounce: 0.5, gravity: -0.25, drag: 1.6, ball: false };
   if (/ball/.test(l)) return { bounce: 0.72, gravity: 1, drag: 0.05, ball: true };
+  // A camera's print with no free hand to take it hangs in the air where it came out, to be taken (#4784 202).
+  if (/^photo$/.test(l)) return { bounce: 0.2, gravity: 0, drag: 8, ball: false };
   return { bounce: 0.35, gravity: 1, drag: 0.05, ball: false };
 }
 
