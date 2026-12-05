@@ -1223,6 +1223,11 @@ function askSend(c) {
   $('text').value = `Please send me this ${c.kind === 'clip' ? 'video' : 'photo'} from the camera on Telegram: capture ${c.id} (${capName(c)}).`;
   $('say').requestSubmit();
 }
+// The agent looks at it (avatar_capture action=look: the photo, or frames of the video) and talks about it.
+function askLook(c) {
+  $('text').value = `Have a look at this ${c.kind === 'clip' ? 'video' : 'photo'} from the camera and tell me what you see: capture ${c.id} (${capName(c)}).`;
+  $('say').requestSubmit();
+}
 async function deleteCapture(c) { await api('DELETE', `/api/captures/${c.id}`).catch((e) => report('capture_failed', e.message)); }
 async function capturesChanged() {
   try { captures = (await api('GET', '/api/captures')).captures || []; } catch { return; }
@@ -1233,9 +1238,10 @@ async function capturesChanged() {
       const pic = c.kind === 'clip' ? Object.assign(document.createElement('video'), { src: `/api/captures/${c.id}`, preload: 'metadata', controls: true, muted: true }) : Object.assign(document.createElement('img'), { src: `/api/captures/${c.id}`, alt: capName(c), loading: 'lazy' });
       const what = document.createElement('span'); what.className = 'what'; what.textContent = `${capName(c)} · ${c.by === 'agent' ? status.agent || 'agent' : 'you'}${c.set ? ` · ${c.set}` : ''}`;
       const dl = Object.assign(document.createElement('a'), { href: `/api/captures/${c.id}`, download: c.file, textContent: 'Save', className: 'button' });
-      const send = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Send' }); send.onclick = () => askSend(c);
+      const send = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Send to me' }); send.onclick = () => askSend(c);
+      const look = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Show the agent' }); look.onclick = () => askLook(c);
       const del = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Delete' }); del.onclick = () => deleteCapture(c);
-      row.append(pic, what, dl, send, del);
+      row.append(pic, what, dl, send, look, del);
       return row;
     }));
     if (!captures.length) box.textContent = 'None yet: in VR, Things › Camera (a quick trigger press takes a photo, holding it records a video).';
@@ -1252,7 +1258,7 @@ function capturesMenu(from = 'panel', page = 0) {
   const per = 6, pages = Math.ceil(captures.length / per);
   const again = (items) => { vrMenu = { items }; vr.lastDrawn = ''; };
   return [...captures.slice(page * per, page * per + per).map((c) => ({ label: capName(c), fn: () => again([
-    { label: 'View', fn: () => viewCapture(c) }, { label: 'Send to me', fn: () => askSend(c) }, { label: 'Delete', fn: () => deleteCapture(c) },
+    { label: 'View', fn: () => viewCapture(c) }, { label: 'Send to me', fn: () => askSend(c) }, { label: 'Show agent', fn: () => askLook(c) }, { label: 'Delete', fn: () => deleteCapture(c) },
     { label: 'Back', fn: () => again(capturesMenu(from, page)) }]) })),
     ...(pages > 1 ? [{ label: `More ${page + 1}/${pages}`, fn: () => again(capturesMenu(from, (page + 1) % pages)) }] : []), back];
 }

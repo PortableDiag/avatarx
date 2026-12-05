@@ -309,6 +309,9 @@ def avatar_capture(args: dict, **kw) -> str:
             return json.dumps(meta)
         args = {"id": meta.get("id")}
         action = "send"
+    look = action in ("look", "see", "view")
+    if look:
+        action = "send"
     if action in ("send", "get"):
         want = str(args.get("id") or "newest").strip()
         try:
@@ -326,6 +329,14 @@ def avatar_capture(args: dict, **kw) -> str:
             return data
         ext = "." + str(pick.get("file") or "x.jpg").rsplit(".", 1)[-1]
         path = _capture_path(data, ext)
+        if look:
+            pics = [path] if ext in (".jpg", ".png") else _video_frames(path, float(pick.get("seconds") or 0))
+            if not pics:
+                return json.dumps({"capture": _capture_row(pick), "error": "could not take frames from that video (no ffmpeg?)", "send": f"MEDIA:{path}"})
+            return json.dumps({"capture": _capture_row(pick), "look_at": pics,
+                               "how": "call vision_analyze on each look_at path (image_url=<path>) with what the owner wants to know, then answer from what you see. "
+                                      + ("These are frames across the video, in order. " if len(pics) > 1 or ext not in (".jpg", ".png") else "")
+                                      + f"To send it to the owner as well, put MEDIA:{path} on its own line in your reply."})
         return json.dumps({"capture": _capture_row(pick), "send": f"MEDIA:{path}",
                            "how": "put the send line on its own line in your reply: the owner gets the file in this chat."})
     if action == "delete":
@@ -333,7 +344,28 @@ def avatar_capture(args: dict, **kw) -> str:
         if not want:
             return json.dumps({"error": "delete needs id=<a capture's id> (action=list shows them)"})
         return _call("DELETE", f"/agent/v1/captures/{want}")
-    return json.dumps({"error": f"no action {action!r}: list, take, send or delete"})
+    return json.dumps({"error": f"no action {action!r}: list, take, send, look or delete"})
+
+
+def _video_frames(path: str, seconds: float, n: int = 4) -> list:
+    """n stills spread across a video, as JPEGs next to it, for the agent to look at."""
+    import shutil, subprocess
+    ff = shutil.which("ffmpeg")
+    if not ff:
+        return []
+    if seconds <= 0:
+        seconds = 5.0
+    out = []
+    for i in range(n):
+        t = seconds * (i + 0.5) / n
+        p = f"{path.rsplit('.', 1)[0]}_f{i + 1}.jpg"
+        try:
+            subprocess.run([ff, "-v", "error", "-y", "-ss", f"{t:.2f}", "-i", path, "-frames:v", "1", "-q:v", "3", p], timeout=30, check=True)
+            if os.path.exists(p) and os.path.getsize(p) > 0:
+                out.append(p)
+        except Exception:
+            pass
+    return out
 
 
 def _video_path(data: bytes) -> str:
@@ -478,9 +510,9 @@ WEAR = {"name": "avatar_wear",
         "parameters": {"type": "object", "properties": {"prop": {"type": "string", "description": "the prop's name (king_crown, mug...) or none"}, "off": {"type": "boolean", "description": "true to take this one off"}}}}
 
 CAPTURE = {"name": "avatar_capture",
-           "description": "Photos and videos taken with the page's cameras: the owner's camera in VR (a quick trigger press is a photo, holding it records a video) and ones you take. action=list shows them, newest first; action=send id=<id> or id=newest (kind=photo|video) gives you the file to send the owner in this chat; action=take kind=photo|video seconds=<1-30> takes one now from the view the page shows (in VR, where the owner is looking) and gives it to send; action=delete id=<id> deletes one. Use it when the owner asks you to take a picture, send them a picture or video, or clear some out. Owner's own turn only, except list.",
+           "description": "Photos and videos taken with the page's cameras: the owner's camera in VR (a quick trigger press is a photo, holding it records a video) and ones you take. action=list shows them, newest first; action=send id=<id> or id=newest (kind=photo|video) gives you the file to send the owner in this chat; action=take kind=photo|video seconds=<1-30> takes one now from the view the page shows (in VR, where the owner is looking) and gives it to send; action=look id=<id> or id=newest lets you SEE one (a photo, or frames of a video: then call vision_analyze on them); action=delete id=<id> deletes one. Use it when the owner asks you to take a picture, send them a picture or video, look at or talk about one, or clear some out. Owner's own turn only, except list.",
            "parameters": {"type": "object", "properties": {
-               "action": {"type": "string", "enum": ["list", "take", "send", "delete"]},
+               "action": {"type": "string", "enum": ["list", "take", "send", "look", "delete"]},
                "id": {"type": "string", "description": "a capture's id from list, or newest"},
                "kind": {"type": "string", "enum": ["photo", "video"]},
                "seconds": {"type": "number", "description": "a video's length to take, 1-30"}}}}
