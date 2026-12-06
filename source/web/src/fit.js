@@ -73,6 +73,9 @@ export function fitUse(F, vrm, motion, roomUse, dt) {
 }
 const SINK = 0.03;
 const fitRay = new THREE.Raycaster(), UP = new THREE.Vector3(0, 1, 0);
+// Every layer: a body shown in detail is drawn on the owner's own layer, which a ray of layer 0 never meets; the fit
+// found no underside, never lowered her, and she sat 15 cm over the cushion (#4784 390).
+fitRay.layers.enableAll();
 // The lowest point of the body's surface under the middle of either thigh, world y; null if no ray meets it. The
 // meshes are skinned, so this is the pose last drawn.
 function underside(vrm, legs) {

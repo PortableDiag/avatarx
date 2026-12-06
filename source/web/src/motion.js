@@ -674,18 +674,23 @@ export class Motion {
     // then the upper body. It holds through the seated and talk loops (life is 0 there: the head stayed ahead while
     // the owner sat beside it, #4784 332); only a playing clip fades it.
     const vrYaw = typeof look.yaw === 'number';
-    const yaw = vrYaw ? THREE.MathUtils.clamp(look.yaw, -1.3, 1.3) : THREE.MathUtils.clamp(look.x, -1, 1) * 0.5;
+    const yaw = vrYaw ? THREE.MathUtils.clamp(look.yaw, -1.65, 1.65) : THREE.MathUtils.clamp(look.x, -1, 1) * 0.5;
     const pitch = THREE.MathUtils.clamp(-look.y, -0.45, 1) * 0.28; // mostly level: little looking up
     const k = Math.min(1, dt * 5);
     this.headYaw += (yaw - this.headYaw) * k;
     this.headPitch += (pitch - this.headPitch) * k;
     const lookLife = vrYaw ? (1 - clipWeight) : life;
-    this.add('head', [this.headPitch * lookLife * 0.8, this.headYaw * lookLife * (vrYaw ? 0.6 : 0.8), 0]);
-    this.add('neck', [this.headPitch * lookLife * 0.2, this.headYaw * lookLife * 0.2, 0]);
     if (vrYaw) {
-      const body = Math.sign(this.headYaw) * Math.max(0, Math.abs(this.headYaw) - 0.5) * 0.6 * lookLife;
-      this.add('chest', [0, body + this.headYaw * 0.1 * lookLife, 0]);
+      // The turn is shared out so the shares add up to the angle, no more: the head, neck and chest shares and the
+      // upper body's came to 1.45 times it, and beside you she looked past you, at the bench back (#4784 392).
+      const y = this.headYaw * lookLife, body = Math.sign(y) * Math.max(0, Math.abs(y) - 0.5) * 0.4, rest = y - 1.5 * body;
+      this.add('head', [this.headPitch * lookLife * 0.8, rest * 0.65, 0]);
+      this.add('neck', [this.headPitch * lookLife * 0.2, rest * 0.2, 0]);
+      this.add('chest', [0, body + rest * 0.15, 0]);
       this.add('spine', [0, body * 0.5, 0]);
+    } else {
+      this.add('head', [this.headPitch * lookLife * 0.8, this.headYaw * lookLife * 0.8, 0]);
+      this.add('neck', [this.headPitch * lookLife * 0.2, this.headYaw * lookLife * 0.2, 0]);
     }
 
     // A small unprompted movement now and then, unless something else is going on.

@@ -1480,6 +1480,7 @@ function animate() {
   }
   agentHeldFire(dt);
   agentAimStep();
+  stepFinders();
   fx.update(dt);
   laserWatch(dt);
   agentAimWatch();
@@ -1797,14 +1798,22 @@ const hands = new Hands({
     const act = (clip) => {
       const p = (state?.props || []).find((q) => q.name === x.prop);
       if (!p?.clips?.[clip] || !renderer.xr.isPresenting || !ownerBody.vrm || ownerBody.seat || ownerBody.acting) return;
-      ownerBody.act(clip, x.node, p.clips[clip]).then((ok) => vrNote('owner_act', `${x.prop}: ${clip}${ok ? '' : ' (did not play)'}`));
+      // The body plays the move; the phone stays in your hand (#4784 387: the move took it to the body's clip hand, and
+      // the next photos came out of the ceiling).
+      ownerBody.act(clip, null, p.clips[clip]).then((ok) => vrNote('owner_act', `${x.prop}: ${clip}${ok ? '' : ' (did not play)'}`));
     };
     if (on) {
       clearTimeout(x.lensHold);
       x.lensHold = setTimeout(() => { x.lensHold = null; x.recording = shooter.startClip(() => eye, { by: 'owner' }); if (x.recording) { act('phone-record-loop'); vrNote('phone', 'recording'); } }, 350);
       return true;
     }
-    if (x.lensHold) { clearTimeout(x.lensHold); x.lensHold = null; photos++; shooter.photo(eye, { by: 'owner' }).then(() => vrNote('phone', 'photo')).catch((e) => report('capture_failed', e.message)); act('phone-photo'); return true; }
+    // A photo as the Camera takes one (#4784 387): the screen flashes, and the print comes into your other hand.
+    if (x.lensHold) {
+      clearTimeout(x.lensHold); x.lensHold = null; photos++;
+      x.flashUntil = performance.now() + 150;
+      shooter.photo(eye, { by: 'owner' }).then((r) => { vrNote('phone', 'photo'); if (r?.texture) toyCtx.print(printOf(r.texture), x.node); }).catch((e) => report('capture_failed', e.message));
+      act('phone-photo'); return true;
+    }
     if (x.recording) { x.recording = false; shooter.stopClip(); vrNote('phone', 'recording stopped'); }
     return true;
   },
@@ -2105,6 +2114,80 @@ async function captureFor(e) {
   try { shot = shooter.photo(pose?.cam || viewCamera(), meta); } finally { pose?.restore(); }  // drawn at once: put back before the next frame
   await shot;
 }
+// A photo's print, as the Camera thing lets one out.
+function printOf(tex) {
+  const print = new THREE.Group();
+  print.add(new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.12, 0.002), new THREE.MeshStandardMaterial({ color: 0xfafafa, roughness: 0.8 })));
+  const pic = new THREE.Mesh(new THREE.PlaneGeometry(0.088, 0.066), new THREE.MeshBasicMaterial({ map: tex, toneMapped: false }));
+  pic.position.set(0, 0.012, 0.0015);
+  print.add(pic);
+  return print;
+}
+// A phone with a lens in your hand shows what its rear lens sees on its screen, live (#4784 387: with no view he
+// could not aim it, and the photos came out of the ceiling): a viewfinder over the screen, drawn about 15 times a
+// second; white for a moment when it takes a photo; a red dot in the corner while it records.
+const finders = new Map();  // prop node -> { rt, plane, dot, eye, next }
+function lensOf(node) {
+  let rear = null, front = null;
+  node.traverse((o) => { if (!o.isCamera) return; const n = `${o.name} ${o.parent?.name || ''}`; if (/front/i.test(n)) front ||= o; else rear ||= o; });
+  return rear || front;
+}
+function finderFor(x) {
+  let f = finders.get(x.node);
+  if (f) return f;
+  const eye = lensOf(x.node);
+  if (!eye) return null;
+  // The screen: the face of the phone the rear lens looks away from (+Z of the lens), most of its width and height.
+  x.node.updateMatrixWorld(true);
+  const inv = new THREE.Matrix4().copy(x.node.matrixWorld).invert(), box = new THREE.Box3();
+  x.node.traverse((o) => { if (o.isMesh && o.geometry) { if (!o.geometry.boundingBox) o.geometry.computeBoundingBox(); box.union(o.geometry.boundingBox.clone().applyMatrix4(new THREE.Matrix4().multiplyMatrices(inv, o.matrixWorld))); } });
+  if (box.isEmpty()) return null;
+  const size = box.getSize(new THREE.Vector3()), mid = box.getCenter(new THREE.Vector3());
+  const back = new THREE.Vector3(0, 0, -1).applyQuaternion(new THREE.Quaternion().copy(x.node.getWorldQuaternion(new THREE.Quaternion())).invert().multiply(eye.getWorldQuaternion(new THREE.Quaternion())));
+  const ax = Math.abs(back.x) > Math.abs(back.y) && Math.abs(back.x) > Math.abs(back.z) ? 'x' : Math.abs(back.y) > Math.abs(back.z) ? 'y' : 'z';
+  const sgn = -Math.sign(back[ax]) || 1;  // the screen faces away from where the lens looks
+  const others = ['x', 'y', 'z'].filter((k) => k !== ax), [wk, hk] = size[others[0]] <= size[others[1]] ? others : [others[1], others[0]];
+  const w = size[wk] * 0.86, h = size[hk] * 0.86;
+  const rt = new THREE.WebGLRenderTarget(240, Math.round(240 * h / w)); rt.texture.colorSpace = THREE.SRGBColorSpace;
+  const plane = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: rt.texture, toneMapped: false }));
+  const n = new THREE.Vector3(); n[ax] = sgn;
+  plane.position.copy(mid); plane.position[ax] = (sgn > 0 ? box.max[ax] : box.min[ax]) + sgn * 0.0006;
+  const up = new THREE.Vector3(); up[hk] = 1;
+  plane.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(up.clone().cross(n).normalize(), up, n));
+  const dot = new THREE.Mesh(new THREE.CircleGeometry(Math.min(w, h) * 0.06, 16), new THREE.MeshBasicMaterial({ color: 0xff2020, toneMapped: false }));
+  dot.position.set(w * 0.38, h * 0.44, 0.0003); dot.visible = false; plane.add(dot);
+  plane.userData.ui = true;  // not in any photo or video, its own included
+  x.node.add(plane);
+  f = { rt, plane, dot, eye, next: 0 };
+  finders.set(x.node, f);
+  return f;
+}
+function stepFinders() {
+  const now = performance.now(), live = new Set();
+  for (const x of hands.held?.values?.() || []) {
+    if (!x.prop || !lensOf(x.node)) continue;
+    const f = finderFor(x);
+    if (!f) continue;
+    live.add(x.node);
+    f.plane.visible = true;
+    f.dot.visible = !!x.recording && Math.floor(now / 500) % 2 === 0;
+    if (now < (x.flashUntil || 0)) { f.plane.material.map = null; f.plane.material.color.set(0xffffff); f.plane.material.needsUpdate = true; continue; }
+    if (!f.plane.material.map) { f.plane.material.map = f.rt.texture; f.plane.material.needsUpdate = true; }
+    if (now < f.next) continue;
+    f.next = now + 66;
+    const e = f.eye, xrOn = renderer.xr.enabled, was = renderer.getRenderTarget(), mask = e.layers.mask;
+    e.aspect = f.rt.width / f.rt.height; if (viewFar() > e.far) e.far = viewFar(); e.updateProjectionMatrix(); e.updateMatrixWorld(true);
+    e.layers.mask = camera.layers.mask;
+    f.plane.visible = false;
+    renderer.xr.enabled = false;
+    try { renderer.setRenderTarget(f.rt); renderer.render(scene, e); } finally { renderer.setRenderTarget(was); renderer.xr.enabled = xrOn; e.layers.mask = mask; f.plane.visible = true; }
+  }
+  for (const [node, f] of finders) if (!live.has(node)) { f.plane.visible = false; if (!node.parent) { node.remove(f.plane); f.rt.dispose(); finders.delete(node); } }
+}
+window.__BoxGeo = THREE.BoxGeometry;
+window.__finderPixels = () => { const f = [...finders.values()][0]; if (!f) return null; const w = f.rt.width, h = f.rt.height, px = new Uint8Array(w * h * 4); renderer.readRenderTargetPixels(f.rt, 0, 0, w, h, px); let sum = 0, sq = 0, n = 0; for (let i = 0; i < px.length; i += 4 * 37) { const v = (px[i] + px[i + 1] + px[i + 2]) / 3; sum += v; sq += v * v; n++; } const m = sum / n; return { mean: +m.toFixed(1), spread: +Math.sqrt(sq / n - m * m).toFixed(1) }; };
+window.__vrmNow = () => vrm;
+window.__finders = () => [...finders.values()].map((f) => ({ shown: f.plane.visible, w: +f.plane.geometry.parameters.width.toFixed(3), h: +f.plane.geometry.parameters.height.toFixed(3), rt: [f.rt.width, f.rt.height] }));
 const toyCtx = {
   fx,
   ink: () => hands.room(),
