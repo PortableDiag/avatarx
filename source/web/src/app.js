@@ -2466,9 +2466,9 @@ async function pumpAsks() {
   const c = call;
   if (c?.dc?.readyState === 'open') {
     dropFiller(c, job);
-    const said = failed ? `${status.agent} could not be reached for "${job.text}": ${answer}` : `${status.agent} answered "${job.text}": ${answer}`;
+    const said = failed ? `Your memory and tools could not be reached for "${job.text}": ${answer}` : `Your own answer (from your memory and tools) to "${job.text}": ${answer}`;
     voiceSay(c, { type: 'message', role: 'system', content: [{ type: 'input_text', text: said }] },
-      { type: 'response.create', response: { instructions: `Tell them now, in your own natural speech and keeping every fact, what ${status.agent} answered to "${job.text}". If it failed, say so plainly.` } }, { answer: true });
+      { type: 'response.create', response: { instructions: `Tell them now, as yourself in the first person and in your own natural speech, keeping every fact, what you found for "${job.text}". Never speak of yourself by name or in the third person. If it failed, say so plainly.` } }, { answer: true });
   } else if (!failed) addMsg('assistant', answer);  // the talk ended meanwhile: the answer stays in the chat
   else addMsg('error', answer);
   pumpAsks();

@@ -693,13 +693,13 @@ export class Meeting {
     let said;
     try {
       const r = await this.api('POST', `/api/meet/g/${m.name}/ask`, { text: job.text, room: job.room, meeting: job.meeting, context: job.context });
-      said = `${m.agent} answered "${job.text}": ${r.text}`;
+      said = `Your own answer (from your memory and tools) to "${job.text}": ${r.text}`;
     } catch (err) { said = `${m.agent} could not be reached for "${job.text}": ${err.message}`; }
     q.running = null;
     m.thinking = !!q.queue.length;
     if (this.on && this.id === job.meeting && m.rt?.open) {
       this.send(m, { type: 'conversation.item.create', item: { type: 'message', role: 'system', content: [{ type: 'input_text', text: said }] } });
-      this.reply(m, { tool_choice: 'auto', instructions: `Tell your owner now, in your own natural speech and keeping every fact, what ${m.agent} answered to "${job.text}". If it failed, say so plainly.` });
+      this.reply(m, { tool_choice: 'auto', instructions: `Tell your owner now, as yourself in the first person and in your own natural speech, keeping every fact, what you found for "${job.text}". Never speak of yourself by name or in the third person. If it failed, say so plainly.` });
     } else this.addMsg('assistant', said);
     this.pumpAsks(m);
   }

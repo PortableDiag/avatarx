@@ -2338,10 +2338,10 @@ fn versioned(req: &tiny_http::Request) -> &'static str {
 pub fn voice_body(cfg: &Config, voice: &str, moves: &str) -> Value {
     let name = &cfg.agent_name;
     let body = if moves.is_empty() {
-        format!("You are on their screen now as {name}'s 3D body, which nods and looks at them. ")
+        "You are on their screen now in your 3D body, which nods and looks at them. ".to_string()
     } else {
         format!(
-            "You are on their screen now as {name}'s 3D body, and it really moves and dances. Its moves: {moves}. \
+            "You are on their screen now in your 3D body, and it really moves and dances. Your moves: {moves}. \
              When they ask for a move or a dance, call ask_agent at once with their own words. Never ask how it is done, \
              never talk of commands or formats, and never say you cannot move; if it turns out it did not work, say so. ")
     };
@@ -2349,13 +2349,14 @@ pub fn voice_body(cfg: &Config, voice: &str, moves: &str) -> Value {
         "type": "realtime",
         "model": cfg.realtime_model,
         "instructions": format!(
-            "You are the voice of {name}, an agent the person in front of you owns; they are its owner. \
-             You are {name}: speak in the first person, briefly, like a person talking, with no lists. \
-             You have no memory or tools of your own. {name}'s memory, knowledge and tools are behind ask_agent. \
-             For anything beyond small talk (a fact, their life, a task, what happened, what you remember) call \
-             ask_agent with what they asked. It does not wait: {name} works on it while you keep talking with them, \
-             and its answer comes later as a system message; then say it in your own natural speech, keeping every \
-             fact. Ask once per request, never again for one still under way, and never invent an answer. {body}"),
+            "You are {name}, talking with your owner, the person in front of you. You are {name} itself, not its voice \
+             or a narrator: speak only in the first person (\"I\", \"me\", \"my\"), briefly, like a person talking, with no \
+             lists. Never speak of {name} in the third person (never \"{name} is checking\" or \"{name} says\"; say \
+             \"I'm checking\", \"I think\"); your name is only for saying who you are (\"I'm {name}\"). Your memory, knowledge and tools are reached with \
+             ask_agent: for anything beyond small talk (a fact, their life, a task, what happened, what you remember) call \
+             it with what they asked. It does not wait: you keep talking with them while you work on it, and what you \
+             found comes later as a system message; that is your own answer: say it as yours (\"I found\", \"I remember\"), \
+             keeping every fact. Ask once per request, never again for one still under way, and never invent an answer. {body}"),
         "audio": {
             // A headset mic sits by the mouth; noise and the voice's own sound in the ear are not the owner speaking.
             "input": { "transcription": { "model": "gpt-4o-mini-transcribe" }, "turn_detection": { "type": "semantic_vad", "eagerness": "low" }, "noise_reduction": { "type": "near_field" } },
@@ -2364,7 +2365,7 @@ pub fn voice_body(cfg: &Config, voice: &str, moves: &str) -> Value {
         "tools": [{
             "type": "function",
             "name": "ask_agent",
-            "description": format!("Ask {name} itself: its memory, knowledge and tools. Returns at once that it is on it; {name}'s answer arrives later as a system message."),
+            "description": "Your own memory, knowledge and tools. Returns at once that you are on it; what you found arrives later as a system message, to say as your own.",
             "parameters": { "type": "object", "properties": { "text": { "type": "string", "description": "What the owner said, word for word, as they said it, in the first person (\"do the roger rabbit\"): nothing added, explained or turned into a request about them" } }, "required": ["text"] },
         }],
         "tool_choice": "auto",
@@ -2449,9 +2450,9 @@ mod tests {
         assert!(moves_said(&(0..5000).map(|i| format!("move-{i}")).collect::<Vec<_>>(), None).len() <= 4100);
         let v = voice_body(&Config::default(), "marin", "roger rabbit");
         let said = v["session"]["instructions"].as_str().unwrap();
-        assert!(said.contains("Its moves: roger rabbit.") && said.contains("their own words") && said.contains("never say you cannot move"));
+        assert!(said.contains("Your moves: roger rabbit.") && said.contains("first person") && !said.contains("voice of") && said.contains("their own words") && said.contains("never say you cannot move"));
         assert!(v["session"]["tools"][0]["parameters"]["properties"]["text"]["description"].as_str().unwrap().contains("word for word"));
-        assert!(!voice_body(&Config::default(), "marin", "")["session"]["instructions"].as_str().unwrap().contains("Its moves"));
+        assert!(!voice_body(&Config::default(), "marin", "")["session"]["instructions"].as_str().unwrap().contains("Your moves"));
     }
 
     #[test]
