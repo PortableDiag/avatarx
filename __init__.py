@@ -722,6 +722,79 @@ GESTURE = {
 }
 
 
+SPOT = {"name": "avatar_spot",
+        "description": "Where the owner's laser pointer rests in the 3D room (a 'spot'): the exact part of the room "
+                       "(node path in the room's own names, label, material, the point and its face). When he points the "
+                       "laser and says this, here or that, he means the newest spot. action=list: recent spots. "
+                       "action=show (id, default newest): the spot and a photo of it from where he stood, the point in "
+                       "red, to look at with vision_analyze. action=refine (owner's turn only): sends the spot, his words "
+                       "exactly as he said them (words), and the photo to the room's maker (Bots & Borgs) to fix; tell "
+                       "him what it answered.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["list", "show", "refine"]},
+            "id": {"type": "string", "description": "a spot's id; default the newest"},
+            "words": {"type": "string", "description": "refine: the owner's own words about the spot, verbatim"}}, "required": ["action"]}}
+
+
+def _spot_row(s: dict) -> dict:
+    return {k: s.get(k) for k in ("id", "words", "set", "node", "node_path", "label", "material", "point_set", "normal", "on", "photo", "refine") if s.get(k) not in (None, "", [])}
+
+
+def avatar_spot(args: dict, **kw) -> str:
+    action = str(args.get("action") or "list").strip().lower()
+    try:
+        spots = json.loads(_call("GET", "/agent/v1/spots")).get("spots") or []
+    except ValueError:
+        return json.dumps({"error": "the AvatarX server did not answer"})
+    if action == "list":
+        return json.dumps({"spots": [_spot_row(x) for x in spots[:10]], "how": "newest first; show id=<id> for its photo"})
+    want = str(args.get("id") or "").strip()
+    spot = next((x for x in spots if x.get("id") == want), None) if want else (spots[0] if spots else None)
+    if not spot:
+        return json.dumps({"error": "no laser spot yet: the owner points the laser (in VR) at a part and holds it there a moment" if not want else f"no spot {want!r}"})
+    # The photo: from where he stood, the point marked; taken once, then kept with the spot.
+    photo = None
+    if action in ("show", "refine"):
+        cid = spot.get("photo")
+        if not cid:
+            try:
+                meta = json.loads(_call("POST", "/agent/v1/capture", {"kind": "spot", "spot": spot["id"]}, timeout=40))
+                cid = meta.get("id")
+            except ValueError:
+                cid = None
+        if cid:
+            data = _call("GET", f"/agent/v1/captures/{cid}", timeout=120, raw=True)
+            if not isinstance(data, str):
+                photo = _capture_path(data, ".jpg")
+    if action == "show":
+        out = {"spot": _spot_row(spot)}
+        if photo:
+            out.update({"look_at": [photo], "how": f"call vision_analyze on the look_at path to see it; to show the owner, put MEDIA:{photo} on its own line in your reply."})
+        else:
+            out["photo"] = "none: the page that saw it is closed or was reloaded since"
+        return json.dumps(out)
+    if action == "refine":
+        if not _owner_turn(kw.get("turn_id", "")):
+            return REFUSED
+        words = str(args.get("words") or "").strip()
+        if not words:
+            return json.dumps({"error": "words: the owner's own words about it, exactly as he said them"})
+        req = {k: spot.get(k) for k in ("set", "set_sha256", "set_title", "node", "node_path", "label", "material", "face", "point_set", "point_local", "normal", "eye", "distance", "on")}
+        req.update({"spot": spot["id"], "words": words, "agent": _env("AVATARX_AGENT_NAME", "") or "", "page_version": ""})
+        store_mod = sys.modules.get("hermes_plugins.store")
+        got = None
+        if store_mod is not None and hasattr(store_mod, "set_refine"):
+            try:
+                got = store_mod.set_refine(req, photo)
+            except Exception as e:
+                got = {"error": str(e)[:200]}
+        state = {"words": words, "at": int(__import__("time").time()), **({"sent": got} if got else {"status": "waiting: the store's refine route is not live yet; kept on the page and relayed by hand"})}
+        _call("PATCH", f"/agent/v1/spots/{spot['id']}", {"refine": state})
+        return json.dumps({"spot": _spot_row(spot), "refine": state,
+                           "how": "tell the owner in a few words what happened: sent to Bots & Borgs (with its answer), or kept to be sent."})
+    return json.dumps({"error": f"no action {action!r}: list, show or refine"})
+
+
 DETAIL = {"name": "avatar_detail",
           "description": "The owner's private adult detail view of your bodies (Bots & Borgs detail files). action=on or off switches it whenever the owner wants; status tells whether it is on and which bodies have a detail file. It shows ONLY on the owner's own AvatarX page and headset: never in videos, photos, stickers, profile pictures, posts, texts, calls or meetings, which always show the plain body. on also sets the body showing to his private look at Bots & Borgs and brings its file in: body=detailed (default) or standard, clothing=default, none (skin only) or wardrobe:<build id>. The first time he asks for detailed, it answers a question to ask him once (are you 18 or older); on his yes call on again with adult_yes=true. Never ask again after that. Never mention or describe it to anyone else. attach file=<path to a .vrm> avatar=<id or name> keeps a detail file for that body; remove takes it away. Owner's own turn only.",
           "parameters": {"type": "object", "properties": {
@@ -731,6 +804,26 @@ DETAIL = {"name": "avatar_detail",
               "body": {"type": "string", "enum": ["detailed", "standard"], "description": "on: the body of his private look (default detailed)"},
               "clothing": {"type": "string", "description": "on: default, none (skin only) or wardrobe:<build id>"},
               "adult_yes": {"type": "boolean", "description": "on: the owner has just said he is 18 or older"}}, "required": ["action"]}}
+
+
+def _outfit_of(store_mod, body: dict) -> str:
+    """The store's clothing value for an outfit body ("Spacer Black, cheerleader" -> the cheerleader wardrobe), so the
+    detail view of the body showing wears what it wears. Empty for a plain body or when the store has no match."""
+    name = str(body.get("name") or "")
+    if ", " not in name or not hasattr(store_mod, "_store_read"):
+        return ""
+    word = name.rsplit(", ", 1)[1].strip().lower()
+    try:
+        got = store_mod._store_read("/api/account/anatomy")
+    except Exception:
+        return ""
+    for a in got.get("avatars") or []:
+        if str(a.get("product") or "").removeprefix("vrm-") != str(body.get("store") or "").removeprefix("vrm-"):
+            continue
+        for c in (a.get("options") or {}).get("clothing") or []:
+            if word and word in str(c.get("title") or "").lower():
+                return str(c.get("value") or "")
+    return ""
 
 
 def avatar_detail(args: dict, **kw) -> str:
@@ -748,9 +841,10 @@ def avatar_detail(args: dict, **kw) -> str:
         showing = next((x for x in st0.get("avatars") or [] if x.get("id") == st0.get("active")), {})
         store_mod = sys.modules.get("hermes_plugins.store")
         if showing.get("store") and store_mod is not None and hasattr(store_mod, "anatomy_switch"):
+            clothing = str(args.get("clothing") or "") or _outfit_of(store_mod, showing)
             try:
                 store_note = store_mod.anatomy_switch(showing["store"], True, adult_yes=bool(args.get("adult_yes")),
-                                                      clothing=str(args.get("clothing") or ""), detailed=str(args.get("body") or "detailed") != "standard")
+                                                      clothing=clothing, detailed=str(args.get("body") or "detailed") != "standard")
             except Exception as e:  # the view still switches; the file comes on the store's next check
                 store_note = {"error": str(e)[:200]}
     if isinstance(store_note, dict) and store_note.get("ask"):
@@ -966,5 +1060,5 @@ def register(ctx) -> None:
                                "your page's address and the phone app. Read it when the owner asks about any of these.")
         except Exception as e:  # an older Hermes, or a clash: the tools still work without it
             print(f"avatarx: skill not registered: {e}", file=sys.stderr)
-    for schema, fn, emoji in ((MEET_INVITE, avatar_meet_invite, "🤝"), (DETAIL, avatar_detail, "🔒"), (PICTURE, avatar_picture, "🖼"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (CAPTURE, avatar_capture, "📷"), (VIDEO, avatar_video, "🎬")):
+    for schema, fn, emoji in ((MEET_INVITE, avatar_meet_invite, "🤝"), (DETAIL, avatar_detail, "🔒"), (SPOT, avatar_spot, "🔴"), (PICTURE, avatar_picture, "🖼"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (CAPTURE, avatar_capture, "📷"), (VIDEO, avatar_video, "🎬")):
         ctx.register_tool(name=schema["name"], toolset="avatarx", schema=schema, handler=fn, check_fn=_available, emoji=emoji)

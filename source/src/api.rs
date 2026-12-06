@@ -470,6 +470,17 @@ fn handle(app: &App, req: tiny_http::Request) {
         ("POST", "/agent/v1/grab") | ("POST", "/api/grab") => grab(app, req),
         ("POST", "/api/held") => held(app, req),
         // Captures (#4784 165-170): the page keeps photos and videos; the agent lists, fetches, deletes and asks.
+        // Laser spots (2026-12-06): where the owner's laser rests; the agent reads them and has them refined.
+        ("POST", "/api/spots") => spot_add(app, req),
+        ("GET", "/agent/v1/spots") => send(req, 200, json!({ "spots": crate::spots::list(&app.data) })),
+        ("GET", p) if p.starts_with("/agent/v1/spots/") => match crate::spots::get(&app.data, p.trim_start_matches("/agent/v1/spots/")) {
+            Some(s) => send(req, 200, s),
+            None => err(req, 404, "no such spot (the last 40 are kept)"),
+        },
+        ("PATCH", p) if p.starts_with("/agent/v1/spots/") => {
+            let id = p.trim_start_matches("/agent/v1/spots/").to_string();
+            spot_patch(app, req, &id)
+        }
         ("POST", "/api/captures") => capture_upload(app, req, &url),
         ("GET", "/agent/v1/pictures") | ("GET", "/api/pictures") => pictures_list(app, req, &url),
         ("POST" | "DELETE", "/agent/v1/pictures") | ("POST" | "DELETE", "/api/pictures") => pictures_set(app, req, &url),
@@ -1533,6 +1544,31 @@ fn capture_upload(app: &App, mut req: tiny_http::Request, url: &str) {
     }
 }
 
+/// A laser spot from the owner's page.
+fn spot_add(app: &App, mut req: tiny_http::Request) {
+    match read_json(&mut req) {
+        Ok(v) => match crate::spots::add(&app.data, &v) {
+            Ok(s) => {
+                log("spot", &format!("{} {} {}", s["id"].as_str().unwrap_or(""), s["set"].as_str().unwrap_or(""), s["node"].as_str().unwrap_or("")));
+                send(req, 200, s)
+            }
+            Err(e) => err(req, 500, &e),
+        },
+        Err(e) => err(req, 400, &e),
+    }
+}
+
+/// The agent marks a spot: its refine request's state.
+fn spot_patch(app: &App, mut req: tiny_http::Request, id: &str) {
+    match read_json(&mut req) {
+        Ok(v) => match crate::spots::update(&app.data, id, &v) {
+            Some(s) => send(req, 200, s),
+            None => err(req, 404, "no such spot"),
+        },
+        Err(e) => err(req, 400, &e),
+    }
+}
+
 /// The agent asks the page for a capture: {kind: "photo"|"clip", seconds?: 1-30}. The page shoots from the view it
 /// shows (in VR, where the owner's eyes are) and keeps it; this answers with it once kept, or says the page is shut.
 fn capture_ask(app: &App, mut req: tiny_http::Request) {
@@ -1541,7 +1577,12 @@ fn capture_ask(app: &App, mut req: tiny_http::Request) {
         Err(e) => return err(req, 400, &e),
     };
     // ink: a photo of what the owner drew with the marker, framed on the strokes (#4784 218).
-    let kind = match v["kind"].as_str() { Some("clip" | "video") => "clip", Some("ink" | "marker" | "drawing") => "ink", _ => "photo" };
+    // spot: a photo of a laser spot from where the owner stood, the point marked (avatar_spot show).
+    let kind = match v["kind"].as_str() { Some("clip" | "video") => "clip", Some("ink" | "marker" | "drawing") => "ink", Some("spot") => "spot", _ => "photo" };
+    let spot = v["spot"].as_str().unwrap_or("").chars().filter(|c| c.is_ascii_hexdigit()).take(16).collect::<String>();
+    if kind == "spot" && crate::spots::get(&app.data, &spot).is_none() {
+        return err(req, 404, "no such spot");
+    }
     let seconds = if kind == "clip" { v["seconds"].as_f64().unwrap_or(5.0).clamp(1.0, 30.0) } else { 0.0 };
     if app.subs.lock().unwrap().is_empty() {
         return err(req, 409, "no page is open to take it: the owner opens the AvatarX page (or is in VR) first");
@@ -1553,10 +1594,13 @@ fn capture_ask(app: &App, mut req: tiny_http::Request) {
     log("capture asked", &format!("{kind} {seconds}s {request}"));
     // frame "us": a camera in front of the owner and the agent together, the owner's body seen (in VR).
     let frame = if v["frame"].as_str() == Some("us") { "us" } else { "view" };
-    broadcast(app, json!({ "type": "capture", "kind": kind, "seconds": seconds, "request": request, "frame": frame }));
+    broadcast(app, json!({ "type": "capture", "kind": kind, "seconds": seconds, "request": request, "frame": frame, "spot": spot }));
     let until = std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds + 25.0);
     while std::time::Instant::now() < until {
         if let Some(meta) = crate::captures::list(&app.data).into_iter().find(|m| m["request"] == request.as_str()) {
+            if kind == "spot" {
+                crate::spots::update(&app.data, &spot, &json!({ "photo": meta["id"] }));
+            }
             return send(req, 200, meta);
         }
         std::thread::sleep(std::time::Duration::from_millis(250));

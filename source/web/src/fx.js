@@ -162,7 +162,7 @@ export class Fx {
       }
       const on = shown(e, scene) && !e.userData.beamOff;
       b.beam.visible = b.dot.visible = false;
-      b.hit = null;
+      b.hit = null; b.hitFull = null;
       if (!on) continue;
       const at = e.getWorldPosition(new THREE.Vector3());
       const dir = aimOf(e, b.from);
@@ -173,7 +173,7 @@ export class Fx {
       b.beam.scale.set(1, 1, len);
       b.beam.visible = true;
       b.len = len;
-      if (hit) { b.dot.position.copy(hit.point).addScaledVector(dir, -0.003); b.dot.visible = true; b.hit = hit.object.name || hit.object.parent?.name || ''; }
+      if (hit) { b.dot.position.copy(hit.point).addScaledVector(dir, -0.003); b.dot.visible = true; b.hit = hit.object.name || hit.object.parent?.name || ''; b.hitFull = hit; }
     }
   }
 

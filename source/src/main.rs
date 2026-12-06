@@ -13,6 +13,7 @@ mod meet;
 mod pictures;
 mod relay;
 mod render;
+mod spots;
 mod stage;
 mod store;
 

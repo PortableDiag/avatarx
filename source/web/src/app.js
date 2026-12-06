@@ -725,12 +725,95 @@ function setPointed(p) {
     voiceSay(call, item, renderer.xr.isPresenting ? { type: 'response.create', response: { instructions: 'The owner just pointed at something with the trigger. In one short sentence, say what it is, as you see it; ask what they want with it only if it is not clear.' } } : null);
   }
 }
-// The pointing as words ahead of the owner's next message, once; stale after two minutes.
+// The pointing as words ahead of the owner's next message, once; stale after two minutes. A laser spot counts too.
 function takePointing() {
   const p = pointed && performance.now() - pointed.t < 120000 ? pointed : null;
   setPointed(null);
-  return p ? pointingWords(p) + ' ' : '';
+  const l = laser.spot && performance.now() - laser.spot.t < 120000 && !laser.spot.taken ? laser.spot : null;
+  if (l) l.taken = true;
+  return (p ? pointingWords(p) + ' ' : '') + (l ? `(The owner's laser is on: ${l.words} Spot ${l.id}.) ` : '');
 }
+
+// The laser as a pointer (the owner's ask, 2026-12-06): where the beam of a laser in the owner's hand rests for
+// 0.6 s on one part, that part is a spot: the node path in the set's own names, its label, the material, the face,
+// the point in set and node space, the normal. Kept on the server (the agent reads /agent/v1/spots) and told to the
+// agent's voice at once, so "this", "here" and "that" mean that spot; the photo comes on the agent's ask.
+const laser = { on: null, since: 0, spot: null, spots: new Map() };
+function ownerHolds(obj) {
+  for (const h of hands?.held?.values?.() || []) for (let o = obj; o; o = o.parent) if (o === h.node) return true;
+  return false;
+}
+function laserWatch() {
+  let hit = null;
+  for (const [, b] of fx.emitters) if (b.hitFull && b.beam.visible && ownerHolds(b.from)) { hit = b.hitFull; break; }
+  const now = performance.now();
+  if (!hit) { laser.on = null; return; }
+  const same = laser.on && laser.on.object === hit.object && laser.on.point.distanceTo(hit.point) < 0.05;
+  if (!same) { laser.on = { object: hit.object, point: hit.point.clone() }; laser.since = now; return; }
+  if (now - laser.since < 600) return;
+  const last = laser.spot;
+  if (last && last.object === hit.object && last.point.distanceTo(hit.point) < 0.1 && now - last.t < 20000) return;
+  laser.since = now + 1e9;  // once per rest
+  makeSpot(hit).catch((e) => report('spot', e.message));
+}
+function spotOf(hit) {
+  const world = stageSet.world, r3 = (v) => v.toArray().map((x) => +x.toFixed(3));
+  const path = [];
+  let inSet = false, onAgent = false;
+  for (let o = hit.object; o; o = o.parent) {
+    if (o === world) { inSet = true; break; }
+    if (o === vrm?.scene) { onAgent = true; break; }
+    const n = o.userData?.name ?? o.name;
+    if (n && path[path.length - 1] !== n && !/^(Scene|AuxScene|RootNode|root)$/.test(n)) path.push(n);
+  }
+  const labels = stageSet.doc?.labels || {};
+  const named = path.find((n) => labels[n]);
+  const mats = [].concat(hit.object.material || []);
+  const mat = mats[hit.face?.materialIndex ?? 0] || mats[0];
+  const n = hit.face ? hit.face.normal.clone().transformDirection(hit.object.matrixWorld) : null;
+  const eye = new THREE.Vector3().setFromMatrixPosition((renderer.xr.isPresenting ? renderer.xr.getCamera() : camera).matrixWorld);
+  const spot = {
+    on: inSet ? 'set' : onAgent ? 'agent' : 'thing', set: stageSet.doc?.id || stageSet.id || '', set_sha256: stageSet.doc?.sha256 || '', set_title: stageSet.doc?.title || '',
+    node: path[0] || '', node_path: path, label: named ? labels[named].label || named : '', about: named ? labels[named].about || '' : '',
+    material: mat?.name || '', face: hit.faceIndex ?? null,
+    point_set: inSet ? r3(world.worldToLocal(hit.point.clone())) : null, point_local: r3(hit.object.worldToLocal(hit.point.clone())),
+    normal: n && inSet ? r3(n.clone().transformDirection(new THREE.Matrix4().copy(world.matrixWorld).invert()).normalize()) : n ? r3(n) : null,
+    eye: inSet ? r3(world.worldToLocal(eye.clone())) : r3(eye), distance: +hit.distance.toFixed(3),
+  };
+  const what = spot.on === 'agent' ? `your own body (${spot.node || 'a part'})` : spot.label ? `${spot.label} (node ${spot.node}${path.length > 1 ? ', in ' + path.slice(1, 4).join(' / ') : ''})` : spot.node ? `the node ${spot.node}${path.length > 1 ? ' in ' + path.slice(1, 4).join(' / ') : ''}` : 'a part with no name';
+  spot.words = `${what}${spot.material ? `, material ${spot.material}` : ''}${spot.point_set ? `, at ${spot.point_set.join(' ')} in the room ${spot.set}` : ''}, ${spot.distance} m from the owner.`;
+  return spot;
+}
+async function makeSpot(hit) {
+  const s = spotOf(hit);
+  const kept = await api('POST', '/api/spots', s);
+  laser.spot = { ...kept, object: hit.object, point: hit.point.clone(), eyeW: new THREE.Vector3().setFromMatrixPosition((renderer.xr.isPresenting ? renderer.xr.getCamera() : camera).matrixWorld), t: performance.now() };
+  laser.spots.set(kept.id, laser.spot);
+  if (laser.spots.size > 40) laser.spots.delete(laser.spots.keys().next().value);
+  vrNote('laser_spot', `${kept.id} ${s.words}`);
+  const text = `The owner's laser pointer is resting on: ${s.words} Spot id ${kept.id}. When the owner says this, here or that now, he means this spot. To show it: avatar_spot show; to have the room's maker fix it: avatar_spot refine with his words as he said them.`;
+  const item = { type: 'message', role: 'system', content: [{ type: 'input_text', text }] };
+  if (call?.dc?.readyState === 'open') voiceSay(call, item, null);
+  if (meeting.on) for (const m of meeting.members) if (m.own && m.rt?.open) meeting.send(m, { type: 'conversation.item.create', item });
+  return kept;
+}
+// A photo of a spot, from where the owner stood, the point marked in red.
+function spotCamera(id) {
+  const sp = laser.spots.get(id);
+  if (!sp) return null;
+  const c = new THREE.PerspectiveCamera(45, 4 / 3, 0.02, 200);
+  const back = sp.eyeW.clone().sub(sp.point);
+  c.position.copy(sp.point).addScaledVector(back.normalize(), Math.min(Math.max(sp.eyeW.distanceTo(sp.point), 0.6), 4));
+  c.lookAt(sp.point);
+  const dot = new THREE.Mesh(new THREE.SphereGeometry(0.012 * Math.max(1, c.position.distanceTo(sp.point)), 12, 10), new THREE.MeshBasicMaterial({ color: 0xff2020, toneMapped: false, depthTest: false }));
+  // A spot on the room: the room alone in the photo (an agent standing in the way, the beam's line now, a body),
+  // so the dot is on the part he meant; the dot itself drawn over all.
+  const hidden = [];
+  if (sp.on === 'set') for (const o of scene.children) if (o !== stageSet.group && !o.isLight && o.visible) { o.visible = false; hidden.push(o); }
+  dot.renderOrder = 999; dot.position.copy(sp.point); scene.add(dot);
+  return { cam: c, restore: () => { for (const o of hidden) o.visible = true; scene.remove(dot); dot.geometry.dispose(); dot.material.dispose(); } };
+}
+window.__laserSpot = () => laser.spot && { id: laser.spot.id, words: laser.spot.words, node: laser.spot.node, node_path: laser.spot.node_path, point_set: laser.spot.point_set, on: laser.spot.on, material: laser.spot.material };
 $('pointing-x').addEventListener('click', () => setPointed(null));
 window.__pointAt = (x, y) => { pointRay.setFromCamera(new THREE.Vector2(x, y), camera); const p = pick(pointRay, { set: stageSet, body: vrm?.scene, agent: status?.agent }); if (p && !adventurePoint(p)) setPointed(p); return p; };  // tests too
 {
@@ -1143,6 +1226,7 @@ function animate() {
     for (const h of motion.props.held.values()) if (h.obj) fx.watch(h.obj);
   }
   fx.update(dt);
+  laserWatch(dt);
   shooter.update();
   fitToViewer(head);
   // In AR your own floor is the floor: no patch of ours on it.
@@ -1715,7 +1799,8 @@ async function captureFor(e) {
     if (!shooter.startClip(us ? () => us : viewCamera, meta, e.seconds || 5)) report('capture_failed', 'already recording');
     return;
   }
-  const pose = e.frame === 'us' ? usPose() : null;
+  const pose = e.kind === 'spot' ? spotCamera(e.spot) : e.frame === 'us' ? usPose() : null;
+  if (e.kind === 'spot' && !pose) { report('capture_failed', 'that spot is from before this page was opened'); return; }
   let shot;
   try { shot = shooter.photo(pose?.cam || viewCamera(), meta); } finally { pose?.restore(); }  // drawn at once: put back before the next frame
   await shot;
