@@ -264,8 +264,13 @@ function dropMirrors() {
 function setupMirrors() {
   dropMirrors();
   if (RENDER || !stageSet.world) return 0;
-  const found = [];
-  stageSet.world.traverse((o) => { if (o.isMesh && /^mirror(_\d+)?$/i.test(o.userData?.name || o.name) && found.length < 4) found.push(o); });
+  // The glass: a mesh named (or under a node named) mirror_face / mirror_glass, else a plain "mirror" with no glass of
+  // its own. A set's "mirror" with a glass is its frame, kept as it is (#4784 287: the gilt frame was swapped out).
+  const named = (o, re) => [o, o.parent].some((x) => x && re.test(x.userData?.name || x.name || ''));
+  const GLASS = /^mirror[_-]?(face|glass)([_-]?\d+)?$/i, PLAIN = /^mirror([_-]?\d+)?$/i;
+  const glass = [], plain = [];
+  stageSet.world.traverse((o) => { if (!o.isMesh) return; if (named(o, GLASS)) glass.push(o); else if (named(o, PLAIN)) plain.push(o); });
+  const found = (glass.length ? glass : plain).slice(0, 4);
   stageSet.world.updateMatrixWorld(true);
   for (const o of found) {
     const box = new THREE.Box3().setFromObject(o), size = box.getSize(new THREE.Vector3()), c = box.getCenter(new THREE.Vector3());
@@ -282,18 +287,21 @@ function setupMirrors() {
     r.lookAt(r.position.clone().add(n));
     const own = r.getReflectionCamera.bind(r);
     r.getReflectionCamera = (cam) => { const rc = own(cam); rc.layers.mask = cam.layers.mask; rc.layers.disable(OWNER_ONLY); rc.layers.enable(CAMERA_ONLY); return rc; };
-    scene.add(r);
-    mirrors.push({ r, orig: o, at: c });
+    // Held by the room, not the scene: the room moves when you stand at another mark, and the glass goes with it
+    // (#4784 287: it stayed behind, beside its frame).
+    scene.add(r); (o.parent || stageSet.world).attach(r);
+    mirrors.push({ r, orig: o });
   }
   return mirrors.length;
 }
 function stepMirrors(eye) {
   for (const m of mirrors) {
-    const near = m.at.distanceTo(eye) < MIRROR_NEAR;
+    const near = m.r.getWorldPosition(new THREE.Vector3()).distanceTo(eye) < MIRROR_NEAR;
     m.r.visible = near; m.orig.visible = !near;
   }
 }
-window.__mirrors = () => mirrors.map((m) => ({ name: m.orig.name, visible: m.r.visible, at: m.at.toArray().map((x) => +x.toFixed(2)) }));
+window.__standAt = (id) => { stageSet.standAt(id); stageSet.world?.updateMatrixWorld(true); return stageSet.mark?.id || null; };
+window.__mirrors = () => mirrors.map((m) => { const at = m.r.getWorldPosition(new THREE.Vector3()), oc = new THREE.Box3().setFromObject(m.orig).getCenter(new THREE.Vector3()); return { name: m.orig.name || m.orig.parent?.name, visible: m.r.visible, at: at.toArray().map((x) => +x.toFixed(2)), off: +at.distanceTo(oc).toFixed(3) }; });
 
 function showPictures() {
   const doc = stageSet.doc;
