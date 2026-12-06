@@ -3,6 +3,7 @@
 // its hand. Let go and it flies with the hand's speed under gravity, bounces off the room's own surfaces and settles;
 // one whose set says home goes back to its place a while after it lands. Let go gently by the agent and it takes it.
 import * as THREE from 'three';
+import { muzzleOf, emitterOf, aimOf } from './fx.js';
 
 // REACH: the hand on the thing, not passing near it (#4784 183); SET: a slow let-go this far above a top sets it there.
 const REACH = 0.12, POINT = 4, SET = 0.4, SLOW = 0.9, AGAIN = 0.4, G = 9.8, HOME_AFTER = 6, PASS = 0.55, CATCH = 0.5;
@@ -47,6 +48,11 @@ export class Hands {
     this.loose.push(x);
     grip.add(obj);
     obj.position.set(0, 0, -0.04);
+    this.h.watch?.(obj);
+    // A pistol or laser points where your controller's ray points, not along the grip (it pointed at the ceiling).
+    const aimer = muzzleOf(obj) || emitterOf(obj);
+    obj.userData.aimRay = aimer ? this.h.rayOf?.(i) || null : null;
+    obj.userData.aimer = aimer;
     this.held.set(grip, { g: x.g, node: obj, samples: [], snap: null, toy, prop });
     this.h.buzz?.(i);
     return true;
@@ -68,7 +74,11 @@ export class Hands {
   use(grip, on) {
     const x = grip && this.held.get(grip);
     // A store prop with a move of its own (foam finger: the cheer): your body does it (#4784 235).
-    if (!x?.toy?.use) return !!(x?.prop && on && this.h.propUse?.(grip, x));
+    // A prop with a muzzle fires, one with an emitter turns its beam off and on (#4784 305); its move plays as well.
+    if (!x?.toy?.use) {
+      const fx = on && x?.node ? !!this.h.fx?.(x.node) : false;
+      return !!(x?.prop && on && this.h.propUse?.(grip, x)) || fx;
+    }
     x.toy.use(on);
     return true;
   }
@@ -287,6 +297,14 @@ export class Hands {
       x.samples.push([now, grip.getWorldPosition(new THREE.Vector3())]);
       while (x.samples.length > 2 && now - x.samples[0][0] > 0.1) x.samples.shift();
       if (x.snap && x.snap.t < 1) { x.snap.t = Math.min(1, x.snap.t + dt / 0.15); x.node.position.lerpVectors(x.snap.from, x.snap.to, x.snap.t); }
+      const ray = x.node.userData.aimRay, aimer = x.node.userData.aimer;
+      if (ray && aimer && x.node.parent === grip) {
+        x.node.updateMatrixWorld(true);
+        const want = new THREE.Vector3(0, 0, -1).applyQuaternion(ray.getWorldQuaternion(new THREE.Quaternion()));
+        const turn = new THREE.Quaternion().setFromUnitVectors(aimOf(aimer), want);
+        const world = turn.multiply(x.node.getWorldQuaternion(new THREE.Quaternion()));
+        x.node.quaternion.copy(grip.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(world));
+      }
     }
     for (const x of this.loose) x.toy?.update?.(dt);
     for (const [side, a] of [...this.agentHolds]) {

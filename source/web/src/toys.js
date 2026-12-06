@@ -1,5 +1,5 @@
 // Toys for your hands in VR, made here (no files): a flashlight, a marker that draws in the air, an instant camera
-// whose photos come out as prints, and a plush bear. Each is { obj, label, use?(on), update?(dt, ctx), bounce? }.
+// whose photos come out as prints, a plush bear, a toy pistol and a laser pointer (fx.js fires and draws for both). Each is { obj, label, use?(on), update?(dt, ctx), bounce? }.
 // The trigger uses the one in that hand. Store props come to hand too (hands.js); this is what the page adds.
 import * as THREE from 'three';
 
@@ -10,6 +10,8 @@ export const TOYS = [
   { id: 'marker', label: 'Marker' },
   { id: 'camera', label: 'Camera' },
   { id: 'bear', label: 'Plush bear' },
+  { id: 'pistol', label: 'Toy pistol' },
+  { id: 'laser', label: 'Laser pointer' },
 ];
 
 export function makeToy(id, ctx) {
@@ -17,6 +19,8 @@ export function makeToy(id, ctx) {
   if (id === 'marker') return marker(ctx);
   if (id === 'camera') return camera(ctx);
   if (id === 'bear') return bear();
+  if (id === 'pistol') return pistol(ctx);
+  if (id === 'laser') return laser(ctx);
   return null;
 }
 
@@ -131,4 +135,30 @@ function bear() {
   ball(0.028, fur, -0.075, 0.02, 0.01, 1, 1.4, 1); ball(0.028, fur, 0.075, 0.02, 0.01, 1, 1.4, 1);  // arms
   ball(0.03, fur, -0.04, -0.08, 0.03, 1, 1, 1.3); ball(0.03, fur, 0.04, -0.08, 0.03, 1, 1, 1.3);   // legs
   return { obj, label: 'plush bear', bounce: 0.15 };
+}
+
+// A toy pistol, barrel down -Z: the trigger fires a shot out of the muzzle (ctx.fx).
+function pistol(ctx) {
+  const obj = new THREE.Group();
+  const barrel = new THREE.Mesh(new THREE.BoxGeometry(0.028, 0.032, 0.15), mat(0x2b2f36, { metalness: 0.5 }));
+  barrel.position.set(0, 0.03, -0.045);
+  const grip = new THREE.Mesh(new THREE.BoxGeometry(0.026, 0.09, 0.035), mat(0xe76f51));
+  grip.position.set(0, -0.02, 0.01); grip.rotation.x = -0.25;
+  const muzzle = new THREE.Object3D(); muzzle.name = 'muzzle'; muzzle.position.set(0, 0.03, -0.122);
+  obj.add(barrel, grip, muzzle);
+  ctx.fx?.watch(obj);
+  return { obj, label: 'toy pistol', use(press) { if (press) ctx.fx?.fire(obj); } };
+}
+
+// A laser pointer, pointing down -Z: on while held; the trigger turns it off and on.
+function laser(ctx) {
+  const obj = new THREE.Group();
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.12, 12), mat(0x9aa3ad, { metalness: 0.8, roughness: 0.3 }));
+  body.rotation.x = Math.PI / 2;
+  const button = new THREE.Mesh(new THREE.BoxGeometry(0.006, 0.004, 0.012), mat(0xd62828));
+  button.position.set(0, 0.009, -0.01);
+  const emitter = new THREE.Object3D(); emitter.name = 'emitter'; emitter.position.z = -0.061;
+  obj.add(body, button, emitter);
+  ctx.fx?.watch(obj);
+  return { obj, label: 'laser pointer', use(press) { if (press) ctx.fx?.toggle(obj); } };
 }

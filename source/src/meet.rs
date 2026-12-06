@@ -143,10 +143,52 @@ pub fn invitation(cfg: &crate::config::Config, data: &Path, host: &str) -> Resul
     if let Some(page) = page_of(cfg, host) {
         // In the fragment: a browser never sends it to any server, so no log anywhere holds the key.
         let link = format!("{}/#meet={code}", page.trim_end_matches('/'));
-        out["qr"] = json!(crate::stage::qr_rows(&link)?);
-        out["link"] = json!(link);
+        // The full link is hundreds of characters: a chat cut it short with "…" (2026-12-05). Where this sidecar has
+        // a public https name, the owner gets a short one of its own that sends the browser on to the full link.
+        let short = public_base(cfg).and_then(|b| short_link(data, &link).ok().map(|t| format!("{b}/m/{t}")));
+        out["qr"] = json!(crate::stage::qr_rows(short.as_deref().unwrap_or(&link))?);
+        out["link"] = json!(short.clone().unwrap_or_else(|| link.clone()));
+        out["full_link"] = json!(link);
     }
     Ok(out)
+}
+
+const LINKS: &str = "meet-links.json";
+/// How long a short invite link works.
+const LINK_SECS: u64 = 24 * 3600;
+
+/// The public https address of this sidecar (behind a proxy, or a relay name), if it has one.
+pub fn public_base(cfg: &crate::config::Config) -> Option<String> {
+    let m = cfg.meet_url.trim();
+    if m.starts_with("https://") {
+        return Some(m.trim_end_matches('/').to_string());
+    }
+    cfg.relay_name.contains('.').then(|| format!("https://{}", cfg.relay_name))
+}
+
+fn read_links(data: &Path) -> serde_json::Map<String, Value> {
+    let now = crate::auth::now();
+    let mut m: serde_json::Map<String, Value> =
+        std::fs::read(data.join(LINKS)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    m.retain(|_, v| v["until"].as_u64().is_some_and(|u| u > now));
+    m
+}
+
+/// A short token for a full invite link, kept a day (private file).
+pub fn short_link(data: &Path, link: &str) -> Result<String, String> {
+    let mut m = read_links(data);
+    let t = crate::config::random_hex(6)?;
+    m.insert(t.clone(), json!({ "link": link, "until": crate::auth::now() + LINK_SECS }));
+    crate::config::write_private(&data.join(LINKS), &serde_json::to_vec(&m).map_err(|e| e.to_string())?)?;
+    Ok(t)
+}
+
+/// The full link a short token stands for, while it lasts.
+pub fn resolve_link(data: &Path, token: &str) -> Option<String> {
+    if token.len() != 12 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    read_links(data).get(token).and_then(|v| v["link"].as_str().map(String::from))
 }
 
 /// The page that hosts as `host`, from meet_pages (names compared as clean_name makes them).
@@ -472,6 +514,16 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn short_links_stand_for_the_full_one_a_day() {
+        let d = std::env::temp_dir().join(format!("avatarx-links-{}", crate::config::random_hex(6).unwrap()));
+        std::fs::create_dir_all(&d).unwrap();
+        let t = short_link(&d, "https://page/#meet=avatarx-meet:abc").unwrap();
+        assert_eq!(t.len(), 12);
+        assert_eq!(resolve_link(&d, &t).as_deref(), Some("https://page/#meet=avatarx-meet:abc"));
+        assert!(resolve_link(&d, "000000000000").is_none() && resolve_link(&d, "../x").is_none());
+    }
 
     fn dir() -> PathBuf {
         let d = std::env::temp_dir().join(format!("avatarx-meet-{}-{:?}", std::process::id(), std::thread::current().id()));

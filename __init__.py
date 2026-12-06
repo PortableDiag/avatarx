@@ -147,7 +147,7 @@ def avatar_meet_invite(args: dict, **kw) -> str:
     if v.get("error") or not v.get("link"):
         return out
     res = {"link": v["link"], "page": v.get("host"),
-           "how": "Send the owner this link as it is, in this chat, with the code (the same link, for a phone's camera). They open it where they are logged in to that page, it asks once, and you are in their meetings there. It lets that page show you and talk to you for them; do not post it anywhere else."}
+           "how": "Send the owner this link in this chat, on a line by itself, every character exactly as given: never shortened, never with '...', never as a file. They tap it where they are logged in to that page (headset or phone), it asks once, they tap Add, and you are in their meetings there; if a meeting is on, you walk in at once. The QR code below is the same link for a camera. It lets that page show you and talk to you for them; do not post it anywhere else."}
     try:
         res["send"] = f"MEDIA:{_qr_png(v.get('qr') or [], 'meet-invite.png')}"
     except (OSError, ValueError):
@@ -712,7 +712,7 @@ GRAB = {"name": "avatar_grab",
 PAIR_LULL = {"name": "avatar_pair_lull", "description": "When the owner asks to dance in Lull, pair with Lull, or see you in their music player: a link to send them, as it is, in this chat. They tap it on their phone and Lull shows you dancing to their music. Owner's own turn only.",
              "parameters": {"type": "object", "properties": {}}}
 
-MEET_INVITE = {"name": "avatar_meet_invite", "description": "When the owner asks you to join their meetings, meet them in VR or AR with their other agents, or be added to a meeting page: a link to send them, as it is, in this chat. They tap it and their page adds you. `page`: which of their pages hosts (e.g. juno); leave it out when there is one. Owner's own turn only.",
+MEET_INVITE = {"name": "avatar_meet_invite", "description": "When the owner asks you to join their meetings, meet them in VR or AR with their other agents, or be added to a meeting page: a short link to send them, exactly as given, in this chat. They tap it, tap Add, and their page adds you. `page`: which of their pages hosts (e.g. juno); leave it out when there is one. Owner's own turn only. When the owner asks YOU to add ANOTHER agent to a meeting on your page, you cannot: tell them to ask that agent, in its own chat, to join their meetings; it sends a link to tap. Never tell them to invite it from the page or the app: neither has a way.",
                "parameters": {"type": "object", "properties": {"page": {"type": "string", "description": "the hosting page's name, if the owner said one"}}}}
 
 PICTURE = {"name": "avatar_picture",

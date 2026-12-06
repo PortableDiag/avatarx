@@ -121,6 +121,25 @@ export class Meeting {
     this.addMsg('note', `Meeting with ${this.room().join(', ')}. Say a name to talk to one, or "everyone".`);
   }
 
+  // A guest added while the meeting is on walks in now, and joins the talk if it is going (2026-12-05: a guest added
+  // mid-meeting never came in).
+  async addGuest(g) {
+    if (!this.on || !g?.name || this.member(g.name)) return false;
+    const m = { name: g.name, agent: g.agent || g.name, pending: [] };
+    this.members.push(m);
+    this.place();
+    try {
+      await this.load(m);
+      if (this.voice && !m.rt && this.here(m)) await this.join(m);
+      this.addMsg('note', `${m.agent} joined the meeting.`);
+    } catch (err) {
+      m.error = err.message;
+      this.addMsg('error', `${m.agent} could not join: ${err.message}`);
+      this.report('meet_guest_failed', `${m.name}: ${err.message}`);
+    }
+    return true;
+  }
+
   async stop() {
     this.stopVoice();
     for (const m of this.members) {

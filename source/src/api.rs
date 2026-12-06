@@ -43,6 +43,8 @@ pub fn access(method: &str, path: &str) -> Access {
         ("POST", "/api/login" | "/api/setup") => Access::Public,
         // The render browser's one-time link: it carries its own token, checked in render_link.
         ("GET", p) if p.starts_with("/render/") => Access::Public,
+        // A short meeting invite link (/m/<token>): the token is the check, in meet_link.
+        ("GET", p) if p.starts_with("/m/") => Access::Public,
         _ if path.starts_with("/agent/v1/") => Access::AgentKey,
         ("GET", p) if p.starts_with("/stage/v1/") => Access::StageKey,
         _ if path.starts_with("/meet/v1/") => Access::MeetKey,
@@ -400,6 +402,21 @@ fn handle(app: &App, req: tiny_http::Request) {
         ("GET", "/vr-check") => asset(req, include_bytes!("../web/vrcheck.html"), "text/html; charset=utf-8"),
         ("GET", "/vrcheck.js") => asset(req, include_bytes!("../web/vrcheck.js"), "text/javascript; charset=utf-8"),
         ("GET", "/api/health") => send(req, 200, json!({ "status": "ok", "version": VERSION, "busy": busy() })),
+        ("GET", p) if p.starts_with("/m/") => {
+            let t = p.trim_start_matches("/m/").trim_end_matches('/').to_string();
+            match crate::meet::resolve_link(&app.data, &t) {
+                Some(link) => {
+                    log("meet link opened", "");
+                    let r = tiny_http::Response::from_string("").with_status_code(303).with_header(h("Location", &link)).with_header(h("Cache-Control", "no-store")).with_header(h("Referrer-Policy", "no-referrer"));
+                    let _ = req.respond(r);
+                }
+                None => {
+                    let r = tiny_http::Response::from_string("<!doctype html><meta name=viewport content=\"width=device-width\"><p style=\"font:18px sans-serif;margin:2em\">This meeting link has run out. Ask the agent for a new one.</p>")
+                        .with_status_code(404).with_header(h("Content-Type", "text/html; charset=utf-8"));
+                    let _ = req.respond(r);
+                }
+            }
+        }
         ("GET", "/api/status") => status(app, req),
         ("POST", "/api/setup") => setup(app, req),
         ("POST", "/api/login") => login(app, req),
@@ -813,6 +830,8 @@ fn handle(app: &App, req: tiny_http::Request) {
                 Ok(g) => {
                     log("meeting guest added", &g.name);
                     let reach = crate::meet::get_json(&g, "/meet/v1/state").map(|_| json!(true)).unwrap_or_else(|e| json!(e));
+                    // Every open page hears it: the tab with the meeting on brings the guest in (the link opens a new tab).
+                    broadcast(app, json!({ "type": "meet_guest", "name": g.name, "agent": g.agent }));
                     send(req, 200, json!({ "name": g.name, "agent": g.agent, "reached": reach }))
                 }
                 Err(e) => err(req, 400, &e),

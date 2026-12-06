@@ -19,6 +19,7 @@ import { pick, pointingWords, marker } from './pick.js';
 import { Adventure } from './adventure.js';
 import { Film } from './film.js';
 import { Hands } from './hands.js';
+import { Fx } from './fx.js';
 import { TOYS, makeToy } from './toys.js';
 import { loadModel } from './props.js';
 import { Shooter } from './capture.js';
@@ -1130,6 +1131,12 @@ function animate() {
   music_.beat = sound.beat;
   const head = vr?.update(dt) || null;
   hands.step(dt);
+  if (motion?.props && !motion.props.onFire) {
+    motion.props.onFire = (o) => fx.fire(o);
+    motion.props.onLoad = (o) => fx.watch(o);
+    for (const h of motion.props.held.values()) if (h.obj) fx.watch(h.obj);
+  }
+  fx.update(dt);
   shooter.update();
   fitToViewer(head);
   // In AR your own floor is the floor: no patch of ours on it.
@@ -1407,6 +1414,11 @@ function adventurePoint(p) {
 }
 
 // Your hands in VR on the room's things: grab, carry, throw, hand to the agent (hands.js).
+// Shots and beams (#4784 305): out of a pistol's muzzle, a laser's emitter, in your hand or the agent's.
+const fx = new Fx({ scene, targets: () => [stageSet.world, vrm?.scene, vr?.world, hands?.room?.()] });
+window.__fx = () => fx.snapshot();
+window.__fxLayer = fx;  // for the tests
+window.__fxFire = () => { let n = 0; for (const h of motion?.props?.held.values() || []) if (h.frame?.visible && fx.fire(h.obj)) n++; for (const x of hands.loose) if (fx.fire(x.node)) n++; return n; };
 const hands = new Hands({
   set: stageSet,
   scene,
@@ -1441,6 +1453,9 @@ const hands = new Hands({
   agentAt: () => vrm?.humanoid?.getNormalizedBoneNode('chest')?.getWorldPosition(new THREE.Vector3()) || null,
   took: (n) => adventure.took(n),
   buzz: (i) => vr?.buzz?.(i, 0.4, 40),
+  watch: (o) => fx.watch(o),
+  rayOf: (i) => (renderer.xr.isPresenting ? vr?.controllers?.[i] || null : null),
+  fx: (o) => fx.fire(o) || fx.toggle(o),
 });
 window.__hands = () => hands.snapshot();
 // What the agent holds, room things and things handed over, told to the server so the agent's state says (#4784 172).
@@ -1697,6 +1712,7 @@ async function captureFor(e) {
   await shot;
 }
 const toyCtx = {
+  fx,
   ink: () => hands.room(),
   photo: async (eye) => { photos++; return (await shooter.photo(eye, { by: 'owner' })).texture; },
   startClip: (eye) => shooter.startClip(() => eye, { by: 'owner' }),
@@ -1719,6 +1735,11 @@ const toyCtx = {
 };
 let photos = 0;
 window.__photos = () => photos;
+// For the tests: a page toy into your hand i, and your trigger on it.
+window.__toyInHand = (id, i = 1) => { const toy = makeToy(id, toyCtx); return !!(toy && hands.spawn(i, vr.gripOf(i), toy.obj, toy.label, toy)); };
+window.__trigger = (i = 1, on = true) => hands.use(vr.gripOf(i), on);
+window.__fxProps = () => motion?.props;
+window.__heldNode = (i = 1) => hands.held.get(vr.gripOf(i))?.node || null;
 // The Things menu in VR: the page's toys and every store prop this agent has, into the hand that pressed.
 function thingsMenu(page = 0) {
   const props = (state?.props || []).filter((p) => p.name !== 'chair' && p.name !== 'desk');
@@ -1999,6 +2020,8 @@ function connectEvents() {
     const e = JSON.parse(m.data);
     if (e.type === 'state') refresh();
     if (e.type === 'reload_room') reloadRoom();
+    // A guest added in any tab (the link opens a new one): this tab's meeting brings it in now.
+    if (e.type === 'meet_guest') { loadMeetGuests(); if (meeting.on) meeting.addGuest(e).then((n) => { if (n) fillRoomUses(); }); }
     if (e.type === 'clip') forgetClip(e.name); // replaced or removed: the next play fetches it again
     if (e.type === 'expression') {
       moodHold = { name: e.name, until: performance.now() + e.seconds * 1000 };
@@ -2637,6 +2660,7 @@ async function start() {
   $('app').hidden = false;
   $('name').textContent = status.agent;
   document.title = status.agent;
+  offerJoin();  // asked at once, not after the body and the room have loaded (it took minutes on the headset)
   if (!status.voice) { $('talk').disabled = true; $('talk').title = 'Voice is off on this server'; }
   await refresh();
   const { lines } = await api('GET', '/api/chat');
@@ -2644,7 +2668,6 @@ async function start() {
   lines.forEach((l) => addMsg(l.role, l.text));
   connectEvents();
   loadMeetGuests();
-  offerJoin();
 }
 
 // A meeting invite opened as a link (#meet=…): taken out of the address at once (history, bookmarks), kept for this
@@ -2676,16 +2699,23 @@ function offerJoin() {
 $('meet-join-no').addEventListener('click', () => { sessionStorage.removeItem(JOIN); $('meet-join').hidden = true; });
 $('meet-join-yes').addEventListener('click', async () => {
   const code = sessionStorage.getItem(JOIN);
-  $('meet-join-yes').disabled = true; $('meet-join-text').textContent = 'Adding…';
+  if (!code) { $('meet-join').hidden = true; return; }
+  $('meet-join-yes').disabled = true; $('meet-join-no').disabled = true; $('meet-join-text').textContent = `Adding ${inviteAgent(code) || 'it'}…`;
   try {
     const r = await api('POST', '/api/meet/guests', { code });
     sessionStorage.removeItem(JOIN);
     $('meet-join').hidden = true;
-    addMsg('note', r.reached === true ? `${r.agent} is in your meetings. Press Meeting to bring everyone in.` : `${r.agent} is added, but it did not answer just now (${r.reached}). It will be tried again when you start a meeting.`);
+    window.__lastJoin = r;
+    if (meeting.on) {
+      addMsg('note', `${r.agent} is in your meetings and is coming into this one now.`);
+      meeting.addGuest(r).then((n) => { if (n) fillRoomUses(); });
+    } else {
+      addMsg('note', r.reached === true ? `${r.agent} is in your meetings: a meeting already on brings it in now; else press Meeting.` : `${r.agent} is added, but it did not answer just now (${r.reached}). It will be tried again when you start a meeting.`);
+    }
     loadMeetGuests();
   } catch (err) {
     $('meet-join-text').textContent = `Could not add it: ${err.message}`;
-  } finally { $('meet-join-yes').disabled = false; }
+  } finally { $('meet-join-yes').disabled = false; $('meet-join-no').disabled = false; }
 });
 
 resize();

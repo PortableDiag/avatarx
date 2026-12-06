@@ -145,6 +145,7 @@ export class Props {
       slot.obj = obj;
       slot.frame = frame;
       slot.holder = holder;
+      this.onLoad?.(obj);
     } catch (err) {
       this.report('prop_failed', `${s.key}: ${err.message}`);
     }
@@ -290,8 +291,21 @@ export class Props {
         h.at = at;
       }
       h.frame.visible = true;
+      this.fireCheck(h, at, by, dt);
       this.animate(h, at, by, dt);
     }
+  }
+
+  // A fire clip (fire, shoot) on a prop with a muzzle shoots at the placement's fire_at seconds, else its prop_anim's
+  // times, else 0.1 s in, each pass (#4784 305). A held laser beams by itself (fx.js).
+  fireCheck(h, at, by, dt) {
+    const t = typeof by?.t === 'number' ? by.t : null;
+    const prev = h.fireT;
+    h.fireT = t;
+    if (t === null || !this.onFire || !/(^|[-_])(fire|shoot|shot)([-_]|$)/i.test(by.name || '')) return;
+    const times = [].concat(at.fire_at ?? at.prop_anim?.at ?? 0.1).filter((x) => typeof x === 'number');
+    const crossed = times.some((x) => (prev === null || prev === undefined || prev > t) ? (x <= t && x > t - Math.max(dt, 1e-3)) : (x > prev && x <= t));
+    if (crossed) this.onFire(h.obj);
   }
 
   // The prop's own animations while it shows: prop_loop loops for as long as it shows; prop_anim plays once
