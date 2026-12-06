@@ -48,7 +48,12 @@ pub fn mirror_glass(set: &Value) -> Vec<String> {
 
 /// The frames asked for: a node, a label (several frames can share one), "all", or empty for the first.
 pub fn pick(frames: &[Value], asked: &str) -> Result<Vec<String>, String> {
-    let w = |s: &str| s.to_lowercase().replace(['-', '_'], " ").trim_start_matches("the ").trim().to_string();
+    // Words for one place said several ways: over the mantel, the hearth, the fireplace.
+    let w = |s: &str| {
+        let l = s.to_lowercase().replace(['-', '_'], " ");
+        let l = l.replace("mantelpiece", "fireplace").replace("mantle", "fireplace").replace("mantel", "fireplace").replace("hearth", "fireplace").replace("above", "over");
+        l.trim_start_matches("the ").trim().to_string()
+    };
     let names = |v: &[&Value]| v.iter().filter_map(|f| f["node"].as_str().map(String::from)).collect::<Vec<_>>();
     if frames.is_empty() {
         return Err("this room has no frames named for pictures".into());
@@ -66,6 +71,13 @@ pub fn pick(frames: &[Value], asked: &str) -> Result<Vec<String>, String> {
     let by_label: Vec<&Value> = frames.iter().filter(|f| f["label"].as_str().is_some_and(|l| w(l) == a || w(l).contains(&a))).collect();
     if let Some(first) = by_label.first() {
         return Ok(names(&[*first]));
+    }
+    // Else by the place word said (fireplace, piano, doors): the first frame whose label or name has it.
+    const PLAIN: [&str; 8] = ["painting", "picture", "frame", "over", "the", "wall", "above", "by"];
+    for word in a.split_whitespace().filter(|x| x.len() >= 4 && !PLAIN.contains(x)) {
+        if let Some(f) = frames.iter().find(|f| [&f["label"], &f["node"]].iter().any(|v| v.as_str().is_some_and(|l| w(l).split_whitespace().any(|lw| lw == word)))) {
+            return Ok(names(&[f]));
+        }
     }
     let have: Vec<String> = frames.iter().map(|f| format!("{} ({})", f["label"].as_str().unwrap_or(""), f["node"].as_str().unwrap_or(""))).collect();
     Err(format!("no frame {asked:?} here: one of {}", have.join(", ")))
@@ -148,6 +160,12 @@ mod tests {
         let f = frames(&dining);
         assert_eq!(f.len(), 2, "the glass is a frame; the gilt frame and other names are not: {f:?}");
         assert_eq!(pick(&f, "mantel").unwrap(), vec!["mirror_face"]);
+        let moved = json!({ "screens": [{"node": "picture-hearth", "label": "painting over the fireplace"}], "labels": { "mirror_face": {} } });
+        let f = frames(&moved);
+        for asked in ["hearth", "over the mantel", "above the fireplace", "picture hearth", "the frame by the fireplace"] {
+            assert_eq!(pick(&f, asked).unwrap(), vec!["picture-hearth"], "{asked}");
+        }
+        assert_eq!(pick(&f, "mirror").unwrap(), vec!["mirror_face"]);
         assert_eq!(mirror_glass(&json!({ "labels": { "mirror_2": {}, "mirrorball": {} } })), vec!["mirror_2"]);
     }
 
