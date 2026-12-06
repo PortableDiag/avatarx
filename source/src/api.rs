@@ -1578,6 +1578,30 @@ fn room_use(app: &App, mut req: tiny_http::Request) {
     };
     let asked = v["mark"].as_str().unwrap_or("").to_string();
     let bg = app.store.lock().unwrap().state.background.clone();
+    // who: "owner": the owner is seated there, by the same sit-at as his own menu (#4784 299).
+    if v["who"].as_str() == Some("owner") {
+        if app.subs.lock().unwrap().is_empty() {
+            return err(req, 409, "no page is open: the owner opens the AvatarX page (or is in VR) to be seated");
+        }
+        if asked == "none" || asked.is_empty() {
+            broadcast(app, json!({ "type": "seat_owner", "mark": "none" }));
+            return send(req, 200, json!({ "ok": true, "owner": "standing" }));
+        }
+        let marks: Vec<Value> = store::sets(&app.data).into_iter().find(|x| x["id"].as_str() == Some(bg.as_str()))
+            .and_then(|d| d["marks"].as_array().cloned()).unwrap_or_default().into_iter()
+            .filter(|m| m["uses"]["clip"].is_string() || m["use"].as_array().is_some_and(|u| u.iter().any(|x| x == "sit" || x == "viewer")))
+            .collect();
+        let words = |s: &str| s.to_lowercase().replace(['-', '_'], " ").trim_start_matches("the ").trim().to_string();
+        let Some(m) = marks.iter().find(|m| m["id"].as_str() == Some(&asked) || m["uses"]["node"].as_str() == Some(&asked)
+            || m["uses"]["label"].as_str().is_some_and(|l| words(l) == words(&asked)) || m["id"].as_str().is_some_and(|id| words(id) == words(&asked))) else {
+            let have: Vec<String> = marks.iter().map(|m| format!("{} ({})", m["uses"]["label"].as_str().unwrap_or(""), m["id"].as_str().unwrap_or(""))).collect();
+            return err(req, 400, &if have.is_empty() { "the room showing now has no seats".to_string() } else { format!("no seat {asked:?} here: one of {}", have.join(", ")) });
+        };
+        let id = m["id"].as_str().unwrap_or("").to_string();
+        log("seat owner", &id);
+        broadcast(app, json!({ "type": "seat_owner", "mark": id }));
+        return send(req, 200, json!({ "ok": true, "owner": id }));
+    }
     let uses: Vec<Value> = store::sets(&app.data).into_iter().find(|x| x["id"].as_str() == Some(bg.as_str()))
         .and_then(|d| d["marks"].as_array().cloned())
         .unwrap_or_default().into_iter().enumerate()

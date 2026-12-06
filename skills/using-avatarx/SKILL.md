@@ -118,3 +118,7 @@ When the owner, in VR, asks for "a pic of us" or "a photo of us together": `avat
 ## Reloading the room
 
 When the owner asks to reload the room, or a room fix was just published: `avatar_set reload_room=true`. It gets the room's newest version from the store and rebuilds it in place, without leaving it.
+
+## Seating the owner
+
+"Seat me at the table": `avatar_use who=owner thing=<a seat>`, a seat other than yours, so you sit opposite him (sit yourself first with `avatar_use thing=<seat>`). thing=none stands him up.

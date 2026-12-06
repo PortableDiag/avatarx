@@ -229,11 +229,6 @@ def avatar_use(args: dict, **kw) -> str:
     """A thing in the room showing now, used in place (sit in its chair, play its deck); `none` stands up. No thing:
     what there is to use here."""
     thing = str(args.get("thing") or "").strip()
-    if args.get("action") == "give" or thing.lower().startswith("give"):
-        if not _owner_turn(kw.get("turn_id", "")):
-            return REFUSED
-        what = str(args.get("give") or (thing[4:] if thing.lower().startswith("give") else "")).strip(" :")
-        return _call("POST", "/agent/v1/grab", {"give": what})
     if not thing:
         try:
             st = json.loads(_call("GET", "/agent/v1/state"))
@@ -251,6 +246,8 @@ def avatar_use(args: dict, **kw) -> str:
                            "how": "avatar_use thing=<one of them> goes there and uses it; thing=none stands up. One whose clip you lack is not offered."})
     if not _owner_turn(kw.get("turn_id", "")):
         return REFUSED
+    if str(args.get("who") or "").lower() in ("owner", "him", "her", "them", "me"):
+        return _call("POST", "/agent/v1/use", {"mark": thing, "who": "owner"})
     return _call("POST", "/agent/v1/use", {"mark": thing})
 
 
@@ -686,8 +683,9 @@ def avatar_detail(args: dict, **kw) -> str:
 
 
 USE = {"name": "avatar_use",
-       "description": "Use something in the room you are standing in, in place, as the owner asks: sit in its chair, play its deck, sing at its mic stand, or stand somewhere else in it (on the table). You go to it and stay until told otherwise; thing=none stands up. Leave thing out to hear what this room has (only rooms that list such things). Owner's own turn only.",
-       "parameters": {"type": "object", "properties": {"thing": {"type": "string", "description": "the thing's name (comfy chair, turntable...) or none"}}}}
+       "description": "Use something in the room you are standing in, in place, as the owner asks: sit in its chair, play its deck, sing at its mic stand, or stand somewhere else in it (on the table); who=owner seats the owner instead ('seat me at the table'). You go to it and stay until told otherwise; thing=none stands up. Leave thing out to hear what this room has (only rooms that list such things). Owner's own turn only.",
+       "parameters": {"type": "object", "properties": {"thing": {"type": "string", "description": "the thing's name (comfy chair, turntable...) or none"},
+                                                     "who": {"type": "string", "enum": ["you", "owner"], "description": "owner: seat the owner there (his body, in VR), not you; thing=none stands him up. Pick a seat other than yours to sit opposite him."}}}}
 
 WEAR = {"name": "avatar_wear",
         "description": "Wear a prop you have until told to take it off, as the owner asks: put on the crown, carry the mug, wear the mask. It stays on through every move, room and talk; off=true takes that one off, prop=none takes everything off. Leave prop out to hear what you wear and could wear. Owner's own turn only.",

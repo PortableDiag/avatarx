@@ -2010,6 +2010,13 @@ function connectEvents() {
     if (e.type === 'give') { const r = hands.giveToOwner(e.thing || ''); vrNote('give', r ? `${r.gave}: ${r.how}` : `nothing like ${e.thing || 'that'} in hand`); window.__lastGive = r; if (r) postHeld(); }
     if (e.type === 'capture') captureFor(e);
     if (e.type === 'captures') { capturesChanged(); }
+    if (e.type === 'seat_owner' && !RENDER) {
+      // The agent seats the owner (#4784 299): his own sit-at; never the seat the agent's body is on.
+      const m = e.mark === 'none' ? null : e.mark;
+      if (m && roomUse?.mark === m) report('seat_owner', `${m}: the agent is sitting there`);
+      else if (m && !stageSet.spotOf(m)) report('seat_owner', `${m}: not in this room`);
+      else { takeSeat(m); vrNote('seat', m ? `you: ${m}` : 'you: standing'); }
+    }
     if (e.type === 'use' && !RENDER) { if (!useRoom(e.mark)) report('room_use', `${e.mark}: not here, or its clip is missing`); }
   };
 }
