@@ -1037,6 +1037,15 @@ async function loadAvatar(id) {
     setClipBody(state?.avatars?.find((a) => a.id === id)?.sha256);
     motion = new Motion(v);
     motion.props.setBody(state?.avatars?.find((a) => a.id === id));
+    motion.upperOnly = (clip) => { const sat = postureOf(motion.idleName); return (sat === 'seated' || sat === 'floor' || sat === 'perch') && postureOf(clip) === 'standing' && !/(stand|get)[-_ ]?up/i.test(clip); };
+    motion.props.handFull = (bone) => {
+      try {
+        const side = /^(left|right)Hand$/.exec(bone || '')?.[1];
+        if (side && hands?.agentHolds?.has(side)) return true;  // a thing handed over or caught
+        const b = vrm?.humanoid?.getNormalizedBoneNode(bone);
+        return !!b && [...grabs.values()].some((h) => h.frame.parent === b);  // a room's own thing picked up
+      } catch { return false; }
+    };
     motion.props.sync(state?.props);
     motion.props.worn = [...(state?.worn || [])];
     pickIdle();
@@ -1428,6 +1437,7 @@ const hands = new Hands({
   agentNode: (n) => grabs.get(n)?.node || null,
   fromAgent: (n) => { const h = grabs.get(n); if (h) { h.release(); grabs.delete(n); postHeld(); } },
   toAgent: (n) => grab(n),
+  gripOf: (i) => (renderer.xr.isPresenting ? vr?.gripOf(i) || null : null),
   agentAt: () => vrm?.humanoid?.getNormalizedBoneNode('chest')?.getWorldPosition(new THREE.Vector3()) || null,
   took: (n) => adventure.took(n),
   buzz: (i) => vr?.buzz?.(i, 0.4, 40),
@@ -1754,6 +1764,7 @@ function grab(thing) {
   if (c) playGesture(c, 8);
 }
 window.__grab = (t) => grab(t);
+window.__give = (t = '') => { const r = hands.giveToOwner(t); if (r) postHeld(); return r; };
 window.__grabs = () => [...grabs].map(([n, h]) => ({ node: n, bone: h.frame.parent?.name || null, at: h.node.getWorldPosition(new THREE.Vector3()).toArray(), boneAt: h.frame.parent?.getWorldPosition(new THREE.Vector3()).toArray() || null }));
 
 // Worn props (state.worn): a prop put on plays its put_on clip first when this agent has it, one taken off its
@@ -1996,6 +2007,7 @@ function connectEvents() {
     }
     if (e.type === 'gesture') playGesture(e.name, e.seconds);
     if (e.type === 'grab') grab(e.thing);
+    if (e.type === 'give') { const r = hands.giveToOwner(e.thing || ''); vrNote('give', r ? `${r.gave}: ${r.how}` : `nothing like ${e.thing || 'that'} in hand`); window.__lastGive = r; if (r) postHeld(); }
     if (e.type === 'capture') captureFor(e);
     if (e.type === 'captures') { capturesChanged(); }
     if (e.type === 'use' && !RENDER) { if (!useRoom(e.mark)) report('room_use', `${e.mark}: not here, or its clip is missing`); }

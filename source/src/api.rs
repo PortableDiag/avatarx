@@ -1397,6 +1397,16 @@ fn grab(app: &App, mut req: tiny_http::Request) {
         Ok(v) => v,
         Err(e) => return err(req, 400, &e),
     };
+    // give: the agent hands what it holds back to the owner (#4784 292); the page says what went where.
+    if let Some(give) = v["give"].as_str() {
+        let page_open = !app.subs.lock().unwrap().is_empty();
+        if !page_open {
+            return err(req, 409, "no page is open: the owner opens the AvatarX page (or is in VR) to take it");
+        }
+        log("give", give);
+        broadcast(app, json!({ "type": "give", "thing": give.trim() }));
+        return send(req, 200, json!({ "ok": true, "give": give.trim(), "how": "into a free hand of his in VR, else tossed to him; out of VR it is put down" }));
+    }
     let asked = v["thing"].as_str().unwrap_or("").trim().to_string();
     if asked.eq_ignore_ascii_case("none") {
         broadcast(app, json!({ "type": "grab", "thing": "none" }));

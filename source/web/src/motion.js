@@ -341,6 +341,8 @@ function makePole() {
   return pole;
 }
 
+const LOWER_BODY = new Set(['hips', 'leftUpperLeg', 'leftLowerLeg', 'leftFoot', 'leftToes', 'rightUpperLeg', 'rightLowerLeg', 'rightFoot', 'rightToes']);
+
 export class Motion {
   // opts.load: where this body's clips come from (a meeting guest's own sidecar), else this page's.
   // opts.guest: another agent's body in a meeting; it leaves the page's test hooks to the page's own body.
@@ -398,7 +400,7 @@ export class Motion {
         hips: raw('hips') ? raw('hips').getWorldPosition(p).toArray() : null,
         springs: joints.map((j) => j.bone.getWorldPosition(new THREE.Vector3()).toArray()) };
     };
-    if (hooks) window.__motion = () => ({ clip: this.clip?.name || null, t: this.clip?.t ?? null, duration: this.clip?.duration ?? null, actionTime: this.clip ? Math.min(this.clip.t, this.clip.duration) : null,
+    if (hooks) window.__motion = () => ({ clip: this.clip?.name || null, upper: !!this.clip?.upper, t: this.clip?.t ?? null, duration: this.clip?.duration ?? null, actionTime: this.clip ? Math.min(this.clip.t, this.clip.duration) : null,
       weight: this.clip ? smooth(this.clip.t / 0.5) * smooth((this.clip.total - this.clip.t) / 0.6) : 0, total: this.clip?.total ?? null,
       idle: this.idleOn ? this.idleName : null, idleW: this.idleW, talk: this.talkName || null, talkW: +this.talkW.toFixed(3), idleT: this.idleT, hipsQ: this.node('hips')?.quaternion.toArray().map((v) => +v.toFixed(3)), fidget: !!this.fidget, gesture: this.gesture?.name || null,
       eyes: this.vrm.lookAt ? { follow: this.vrm.lookAt.autoUpdate, yaw: +this.vrm.lookAt.yaw.toFixed(2), pitch: +this.vrm.lookAt.pitch.toFixed(2) } : null });
@@ -550,7 +552,7 @@ export class Motion {
     const at = this.poleAt.get(name);
     if (at) this.pole.position.set(at[0], 1.5, at[1]);
     this.clip = { sample: sampler(clip, this.vrm.scene), fresh: true, t: 0, duration: clip.duration, total: clip.duration * Math.max(1, Math.ceil((seconds || 0) / (clip.duration || 1) - 1e-3)), name, pole: !!at,
-      hold: !!opts.hold, onEnd: opts.onEnd || null };
+      hold: !!opts.hold, onEnd: opts.onEnd || null, upper: !!this.upperOnly?.(name) };
     this.gesture = null;
     this.fidget = null;  // a fidget begun just before would otherwise play over the clip
   }
@@ -613,11 +615,13 @@ export class Motion {
       }
       const hipsBefore = hips?.position.clone();
       c.sample(c.t >= c.total ? c.duration : c.t % c.duration || 0);
+      // A standing clip over a seated body (a sip in the chair, #4784 291) moves it from the waist up: the hips and
+      // legs stay where the seat has them.
       for (const [b, n, restQ] of keep) {
-        n.quaternion.copy(restQ.slerp(n.quaternion, w));
+        n.quaternion.copy(c.upper && LOWER_BODY.has(b) ? restQ : restQ.slerp(n.quaternion, w));
         this.touched.add(b);
       }
-      if (hips && hipsBefore) hips.position.lerpVectors(hipsBefore, hips.position, w);
+      if (hips && hipsBefore) { if (c.upper) hips.position.copy(hipsBefore); else hips.position.lerpVectors(hipsBefore, hips.position, w); }
       if (ending) {
         this.clip = null;
         try { c.onEnd?.(); } catch (err) { /* whoever moves the body never stops it */ }

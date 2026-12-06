@@ -229,6 +229,11 @@ def avatar_use(args: dict, **kw) -> str:
     """A thing in the room showing now, used in place (sit in its chair, play its deck); `none` stands up. No thing:
     what there is to use here."""
     thing = str(args.get("thing") or "").strip()
+    if args.get("action") == "give" or thing.lower().startswith("give"):
+        if not _owner_turn(kw.get("turn_id", "")):
+            return REFUSED
+        what = str(args.get("give") or (thing[4:] if thing.lower().startswith("give") else "")).strip(" :")
+        return _call("POST", "/agent/v1/grab", {"give": what})
     if not thing:
         try:
             st = json.loads(_call("GET", "/agent/v1/state"))
@@ -270,6 +275,11 @@ def avatar_wear(args: dict, **kw) -> str:
 def avatar_grab(args: dict, **kw) -> str:
     """Pick up a thing in the room showing now (its newspaper, mug, book); none puts everything down."""
     thing = str(args.get("thing") or "").strip()
+    if args.get("action") == "give" or thing.lower().startswith("give"):
+        if not _owner_turn(kw.get("turn_id", "")):
+            return REFUSED
+        what = str(args.get("give") or (thing[4:] if thing.lower().startswith("give") else "")).strip(" :")
+        return _call("POST", "/agent/v1/grab", {"give": what})
     if not thing:
         try:
             st = json.loads(_call("GET", "/agent/v1/state"))
@@ -278,7 +288,7 @@ def avatar_grab(args: dict, **kw) -> str:
         doc = next((x for x in st.get("sets") or [] if x.get("id") == st.get("background")), None)
         return json.dumps({"room": (doc or {}).get("title"), "things": [g.get("label") or g.get("node") for g in (doc or {}).get("grabbables") or []],
                            "in_hands": st.get("held") or [],
-                           "how": "in_hands is what you hold now (things you picked up and things the owner handed you, by hand). avatar_grab thing=<one of the room's things> picks it up into your hand; thing=none puts everything down."})
+                           "how": "in_hands is what you hold now (things you picked up and things the owner handed you, by hand). avatar_grab thing=<one of the room's things> picks it up into your hand; action=give (give=<thing>, or nothing for what is in your hand) hands it back to him; thing=none puts everything down."})
     if not _owner_turn(kw.get("turn_id", "")):
         return REFUSED
     return _call("POST", "/agent/v1/grab", {"thing": thing})
@@ -696,8 +706,10 @@ CAPTURE = {"name": "avatar_capture",
                "seconds": {"type": "number", "description": "a video's length to take, 1-30"}}}}
 
 GRAB = {"name": "avatar_grab",
-        "description": "Pick up something in the room you are in, as the owner asks: the newspaper, the mug, the book. It goes into your hand (and you use it when there is a move for it: sip the mug) until you put it down; thing=none puts everything down. Leave thing out to hear what this room has to pick up and what you hold now (in_hands, by hand: also what the owner handed you in VR; check it when they say you are holding something). Owner's own turn only.",
-        "parameters": {"type": "object", "properties": {"thing": {"type": "string", "description": "the thing's name (newspaper, mug...) or none"}}}}
+        "description": "Pick up something in the room you are in, as the owner asks: the newspaper, the mug, the book. It goes into your hand (and you use it when there is a move for it: sip the mug) until you put it down; thing=none puts everything down. Leave thing out to hear what this room has to pick up and what you hold now (in_hands, by hand: also what the owner handed you in VR; check it when they say you are holding something). action=give hands what you hold back to him (when he asks for it back, or you offer it): into a free hand of his in VR, else tossed to him. Owner's own turn only.",
+        "parameters": {"type": "object", "properties": {"thing": {"type": "string", "description": "the thing's name (newspaper, mug...) or none"},
+                                                     "action": {"type": "string", "enum": ["take", "give"], "description": "give: hand it back to the owner"},
+                                                     "give": {"type": "string", "description": "give: which thing (default the one in your hand)"}}}}
 
 PAIR_LULL = {"name": "avatar_pair_lull", "description": "When the owner asks to dance in Lull, pair with Lull, or see you in their music player: a link to send them, as it is, in this chat. They tap it on their phone and Lull shows you dancing to their music. Owner's own turn only.",
              "parameters": {"type": "object", "properties": {}}}

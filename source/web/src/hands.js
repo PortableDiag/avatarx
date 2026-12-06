@@ -126,6 +126,11 @@ export class Hands {
       if (hit) best = cands.find((c) => { for (let o = hit.object; o; o = o.parent) if (o === c.node) return true; return false; });
     }
     if (!best) return false;
+    return this.takeInto(i, grip, best);
+  }
+
+  // A thing (a room's, or a loose one) into your hand: out of the agent's hand or the air first.
+  takeInto(i, grip, best) {
     const { g } = best;
     this.flying = this.flying.filter((f) => f.node !== best.node);
     if (!g.loose && this.h.agentNode(g.node)) this.h.fromAgent(g.node);  // out of the agent's hand: it goes home, then to yours
@@ -197,6 +202,37 @@ export class Hands {
     this.flying = this.flying.filter((f) => f.node !== node);
     node.userData.setOn = hit.object.name || true;
     return true;
+  }
+
+  // The agent gives back what it holds (#4784 292), the owner's hand-over the other way round: the thing named (or
+  // the one in its hand) comes into a free hand of yours; with both full, or out of VR, it is tossed to you in an arc.
+  // Returns what it gave and how, or null when the agent holds nothing like it.
+  giveToOwner(what = '') {
+    const w = (s) => String(s || '').toLowerCase().replace(/[-_]+/g, ' ').replace(/^the /, '').trim();
+    const like = (...names) => !what || names.filter(Boolean).some((s) => w(s).includes(w(what)) || w(what).includes(w(s)));
+    let best = null;
+    for (const a of this.agentHolds.values()) if (like(a.x.prop, a.x.g.label, a.x.g.node)) { best = { g: a.x.g, node: a.x.node }; break; }
+    if (!best) for (const c of this.candidates()) if (!c.g.loose && this.h.agentNode(c.g.node) && like(c.g.label, c.g.node)) { best = c; break; }
+    if (!best) return null;
+    const label = best.g.label || best.g.node;
+    const i = [1, 0].find((k) => { const gr = this.h.gripOf?.(k); return gr && !this.held.has(gr); });
+    if (i !== undefined) { this.takeInto(i, this.h.gripOf(i), best); return { gave: label, how: 'hand' }; }
+    const to = this.h.ownerAt?.();
+    if (!to) {
+      // No one in the room to take it (not in VR): it is put down.
+      if (!best.g.loose) this.h.fromAgent(best.g.node);
+      for (const [k, a] of [...this.agentHolds]) if (a.x.node === best.node) { this.room().attach(a.x.node); a.wrap.parent?.remove(a.wrap); this.agentHolds.delete(k); this.changed(); }
+      return { gave: label, how: 'put down: no one in VR to take it' };
+    }
+    const node = best.g.loose ? best.node : (this.h.fromAgent(best.g.node), this.h.set.nodesNamed(best.g.node)[0] || best.node);
+    if (!best.g.loose) this.keepHome(node);
+    const p = node.getWorldPosition(new THREE.Vector3()), T = 0.9;
+    const v = to.clone().sub(p).divideScalar(T); v.y += 0.5 * G * T;
+    for (const [k, a] of [...this.agentHolds]) if (a.x.node === node) { a.wrap.parent?.remove(a.wrap); this.agentHolds.delete(k); this.changed(); }
+    this.room().attach(node);
+    const s = new THREE.Box3().setFromObject(node).getSize(new THREE.Vector3());
+    this.flying.push({ g: best.g, node, v, spin: new THREE.Vector3(1, 0.5, 0), r: Math.max(0.01, Math.min(s.x, s.y, s.z) / 2), rest: 0, t: 0, k: kindOf(label), back: true });
+    return { gave: label, how: 'tossed to you' };
   }
 
   // The agent takes a loose thing: in a free hand (right first; with both full the right lets go of its own),

@@ -255,6 +255,9 @@ export class Props {
         if (at && this.roomSeat && (p.stand_in === 'seat' || (!p.stand_in && /^(chair|stool|seat)$/.test(p.name)))) at = null;
         // The pack's own rule: a placement marked when "performance" shows only in a performance video.
         if (at && at.when === 'performance' && !this.performance) at = null;
+        // A hand already holding something (a room's cocoa mug handed over, #4784 291): the clip's own copy stays away,
+        // and the clip plays with what is in the hand.
+        if (at && at.bone !== 'floor' && this.handFull?.(at.bone)) at = null;
         // show: [on, off] seconds into the clip: only then (a hand closing on it in an -in clip, opening in -out).
         if (at && Array.isArray(at.show) && typeof a.t === 'number' && (a.t < at.show[0] || a.t > at.show[1])) at = null;
         if (at) { by = a; break; }
