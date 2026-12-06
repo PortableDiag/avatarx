@@ -1482,7 +1482,9 @@ const shooter = new Shooter({
   renderer, scene,
   prep: () => poseTwin(),
   // A video's sound: the room (ambience, music, a film that may be tapped), the agent's voice, your mic.
-  audio: () => sound.mix([ambience, ...(music.el.dataset.tapped ? [music.el] : []), ...(film.el.src && !film.el.crossOrigin ? [film.el] : [])], [$('voice').srcObject, call?.mic]),
+  audio: () => sound.mix([ambience, ...(music.el.dataset.tapped ? [music.el] : []), ...(film.el.src && !film.el.crossOrigin ? [film.el] : [])], [$('voice').srcObject, call?.mic,
+    // In a meeting: your mic and every agent's voice there (the meeting's clips came out with the room's sound only).
+    ...(meeting.on ? [meeting.voice?.mic, ...meeting.members.map((m) => m.audio?.srcObject)] : [])]),
   note: (k, t) => report(k, t),
   upload: async (blob, meta) => {
     const q = new URLSearchParams({ by: meta.by || 'owner', set: stageSet.doc?.id || '', request: meta.request || '', seconds: meta.seconds || '' });
@@ -2660,7 +2662,13 @@ async function start() {
   $('app').hidden = false;
   $('name').textContent = status.agent;
   document.title = status.agent;
-  offerJoin();  // asked at once, not after the body and the room have loaded (it took minutes on the headset)
+  // Opened from a meeting link: asked at once, before anything 3D loads. With this page already open in another tab
+  // (the meeting), this tab stops there: two 3D pages at once lagged the headset badly (2026-12-05), and the other
+  // tab brings the guest in by itself.
+  if (offerJoin()) {
+    const added = await joinAnswered();
+    if (added && await otherTab()) { park(added); return; }
+  }
   if (!status.voice) { $('talk').disabled = true; $('talk').title = 'Voice is off on this server'; }
   await refresh();
   const { lines } = await api('GET', '/api/chat');
@@ -2695,8 +2703,33 @@ function offerJoin() {
   if (!who) { sessionStorage.removeItem(JOIN); addMsg('error', 'That meeting link is cut short or changed. Ask the agent for a new one.'); return; }
   $('meet-join-text').textContent = `Add ${who} to your meetings here? It can then join you in this room.`;
   $('meet-join').hidden = false;
+  return true;
 }
-$('meet-join-no').addEventListener('click', () => { sessionStorage.removeItem(JOIN); $('meet-join').hidden = true; });
+let joinDone = null;
+const joinAnswered = () => new Promise((res) => { joinDone = res; });
+// Another tab of this page, open and showing it: it answers within a moment.
+const TABS = 'BroadcastChannel' in window ? new BroadcastChannel('avatarx-tabs') : null;
+let parked = false;
+TABS?.addEventListener('message', (e) => { if (e.data === 'ping' && !parked && !$('app').hidden) TABS.postMessage('pong'); });
+function otherTab() {
+  if (!TABS) return Promise.resolve(false);
+  return new Promise((res) => {
+    const on = (e) => { if (e.data === 'pong') { TABS.removeEventListener('message', on); res(true); } };
+    TABS.addEventListener('message', on);
+    TABS.postMessage('ping');
+    setTimeout(() => { TABS.removeEventListener('message', on); res(false); }, 600);
+  });
+}
+// This tab only added the guest: no 3D here; it says where to go.
+function park(r) {
+  parked = true;
+  renderer.setAnimationLoop(null);
+  $('meet-join-yes').hidden = true; $('meet-join-no').hidden = true;
+  $('meet-join-text').textContent = `${r.agent} is added. Go back to your other ${status.agent} tab: a meeting there brings ${r.agent} in now (or press Meeting). You can close this tab.`;
+  $('meet-join').hidden = false;
+  window.__parked = true;
+}
+$('meet-join-no').addEventListener('click', () => { sessionStorage.removeItem(JOIN); $('meet-join').hidden = true; joinDone?.(null); joinDone = null; });
 $('meet-join-yes').addEventListener('click', async () => {
   const code = sessionStorage.getItem(JOIN);
   if (!code) { $('meet-join').hidden = true; return; }
@@ -2713,6 +2746,7 @@ $('meet-join-yes').addEventListener('click', async () => {
       addMsg('note', r.reached === true ? `${r.agent} is in your meetings: a meeting already on brings it in now; else press Meeting.` : `${r.agent} is added, but it did not answer just now (${r.reached}). It will be tried again when you start a meeting.`);
     }
     loadMeetGuests();
+    joinDone?.(r); joinDone = null;
   } catch (err) {
     $('meet-join-text').textContent = `Could not add it: ${err.message}`;
   } finally { $('meet-join-yes').disabled = false; $('meet-join-no').disabled = false; }
@@ -2781,7 +2815,11 @@ vr = new VR({
     const own = (state?.animations || []).filter((n) => /(^|[-_])wave([-_]|$)/.test(n) && !/-(in|out|once)$/.test(n)).sort((a, b) => a.length - b.length)[0];
     playGesture(own || 'nod');
   },
-  lines: () => [...document.querySelectorAll('#log .msg')].slice(-5).map((m) => ({ role: m.className, text: m.textContent })),
+  lines: () => {
+    // While anyone is still on the way (or did not make it), they head the panel.
+    const coming = meetStatus.filter((g) => STATUS_KIND(g.status) !== 'on').map((g) => ({ role: g.status === 'failed' ? 'msg error' : 'msg note', text: `${g.agent}: ${g.status}${g.why ? ` (${g.why})` : ''}` }));
+    return [...coming, ...[...document.querySelectorAll('#log .msg')].slice(-5).map((m) => ({ role: m.className, text: m.textContent }))].slice(0, 6);
+  },
 });
 window.__vr = vr;  // for the tests
 window.__reach = () => motion?.lastReach || {};
@@ -2983,7 +3021,28 @@ const meeting = new Meeting({
       .map((x) => ({ ...x, d: host ? stageSet.spotOf(x.mark).pos.distanceTo(host) : 0 })).sort((a, b) => a.d - b.d);
     if (seats[0]) meeting.putOn(m, seats[0].mark).then(() => { $('room-uses').dataset.key = ''; fillRoomUses(); });
   },
-});
+});// Who is coming into the meeting (#4784 310), on the page and at the top of the VR panel.
+let meetStatus = [];
+const STATUS_KIND = (st) => (st === 'failed' ? 'failed' : /^in/.test(st) ? 'on' : 'coming');
+meeting.onStatus = (list) => {
+  meetStatus = list;
+  const ul = $('meet-status');
+  ul.hidden = !list.length;
+  ul.replaceChildren(...list.map((g) => {
+    const li = document.createElement('li'); li.className = STATUS_KIND(g.status);
+    const dot = document.createElement('span'); dot.className = 'dot';
+    const name = document.createElement('b'); name.textContent = g.agent;
+    const what = document.createElement('span'); what.textContent = g.status === 'in' ? 'in the meeting' : g.status === 'in, talking' ? 'in the meeting, listening' : g.status;
+    li.append(dot, name, what);
+    if (g.why) { const why = document.createElement('small'); why.textContent = g.why; li.append(why); }
+    return li;
+  }));
+  if (vr) vr.lastDrawn = '';
+};
+window.__meetStatus = () => meetStatus;
+window.__meetingObj = meeting;  // for the tests
+window.__camera = camera;
+
 window.__meetingObj = meeting;
 
 // The one you look at in VR, else none.

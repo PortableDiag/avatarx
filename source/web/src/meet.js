@@ -97,12 +97,22 @@ export class Meeting {
   }
   member(name) { return this.members.find((m) => m.name === name); }
 
+  // Where each guest is in coming in (#4784 310): connecting, bringing its body, joining the talk, in, or why not.
+  // The page shows it beside the name, on the screen and on the VR panel, while the meeting is on.
+  setStatus(m, status, why = '') {
+    m.status = status; m.why = why;
+    this.onStatus?.(this.statuses());
+  }
+  statuses() {
+    return this.members.filter((m) => !m.own).map((m) => ({ name: m.name, agent: m.agent, status: m.status || 'invited', why: m.why || '' }));
+  }
+
   async start() {
     const { guests } = await this.api('GET', '/api/meet/guests');
     const own = this.self();
     this.id = Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, '0')).join('');
     this.members = [{ name: 'self', agent: own.agent, own: true, pending: [] },
-      ...guests.map((g) => ({ name: g.name, agent: g.agent, pending: [] }))];
+      ...guests.map((g) => ({ name: g.name, agent: g.agent, pending: [], status: 'invited' }))];
     this.scene.add(this.group);
     this.on = true;
     this.place();
@@ -112,8 +122,10 @@ export class Meeting {
     // A guest whose body is still coming when the owner presses Talk joins the talk as it arrives (#4784 106: Talk was
     // pressed a second after Meeting; the guest's lent body took longer, and it never heard a word).
     const late = (m) => { if (this.voice && !m.rt && this.here(m)) this.join(m).catch((err) => { this.report('meet_voice_failed', `${m.name}: ${err.message}`); this.addMsg('error', `${m.agent} has no voice here: ${err.message}`); }); };
+    this.onStatus?.(this.statuses());
     const loads = this.members.filter((m) => !m.own).map((m) => this.load(m).then(() => late(m), (err) => {
       m.error = err.message;
+      if (m.status !== 'failed') this.setStatus(m, 'failed', err.message);
       this.addMsg('error', `${m.agent} could not join: ${err.message}`);
       this.report('meet_guest_failed', `${m.name}: ${err.message}`);
     }));
@@ -125,8 +137,9 @@ export class Meeting {
   // mid-meeting never came in).
   async addGuest(g) {
     if (!this.on || !g?.name || this.member(g.name)) return false;
-    const m = { name: g.name, agent: g.agent || g.name, pending: [] };
+    const m = { name: g.name, agent: g.agent || g.name, pending: [], status: 'invited' };
     this.members.push(m);
+    this.onStatus?.(this.statuses());
     this.place();
     try {
       await this.load(m);
@@ -134,6 +147,7 @@ export class Meeting {
       this.addMsg('note', `${m.agent} joined the meeting.`);
     } catch (err) {
       m.error = err.message;
+      if (!/^in/.test(m.status || '')) this.setStatus(m, 'failed', err.message);
       this.addMsg('error', `${m.agent} could not join: ${err.message}`);
       this.report('meet_guest_failed', `${m.name}: ${err.message}`);
     }
@@ -152,6 +166,7 @@ export class Meeting {
     const own = this.self();
     own.vrm?.scene.position.set(0, 0, 0); own.vrm?.scene.rotation.set(0, 0, 0);
     this.members = []; this.on = false; this.floor = null;
+    this.onStatus?.([]);
   }
 
   place() {
@@ -358,7 +373,10 @@ export class Meeting {
   }
 
   async load(m) {
-    const st = await this.api('GET', `/api/meet/g/${m.name}/state`);
+    this.setStatus(m, 'connecting');
+    let st;
+    try { st = await this.api('GET', `/api/meet/g/${m.name}/state`); } catch (err) { this.setStatus(m, 'failed', `it did not answer: ${err.message}`); throw err; }
+    this.setStatus(m, 'bringing its body');
     m.agent = st.agent || m.agent;
     m.voiceOk = !!st.voice;
     m.dances = new Map((st.stage?.dances || []).map((d) => [d.clip, d.sha256]));
@@ -366,7 +384,7 @@ export class Meeting {
     m.loops = new Map((st.stage?.loops || []).map((d) => [d.clip, d]));  // 0.4.57: seated loops, pole routines, dances
     const a = st.stage?.avatar;
     // Its page answered but shows no body (or its body will not come): it joins as a name plate, still in the talk.
-    const bodiless = (why) => { m.present = true; m.error = why; this.plate(m); this.addMsg('note', `${m.agent} joined without a body (${why}): it can still talk.`); this.report('meet_guest_bodiless', `${m.name}: ${why}`); };
+    const bodiless = (why) => { m.present = true; m.error = why; this.plate(m); this.setStatus(m, 'in, no body', why); this.addMsg('note', `${m.agent} joined without a body (${why}): it can still talk.`); this.report('meet_guest_bodiless', `${m.name}: ${why}`); };
     if (!a) { bodiless('its page shows none'); return; }
     const r = await fetch(`/api/meet/g/${m.name}/file?path=/stage/v1/avatar&sha=${a.sha256}`);
     if (!r.ok) { bodiless((await r.json().catch(() => ({}))).error || `the host answered ${r.status}`); return; }
@@ -396,6 +414,7 @@ export class Meeting {
     this.place();
     m.motion.update(0, 0, { x: 0, y: 0 });
     v.update(0);
+    this.setStatus(m, this.voice ? 'joining the talk' : 'in');
     this.arrived?.(m);
   }
 
@@ -570,7 +589,9 @@ export class Meeting {
   }
 
   async join(m) {
-    const k = await this.api('POST', `/api/meet/g/${m.name}/voice`, { room: this.room(), meeting: this.id });
+    this.setStatus(m, 'joining the talk');
+    let k;
+    try { k = await this.api('POST', `/api/meet/g/${m.name}/voice`, { room: this.room(), meeting: this.id }); } catch (err) { this.setStatus(m, 'in, no voice', err.message); throw err; }
     const onTrack = (ev) => {
       const stream = ev.streams[0] || new MediaStream([ev.track]);
       // An element in the page, played: the way one-to-one talk is heard, in VR too.
@@ -587,16 +608,18 @@ export class Meeting {
     m.rt = await this.connect(k.value, k.model, { onEvent: (e) => this.onAgent(m, e), onTrack });
     // The page hears the owner once; no agent listens on its own.
     const ready = () => this.send(m, { type: 'session.update', session: { type: 'realtime', audio: { input: { turn_detection: null } } } });
-    if (m.rt.dc.readyState === 'open') { m.rt.open = true; ready(); } else m.rt.dc.addEventListener('open', ready, { once: true });
+    const live = () => { m.rt.open = true; ready(); this.setStatus(m, 'in, talking'); };
+    if (m.rt.dc.readyState === 'open') live(); else m.rt.dc.addEventListener('open', live, { once: true });
   }
 
   stopVoice() {
     if (!this.voice) return;
     this.voice.mic.getTracks().forEach((t) => t.stop());
     this.voice.ears?.pc.close();
-    for (const m of this.members) { m.rt?.pc.close(); m.rt = null; if (m.audio) { m.audio.srcObject = null; m.audio.remove(); m.audio = null; } m.analyser = null; }
+    for (const m of this.members) { m.rt?.pc.close(); m.rt = null; if (m.audio) { m.audio.srcObject = null; m.audio.remove(); m.audio = null; } m.analyser = null; if (m.status === 'in, talking' || m.status === 'joining the talk') m.status = 'in'; }
     this.voice.ctx.close();
     this.voice = null;
+    this.onStatus?.(this.statuses());
   }
 
   send(m, ev) {
@@ -725,7 +748,7 @@ export class Meeting {
 
   snapshot() {
     return { on: this.on, id: this.id, floor: this.floor, voice: !!this.voice, followed: this.followed,
-      members: this.members.map((m) => ({ name: m.name, agent: m.agent, loaded: m.own ? !!this.self().vrm : !!m.vrm, present: !!m.present, error: m.error || null,
+      members: this.members.map((m) => ({ name: m.name, agent: m.agent, status: m.own ? 'host' : m.status || 'invited', why: m.why || null, loaded: m.own ? !!this.self().vrm : !!m.vrm, present: !!m.present, error: m.error || null,
         seat: m.seat, scale: m.vrm ? m.vrm.scene.scale.x : 1, rest: m.own ? this.restHeight(this.self().vrm) : this.restHeight(m.vrm), moves: [...this.movesOf(m).keys()], moving: !!m.moving, clip: this.motionOf(m)?.clip?.name || null, clipT: this.motionOf(m)?.clip?.t ?? null, voice: !!m.rt?.open, speaking: !!m.speaking, at: m.vrm ? m.vrm.scene.position.toArray() : null, yaw: m.vrm?.scene.rotation.y ?? null,
         spot: m.spot ? { mark: m.spot.mark, clip: m.spot.clip, pole: m.spot.pole || null } : null, idle: m.own ? null : m.motion?.idleName || null, inTime: m.own ? null : m.motion?.inTime || null, seatFit: m.fit?.seatInfo || null })) };
   }

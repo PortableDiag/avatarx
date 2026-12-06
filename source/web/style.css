@@ -122,3 +122,13 @@ body.render #app, body.render #gate { display: none !important; }
 .captures .cap .what { font-size: 12px; opacity: 0.8; }
 .captures .cap .acts { display: flex; flex-wrap: wrap; gap: 4px; }
 .captures .cap button, .captures .cap a { font-size: 12px; padding: 4px 8px; }
+
+/* Who is coming into the meeting (#4784 310): one line a guest, a dot by how far it has got. */
+#meet-status { list-style: none; margin: 0 0 8px; padding: 8px 10px; border-radius: 10px; background: rgba(15, 23, 42, 0.72); font-size: 14px; display: flex; flex-direction: column; gap: 4px; }
+#meet-status li { display: flex; gap: 8px; align-items: baseline; }
+#meet-status .dot { width: 9px; height: 9px; border-radius: 50%; flex: none; background: #94a3b8; }
+#meet-status .on .dot { background: #4ade80; }
+#meet-status .coming .dot { background: #facc15; animation: meet-pulse 1s ease-in-out infinite; }
+#meet-status .failed .dot { background: #f87171; }
+#meet-status small { opacity: 0.75; }
+@keyframes meet-pulse { 50% { opacity: 0.3; } }

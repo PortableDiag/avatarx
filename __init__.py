@@ -317,6 +317,84 @@ def _capture_row(c: dict) -> dict:
     return row
 
 
+CHATS = {"telegram", "textx", "signal", "whatsapp", "discord", "slack", "matrix", "sms", "email", "cli", "local", "tui"}
+
+
+def _off_chat() -> bool:
+    """A turn with no chat to put a file in: the meeting or the page's voice (the API server). A MEDIA line there
+    goes into the spoken reply and nowhere else (2026-12-05: none of the owner's meeting photos reached him)."""
+    return _session("HERMES_SESSION_PLATFORM").lower() not in CHATS
+
+
+def _to_owner(files: list, caption: str = "") -> str:
+    """Files straight to the owner's Telegram (TELEGRAM_BOT_TOKEN, TELEGRAM_HOME_CHANNEL): photos as an album, videos
+    as mp4 (a webm made playable with ffmpeg when there is one). Returns an error, or "" when sent."""
+    import subprocess
+    import uuid
+    tok, chat = _env("TELEGRAM_BOT_TOKEN"), _env("TELEGRAM_HOME_CHANNEL")
+    if not tok or not chat:  # Hermes's own .env, when they are not in this process's environment
+        try:
+            home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+            for line in open(os.path.join(home, ".env"), encoding="utf-8", errors="replace"):
+                k, _, v = line.strip().partition("=")
+                v = v.strip().strip('"').strip("'")
+                if k == "TELEGRAM_BOT_TOKEN" and not tok:
+                    tok = v
+                elif k == "TELEGRAM_HOME_CHANNEL" and not chat:
+                    chat = v
+        except OSError:
+            pass
+    if not tok or not chat:
+        return "no Telegram to send to here (TELEGRAM_BOT_TOKEN / TELEGRAM_HOME_CHANNEL)"
+
+    def post(method: str, fields: dict, parts: dict) -> dict:
+        b = uuid.uuid4().hex
+        body = b""
+        for k, v in fields.items():
+            body += f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+        for k, (name, data, ct) in parts.items():
+            body += f'--{b}\r\nContent-Disposition: form-data; name="{k}"; filename="{name}"\r\nContent-Type: {ct}\r\n\r\n'.encode() + data + b"\r\n"
+        body += f"--{b}--\r\n".encode()
+        req = urllib.request.Request(f"https://api.telegram.org/bot{tok}/{method}", data=body, headers={"Content-Type": f"multipart/form-data; boundary={b}"})
+        try:
+            with urllib.request.urlopen(req, timeout=180) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return json.loads(e.read() or b"{}") or {"ok": False, "description": f"HTTP {e.code}"}
+        except OSError as e:
+            return {"ok": False, "description": str(e)}
+
+    photos = [f for f in files if f.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))]
+    videos = [f for f in files if f not in photos]
+    for i in range(0, len(photos), 10):
+        group = photos[i:i + 10]
+        if len(group) == 1:
+            r = post("sendPhoto", {"chat_id": chat, "caption": caption if i == 0 else ""}, {"photo": (os.path.basename(group[0]), open(group[0], "rb").read(), "image/jpeg")})
+        else:
+            media = [{"type": "photo", "media": f"attach://p{j}"} for j in range(len(group))]
+            if i == 0 and caption:
+                media[0]["caption"] = caption
+            r = post("sendMediaGroup", {"chat_id": chat, "media": json.dumps(media)}, {f"p{j}": (os.path.basename(f), open(f, "rb").read(), "image/jpeg") for j, f in enumerate(group)})
+        if not r.get("ok"):
+            return f"Telegram refused the photos: {r.get('description', '')}"
+    for v in videos:
+        out = v
+        if v.lower().endswith(".webm"):
+            mp4 = v[:-5] + ".mp4"
+            try:
+                subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", v, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-c:a", "aac", mp4], check=True, timeout=240)
+                out = mp4
+            except (OSError, subprocess.SubprocessError):
+                out = v
+        if out.endswith(".mp4"):
+            r = post("sendVideo", {"chat_id": chat, "supports_streaming": "true", "caption": caption if not photos and v == videos[0] else ""}, {"video": (os.path.basename(out), open(out, "rb").read(), "video/mp4")})
+        else:
+            r = post("sendDocument", {"chat_id": chat}, {"document": (os.path.basename(out), open(out, "rb").read(), "video/webm")})
+        if not r.get("ok"):
+            return f"Telegram refused a video: {r.get('description', '')}"
+    return ""
+
+
 def avatar_capture(args: dict, **kw) -> str:
     """Photos and videos from the page's cameras (#4784 165-170): take one, list them, send one to the owner, delete one."""
     action = str(args.get("action") or "list").strip().lower()
@@ -364,6 +442,34 @@ def avatar_capture(args: dict, **kw) -> str:
             caps = json.loads(_call("GET", "/agent/v1/captures")).get("captures") or []
         except ValueError:
             return json.dumps({"error": "the AvatarX server did not answer"})
+        count = int(args.get("count") or 0)
+        many = count > 1 or "," in want or want in ("meeting", "today", "all")
+        if many and not look:
+            # Several at once: the newest count (of a kind), these ids, or every one from the last 3 hours ("meeting").
+            ok = [c for c in caps if not args.get("kind") or c.get("kind") == kind]
+            if "," in want:
+                ids = [x.strip() for x in want.split(",") if x.strip()]
+                chosen = [c for c in caps if c.get("id") in ids]
+            elif want in ("meeting", "today", "all"):
+                import time as _t
+                horizon = _t.time() - (3 * 3600 if want == "meeting" else 24 * 3600 if want == "today" else 10 ** 10)
+                chosen = [c for c in ok if float(c.get("taken_at") or 0) >= horizon][:30]
+            else:
+                chosen = ok[:min(count, 30)]
+            if not chosen:
+                return json.dumps({"error": "no captures match", "captures": [_capture_row(c) for c in caps[:10]]})
+            paths = []
+            for c in reversed(chosen):  # oldest first, as they were taken
+                data = _call("GET", f"/agent/v1/captures/{c['id']}", timeout=120, raw=True)
+                if isinstance(data, str):
+                    return data
+                paths.append(_capture_path(data, "." + str(c.get("file") or "x.jpg").rsplit(".", 1)[-1]))
+            if _off_chat() or len(paths) > 1:
+                why = _to_owner(paths, f"{len(paths)} from your captures")
+                if why:
+                    return json.dumps({"error": why, "send": "\n".join(f"MEDIA:{p}" for p in paths)})
+                return json.dumps({"sent": len(paths), "to": "the owner's Telegram", "how": "They are sent: tell the owner they are in his Telegram. Do not put any MEDIA line in your reply."})
+            return json.dumps({"send": f"MEDIA:{paths[0]}", "how": "put the send line on its own line in your reply."})
         if want in ("newest", "latest", "last", ""):
             pick = next((c for c in caps if not args.get("kind") or c.get("kind") == kind), None)
         else:
@@ -383,6 +489,11 @@ def avatar_capture(args: dict, **kw) -> str:
                                "how": "call vision_analyze on each look_at path (image_url=<path>) with what the owner wants to know, then answer from what you see. "
                                       + ("These are frames across the video, in order. " if len(pics) > 1 or ext not in (".jpg", ".png") else "")
                                       + f"To send it to the owner as well, put MEDIA:{path} on its own line in your reply."})
+        if _off_chat():
+            why = _to_owner([path])
+            if why:
+                return json.dumps({"capture": _capture_row(pick), "error": why})
+            return json.dumps({"capture": _capture_row(pick), "sent": 1, "to": "the owner's Telegram", "how": "It is sent: tell the owner it is in his Telegram. Do not put a MEDIA line in your reply."})
         return json.dumps({"capture": _capture_row(pick), "send": f"MEDIA:{path}",
                            "how": "put the send line on its own line in your reply: the owner gets the file in this chat."})
     if action == "delete":
@@ -692,13 +803,14 @@ WEAR = {"name": "avatar_wear",
         "parameters": {"type": "object", "properties": {"prop": {"type": "string", "description": "the prop's name (king_crown, mug...) or none"}, "off": {"type": "boolean", "description": "true to take this one off"}}}}
 
 CAPTURE = {"name": "avatar_capture",
-           "description": "Photos and videos taken with the page's cameras: the owner's camera in VR (a quick trigger press is a photo, holding it records a video) and ones you take. action=list shows them, newest first; action=send id=<id> or id=newest (kind=photo|video) gives you the file to send the owner in this chat; action=take kind=photo|video seconds=<1-30> takes one now from the view the page shows (in VR, where the owner is looking) and gives it to send; add of=us for a picture of the two of you together (\"take a pic of us\": a camera out in front of you both, the owner's body in it); action=selfie takes a picture of yourself whenever you like (no need to be asked): you in the room you are in, head and shoulders unless framing says otherwise, doing move= if given; it gives a file to send. action=drawing photographs what the owner wrote or drew with the marker in VR and lets you see it (read it with vision_analyze); action=look id=<id> or id=newest lets you SEE one (a photo, or frames of a video: then call vision_analyze on them); action=delete id=<id> deletes one. Use it when the owner asks you to take a picture, send them a picture or video, look at or talk about one, or clear some out. Owner's own turn only, except list and selfie (any time; off the owner's turn it shows your public body).",
+           "description": "Photos and videos taken with the page's cameras: the owner's camera in VR (a quick trigger press is a photo, holding it records a video) and ones you take. action=list shows them, newest first; action=send id=<id> or id=newest (kind=photo|video) gives you the file to send the owner in this chat; several at once with count=N, ids with commas, or id=meeting (all from the last 3 hours): those go straight to the owner's Telegram. In a meeting or by voice, every send goes straight to his Telegram, so do it when he asks there too; action=take kind=photo|video seconds=<1-30> takes one now from the view the page shows (in VR, where the owner is looking) and gives it to send; add of=us for a picture of the two of you together (\"take a pic of us\": a camera out in front of you both, the owner's body in it); action=selfie takes a picture of yourself whenever you like (no need to be asked): you in the room you are in, head and shoulders unless framing says otherwise, doing move= if given; it gives a file to send. action=drawing photographs what the owner wrote or drew with the marker in VR and lets you see it (read it with vision_analyze); action=look id=<id> or id=newest lets you SEE one (a photo, or frames of a video: then call vision_analyze on them); action=delete id=<id> deletes one. Use it when the owner asks you to take a picture, send them a picture or video, look at or talk about one, or clear some out. Owner's own turn only, except list and selfie (any time; off the owner's turn it shows your public body).",
            "parameters": {"type": "object", "properties": {
                "action": {"type": "string", "enum": ["list", "take", "selfie", "send", "look", "drawing", "delete"]},
                "framing": {"type": "string", "enum": ["portrait", "head", "waist", "full"], "description": "selfie: how much of you shows (default portrait)"},
                "move": {"type": "string", "description": "selfie: a gesture or animation you are doing (wave, a pose...); default a small nod"},
                "room": {"type": "string", "description": "selfie: a room or background; default the one you are in"},
-               "id": {"type": "string", "description": "a capture's id from list, or newest"},
+               "id": {"type": "string", "description": "a capture's id from list, newest, several ids with commas, or meeting (every one from the last 3 hours) / today / all"},
+               "count": {"type": "integer", "description": "send: the newest this many (of kind, if given)"},
                "kind": {"type": "string", "enum": ["photo", "video"]},
                "of": {"type": "string", "enum": ["view", "us"], "description": "take: us = a picture of you and the owner together (a camera out in front of you both, his body in it; in VR). view (default) = what he sees"},
                "seconds": {"type": "number", "description": "a video's length to take, 1-30"}}}}
