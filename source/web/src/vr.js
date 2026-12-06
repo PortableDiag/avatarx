@@ -3,7 +3,7 @@
 // and has the buttons. Left stick walks, right stick turns, trigger presses.
 import * as THREE from 'three';
 
-const PANEL_W = 0.9, PANEL_H = 0.75, PX = 720, PY = 600;
+const PANEL_W = 0.9, PANEL_H = 0.75, PX = 720, PY = 600, PANEL_REACH = 1.6;
 
 export class VR {
   constructor({ renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint, onGrab, onRelease, onUse, onNote }) {
@@ -299,6 +299,10 @@ export class VR {
   // Where you come in: in front of the avatar, which faces you.
   home() {
     this.face(0);
+    // The menu back beside the avatar, where you come in.
+    if (this.panel) this.panelGo = null;
+    this.panel?.position.set(0.95, 1.3, 0.55);
+    this.panel?.lookAt(0, 1.3, 1.5);
     this.rig.position.set(0, 0, this.doorstep?.() ?? 1.5);
     this.rig.rotation.set(0, 0, 0);
   }
@@ -371,12 +375,35 @@ export class VR {
   }
 
   // Where the head is, as a look target; null outside VR.
+  // The menu stays to hand (#4784 303): walked or moved more than PANEL_REACH from it, it comes back in front of you,
+  // a little to the right, at chest height, facing you. Never while a ray is on it (a press would miss).
+  followPanel(dt) {
+    const cam = this.renderer.xr.getCamera();
+    const eye = new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld);
+    const at = this.panel.getWorldPosition(new THREE.Vector3());
+    if (!this.panelGo) {
+      if (this.hover || Math.hypot(at.x - eye.x, at.z - eye.z) < PANEL_REACH) return;
+      const f = cam.getWorldDirection(new THREE.Vector3()); f.y = 0;
+      if (f.lengthSq() < 1e-6) f.set(0, 0, -1);
+      f.normalize().applyAxisAngle(new THREE.Vector3(0, 1, 0), -0.5);
+      const go = eye.clone().addScaledVector(f, 0.8); go.y = eye.y - 0.3;
+      // Kept in the space you and the room share (the avatar turning to you turns it too).
+      this.panel.parent.updateMatrixWorld(true);
+      this.panelGo = this.panel.parent.worldToLocal(go);
+    }
+    const p = this.panel.position.lerp(this.panelGo, Math.min(1, dt * 5));
+    if (p.distanceTo(this.panelGo) < 0.01) { p.copy(this.panelGo); this.panelGo = null; }
+    this.panel.updateMatrixWorld(true);
+    this.panel.lookAt(eye.x, this.panel.getWorldPosition(new THREE.Vector3()).y, eye.z);
+  }
+
   update(dt) {
     if (!this.renderer.xr.isPresenting) return null;
     this.frames++;
     this.move(dt);
     this.hover = null;
     for (const c of this.controllers) { const h = this.hit(c); if (h) this.hover = h; }
+    this.followPanel(dt);
     this.draw();
     this.turn(dt);
     this.touch(performance.now());
