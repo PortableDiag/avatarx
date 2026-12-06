@@ -55,11 +55,11 @@ export function addressed(text, members, { gaze = null, floor = null } = {}) {
 // The one tool a meeting adds to each agent's voice: the room carries it out, so the agent's own tools are not asked.
 const MOVE_TOOL = (others) => ({
   type: 'function', name: 'meet_move',
-  description: `In this meeting, when your owner asks you to turn to someone, shake hands or high-five with another agent here (${others.join(', ') || 'none'}): do it with this, not ask_agent. Then say a few words.`,
+  description: `In this meeting, when your owner asks you to turn to someone, shake hands or high-five with another agent here (${others.join(', ') || 'none'}), or to sit down (at the table, in a chair) or stand up: do it with this, not ask_agent, and only say you did once it answers that you did. Then say a few words.`,
   parameters: { type: 'object', properties: {
-    move: { type: 'string', enum: ['face', 'handshake', 'high_five'] },
-    with: { type: 'string', description: 'who: an agent here by name, or "owner" for the person who owns you' },
-  }, required: ['move', 'with'] },
+    move: { type: 'string', enum: ['face', 'handshake', 'high_five', 'sit', 'stand'] },
+    with: { type: 'string', description: 'face/handshake/high_five: an agent here by name, or "owner". sit: the seat if one was named (a chair, the table), else "any"' },
+  }, required: ['move'] },
 });
 
 export class Meeting {
@@ -68,6 +68,7 @@ export class Meeting {
     Object.assign(this, o);
     this.on = false;
     this.members = [];
+    this.queue = [];
     this.group = new THREE.Group();
     this.group.name = 'meeting';
     this.id = '';
@@ -165,7 +166,7 @@ export class Meeting {
     this.scene.remove(this.group);
     const own = this.self();
     own.vrm?.scene.position.set(0, 0, 0); own.vrm?.scene.rotation.set(0, 0, 0);
-    this.members = []; this.on = false; this.floor = null;
+    this.members = []; this.on = false; this.floor = null; this.queue = []; clearTimeout(this.kickTimer);
     this.onStatus?.([]);
   }
 
@@ -530,9 +531,25 @@ export class Meeting {
   }
 
   // Ask a voice for a reply: once the one it is giving ends, never a second at once (the service refuses it).
+  // One voice at a time across the meeting (2026-12-05: they all talked over each other): while another agent is
+  // answering or its voice still plays, this one waits its turn.
   reply(m, response) {
     const go = () => this.send(m, { type: 'response.create', response });
-    if (m.replying) (m.afterReply ||= []).push(go); else go();
+    if (m.replying) { (m.afterReply ||= []).push(go); return; }
+    if (this.talking(m)) { this.queue.push({ m, go }); this.kick(); return; }
+    go();
+  }
+  talking(except = null) { return this.members.some((o) => o !== except && (o.replying || o.audioOut)); }
+  nextTurn() {
+    if (this.talking()) return;
+    const t = this.queue.shift();
+    if (t) t.go();
+  }
+  // A voice that never says it stopped does not hold the floor for ever.
+  kick() {
+    clearTimeout(this.kickTimer);
+    if (!this.queue.length) return;
+    this.kickTimer = setTimeout(() => { for (const o of this.members) { o.audioOut = false; } this.nextTurn(); this.kick(); }, 30000);
   }
 
   // An agent that names another may get one answer back, with no tools: a peer's words are never an order.
@@ -668,7 +685,7 @@ export class Meeting {
   }
 
   async onAgent(m, e) {
-    if ((e.type === 'session.created' || e.type === 'session.updated') && !m.moveTool && this.movesOf(m).size) {
+    if ((e.type === 'session.created' || e.type === 'session.updated') && !m.moveTool) {
       // Its own tools stay; this meeting adds one the room itself carries out.
       m.moveTool = true;
       const tools = (e.session?.tools || []).filter((t) => t.name !== 'meet_move');
@@ -680,7 +697,10 @@ export class Meeting {
       else {
         try {
           const a = JSON.parse(e.arguments || '{}');
-          output = await this.move(m, a.move, a.with);
+          if (a.move === 'sit' || a.move === 'stand') {
+            // The room seats it (#4784: "take a seat" left the guests standing while they said they sat).
+            output = await (this.seat?.(m, a.move === 'stand' ? 'none' : a.with || 'any') ?? 'Not done: this page cannot seat anyone.');
+          } else output = await this.move(m, a.move, a.with);
         } catch (err) { output = `Could not: ${err.message}`; }
       }
       this.send(m, { type: 'conversation.item.create', item: { type: 'function_call_output', call_id: e.call_id, output } });
@@ -688,7 +708,12 @@ export class Meeting {
       return;
     }
     if (e.type === 'response.created') { m.speaking = true; m.replying = true; this.floor = m.name; }
-    if (e.type === 'response.done') { m.speaking = false; m.replying = false; const next = m.afterReply || []; m.afterReply = []; next.forEach((f) => f()); }
+    if (e.type === 'output_audio_buffer.started') m.audioOut = true;
+    if (e.type === 'output_audio_buffer.stopped' || e.type === 'output_audio_buffer.cleared') { m.audioOut = false; this.nextTurn(); }
+    if (e.type === 'response.done') {
+      m.speaking = false; m.replying = false; const next = m.afterReply || []; m.afterReply = []; next.forEach((f) => f());
+      if (!m.audioOut) this.nextTurn();
+    }
     if (e.type === 'response.output_audio_transcript.done' && e.transcript?.trim()) {
       const t = e.transcript.trim();
       this.addMsg('assistant', `${m.agent}: ${t}`);

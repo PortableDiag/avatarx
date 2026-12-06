@@ -229,6 +229,12 @@ def avatar_use(args: dict, **kw) -> str:
     """A thing in the room showing now, used in place (sit in its chair, play its deck); `none` stands up. No thing:
     what there is to use here."""
     thing = str(args.get("thing") or "").strip()
+    who = str(args.get("who") or "").strip()
+    if who and who.lower() not in ("you", "self", "yourself", "myself", "owner", "him", "her", "them", "me"):
+        # Another agent in the meeting on your page : the page seats it (thing = a seat, or any).
+        if not _owner_turn(kw.get("turn_id", "")):
+            return json.dumps({"error": "refused: only the owner's own turn can seat anyone"})
+        return _call("POST", "/agent/v1/use", {"mark": thing or "any", "who": who})
     if not thing:
         try:
             st = json.loads(_call("GET", "/agent/v1/state"))
@@ -246,7 +252,7 @@ def avatar_use(args: dict, **kw) -> str:
                            "how": "avatar_use thing=<one of them> goes there and uses it; thing=none stands up. One whose clip you lack is not offered."})
     if not _owner_turn(kw.get("turn_id", "")):
         return REFUSED
-    if str(args.get("who") or "").lower() in ("owner", "him", "her", "them", "me"):
+    if who.lower() in ("owner", "him", "her", "them", "me"):
         return _call("POST", "/agent/v1/use", {"mark": thing, "who": "owner"})
     return _call("POST", "/agent/v1/use", {"mark": thing})
 
@@ -796,7 +802,7 @@ def avatar_detail(args: dict, **kw) -> str:
 USE = {"name": "avatar_use",
        "description": "Use something in the room you are standing in, in place, as the owner asks: sit in its chair, play its deck, sing at its mic stand, or stand somewhere else in it (on the table); who=owner seats the owner instead ('seat me at the table'). You go to it and stay until told otherwise; thing=none stands up. Leave thing out to hear what this room has (only rooms that list such things). Owner's own turn only.",
        "parameters": {"type": "object", "properties": {"thing": {"type": "string", "description": "the thing's name (comfy chair, turntable...) or none"},
-                                                     "who": {"type": "string", "enum": ["you", "owner"], "description": "owner: seat the owner there (his body, in VR), not you; thing=none stands him up. Pick a seat other than yours to sit opposite him."}}}}
+                                                     "who": {"type": "string", "description": "you (default); owner: seat the owner there (his body, in VR), not you, thing=none stands him up, pick a seat other than yours to sit opposite him; or another agent in the meeting by name (\"sit us down at the table\": seat yourself, then each guest by name with thing=any or a seat): the page seats it on a free seat"}}}}
 
 WEAR = {"name": "avatar_wear",
         "description": "Wear a prop you have until told to take it off, as the owner asks: put on the crown, carry the mug, wear the mask. It stays on through every move, room and talk; off=true takes that one off, prop=none takes everything off. Leave prop out to hear what you wear and could wear. Owner's own turn only.",

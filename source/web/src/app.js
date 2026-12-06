@@ -406,6 +406,8 @@ function useRoom(id) {
     if (!u) return false;
     roomUse = u;
     for (const m of meeting.members) if (m.spot?.mark === u.mark) meeting.putOn(m, null);  // one body to a mark
+    // Sat down in a meeting: the guests still standing take the free seats nearest (#4784: they stood behind it).
+    if (meeting.on && u.seat != null) setTimeout(() => { for (const g of meeting.members) if (!g.own && g.vrm && !g.spot) seatMember(g, 'any'); }, 0);
     // A move under way (a dance the agent was asked for) fades out: the prop's own loop is what plays there now.
     if (u.play && motion?.clip && !motion.clip.hold) motion.clip.total = Math.min(motion.clip.total, motion.clip.t + 0.6);
     seatFit.sign = 0; seatFit.t = 0; reachFit.t = 0;
@@ -2035,6 +2037,11 @@ function connectEvents() {
     if (e.type === 'give') { const r = hands.giveToOwner(e.thing || ''); vrNote('give', r ? `${r.gave}: ${r.how}` : `nothing like ${e.thing || 'that'} in hand`); window.__lastGive = r; if (r) postHeld(); }
     if (e.type === 'capture') captureFor(e);
     if (e.type === 'captures') { capturesChanged(); }
+    if (e.type === 'seat_guest' && !RENDER) {
+      const g = meeting.member(e.who) || meeting.members.find((x) => !x.own && x.agent?.toLowerCase() === String(e.who || '').toLowerCase());
+      if (!g) report('seat_guest', `${e.who}: not in a meeting here`);
+      else seatMember(g, e.mark || 'any').then((r) => report('seat_guest', `${g.name}: ${r}`));
+    }
     if (e.type === 'seat_owner' && !RENDER) {
       // The agent seats the owner (#4784 299): his own sit-at; never the seat the agent's body is on.
       const m = e.mark === 'none' ? null : e.mark;
@@ -3013,15 +3020,39 @@ const meeting = new Meeting({
   nodeObject: (n) => stageSet.nodeObject(n),
   // A guest who arrives while this page's agent sits in a room takes the nearest free seat it can sit on (#4784 106:
   // the line-up arc put guests through the Board Room's table). Standing, or no room: the arc.
-  arrived: (m) => {
-    if (!stageSet.doc || roomUse?.seat == null) return;
-    const host = stageSet.spotOf(roomUse.mark)?.pos;
-    const taken = new Set([roomUse.mark, ...meeting.members.filter((x) => x.spot).map((x) => x.spot.mark)]);
-    const seats = guestPlaces(m).filter((x) => !taken.has(x.mark) && (stageSet.doc.marks.find((k) => k.id === x.mark)?.use || []).includes('sit'))
-      .map((x) => ({ ...x, d: host ? stageSet.spotOf(x.mark).pos.distanceTo(host) : 0 })).sort((a, b) => a.d - b.d);
-    if (seats[0]) meeting.putOn(m, seats[0].mark).then(() => { $('room-uses').dataset.key = ''; fillRoomUses(); });
-  },
-});// Who is coming into the meeting (#4784 310), on the page and at the top of the VR panel.
+  arrived: (m) => { if (stageSet.doc && roomUse?.seat != null) seatMember(m, 'any'); },
+  seat: (m, want) => seatMember(m, want),
+});
+// Seats a meeting member: the one named (a chair by its label or mark), else the free seat nearest the page's own agent
+// (or the owner). "none" stands it up. Says what happened, for the agent to say (#4784: guests said they sat and stood).
+const GENERIC_SEAT = /^(any|anywhere|a seat|seat|chair|a chair|the table|table|at the table|down|)$/i;
+async function seatMember(m, want = 'any') {
+  if (!m) return 'Not done: no such member here.';
+  if (!stageSet.doc) return 'Not done: there is no room with seats here.';
+  const w = String(want || 'any').trim();
+  if (/^(none|stand|up|stand up)$/i.test(w)) {
+    if (m.own) useRoom('none'); else await meeting.putOn(m, null);
+    $('room-uses').dataset.key = ''; fillRoomUses();
+    return 'Done: you are standing.';
+  }
+  const sits = (id) => { const k = stageSet.doc.marks.find((x) => x.id === id); return (k?.use || []).includes('sit') || /sit|seat/.test(k?.uses?.clip || ''); };
+  const places = m.own ? roomUses().filter((u) => sits(u.mark)).map((u) => ({ mark: u.mark, label: u.label || u.mark }))
+    : guestPlaces(m).filter((x) => sits(x.mark));
+  const taken = new Set([...(m.own ? [] : [roomUse?.mark]), ownerSeat, ...meeting.members.filter((x) => x !== m && x.spot).map((x) => x.spot.mark)].filter(Boolean));
+  const free = places.filter((x) => !taken.has(x.mark));
+  if (!free.length) return places.length ? 'Not done: every seat here is taken.' : `Not done: there is no seat here ${m.own ? 'you' : m.agent} can sit on.`;
+  const words = (x) => String(x || '').toLowerCase().replace(/[-_]+/g, ' ').replace(/^the /, '').trim();
+  let pick = null;
+  if (!GENERIC_SEAT.test(w)) pick = free.find((x) => words(x.mark) === words(w) || words(x.label) === words(w)) || free.find((x) => words(x.label).includes(words(w)) || words(w).includes(words(x.label)));
+  if (!pick) {
+    const near = (roomUse && stageSet.spotOf(roomUse.mark)?.pos) || (ownerSeat && stageSet.spotOf(ownerSeat)?.pos) || null;
+    pick = free.map((x) => ({ ...x, d: near ? stageSet.spotOf(x.mark).pos.distanceTo(near) : 0 })).sort((a, b) => a.d - b.d)[0];
+  }
+  const ok = m.own ? useRoom(pick.mark) : await meeting.putOn(m, pick.mark);
+  $('room-uses').dataset.key = ''; fillRoomUses();
+  return ok ? `Done: you are sitting on ${pick.label}.` : `Not done: ${pick.label} needs a sitting move ${m.own ? 'you' : m.agent} does not have.`;
+}
+window.__seatMember = (who, want) => seatMember(meeting.member(who) || meeting.members.find((x) => x.agent?.toLowerCase() === String(who).toLowerCase()), want);// Who is coming into the meeting (#4784 310), on the page and at the top of the VR panel.
 let meetStatus = [];
 const STATUS_KIND = (st) => (st === 'failed' ? 'failed' : /^in/.test(st) ? 'on' : 'coming');
 meeting.onStatus = (list) => {

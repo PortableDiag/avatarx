@@ -1597,6 +1597,16 @@ fn room_use(app: &App, mut req: tiny_http::Request) {
     };
     let asked = v["mark"].as_str().unwrap_or("").to_string();
     let bg = app.store.lock().unwrap().state.background.clone();
+    // who: another agent in the meeting on the page: the page seats it (a named seat, or the nearest free one).
+    if let Some(who) = v["who"].as_str().map(str::trim).filter(|w| !w.is_empty() && *w != "owner" && *w != "self") {
+        if app.subs.lock().unwrap().is_empty() {
+            return err(req, 409, "no page is open: the owner opens the AvatarX page (or is in VR) for a meeting");
+        }
+        let mark = if asked.is_empty() { "any".to_string() } else { asked.clone() };
+        log("seat guest", &format!("{who} {mark}"));
+        broadcast(app, json!({ "type": "seat_guest", "who": who, "mark": mark }));
+        return send(req, 200, json!({ "ok": true, "guest": who, "seat": mark, "note": "the meeting page seats it if it is in the meeting there" }));
+    }
     // who: "owner": the owner is seated there, by the same sit-at as his own menu (#4784 299).
     if v["who"].as_str() == Some("owner") {
         if app.subs.lock().unwrap().is_empty() {
