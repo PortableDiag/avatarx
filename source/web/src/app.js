@@ -287,20 +287,33 @@ function setupMirrors() {
   const found = (glass.length ? glass : plain).filter((o) => ![o, o.parent].some((x) => x && pictured.includes(x.name))).slice(0, 4);
   stageSet.world.updateMatrixWorld(true);
   for (const o of found) {
-    const box = new THREE.Box3().setFromObject(o), size = box.getSize(new THREE.Vector3()), c = box.getCenter(new THREE.Vector3());
-    // Its face: the thinnest side of its box; facing the middle of the room.
-    const axis = size.x <= size.y && size.x <= size.z ? 'x' : size.z <= size.y ? 'z' : 'y';
-    const n = new THREE.Vector3(); n[axis] = c[axis] > 0 ? -1 : 1;
+    // Its face, measured in the glass's own space, not the world's: the room is turned (toward the agent, or to face
+    // you), and a world box of a turned glass is no thinner one way than another. The reflector came out turned and
+    // sized wrong, and the mirror showed you both where you were not (#4784 368/373). The thinnest side of the
+    // glass's own box is its face; it faces the middle of the room; its size is the other two sides, scaled.
+    if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+    const lb = o.geometry.boundingBox, ls = lb.getSize(new THREE.Vector3()), sc = o.getWorldScale(new THREE.Vector3());
+    const dims = [ls.x * sc.x, ls.y * sc.y, ls.z * sc.z];
+    const thin = dims.indexOf(Math.min(...dims));
+    const c = lb.getCenter(new THREE.Vector3()).applyMatrix4(o.matrixWorld);
+    const n = new THREE.Vector3().setComponent(thin, 1).transformDirection(o.matrixWorld);
+    const mid = stageSet.world.getWorldPosition(new THREE.Vector3()).setY(c.y);
+    if (n.dot(mid.clone().sub(c)) < 0) n.negate();
     const g = o.geometry.attributes.normal;
-    if (g) { const avg = new THREE.Vector3(); for (let i = 0; i < Math.min(g.count, 64); i++) avg.add(new THREE.Vector3().fromBufferAttribute(g, i)); avg.transformDirection(o.matrixWorld); if (Math.abs(avg[axis]) > 0.5) n[axis] = Math.sign(avg[axis]); }
-    const w = axis === 'x' ? size.z : size.x, h = axis === 'y' ? size.z : size.y;
+    if (g) { const avg = new THREE.Vector3(); for (let i = 0; i < Math.min(g.count, 64); i++) avg.add(new THREE.Vector3().fromBufferAttribute(g, i)); avg.transformDirection(o.matrixWorld); if (Math.abs(avg.dot(n)) > 0.5) n.multiplyScalar(Math.sign(avg.dot(n))); }
+    // Up the glass: its own axis nearest the world's up, of the two that are not its face.
+    const others = [0, 1, 2].filter((i) => i !== thin);
+    const upAx = others.reduce((best, i) => (Math.abs(new THREE.Vector3().setComponent(i, 1).transformDirection(o.matrixWorld).y) > Math.abs(new THREE.Vector3().setComponent(best, 1).transformDirection(o.matrixWorld).y) ? i : best), others[0]);
+    const h = dims[upAx], w = dims[others.find((i) => i !== upAx)];
     if (w < 0.2 || h < 0.2) continue;
     const px = Math.min(1024, Math.round(512 * Math.max(1, w / h)));
     const r = new Reflector(new THREE.PlaneGeometry(w, h), { textureWidth: px, textureHeight: Math.max(64, Math.round(px * h / w)), color: 0xdddddd, clipBias: 0.003 });
     r.position.copy(c).addScaledVector(n, 0.004);
     r.lookAt(r.position.clone().add(n));
     const own = r.getReflectionCamera.bind(r);
-    r.getReflectionCamera = (cam) => { const rc = own(cam); rc.layers.mask = cam.layers.mask; rc.layers.disable(OWNER_ONLY); rc.layers.enable(CAMERA_ONLY); return rc; };
+    // A mirror sees as the eye looking into it does (#4784 375): your own eyes see the detail body there too (a
+    // mirror is for you alone); a photo or video camera looking into it sees the plain twin, as it does in the room.
+    r.getReflectionCamera = (cam) => { const rc = own(cam); rc.layers.mask = cam.layers.mask; return rc; };
     // Held by the room, not the scene: the room moves when you stand at another mark, and the glass goes with it
     // (#4784 287: it stayed behind, beside its frame).
     scene.add(r); (o.parent || stageSet.world).attach(r);
@@ -308,6 +321,7 @@ function setupMirrors() {
   }
   return mirrors.length;
 }
+window.__mirrorObjs = () => mirrors;
 function stepMirrors(eye) {
   for (const m of mirrors) {
     const near = m.r.getWorldPosition(new THREE.Vector3()).distanceTo(eye) < MIRROR_NEAR;
@@ -315,7 +329,13 @@ function stepMirrors(eye) {
   }
 }
 window.__standAt = (id) => { stageSet.standAt(id); stageSet.world?.updateMatrixWorld(true); return stageSet.mark?.id || null; };
-window.__mirrors = () => mirrors.map((m) => { const at = m.r.getWorldPosition(new THREE.Vector3()), oc = new THREE.Box3().setFromObject(m.orig).getCenter(new THREE.Vector3()); return { name: m.orig.name || m.orig.parent?.name, visible: m.r.visible, at: at.toArray().map((x) => +x.toFixed(2)), off: +at.distanceTo(oc).toFixed(3) }; });
+window.__mirrors = () => mirrors.map((m) => {
+  const at = m.r.getWorldPosition(new THREE.Vector3()), o = m.orig; if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+  const oc = o.geometry.boundingBox.getCenter(new THREE.Vector3()).applyMatrix4(o.matrixWorld), ls = o.geometry.boundingBox.getSize(new THREE.Vector3());
+  const thin = [ls.x, ls.y, ls.z].indexOf(Math.min(ls.x, ls.y, ls.z)), gn = new THREE.Vector3().setComponent(thin, 1).transformDirection(o.matrixWorld);
+  const rn = new THREE.Vector3(0, 0, 1).transformDirection(m.r.matrixWorld), p = m.r.geometry.parameters;
+  return { name: o.name || o.parent?.name, visible: m.r.visible, at: at.toArray().map((x) => +x.toFixed(2)), off: +at.distanceTo(oc).toFixed(3), facing: +Math.abs(rn.dot(gn)).toFixed(3), w: +p.width.toFixed(2), h: +p.height.toFixed(2) };
+});
 
 function showPictures() {
   const doc = stageSet.doc;
@@ -528,14 +548,26 @@ let ownerSeat = null;
 // down after taking the seat, and his eyes went into the cushion). Followed slowly, so a nod is still a nod.
 let seatEyes = null;
 function holdSeatEyes(dt) {
-  if (seatEyes == null || !ownerSeat || !renderer.xr.isPresenting || !vr?.rig) return;
-  const eye = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld).y;
+  if (!ownerSeat || !renderer.xr.isPresenting || !vr?.rig) return;
+  // Walked or slid off the seat (stick or feet): you are up, and your body comes with you. It stayed on the seat,
+  // and the mirror showed it there, not where you stood (#4784 368, and #359's walk forward off the log).
+  const at = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld), s = stageSet.spotOf(ownerSeat);
+  if (s && performance.now() - seatSince > 1500 && Math.hypot(at.x - s.pos.x, at.z - s.pos.z) > 0.75) {
+    ownerSeat = null; window.__ownerSeat = null; seatEyes = null; ownerBody.sit(null);
+    $('room-uses').dataset.key = ''; fillRoomUses();
+    vrNote('seat', 'you walked off the seat: standing');
+    return;
+  }
+  if (seatEyes == null) return;
+  const eye = at.y;
   const off = seatEyes - eye;
   if (Math.abs(off) > 0.12) vr.rig.position.y += off * Math.min(1, dt * 1.5);
 }
 window.__seatEyes = () => seatEyes;
+let seatSince = 0;
 function takeSeat(mark) {
   ownerSeat = mark || null;
+  seatSince = performance.now();
   if (!ownerSeat) seatEyes = null;
   window.__ownerSeat = ownerSeat;
   if (!ownerSeat) ownerBody.sit(null);
@@ -546,6 +578,7 @@ function takeSeat(mark) {
   return true;
 }
 function seatCamera() {
+  seatSince = performance.now();
   const s = ownerSeat && stageSet.spotOf(ownerSeat);
   if (!s) { ownerSeat = null; return false; }
   const sits = seatMark(stageSet.doc?.marks.find((x) => x.id === ownerSeat));
@@ -555,8 +588,14 @@ function seatCamera() {
     // The rig lives in the turning space (the agent turns to you by turning it, room and all): the seat, a world
     // point, taken into it. Set as world, it landed off the chair whenever the agent had turned (2026-12-05).
     vr.pivot.updateMatrixWorld(true);
-    vr.rig.position.copy(vr.pivot.worldToLocal(s.pos.clone()));
+    // Your head where the seat is: the rig's origin is the middle of your real room, and you seldom stand there, so
+    // the rig goes back by where your head is in it (#4784 359: he came out behind the log, the offset of where he
+    // stood). Taken before the rig moves, turned by its new facing.
+    vr.rig.updateMatrixWorld(true);
+    const inRig = vr.rig.worldToLocal(new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld));
+    inRig.y = 0;
     vr.rig.rotation.set(0, s.yaw + Math.PI - vr.pivot.rotation.y, 0);  // the rig looks down -Z
+    vr.rig.position.copy(vr.pivot.worldToLocal(s.pos.clone())).sub(inRig.applyEuler(vr.rig.rotation));
     vr.bringPanel?.();
     if (sits) {
       // Your eyes where a seated person's are, standing or sitting where you are; your body sits on the seat.
@@ -842,8 +881,40 @@ function spotOf(hit) {
   };
   const what = spot.on === 'agent' ? `your own body (${spot.node || 'a part'})` : spot.label ? `${spot.label} (node ${spot.node}${path.length > 1 ? ', in ' + path.slice(1, 4).join(' / ') : ''})` : spot.node ? `the node ${spot.node}${path.length > 1 ? ' in ' + path.slice(1, 4).join(' / ') : ''}` : 'a part with no name';
   spot.words = `${what}${spot.material ? `, material ${spot.material}` : ''}${spot.point_set ? `, at ${spot.point_set.join(' ')} in the room ${spot.set}` : ''}, ${spot.distance} m from the owner.`;
+  // Everything else that is at that point too (#4784 366: two props clashing read as one): other parts of the room
+  // whose bounds take in the point, a room's shell (floor, walls: big on two sides) left out. Nearest first.
+  if (inSet) {
+    const others = thingsAt(hit.point, path);
+    if (others.length) {
+      spot.also = others.map((o) => ({ node: o.node, label: o.label }));
+      spot.words += ` Also at that point (its bounds take it in: touching, standing on it, or overlapping, which a look at the photo tells): ${others.map((o) => (o.label ? `${o.label} (node ${o.node})` : `the node ${o.node}`)).join(', ')}.`;
+    }
+  }
   return spot;
 }
+function thingsAt(point, first) {
+  const world = stageSet.world, labels = stageSet.doc?.labels || {}, out = new Map();
+  if (!world) return [];
+  const box = new THREE.Box3(), size = new THREE.Vector3(), c = new THREE.Vector3();
+  world.traverse((o) => {
+    if (!o.isMesh || !o.geometry) return;
+    for (let x = o; x; x = x.parent) { if (!x.visible || x.userData?.fx || x.userData?.ui) return; if (x === world) break; }
+    let named = null, top = null;
+    for (let x = o; x && x !== world; x = x.parent) { const n = x.userData?.name ?? x.name; if (!n || /^(Scene|AuxScene|RootNode|root)$/.test(n)) continue; top ||= n; if (labels[n]) { named = n; break; } }
+    const node = named || top;
+    if (!node || first.includes(node) || out.has(node)) return;
+    if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+    box.copy(o.geometry.boundingBox).applyMatrix4(o.matrixWorld);
+    box.getSize(size);
+    if ([size.x, size.y, size.z].filter((v) => v > 5).length >= 2) return;  // a floor, a wall, the sky
+    if (!box.expandByScalar(0.03).containsPoint(point)) return;
+    out.set(node, { node, label: labels[node]?.label || '', d: box.getCenter(c).distanceTo(point) });
+  });
+  return [...out.values()].sort((a, b) => a.d - b.d).slice(0, 4);
+}
+window.__setWorld = () => stageSet.world;
+window.__Box3 = THREE.Box3;
+window.__thingsAt = (x, y, z, first = []) => thingsAt(stageSet.world.localToWorld(new THREE.Vector3(x, y, z)), first);
 // The trigger's point is a spot too (2026-12-06: the owner pointed the controller's own ray at the frosted glass,
 // not the laser toy, and the agent had no spot to file): the first shown part of the room or a body on that ray.
 function spotFromRay(ray) {
@@ -1127,10 +1198,13 @@ async function loadTwin(id) {
 }
 
 // Before a photo or a video frame: the twin takes the detail body's place, pose and face.
+window.__twinAt = () => { if (!twin || !vrm) return null; const w = (v, b) => v.humanoid.getNormalizedBoneNode(b).getWorldPosition(new THREE.Vector3()).toArray().map((x) => +x.toFixed(2)); return { twin: [...w(twin, "rightHand"), ...w(twin, "hips")], body: [...w(vrm, "rightHand"), ...w(vrm, "hips")] }; };
 function poseTwin() {
   if (!vrmDetail || !vrm) return;
   if (!twin) return;  // not loaded yet: the photo shows no body rather than the private one
-  twin.scene.position.copy(vrm.scene.position); twin.scene.quaternion.copy(vrm.scene.quaternion); twin.scene.scale.copy(vrm.scene.scale);
+  // Where the body is in the world (it can sit inside a turned or moved group), not its own local place.
+  vrm.scene.updateMatrixWorld(true);
+  vrm.scene.matrixWorld.decompose(twin.scene.position, twin.scene.quaternion, twin.scene.scale);
   for (const [name, node] of Object.entries(vrm.humanoid.humanBones)) {
     const from = vrm.humanoid.getNormalizedBoneNode(name), to = twin.humanoid.getNormalizedBoneNode(name);
     if (from && to) { to.quaternion.copy(from.quaternion); if (name === 'hips') to.position.copy(from.position); }
@@ -1306,7 +1380,7 @@ function animate() {
   if (meeting.on) meeting.update(dt, head || camera.position);
   holdSeatEyes(dt);
   ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, xrHands());
-  if (mirrors.length) stepMirrors(head || camera.position);
+  if (mirrors.length) stepMirrors(head || camera.position);  // a mirror sees the twin: it goes where the body is, every frame (#4784 373: it stood where the last photo was taken)
   if (vrm) {
     // Looking: at the headset in VR, else at the pointer, or idly about.
     const lookOn = state?.look_at_you !== false;
@@ -1602,6 +1676,28 @@ const hands = new Hands({
   },
   agentHeld: () => postHeld(),
   // Your trigger on a held store prop with a move: your body does it, the prop in its hand (#4784 235).
+  // A held prop with a lens (the camera phone: rear_lens, front_lens) is a camera in your hand, like the Camera
+  // thing (#4784 362): a quick press takes a photo through its rear lens, a held press records until let go; your
+  // body plays the phone's photo or record move when it can. False when the prop has no lens.
+  lensUse: (x, on) => {
+    let rear = null, front = null;
+    x.node.traverse((o) => { if (!o.isCamera) return; const n = `${o.name} ${o.parent?.name || ''}`; if (/front/i.test(n)) front ||= o; else rear ||= o; });
+    const eye = rear || front;
+    if (!eye) return false;
+    const act = (clip) => {
+      const p = (state?.props || []).find((q) => q.name === x.prop);
+      if (!p?.clips?.[clip] || !renderer.xr.isPresenting || !ownerBody.vrm || ownerBody.seat || ownerBody.acting) return;
+      ownerBody.act(clip, x.node, p.clips[clip]).then((ok) => vrNote('owner_act', `${x.prop}: ${clip}${ok ? '' : ' (did not play)'}`));
+    };
+    if (on) {
+      clearTimeout(x.lensHold);
+      x.lensHold = setTimeout(() => { x.lensHold = null; x.recording = shooter.startClip(() => eye, { by: 'owner' }); if (x.recording) { act('phone-record-loop'); vrNote('phone', 'recording'); } }, 350);
+      return true;
+    }
+    if (x.lensHold) { clearTimeout(x.lensHold); x.lensHold = null; photos++; shooter.photo(eye, { by: 'owner' }).then(() => vrNote('phone', 'photo')).catch((e) => report('capture_failed', e.message)); act('phone-photo'); return true; }
+    if (x.recording) { x.recording = false; shooter.stopClip(); vrNote('phone', 'recording stopped'); }
+    return true;
+  },
   propUse: (grip, x) => {
     const p = (state?.props || []).find((q) => q.name === x.prop);
     const names = Object.keys(p?.clips || {});
@@ -1628,6 +1724,8 @@ const hands = new Hands({
 });
 window.__hands = () => hands.snapshot();
 window.__handsObj = hands;
+window.__PerspectiveCamera = THREE.PerspectiveCamera;
+window.__motionActive = () => (motion?.lastActive || []).map((a) => `${a.name}:${a.weight.toFixed(2)}`);
 window.__agentHead = () => { const h = vrm?.humanoid?.getRawBoneNode('head'); if (!h) return null; const q = h.getWorldQuaternion(new THREE.Quaternion()); const sq = vrm.scene.getWorldQuaternion(new THREE.Quaternion()); const rest = vrm.humanoid.getNormalizedBoneNode('head').getWorldQuaternion(new THREE.Quaternion()); return { at: h.getWorldPosition(new THREE.Vector3()), fwd: new THREE.Vector3(0, 0, 1).applyQuaternion(rest) }; };
 window.__passToAgent = (i = 1) => { const g = vr.gripOf(i), x = hands.held.get(g); if (!x) return false; hands.held.delete(g); hands.catchBy(hands.loose.find((l) => l.node === x.node)); return true; };
 window.__agentGrip = (side = 'right') => {

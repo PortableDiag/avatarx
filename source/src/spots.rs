@@ -31,7 +31,8 @@ fn clean(v: &Value) -> Value {
         "label": s("label", 160), "about": s("about", 300), "material": s("material", 120), "face": v["face"].as_u64(),
         "point_set": nums("point_set"), "point_local": nums("point_local"), "normal": nums("normal"),
         "eye": nums("eye"), "distance": v["distance"].as_f64().map(|x| (x * 1000.0).round() / 1000.0),
-        "words": s("words", 500),
+        "words": s("words", 900),
+        "also": v["also"].as_array().map(|a| a.iter().take(4).map(|o| json!({ "node": o["node"].as_str().map(|x| x.chars().take(120).collect::<String>()), "label": o["label"].as_str().map(|x| x.chars().take(160).collect::<String>()) })).collect::<Vec<_>>()),
     })
 }
 

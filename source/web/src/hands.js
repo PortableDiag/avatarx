@@ -119,6 +119,8 @@ export class Hands {
     const x = grip && this.held.get(grip);
     // A store prop with a move of its own (foam finger: the cheer): your body does it (#4784 235).
     // A prop with a muzzle fires, one with an emitter turns its beam off and on (#4784 305); its move plays as well.
+    // A store prop with a camera of its own (the camera phone's lenses) works as the Camera does (#4784 362).
+    if (x?.prop && !x.toy?.use && this.h.lensUse?.(x, on)) return true;
     if (!x?.toy?.use) {
       const fx = on && x?.node ? !!this.h.fx?.(x.node) : false;
       return !!(x?.prop && on && this.h.propUse?.(grip, x)) || fx;

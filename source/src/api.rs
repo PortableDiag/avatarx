@@ -1717,20 +1717,27 @@ fn room_use(app: &App, mut req: tiny_http::Request) {
             broadcast(app, json!({ "type": "seat_owner", "mark": "none" }));
             return send(req, 200, json!({ "ok": true, "owner": "standing" }));
         }
-        let marks: Vec<Value> = store::sets(&app.data).into_iter().find(|x| x["id"].as_str() == Some(bg.as_str()))
-            .and_then(|d| d["marks"].as_array().cloned()).unwrap_or_default().into_iter()
-            .filter(|m| m["uses"]["clip"].is_string() || m["use"].as_array().is_some_and(|u| u.iter().any(|x| x == "sit" || x == "viewer")))
-            .collect();
+        // Any mark the room names, seats first (#4784 363: "move me to the centre" was refused, seats only); his own
+        // menu's "Me: stand at" does the same. The centre, middle or main is the room's main mark.
+        let mut marks: Vec<Value> = store::sets(&app.data).into_iter().find(|x| x["id"].as_str() == Some(bg.as_str()))
+            .and_then(|d| d["marks"].as_array().cloned()).unwrap_or_default();
+        let seat = |m: &Value| m["uses"]["clip"].is_string() || m["use"].as_array().is_some_and(|u| u.iter().any(|x| x == "sit" || x == "viewer"));
+        marks.sort_by_key(|m| !seat(m));
         let words = |s: &str| s.to_lowercase().replace(['-', '_'], " ").trim_start_matches("the ").trim().to_string();
+        let asked = match words(&asked).as_str() {
+            "centre" | "center" | "middle" | "centre of the room" | "center of the room" | "middle of the room" | "room centre" | "room center" if marks.iter().any(|m| m["id"] == "main") => "main".to_string(),
+            _ => asked,
+        };
         let Some(m) = marks.iter().find(|m| m["id"].as_str() == Some(&asked) || m["uses"]["node"].as_str() == Some(&asked)
             || m["uses"]["label"].as_str().is_some_and(|l| words(l) == words(&asked)) || m["id"].as_str().is_some_and(|id| words(id) == words(&asked))) else {
             let have: Vec<String> = marks.iter().map(|m| format!("{} ({})", m["uses"]["label"].as_str().unwrap_or(""), m["id"].as_str().unwrap_or(""))).collect();
-            return err(req, 400, &if have.is_empty() { "the room showing now has no seats".to_string() } else { format!("no seat {asked:?} here: one of {}", have.join(", ")) });
+            return err(req, 400, &if have.is_empty() { "the room showing now has no marks".to_string() } else { format!("no mark {asked:?} here: one of {}", have.join(", ")) });
         };
         let id = m["id"].as_str().unwrap_or("").to_string();
-        log("seat owner", &id);
+        let how = if seat(m) { "seated" } else { "standing" };
+        log("seat owner", &format!("{id} {how}"));
         broadcast(app, json!({ "type": "seat_owner", "mark": id }));
-        return send(req, 200, json!({ "ok": true, "owner": id }));
+        return send(req, 200, json!({ "ok": true, "owner": id, "how": how }));
     }
     let uses: Vec<Value> = store::sets(&app.data).into_iter().find(|x| x["id"].as_str() == Some(bg.as_str()))
         .and_then(|d| d["marks"].as_array().cloned())
