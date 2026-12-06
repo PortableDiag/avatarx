@@ -122,8 +122,9 @@ function surfaceOf(name) {
 export function pointingWords(p) {
   if (!p) return '';
   if (p.what === 'agent') return '(I am pointing at you.)';
-  if (p.label && p.surface) return `(I am pointing at the ${p.label} of the ${p.title}.)`;
-  if (p.label) return `(I am pointing at the ${p.label} in the ${p.title}${p.about ? `: ${p.about}` : ''}.)`;
+  const the = (x) => (/^(the|a|an) /i.test(x || '') ? x : `the ${x}`);  // "the the city at night"
+  if (p.label && p.surface) return `(I am pointing at ${the(p.label)} of ${the(p.title)}.)`;
+  if (p.label) return `(I am pointing at ${the(p.label)} in ${the(p.title)}${p.about ? `: ${p.about}` : ''}.)`;
   if (p.yaw !== undefined) {
     const side = Math.abs(p.yaw) < 30 ? 'ahead' : Math.abs(p.yaw) > 150 ? 'behind us' : p.yaw > 0 ? 'to the right' : 'to the left';
     const up = p.pitch > 20 ? ', up high' : p.pitch < -20 ? ', down on the ground' : '';

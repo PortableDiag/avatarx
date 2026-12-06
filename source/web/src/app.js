@@ -705,6 +705,7 @@ window.__idle = () => motion?.idleName || '';
 window.__standHips = () => (motion?.hipsRest?.y || 0) * (vrm?.scene.scale.y || 1);
 window.__roomUses = () => roomUses().map(({ mark, node, play, label }) => ({ mark, node, clip: play, label }));
 $('pointing-use').addEventListener('click', () => { const u = pointed?.use; setPointed(null); useRoom(u); });
+let lastPointSaid = null;
 function setPointed(p) {
   pointed = p ? { ...p, t: performance.now() } : null;
   $('pointing').hidden = !p;
@@ -718,11 +719,17 @@ function setPointed(p) {
   setTimeout(() => { scene.remove(m); m.geometry.dispose(); m.material.dispose(); }, 2500);
   vrNote('pointed', [p.label, p.node || p.part || p.what || (p.yaw !== undefined ? `yaw ${p.yaw} pitch ${p.pitch}` : 'a part with no name')].filter(Boolean).join(' | '));
   // In a voice call, the voice hears it at once: "can you see this?" needs no second step.
-  if (call?.dc?.readyState === 'open') {
+  // The same thing pointed at again within 8 s is not asked again; a newer point replaces one still waiting (#4784
+  // 348: four points at one thing, four identical answers in a row).
+  const key = [p.label, p.node || p.part || p.what, p.yaw].join('|');
+  const again = lastPointSaid && lastPointSaid.key === key && performance.now() - lastPointSaid.t < 8000;
+  if (!again) lastPointSaid = { key, t: performance.now() };
+  if (again) vrNote('pointed_again', 'not asked again');
+  if (!again && call?.dc?.readyState === 'open') {
     // In a headset the trigger is the whole question (#4784 26: "nothing happened"): the agent answers in a few
     // words, once it and the owner are quiet. On a screen the point waits for the owner's words.
     const item = { type: 'message', role: 'system', content: [{ type: 'input_text', text: `The owner is pointing: ${pointingWords(p)}` }] };
-    voiceSay(call, item, renderer.xr.isPresenting ? { type: 'response.create', response: { instructions: 'The owner just pointed at something with the trigger. In one short sentence, say what it is, as you see it; ask what they want with it only if it is not clear.' } } : null);
+    voiceSay(call, item, renderer.xr.isPresenting ? { type: 'response.create', response: { instructions: 'The owner just pointed at something with the trigger. In one short sentence, say what it is, as you see it; ask what they want with it only if it is not clear.' } } : null, { point: true });
   }
 }
 // The pointing as words ahead of the owner's next message, once; stale after two minutes. A laser spot counts too.
@@ -731,7 +738,10 @@ function takePointing() {
   setPointed(null);
   const l = laser.spot && performance.now() - laser.spot.t < 120000 && !laser.spot.taken ? laser.spot : null;
   if (l) l.taken = true;
-  return (p ? pointingWords(p) + ' ' : '') + (l ? `(The owner's laser is on: ${l.words} Spot ${l.id}.) ` : '');
+  // One point, one account: a laser spot as new as the pick (or newer) is the point; the older or coarser caption
+  // goes (#4784 345: "the floor" from one pick, "wall pieces" from the other, for one dot).
+  const both = p && l && l.t >= p.t - 1500;
+  return (p && !both ? pointingWords(p) + ' ' : '') + (l ? `(The owner is pointing at: ${l.words} Spot ${l.id}.) ` : '');
 }
 
 // A thing handed to the agent fires on its fire clip too (#4784 330: the blaster worked in the owner's hand, never in
@@ -742,6 +752,9 @@ function agentHeldFire(dt) {
   const P = motion?.props;
   if (!P?.fireCheck) return;
   const by = (motion.lastActive || []).find((a) => a.weight > 0.25 && /(^|[-_])(fire|shoot|shot)([-_]|$)/i.test(a.name));
+  // Her point move lights a laser she holds (#4784 347: handed over unlit, it never came on in her hand).
+  const pointing = (motion.lastActive || []).some((a) => a.weight > 0.25 && /(^|[-_])(point|laser|aim)/i.test(a.name));
+  if (pointing) for (const [, a] of hands.agentHolds) { const e = emitterOf(a.x.node); if (e && e.userData.beamOff) { e.userData.beamOff = false; fx.watch(a.x.node); } }
   for (const [side, a] of hands.agentHolds) {
     const n = a.x.node;
     if (!muzzleOf(n)) continue;
@@ -753,6 +766,7 @@ function agentHeldFire(dt) {
   }
   for (const n of heldFire.keys()) if (![...hands.agentHolds.values()].some((a) => a.x.node === n)) heldFire.delete(n);
 }
+window.__fxObj = () => fx;
 window.__agentFireNow = (name = 'blaster-fire') => { const P = motion?.props; const st = { obj: hands.agentHolds.get('right')?.x.node }; if (!st.obj) return null; const before = fx.fired; let t = 0; while (t < 1) { t += 1 / 60; P.fireCheck(st, {}, { name, t }, 1 / 60); } return fx.fired - before; };
 
 // The laser as a pointer (the owner's ask, 2026-12-06): where the beam of a laser in the owner's hand rests for
@@ -764,6 +778,31 @@ function ownerHolds(obj) {
   for (const h of hands?.held?.values?.() || []) for (let o = obj; o; o = o.parent) if (o === h.node) return true;
   return false;
 }
+// The ray of a lit laser in your hand, from its emitter along its aim; null when none is lit.
+function laserRay() {
+  for (const [e, b] of fx.emitters) {
+    if (!b.beam.visible || !ownerHolds(b.from)) continue;
+    return new THREE.Raycaster(e.getWorldPosition(new THREE.Vector3()), aimOf(e, b.from));
+  }
+  return null;
+}
+function ownerPoint(ray0) {
+    // With a lit laser in your hand, the point is where its beam lands, not the controller's own ray: they part by
+    // the prop's angle in the hand, and the caption said floor while the spot said the wall (#4784 345).
+    const ray = laserRay() || ray0;
+    const p = pick(ray, { set: stageSet, body: vrm?.scene, agent: status?.agent });
+    if (!p || adventurePoint(p)) return;
+    spotFromRay(ray);
+    // In a headset there is no button to press: the trigger on a room prop uses it (again: stands up).
+    const choices = p.mark ? placeChoices(p.mark) : [];
+    if (choices.length === 1) { choices[0].fn(); return; }  // one thing to do: the trigger does it
+    setPointed(p);
+    if (choices.length) { vrMenu = { mark: p.mark, items: choices }; vr.lastDrawn = ''; }
+}
+// Tests: the trigger's point with a given controller ray (from, dir), and the caption the voice would get.
+window.__pointWithRay = (from, dir) => { ownerPoint(new THREE.Raycaster(new THREE.Vector3(...from), new THREE.Vector3(...dir).normalize())); return pointed && { label: pointed.label, at: pointed.at }; };
+window.__takePointing = () => takePointing();
+window.__laserRay = () => { const r = laserRay(); return r && { from: r.ray.origin.toArray(), dir: r.ray.direction.toArray() }; };
 function laserWatch() {
   let hit = null;
   for (const [, b] of fx.emitters) if (b.hitFull && b.beam.visible && ownerHolds(b.from)) { hit = b.hitFull; break; }
@@ -824,7 +863,7 @@ async function makeSpot(hit, { quiet = false } = {}) {
   vrNote('laser_spot', `${kept.id} ${s.words}`);
   const text = `The owner's laser pointer is resting on: ${s.words} Spot id ${kept.id}. When the owner says this, here or that now, he means this spot. To show it: avatar_spot show; to have the room's maker fix it: avatar_spot refine with his words as he said them.`;
   const item = { type: 'message', role: 'system', content: [{ type: 'input_text', text }] };
-  if (quiet) { if (call?.dc?.readyState === 'open') voiceSay(call, { ...item, content: [{ type: 'input_text', text: `That point is spot ${kept.id} (avatar_spot show or refine).` }] }, null); }
+  if (quiet) { if (call?.dc?.readyState === 'open') voiceSay(call, { ...item, content: [{ type: 'input_text', text: `That point is spot ${kept.id} (avatar_spot show or refine).` }] }, null, { spotNote: true }); }
   else if (call?.dc?.readyState === 'open') voiceSay(call, item, null);
   if (meeting.on) for (const m of meeting.members) if (m.own && m.rt?.open) meeting.send(m, { type: 'conversation.item.create', item });
   return kept;
@@ -1602,6 +1641,7 @@ window.__agentGrip = (side = 'right') => {
 // What the agent holds, room things and things handed over, told to the server so the agent's state says (#4784 172).
 let heldSent = null;
 function postHeld() {
+  if (RENDER) return;  // a video's page holds nothing of the live one's: it emptied the agent's hands (#4784 347)
   const list = [
     ...[...grabs.keys()].map((n) => ({ hand: (stageSet.grabbable(n)?.grip?.bone || 'rightHand') === 'leftHand' ? 'left' : 'right', thing: stageSet.grabbable(n)?.label || n, from: 'room' })),
     ...[...hands.agentHolds].map(([hand, a]) => ({ hand, thing: a.x.prop || a.x.g.label, from: 'owner' })),
@@ -2326,6 +2366,14 @@ $('say').addEventListener('submit', async (e) => {
     speakFlush();
     if (failed) throw new Error(failed);
     if (!bubble) throw new Error(`${status.agent} sent no answer`);
+    // In a voice call the page's own speech is off (one voice at a time), so a reply that came by the chat (a photo
+    // shown, a capture looked at, anything typed) is said by the call's voice too (#4784 350: written, never spoken).
+    if (call?.dc?.readyState === 'open' && bubble.textContent.trim()) {
+      movesForAnswer.ready = true;
+      voiceSay(call, { type: 'message', role: 'system', content: [{ type: 'input_text', text: `Your own answer (written in the chat) to "${text}": ${bubble.textContent.trim()}` }] },
+        { type: 'response.create', response: { instructions: 'Say that answer to them now, out loud, as yourself in the first person and in your own natural speech, keeping every fact; never read out links, ids or file paths.' } }, { answer: true });
+      vrNote('chat_spoken', `${bubble.textContent.trim().length} chars said by the voice`);
+    }
   } catch (err) {
     addMsg('error', err.message);
   } finally {
@@ -2661,9 +2709,20 @@ const askKey = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 // Something for the voice to say: now if it is quiet, else after its own reply ends and the owner has stopped
 // speaking. after: the response to ask for, or null (the item is added; the voice speaks on the next reply).
 // tag: { job } marks a "still on it" filler of that ask, { answer: true } an agent's answer (both may be folded).
+// Text for the voice: no pictures as text (a data: URL or a long base64 run) and at most 20k characters. The agent's
+// answer once carried its selfie, and the call's data channel refused the message as too large (2026-12-06).
+function voiceText(t) {
+  if (typeof t !== 'string') return t;
+  t = t.replace(/data:[a-z]+\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, '[a picture]').replace(/[A-Za-z0-9+/=]{400,}/g, '[data]');
+  return t.length > 20000 ? `${t.slice(0, 20000)} [cut]` : t;
+}
 function voiceSay(c, item, after, tag = {}) {
-  const send = (o) => { if (call === c && c.dc?.readyState === 'open') c.dc.send(JSON.stringify(o)); };
+  if (Array.isArray(item?.content)) item = { ...item, content: item.content.map((x) => (x?.text ? { ...x, text: voiceText(x.text) } : x)) };
+  if (typeof item?.output === 'string') item = { ...item, output: voiceText(item.output) };
+  const send = (o) => { if (call === c && c.dc?.readyState === 'open') { try { c.dc.send(JSON.stringify(o)); } catch (e) { report('voice_send', e.message); } } };
   const go = () => { send({ type: 'conversation.item.create', item }); if (after) send(after); };
+  const kind = tag.point ? 'point' : tag.spotNote ? 'spotNote' : null;
+  if (kind && c.afterReply?.length) { const n = c.afterReply.length; c.afterReply = c.afterReply.filter((x) => !x.tag[kind]); if (c.afterReply.length < n) { c.folded = (c.folded || 0) + n - c.afterReply.length; vrNote('talk_folded', 'an older point still waiting, replaced by the newer one'); } }
   if (c.replying || c.hearing || c.afterReply?.length) { (c.afterReply ||= []).push({ go, item, after, speaks: !!after, tag, send }); flushSay(c); } else { go(); if (after) c.replying = true; }
 }
 // The answers that waited come out as ONE reply (#4784 203: a busy spell held five, then all five played in a row).
@@ -2695,6 +2754,8 @@ function dropFiller(c, job) {
 }
 // Tests: the queue against a stand-in call (never a real one).
 window.__voiceQueue = (c) => { if (!call) call = c; return call === c ? { voiceSay, flushSay, dropFiller, end: () => { if (call === c) call = null; } } : null; };
+window.__queued = () => (call?.afterReply || []).map((x) => [JSON.stringify(x.tag), (x.item?.content?.[0]?.text || "").slice(0, 60)]);
+window.__pointWaits = () => (call?.afterReply || []).filter((x) => x.tag.point).length;
 window.__voiceWaits = () => ({ replying: !!call?.replying, hearing: !!call?.hearing, waiting: call?.afterReply?.length || 0 });
 function askAgent(c, callId, text) {
   const name = status.agent;
@@ -2942,16 +3003,7 @@ vr = new VR({
   onGrab: (i, grip, ray) => hands.grab(i, grip, ray),
   onRelease: (i, grip) => hands.release(grip),
   onUse: (i, grip, on) => hands.use(grip, on),
-  onPoint: (ray) => {
-    const p = pick(ray, { set: stageSet, body: vrm?.scene, agent: status?.agent });
-    if (!p || adventurePoint(p)) return;
-    spotFromRay(ray);
-    // In a headset there is no button to press: the trigger on a room prop uses it (again: stands up).
-    const choices = p.mark ? placeChoices(p.mark) : [];
-    if (choices.length === 1) { choices[0].fn(); return; }  // one thing to do: the trigger does it
-    setPointed(p);
-    if (choices.length) { vrMenu = { mark: p.mark, items: choices }; vr.lastDrawn = ''; }
-  },
+  onPoint: (ray0) => ownerPoint(ray0),
   onEnter: () => {
     vr.floorFor(BACKGROUNDS[state?.background] !== undefined ? state.background : 'picture');
     $(vr.ar ? 'ar' : 'vr').textContent = vr.ar ? 'Exit AR' : 'Exit VR'; if (window.__avatar) { window.__avatar.vr = true; window.__avatar.ar = !!vr.ar; }
