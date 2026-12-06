@@ -137,6 +137,10 @@ pub fn serve(cfg: Config) -> Result<(), String> {
         }
         crate::relay::tunnel_forever(app.cfg.relay.clone(), app.cfg.relay_name.clone(), app.cfg.relay_secret_file.clone(), local);
     }
+    {
+        let app = app.clone();
+        crate::rooms::keep(app.data.clone(), move || app.store.lock().unwrap().state.background.clone());
+    }
     for req in server.incoming_requests() {
         let app = app.clone();
         std::thread::spawn(move || handle(&app, req));
@@ -465,6 +469,23 @@ fn handle(app: &App, req: tiny_http::Request) {
             broadcast(app, json!({ "type": "reload_room", "room": room }));
             send(req, 200, json!({ "ok": true, "room": room, "pages": app.subs.lock().unwrap().len() }))
         }
+        // Reset on the owner's ask (#4784 341): "owner" stands him up and puts him back where he comes into the room,
+        // facing the agent; "room" puts everything away and rebuilds the room; "both".
+        ("POST", "/agent/v1/reset") => {
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            let what = match v["what"].as_str().unwrap_or("owner") { "room" => "room", "both" | "all" => "both", _ => "owner" };
+            let room = app.store.lock().unwrap().state.background.clone();
+            log("reset", what);
+            broadcast(app, json!({ "type": "reset", "what": what }));
+            let pages = app.subs.lock().unwrap().len();
+            let said = match what {
+                "room" => "the room: everything put away and the room rebuilt",
+                "both" => "the room (everything put away, rebuilt) and the owner (stood up, back at the room's way in, facing you)",
+                _ => "the owner: stood up and back at the room's way in, facing you",
+            };
+            send(req, 200, json!({ "ok": pages > 0, "reset": said, "room": room, "pages": pages }))
+        }
         ("POST", "/agent/v1/use") => room_use(app, req),
         ("POST", "/agent/v1/wear") | ("POST", "/api/wear") => wear(app, req),
         ("POST", "/agent/v1/grab") | ("POST", "/api/grab") => grab(app, req),
@@ -472,6 +493,9 @@ fn handle(app: &App, req: tiny_http::Request) {
         // Captures (#4784 165-170): the page keeps photos and videos; the agent lists, fetches, deletes and asks.
         // Laser spots (2026-12-06): where the owner's laser rests; the agent reads them and has them refined.
         ("POST", "/api/spots") => spot_add(app, req),
+        // Rooms been in (#4784 335/338): time and visits per room, and the owner's favourites.
+        ("GET", "/agent/v1/rooms") => send(req, 200, rooms_report(app)),
+        ("POST", "/agent/v1/rooms/favourite") => rooms_favourite(app, req),
         ("GET", "/agent/v1/spots") => send(req, 200, json!({ "spots": crate::spots::list(&app.data) })),
         ("GET", p) if p.starts_with("/agent/v1/spots/") => match crate::spots::get(&app.data, p.trim_start_matches("/agent/v1/spots/")) {
             Some(s) => send(req, 200, s),
@@ -1007,6 +1031,39 @@ fn patch_state(app: &App, mut req: tiny_http::Request) {
     broadcast(app, json!({ "type": "state" }));
     let v = public_state(app);
     send(req, 200, v)
+}
+
+fn room_titles(app: &App) -> Vec<(String, String)> {
+    store::set_ids(&app.data).into_iter().map(|id| {
+        let t = store::set_json(&app.data, &id).and_then(|v| v["title"].as_str().map(String::from)).unwrap_or_default();
+        (id, t)
+    }).collect()
+}
+
+fn rooms_report(app: &App) -> Value {
+    crate::rooms::report(&crate::rooms::current(&app.data), &room_titles(app))
+}
+
+/// {room?: id or title (else the room showing), favourite: bool (default true)}
+fn rooms_favourite(app: &App, mut req: tiny_http::Request) {
+    let v = match read_json(&mut req) {
+        Ok(v) => v,
+        Err(e) => return err(req, 400, &e),
+    };
+    let asked = v["room"].as_str().unwrap_or("").trim().to_string();
+    let room = if asked.is_empty() || asked == "here" || asked == "current" {
+        app.store.lock().unwrap().state.background.clone()
+    } else {
+        let all = room_titles(app);
+        match all.iter().find(|(id, t)| id == &asked || t.eq_ignore_ascii_case(&asked)).or_else(|| all.iter().find(|(id, t)| t.to_lowercase().contains(&asked.to_lowercase()) || id.contains(&asked.to_lowercase()))) {
+            Some((id, _)) => id.clone(),
+            None => return err(req, 404, &format!("no room {asked:?}: one of {:?}", all.iter().map(|(i, _)| i).collect::<Vec<_>>())),
+        }
+    };
+    let on = v["favourite"].as_bool().unwrap_or(true);
+    crate::rooms::favourite(&app.data, &room, on);
+    log("room favourite", &format!("{room} {on}"));
+    send(req, 200, json!({ "ok": true, "room": room, "favourite": on }))
 }
 
 /// The agent shows a feeling for a moment. It goes straight to whoever has the page open.
@@ -2020,6 +2077,7 @@ fn events(app: &App, req: tiny_http::Request, session: String) {
     };
     let (tx, rx) = channel();
     app.subs.lock().unwrap().push(tx);
+    let _open = crate::rooms::Open::new();
     let mut s = Stream::open(req);
     if !s.chunk(": connected\n\n") {
         return;
@@ -2547,7 +2605,7 @@ mod tests {
 
     #[test]
     fn the_agent_key_reaches_only_its_own_routes() {
-        for p in ["/agent/v1/state", "/agent/v1/expression", "/agent/v1/gesture", "/agent/v1/room/reload", "/agent/v1/avatars", "/agent/v1/animations", "/agent/v1/video", "/agent/v1/props", "/agent/v1/sets", "/agent/v1/clip-info", "/agent/v1/stage-key", "/agent/v1/use", "/agent/v1/wear", "/agent/v1/grab"] {
+        for p in ["/agent/v1/state", "/agent/v1/expression", "/agent/v1/gesture", "/agent/v1/room/reload", "/agent/v1/reset", "/agent/v1/avatars", "/agent/v1/animations", "/agent/v1/video", "/agent/v1/props", "/agent/v1/sets", "/agent/v1/clip-info", "/agent/v1/stage-key", "/agent/v1/use", "/agent/v1/wear", "/agent/v1/grab"] {
             assert_eq!(access("POST", p), Access::AgentKey);
         }
         for p in ["/api/sessions", "/api/password", "/api/logout"] {

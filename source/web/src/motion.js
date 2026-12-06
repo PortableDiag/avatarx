@@ -635,6 +635,7 @@ export class Motion {
     if (this.clip) active.push({ name: this.clip.name, weight: clipWeight, t: this.clip.t % this.clip.duration });
     if (!this.propsClipOnly && this.talkName && this.talkSample) active.push({ name: this.talkName, weight: this.talkW, t: this.talkT });
     if (!this.propsClipOnly && this.idleOn && this.idleName) active.push({ name: this.idleName, weight: 1 - clipWeight - this.talkW, t: this.idleT });
+    this.lastActive = active;
     try { this.props.update(active, dt); } catch (err) { if (window.__propErr !== err.message) { window.__propErr = err.message; console.warn('props:', err.stack || err.message); } }  // a prop never stops the body
     this.pole.visible = !!this.clip?.pole && !this.roomPole && !this.props.replacesPole(this.clip.name);  // a room's own pole stands in for it
     // A standing clip plays as it was made: nothing in code moves the body over it.
@@ -669,13 +670,23 @@ export class Motion {
     if (this.thinking > 0.01 && life > 0.5) this.blend(THINK, this.thinking * 0.9);
 
     // 6. Looking at you, before a gesture so that a nod still reads.
-    const yaw = THREE.MathUtils.clamp(look.x, -1, 1) * 0.5;
+    // In VR the yaw comes as an angle from the body's own facing (look.yaw), up to about 75 degrees: head, then neck,
+    // then the upper body. It holds through the seated and talk loops (life is 0 there: the head stayed ahead while
+    // the owner sat beside it, #4784 332); only a playing clip fades it.
+    const vrYaw = typeof look.yaw === 'number';
+    const yaw = vrYaw ? THREE.MathUtils.clamp(look.yaw, -1.3, 1.3) : THREE.MathUtils.clamp(look.x, -1, 1) * 0.5;
     const pitch = THREE.MathUtils.clamp(-look.y, -0.45, 1) * 0.28; // mostly level: little looking up
     const k = Math.min(1, dt * 5);
     this.headYaw += (yaw - this.headYaw) * k;
     this.headPitch += (pitch - this.headPitch) * k;
-    this.add('head', [this.headPitch * life * 0.8, this.headYaw * life * 0.8, 0]);
-    this.add('neck', [this.headPitch * life * 0.2, this.headYaw * life * 0.2, 0]);
+    const lookLife = vrYaw ? (1 - clipWeight) : life;
+    this.add('head', [this.headPitch * lookLife * 0.8, this.headYaw * lookLife * (vrYaw ? 0.6 : 0.8), 0]);
+    this.add('neck', [this.headPitch * lookLife * 0.2, this.headYaw * lookLife * 0.2, 0]);
+    if (vrYaw) {
+      const body = Math.sign(this.headYaw) * Math.max(0, Math.abs(this.headYaw) - 0.5) * 0.6 * lookLife;
+      this.add('chest', [0, body + this.headYaw * 0.1 * lookLife, 0]);
+      this.add('spine', [0, body * 0.5, 0]);
+    }
 
     // A small unprompted movement now and then, unless something else is going on.
     if (!this.fidget && !this.gesture && !this.clip && !this.idleOn && !this.thinkingOn && level < 0.02) {

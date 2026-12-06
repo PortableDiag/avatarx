@@ -81,6 +81,12 @@ export class VR {
     this.panel.userData.ui = true;
     this.panel.position.set(0.95, 1.3, 0.55);
     this.panel.lookAt(0, 1.3, 1.5);
+    // The handle (#4784 328): a bar under the menu to take it by, lit when a hand or a ray is on the menu.
+    const bar = new THREE.Mesh(new THREE.CapsuleGeometry(0.018, 0.28, 4, 12).rotateZ(Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0x64748b }));
+    bar.position.set(0, -PANEL_H / 2 - 0.045, 0.005);
+    bar.userData.ui = true;
+    this.panel.add(bar);
+    this.handle = bar;
     this.world.add(this.panel);
   }
 
@@ -98,7 +104,7 @@ export class VR {
       // The grip button: take a thing (onGrab), let go of it (onRelease).
       // On the menu, the grip takes the menu itself: it moves with your hand until you let go (#4784 313).
       con.addEventListener('squeezestart', () => {
-        if (!this.panelHeld && this.hit(con)) { this.panelHeld = { con, home: this.panel.parent }; this.panelGo = null; con.attach(this.panel); this.buzz(i, 0.3, 30); return; }
+        if (!this.panelHeld && this.onPanel(con, i)) { this.panelHeld = { con, home: this.panel.parent }; this.panelGo = null; con.attach(this.panel); this.buzz(i, 0.3, 30); return; }
         this.onGrab?.(i, this.gripOf(i), this.rayFrom(con));
       });
       con.addEventListener('squeezeend', () => {
@@ -203,6 +209,21 @@ export class VR {
     r.ray.origin.setFromMatrixPosition(con.matrixWorld);
     r.ray.direction.set(0, 0, -1).applyMatrix4(m);
     return r;
+  }
+
+  // Is this hand on the menu: its ray on the menu or the handle anywhere (not only on a button), or the hand
+  // itself within 15 cm of either (#4784 328: the grip took the menu only when the ray sat on a button).
+  onPanel(con, i) {
+    const m = new THREE.Matrix4().extractRotation(con.matrixWorld);
+    this.raycaster.ray.origin.setFromMatrixPosition(con.matrixWorld);
+    this.raycaster.ray.direction.set(0, 0, -1).applyMatrix4(m);
+    if (this.raycaster.intersectObjects([this.panel, this.handle], false).length) return true;
+    const g = this.gripOf(i);
+    if (!g) return false;
+    const at = new THREE.Vector3().setFromMatrixPosition(g.matrixWorld);
+    const local = this.panel.worldToLocal(at.clone());
+    const near = Math.abs(local.z) < 0.15 && Math.abs(local.x) < PANEL_W / 2 + 0.1 && local.y < PANEL_H / 2 + 0.1 && local.y > -PANEL_H / 2 - 0.15;
+    return near;
   }
 
   hit(con) {
@@ -416,6 +437,9 @@ export class VR {
     this.move(dt);
     this.hover = null;
     for (const c of this.controllers) { const h = this.hit(c); if (h) this.hover = h; }
+    const lit = this.panelHeld || this.controllers.some((c, i) => this.onPanel(c, i));
+    this.handle.material.color.setHex(this.panelHeld ? 0x22d3ee : lit ? 0xe2e8f0 : 0x64748b);
+    this.handle.scale.setScalar(lit ? 1.25 : 1);
     this.followPanel(dt);
     this.draw();
     this.turn(dt);

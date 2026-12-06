@@ -17,6 +17,50 @@ function kindOf(label) {
   return { bounce: 0.35, gravity: 1, drag: 0.05, ball: false };
 }
 
+// A thing with no placement of its own, held as gripped (#4784 329: it sat at its built angle, "perpendicular to
+// the hand"): the forearm-to-hand line is the fingers' way; a gun or a pointer lies along it, its top to the thumb;
+// anything else lies across the palm through the fist (its long side along the thumb's way), in the palm's middle.
+function gripInHand(bone, holder, node, side) {
+  const wp = (o) => o.getWorldPosition(new THREE.Vector3());
+  const at = wp(bone);
+  const fingers = bone.parent ? at.clone().sub(wp(bone.parent)).normalize() : new THREE.Vector3(1, 0, 0);
+  const thumbBone = bone.children.find((k) => /thumb/i.test(k.name));
+  let thumb = thumbBone ? wp(thumbBone).sub(at) : new THREE.Vector3(0, 1, 0);
+  thumb.addScaledVector(fingers, -thumb.dot(fingers)).normalize();
+  if (thumb.lengthSq() < 1e-6) thumb.set(0, 1, 0);
+  const palm = new THREE.Vector3().crossVectors(fingers, thumb).normalize();
+  // The thing's own axes, in its own space: its aim (a muzzle or emitter) or its longest side.
+  node.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(node);
+  const size = box.getSize(new THREE.Vector3());
+  const aimer = muzzleOf(node) || emitterOf(node);
+  const q0 = node.getWorldQuaternion(new THREE.Quaternion()), inv = q0.clone().invert();
+  let want;
+  if (aimer) {
+    const aim = aimOf(aimer, node).applyQuaternion(inv);      // in the thing's space
+    const up = new THREE.Vector3(0, 1, 0);
+    up.addScaledVector(aim, -up.dot(aim)).normalize();
+    // Its (aim, up) to the hand's (fingers, thumb).
+    const from = new THREE.Matrix4().makeBasis(aim, up, new THREE.Vector3().crossVectors(aim, up));
+    const to = new THREE.Matrix4().makeBasis(fingers, thumb, new THREE.Vector3().crossVectors(fingers, thumb));
+    want = new THREE.Quaternion().setFromRotationMatrix(to.multiply(from.invert()));
+  } else {
+    const long = size.x >= size.y && size.x >= size.z ? new THREE.Vector3(1, 0, 0) : size.y >= size.z ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(0, 0, 1);
+    want = new THREE.Quaternion().setFromUnitVectors(long.applyQuaternion(q0).applyQuaternion(inv).normalize(), thumb);
+  }
+  // The palm's middle: a little toward the fingers and off the palm side.
+  const mid = at.clone().addScaledVector(fingers, 0.07).addScaledVector(palm, side === 'left' ? 0.03 : -0.03);
+  const P = new THREE.Matrix4().compose(mid, want, new THREE.Vector3(1, 1, 1));
+  const local = holder.parent.matrixWorld.clone().invert().multiply(P);
+  const p = new THREE.Vector3(), q = new THREE.Quaternion(), sc = new THREE.Vector3();
+  local.decompose(p, q, sc);
+  holder.position.copy(p); holder.quaternion.copy(q);
+  // Its middle into the palm, not its origin.
+  holder.updateMatrixWorld(true);
+  const c = new THREE.Box3().setFromObject(node).getCenter(new THREE.Vector3());
+  holder.position.add(holder.parent.worldToLocal(mid.clone()).sub(holder.parent.worldToLocal(c)));
+}
+
 export class Hands {
   // h: { set, agentNode(name) -> its node while the agent holds it, fromAgent(name), toAgent(name), agentAt() -> world
   //      position of the agent's chest or null, took(name), buzz(i) }
@@ -264,11 +308,11 @@ export class Hands {
       holder.position.fromArray(at.position); holder.rotation.set(...at.rotation, 'XYZ'); holder.scale.setScalar(at.scale);
       x.node.position.set(0, 0, 0); x.node.quaternion.identity(); x.node.scale.setScalar(1);
     } else {
-      holder.position.set(side === 'left' ? 0.02 : -0.02, -0.03, 0.05);
       x.node.position.set(0, 0, 0); x.node.quaternion.identity();
       wrap.updateMatrixWorld(true);
       const bs = holder.getWorldScale(new THREE.Vector3());
       x.node.scale.set(ws.x / bs.x, ws.y / bs.y, ws.z / bs.z);
+      gripInHand(bone, holder, x.node, side);
     }
     this.agentHolds.set(side, { x, t: 0, wrap });
     this.changed();
@@ -360,6 +404,16 @@ export class Hands {
       if (k.gravity < 0 && p.y > 6) landed = true;
       if (landed || f.t > (k.gravity < 0 ? 30 : 10)) { f.rest = 0.001; f.v.set(0, 0, 0); }
       f.node.position.copy(f.node.parent.worldToLocal(p));
+      // The floor holds the thing's own bottom, not its origin: a store prop's model hangs below its origin, and in a
+      // 360 room (a painted dome, no floor mesh) the boombox sank through the ground (#4784 336).
+      f.node.updateMatrixWorld(true);
+      const low = new THREE.Box3().setFromObject(f.node).min.y;
+      if (low < 0 && k.gravity >= 0) {
+        p.y -= low;
+        f.node.position.copy(f.node.parent.worldToLocal(p));
+        if (f.v.y < 0) { f.v.y = -f.v.y * k.bounce; f.v.x *= 0.7; f.v.z *= 0.7; }
+        if (f.v.length() < 0.5) { f.rest = Math.max(f.rest, 0.001); f.v.set(0, 0, 0); }
+      }
       if (f.rest === 0 && f.spin.lengthSq() > 1e-4) {
         const q = new THREE.Quaternion().setFromAxisAngle(f.spin.clone().normalize(), f.spin.length() * dt);
         f.node.quaternion.premultiply(q);

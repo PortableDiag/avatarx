@@ -36,6 +36,28 @@ export function aimOf(node, root = null) {
   return new THREE.Vector3(0, 0, -1).applyQuaternion(q).normalize();
 }
 
+// Bones by their usual names and how thick the body is round them (m).
+const BONES = [[/head$/i, 0.12], [/neck/i, 0.07], [/upperchest|chest$/i, 0.16], [/spine$/i, 0.15], [/hips$/i, 0.16],
+  [/upperarm/i, 0.06], [/lowerarm|forearm/i, 0.05], [/hand$/i, 0.06], [/upperleg|thigh/i, 0.09], [/lowerleg|calf|shin/i, 0.07], [/foot$/i, 0.07]];
+const _c = new THREE.Vector3(), _p = new THREE.Vector3();
+function boneHit(ray, body, far) {
+  let best = null;
+  body.traverse((o) => {
+    if (!o.isBone) return;
+    const r = BONES.find(([re]) => re.test(o.name))?.[1];
+    if (!r) return;
+    o.getWorldPosition(_c);
+    // The sphere round the bone's middle (to its first child), or round its head end.
+    const kid = o.children.find((k) => k.isBone);
+    if (kid && r < 0.1) _c.add(kid.getWorldPosition(_p)).multiplyScalar(0.5);
+    const at = ray.intersectSphere(new THREE.Sphere(_c.clone(), r), _p);
+    if (!at) return;
+    const d = at.distanceTo(ray.origin);
+    if (d < far && (!best || d < best.distance)) best = { distance: d, point: at.clone(), object: o, face: null, faceIndex: null };
+  });
+  return best;
+}
+
 // Shown: every parent visible up to the scene.
 function shown(o, scene) {
   for (let p = o; p; p = p.parent) { if (!p.visible) return false; if (p === scene) return true; }
@@ -114,16 +136,32 @@ export class Fx {
   }
 
   // What a ray from here meets first, leaving out the thing it came from, the fx and anything hidden or headset-only.
+  // A skinned body is met on spheres round its bones, never triangle by triangle: that cost 45 ms a frame for one
+  // agent, and the beam trailed the hand at a few frames a second (#4784 326). Rooms and things stay exact.
   cast(from, dir, far, skip) {
     this.ray.set(from, dir); this.ray.far = far;
     this.ray.layers.enableAll();
-    const targets = this.h.targets().filter(Boolean);
-    for (const h of this.ray.intersectObjects(targets, true)) {
+    const meshes = [], bodies = [], seen = new Set();
+    for (const t of this.h.targets()) {
+      if (!t || seen.has(t)) continue;
+      seen.add(t);
+      t.traverse((o) => {
+        if (o.isSkinnedMesh) { if (!bodies.includes(t)) bodies.push(t); return; }
+        if (o.isMesh || o.isPoints || o.isLine) meshes.push(o);
+      });
+    }
+    let best = null;
+    for (const h of this.ray.intersectObjects(meshes, false)) {
       let o = h.object, ok = true;
       for (let p = o; p; p = p.parent) { if (p === skip || p.userData?.fx || p.userData?.ui) { ok = false; break; } }
-      if (ok && shown(o, this.h.scene)) return h;
+      if (ok && shown(o, this.h.scene)) { best = h; break; }
     }
-    return null;
+    for (const b of bodies) {
+      if (b === skip || !shown(b, this.h.scene)) continue;
+      const h = boneHit(this.ray.ray, b, best ? best.distance : far);
+      if (h) best = h;
+    }
+    return best;
   }
 
   update(dt) {

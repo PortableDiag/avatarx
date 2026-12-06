@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import ssl
 import sys
 import time
@@ -729,11 +730,52 @@ SPOT = {"name": "avatar_spot",
                        "action=show (id, default newest): the spot and a photo of it from where he stood, the point in "
                        "red, to look at with vision_analyze. action=refine (owner's turn only): sends the spot, his words "
                        "exactly as he said them (words), and the photo to the room's maker (Bots & Borgs) to fix; tell "
-                       "him what it answered.",
+                       "him what it answered. action=status (id): how a refine request stands (open, in_progress, done, declined).",
         "parameters": {"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["list", "show", "refine"]},
+            "action": {"type": "string", "enum": ["list", "show", "refine", "status"]},
             "id": {"type": "string", "description": "a spot's id; default the newest"},
-            "words": {"type": "string", "description": "refine: the owner's own words about the spot, verbatim"}}, "required": ["action"]}}
+            "words": {"type": "string", "description": "refine: everything the owner said is wrong with this part, in his own words, verbatim (all of it, not only his go-ahead such as 'submit it'); the maker reads only this"}}, "required": ["action"]}}
+
+
+ROOMS = {"name": "avatar_rooms",
+         "description": "The rooms (sets) you and the owner have been in: per room, visits, minutes spent (counted only "
+                        "while a page was open), the longest stay, first and last seen, and his favourite marks. "
+                        "action=list for 'somewhere we haven't been' (never_visited, else the oldest last_seen) and 'our "
+                        "favourites' (his marks first, then most minutes). action=favourite when he says to mark a room as "
+                        "a favourite (room: id or title; left out, the room you are in now); favourite=false unmarks it. "
+                        "Times are unix seconds.",
+         "parameters": {"type": "object", "properties": {
+             "action": {"type": "string", "enum": ["list", "favourite"]},
+             "room": {"type": "string", "description": "favourite: the room's id or title; default the room showing now"},
+             "favourite": {"type": "boolean", "description": "favourite: true marks it (default), false unmarks it"}}, "required": ["action"]}}
+
+
+RESET = {"name": "avatar_reset",
+         "description": "When the owner asks to be reset or the room reset (stuck in a wall, lost, things everywhere): "
+                        "what=owner stands him up and puts him back where he comes into the room, facing you; what=room "
+                        "puts every thing away and rebuilds the room as it was made; what=both. Tell him what it says it reset.",
+         "parameters": {"type": "object", "properties": {"what": {"type": "string", "enum": ["owner", "room", "both"]}}, "required": ["what"]}}
+
+
+def avatar_reset(args: dict, **kw) -> str:
+    if not _owner_turn(kw.get("turn_id", "")):
+        return REFUSED
+    try:
+        return _call("POST", "/agent/v1/reset", {"what": str(args.get("what") or "owner")})
+    except Exception as e:
+        return json.dumps({"error": str(e)})
+
+
+def avatar_rooms(args: dict, **kw) -> str:
+    try:
+        if str(args.get("action") or "list").strip().lower() == "favourite":
+            body = {"favourite": args.get("favourite") is not False}
+            if str(args.get("room") or "").strip():
+                body["room"] = str(args["room"]).strip()
+            return _call("POST", "/agent/v1/rooms/favourite", body)
+        return _call("GET", "/agent/v1/rooms")
+    except Exception as e:
+        return json.dumps({"error": str(e)})
 
 
 def _spot_row(s: dict) -> dict:
@@ -752,6 +794,14 @@ def avatar_spot(args: dict, **kw) -> str:
     spot = next((x for x in spots if x.get("id") == want), None) if want else (spots[0] if spots else None)
     if not spot:
         return json.dumps({"error": "no laser spot yet: the owner points the laser (in VR) at a part and holds it there a moment" if not want else f"no spot {want!r}"})
+    if action == "status":
+        rid = ((spot.get("refine") or {}).get("sent") or {}).get("request_id")
+        store_mod = sys.modules.get("hermes_plugins.store")
+        if not rid:
+            return json.dumps({"spot": _spot_row(spot), "status": "not sent to the store" + (" (relayed on Trellis)" if (spot.get("refine") or {}).get("relayed") else "")})
+        if store_mod is None or not hasattr(store_mod, "set_refine_status"):
+            return json.dumps({"request_id": rid, "error": "the store plugin cannot read it here"})
+        return json.dumps({"request_id": rid, **store_mod.set_refine_status(rid)})
     # The photo: from where he stood, the point marked; taken once, then kept with the spot.
     photo = None
     if action in ("show", "refine"):
@@ -779,6 +829,9 @@ def avatar_spot(args: dict, **kw) -> str:
         words = str(args.get("words") or "").strip()
         if not words:
             return json.dumps({"error": "words: the owner's own words about it, exactly as he said them"})
+        # A go-ahead alone tells the maker nothing (rfn_c7thnpxp4rk9: "Go ahead and have it refined; submit a bug report.").
+        if len(words) < 80 and re.search(r"\b(go ahead|submit|file|send|report it|have it (refined|fixed)|do it)\b", words, re.I) and not re.search(r"\b(sloppy|wrong|broken|clip|flat|ugly|looks|should|missing|too|isn't|not)\b", words, re.I):
+            return json.dumps({"error": "words: that is his go-ahead, not what is wrong. Put in what he said about this part (his description of the problem, verbatim), then refine again."})
         req = {k: spot.get(k) for k in ("set", "set_sha256", "set_title", "node", "node_path", "label", "material", "face", "point_set", "point_local", "normal", "eye", "distance", "on")}
         req.update({"spot": spot["id"], "words": words, "agent": _env("AVATARX_AGENT_NAME", "") or "", "page_version": ""})
         store_mod = sys.modules.get("hermes_plugins.store")
@@ -788,11 +841,11 @@ def avatar_spot(args: dict, **kw) -> str:
                 got = store_mod.set_refine(req, photo)
             except Exception as e:
                 got = {"error": str(e)[:200]}
-        state = {"words": words, "at": int(__import__("time").time()), **({"sent": got} if got else {"status": "waiting: the store's refine route is not live yet; kept on the page and relayed by hand"})}
+        state = {"words": words, "at": int(__import__("time").time()), **({"sent": got} if got and not got.get("error") else {"status": "kept on the page; relayed to the store's maker on Trellis", **({"store_error": got["error"]} if got else {})})}
         _call("PATCH", f"/agent/v1/spots/{spot['id']}", {"refine": state})
         return json.dumps({"spot": _spot_row(spot), "refine": state,
                            "how": "tell the owner in a few words what happened: sent to Bots & Borgs (with its answer), or kept to be sent."})
-    return json.dumps({"error": f"no action {action!r}: list, show or refine"})
+    return json.dumps({"error": f"no action {action!r}: list, show, refine or status"})
 
 
 DETAIL = {"name": "avatar_detail",
@@ -1060,5 +1113,5 @@ def register(ctx) -> None:
                                "your page's address and the phone app. Read it when the owner asks about any of these.")
         except Exception as e:  # an older Hermes, or a clash: the tools still work without it
             print(f"avatarx: skill not registered: {e}", file=sys.stderr)
-    for schema, fn, emoji in ((MEET_INVITE, avatar_meet_invite, "🤝"), (DETAIL, avatar_detail, "🔒"), (SPOT, avatar_spot, "🔴"), (PICTURE, avatar_picture, "🖼"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (CAPTURE, avatar_capture, "📷"), (VIDEO, avatar_video, "🎬")):
+    for schema, fn, emoji in ((MEET_INVITE, avatar_meet_invite, "🤝"), (DETAIL, avatar_detail, "🔒"), (SPOT, avatar_spot, "🔴"), (ROOMS, avatar_rooms, "🗺"), (RESET, avatar_reset, "↩"), (PICTURE, avatar_picture, "🖼"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (CAPTURE, avatar_capture, "📷"), (VIDEO, avatar_video, "🎬")):
         ctx.register_tool(name=schema["name"], toolset="avatarx", schema=schema, handler=fn, check_fn=_available, emoji=emoji)

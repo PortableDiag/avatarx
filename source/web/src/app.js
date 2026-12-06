@@ -19,7 +19,7 @@ import { pick, pointingWords, marker } from './pick.js';
 import { Adventure } from './adventure.js';
 import { Film } from './film.js';
 import { Hands } from './hands.js';
-import { Fx } from './fx.js';
+import { Fx, muzzleOf, emitterOf, aimOf } from './fx.js';
 import { TOYS, makeToy } from './toys.js';
 import { loadModel } from './props.js';
 import { Shooter } from './capture.js';
@@ -734,6 +734,27 @@ function takePointing() {
   return (p ? pointingWords(p) + ' ' : '') + (l ? `(The owner's laser is on: ${l.words} Spot ${l.id}.) ` : '');
 }
 
+// A thing handed to the agent fires on its fire clip too (#4784 330: the blaster worked in the owner's hand, never in
+// hers): the clip's own copy stays away while her hand is full, so the shot comes from what she holds, at the
+// clip's fire times (from the pack's placement for that clip, else 0.1 s in).
+const heldFire = new Map();
+function agentHeldFire(dt) {
+  const P = motion?.props;
+  if (!P?.fireCheck) return;
+  const by = (motion.lastActive || []).find((a) => a.weight > 0.25 && /(^|[-_])(fire|shoot|shot)([-_]|$)/i.test(a.name));
+  for (const [side, a] of hands.agentHolds) {
+    const n = a.x.node;
+    if (!muzzleOf(n)) continue;
+    let st = heldFire.get(n);
+    if (!st) { st = { obj: n }; heldFire.set(n, st); }
+    if (!by) { st.fireT = null; continue; }
+    const at = P.list.map((p) => P.placementFor(p, by.name)).find((x) => x?.fire_at || x?.prop_anim?.at) || {};
+    P.fireCheck(st, at, by, dt);
+  }
+  for (const n of heldFire.keys()) if (![...hands.agentHolds.values()].some((a) => a.x.node === n)) heldFire.delete(n);
+}
+window.__agentFireNow = (name = 'blaster-fire') => { const P = motion?.props; const st = { obj: hands.agentHolds.get('right')?.x.node }; if (!st.obj) return null; const before = fx.fired; let t = 0; while (t < 1) { t += 1 / 60; P.fireCheck(st, {}, { name, t }, 1 / 60); } return fx.fired - before; };
+
 // The laser as a pointer (the owner's ask, 2026-12-06): where the beam of a laser in the owner's hand rests for
 // 0.6 s on one part, that part is a spot: the node path in the set's own names, its label, the material, the face,
 // the point in set and node space, the normal. Kept on the server (the agent reads /agent/v1/spots) and told to the
@@ -784,7 +805,17 @@ function spotOf(hit) {
   spot.words = `${what}${spot.material ? `, material ${spot.material}` : ''}${spot.point_set ? `, at ${spot.point_set.join(' ')} in the room ${spot.set}` : ''}, ${spot.distance} m from the owner.`;
   return spot;
 }
-async function makeSpot(hit) {
+// The trigger's point is a spot too (2026-12-06: the owner pointed the controller's own ray at the frosted glass,
+// not the laser toy, and the agent had no spot to file): the first shown part of the room or a body on that ray.
+function spotFromRay(ray) {
+  const targets = [stageSet.world, vrm?.scene].filter(Boolean);
+  for (const h of ray.intersectObjects(targets, true)) {
+    let ok = true;
+    for (let o = h.object; o; o = o.parent) { if (!o.visible || o.userData?.fx || o.userData?.ui) { ok = false; break; } }
+    if (ok) { makeSpot(h, { quiet: true }).catch((e) => report('spot', e.message)); return; }
+  }
+}
+async function makeSpot(hit, { quiet = false } = {}) {
   const s = spotOf(hit);
   const kept = await api('POST', '/api/spots', s);
   laser.spot = { ...kept, object: hit.object, point: hit.point.clone(), eyeW: new THREE.Vector3().setFromMatrixPosition((renderer.xr.isPresenting ? renderer.xr.getCamera() : camera).matrixWorld), t: performance.now() };
@@ -793,7 +824,8 @@ async function makeSpot(hit) {
   vrNote('laser_spot', `${kept.id} ${s.words}`);
   const text = `The owner's laser pointer is resting on: ${s.words} Spot id ${kept.id}. When the owner says this, here or that now, he means this spot. To show it: avatar_spot show; to have the room's maker fix it: avatar_spot refine with his words as he said them.`;
   const item = { type: 'message', role: 'system', content: [{ type: 'input_text', text }] };
-  if (call?.dc?.readyState === 'open') voiceSay(call, item, null);
+  if (quiet) { if (call?.dc?.readyState === 'open') voiceSay(call, { ...item, content: [{ type: 'input_text', text: `That point is spot ${kept.id} (avatar_spot show or refine).` }] }, null); }
+  else if (call?.dc?.readyState === 'open') voiceSay(call, item, null);
   if (meeting.on) for (const m of meeting.members) if (m.own && m.rt?.open) meeting.send(m, { type: 'conversation.item.create', item });
   return kept;
 }
@@ -815,7 +847,7 @@ function spotCamera(id) {
 }
 window.__laserSpot = () => laser.spot && { id: laser.spot.id, words: laser.spot.words, node: laser.spot.node, node_path: laser.spot.node_path, point_set: laser.spot.point_set, on: laser.spot.on, material: laser.spot.material };
 $('pointing-x').addEventListener('click', () => setPointed(null));
-window.__pointAt = (x, y) => { pointRay.setFromCamera(new THREE.Vector2(x, y), camera); const p = pick(pointRay, { set: stageSet, body: vrm?.scene, agent: status?.agent }); if (p && !adventurePoint(p)) setPointed(p); return p; };  // tests too
+window.__pointAt = (x, y) => { pointRay.setFromCamera(new THREE.Vector2(x, y), camera); const p = pick(pointRay, { set: stageSet, body: vrm?.scene, agent: status?.agent }); if (p && !adventurePoint(p)) { setPointed(p); spotFromRay(pointRay); } return p; };  // tests too
 {
   let down = null;
   canvas.addEventListener('pointerdown', (e) => { down = { x: e.clientX, y: e.clientY, t: performance.now() }; });
@@ -1225,6 +1257,7 @@ function animate() {
     motion.props.onLoad = (o) => fx.watch(o);
     for (const h of motion.props.held.values()) if (h.obj) fx.watch(h.obj);
   }
+  agentHeldFire(dt);
   fx.update(dt);
   laserWatch(dt);
   shooter.update();
@@ -1243,7 +1276,12 @@ function animate() {
       const faced = vrm.humanoid?.getNormalizedBoneNode('head')?.getWorldPosition(new THREE.Vector3());
       lookTarget.position.copy(head);
       const d = faced ? head.clone().sub(faced) : new THREE.Vector3(0, 0, 1);
-      look = { x: Math.atan2(d.x, d.z) * 1.6, y: Math.atan2(d.y, Math.hypot(d.x, d.z)) * 2 };
+      // Where you are from the way the body faces (seated on a sofa it faces the room, not +Z): beside it on the
+      // same couch is 70-90 degrees round (#4784 332: it talked straight ahead).
+      const fwd = new THREE.Vector3(0, 0, 1).applyQuaternion(vrm.scene.getWorldQuaternion(new THREE.Quaternion()));
+      let side = Math.atan2(d.x, d.z) - Math.atan2(fwd.x, fwd.z);
+      side = Math.atan2(Math.sin(side), Math.cos(side));
+      look = { x: Math.atan2(d.x, d.z) * 1.6, y: Math.atan2(d.y, Math.hypot(d.x, d.z)) * 2, yaw: lookOn && Math.abs(side) < 2.2 ? side : 0 };
     } else {
       // Follow the pointer while it moves, gently, then settle back to looking ahead.
       const fresh = THREE.MathUtils.clamp(1 - (now - lastPointer - 2500) / 1500, 0, 1);
@@ -1529,7 +1567,8 @@ const hands = new Hands({
     const p = (state?.props || []).find((q) => q.name === x.prop);
     const names = Object.keys(p?.clips || {});
     const main = names.find((n) => !/-(in|out|once)$/.test(n));
-    if (!main || !renderer.xr.isPresenting || !ownerBody.vrm) return false;
+    // Seated or already in a move, the body keeps its pose (the prop still fires): no move to try, no note each pull.
+    if (!main || !renderer.xr.isPresenting || !ownerBody.vrm || ownerBody.seat || ownerBody.acting) return false;
     const clip = names.includes(`${main}-once`) ? `${main}-once` : main;
     const place = p.clips[clip] || p.clips[main];
     ownerBody.act(clip, x.node, place).then((ok) => vrNote('owner_act', `${x.prop}: ${clip}${ok ? '' : ' (did not play)'}`));
@@ -1549,6 +1588,17 @@ const hands = new Hands({
   fx: (o) => fx.fire(o) || fx.toggle(o),
 });
 window.__hands = () => hands.snapshot();
+window.__handsObj = hands;
+window.__agentHead = () => { const h = vrm?.humanoid?.getRawBoneNode('head'); if (!h) return null; const q = h.getWorldQuaternion(new THREE.Quaternion()); const sq = vrm.scene.getWorldQuaternion(new THREE.Quaternion()); const rest = vrm.humanoid.getNormalizedBoneNode('head').getWorldQuaternion(new THREE.Quaternion()); return { at: h.getWorldPosition(new THREE.Vector3()), fwd: new THREE.Vector3(0, 0, 1).applyQuaternion(rest) }; };
+window.__passToAgent = (i = 1) => { const g = vr.gripOf(i), x = hands.held.get(g); if (!x) return false; hands.held.delete(g); hands.catchBy(hands.loose.find((l) => l.node === x.node)); return true; };
+window.__agentGrip = (side = 'right') => {
+  const a = hands.agentHolds.get(side); if (!a) return null;
+  const bone = a.wrap.parent, n = a.x.node, aimer = muzzleOf(n) || emitterOf(n);
+  const wp = (o) => o.getWorldPosition(new THREE.Vector3());
+  const fingers = wp(bone).sub(wp(bone.parent)).normalize();
+  const c = new THREE.Box3().setFromObject(n).getCenter(new THREE.Vector3());
+  return { along: aimer ? +aimOf(aimer, n).dot(fingers).toFixed(3) : null, fromHand: +c.distanceTo(wp(bone)).toFixed(3) };
+};
 // What the agent holds, room things and things handed over, told to the server so the agent's state says (#4784 172).
 let heldSent = null;
 function postHeld() {
@@ -1900,6 +1950,21 @@ function wearNow() {
   for (const n of before.filter((x) => !now.includes(x))) { const c = has(keep(n).take_off); if (c) playGesture(c); }
 }
 window.__worn = () => ({ worn: motion?.props?.worn || [], shown: (window.__props?.() || []).filter((x) => x.visible).map((x) => x.name) });
+const movesForAnswer = [];
+// The answer's voice has begun: the moves that waited for it play now, one after another.
+function movesWithAnswer() {
+  movesForAnswer.ready = false;
+  clearTimeout(movesForAnswer.late);
+  if (!movesForAnswer.length) return;
+  const list = movesForAnswer.splice(0);
+  vrNote('move_with_line', list.map((m) => m.name).join(', '));
+  let delay = 0;
+  for (const m of list) { setTimeout(() => playGesture(m.name, m.seconds), delay); delay += Math.max(1500, (m.seconds || 2.5) * 1000); }
+}
+window.__movesForAnswer = () => movesForAnswer.map((m) => m.name);
+// Tests: an ask under way (a stand-in, never sent), and a voice event as if from the call.
+window.__askUnderWay = (on) => { asks.running = on ? { text: 'test', key: 'test' } : null; if (!on) movesForAnswer.ready = true; };
+window.__voiceEvent = (e) => onVoiceEvent(e);
 function playGesture(name, seconds) {
   if (refused(name)) return;
   window.__lastGesture = name;
@@ -1931,6 +1996,24 @@ async function reloadRoom() {
   vrNote('room', 'reloaded');
 }
 window.__roomReloads = () => roomReloads;
+// The agent resets on your ask (#4784 341): you stood up and back where you come in (in VR at the room's doorstep,
+// else the camera's own place); the room with everything put away and rebuilt.
+async function resetFor(what) {
+  if (what === 'owner' || what === 'both') {
+    if (ownerSeat) takeSeat(null);
+    else if (renderer.xr.isPresenting) vr?.home();
+    else { orbited = false; freeControls(); if (stageSet.limits) stageSet.clampControls(controls); placeCamera(); }
+    vrNote('reset', 'you: back where you come in');
+  }
+  if (what === 'room' || what === 'both') {
+    hands.putAway(); clearInk();
+    await reloadRoom();
+    vrNote('reset', 'room: put away and rebuilt');
+  }
+  resets++;
+}
+let resets = 0;
+window.__resets = () => resets;
 async function patch(p) { return newest(api('PATCH', '/api/state', p)); }
 
 $('reload-room').addEventListener('click', () => api('POST', '/api/room/reload').catch((err) => report('room_reload', err.message)));
@@ -2114,6 +2197,7 @@ function connectEvents() {
     const e = JSON.parse(m.data);
     if (e.type === 'state') refresh();
     if (e.type === 'reload_room') reloadRoom();
+    if (e.type === 'reset') resetFor(e.what);
     // A guest added in any tab (the link opens a new one): this tab's meeting brings it in now.
     if (e.type === 'meet_guest') { loadMeetGuests(); if (meeting.on) meeting.addGuest(e).then((n) => { if (n) fillRoomUses(); }); }
     if (e.type === 'clip') forgetClip(e.name); // replaced or removed: the next play fetches it again
@@ -2122,7 +2206,9 @@ function connectEvents() {
       applyMood();
       window.__lastExpression = e.name;
     }
-    if (e.type === 'gesture') playGesture(e.name, e.seconds);
+    // A move the agent makes while a spoken ask is still being answered waits for that answer's voice, so the move
+    // and the line come together (#4784 337: the wave played, then minutes later the words, "either or").
+    if (e.type === 'gesture') { if (call?.dc?.readyState === 'open' && asks.running) { movesForAnswer.push(e); if (movesForAnswer.length > 3) movesForAnswer.shift(); clearTimeout(movesForAnswer.late); movesForAnswer.late = setTimeout(movesWithAnswer, 90000); } else playGesture(e.name, e.seconds); }
     if (e.type === 'grab') grab(e.thing);
     if (e.type === 'give') { const r = hands.giveToOwner(e.thing || ''); vrNote('give', r ? `${r.gave}: ${r.how}` : `nothing like ${e.thing || 'that'} in hand`); window.__lastGive = r; if (r) postHeld(); }
     if (e.type === 'capture') captureFor(e);
@@ -2537,6 +2623,7 @@ async function onVoiceEvent(e) {
   // A reply under way: a tool's answer waits for it to end (the owner may speak again while the agent thinks, and the
   // service starts that reply itself), instead of asking for a second one ("conversation_already_has_active_response").
   if (call && e.type === 'response.created') call.replying = true;
+  if (call && e.type === 'response.created' && movesForAnswer.ready) movesWithAnswer();
   // The owner speaking: what the agent has to say waits until they stop (it talked over them as answers came in).
   if (call && e.type === 'input_audio_buffer.speech_started') call.hearing = true;
   if (call && e.type === 'input_audio_buffer.speech_stopped') { call.hearing = false; setTimeout(() => flushSay(call), 700); }
@@ -2643,11 +2730,11 @@ async function pumpAsks() {
   const c = call;
   if (c?.dc?.readyState === 'open') {
     dropFiller(c, job);
+    movesForAnswer.ready = true;  // its reply starting plays the moves made while it was worked on
     const said = failed ? `Your memory and tools could not be reached for "${job.text}": ${answer}` : `Your own answer (from your memory and tools) to "${job.text}": ${answer}`;
     voiceSay(c, { type: 'message', role: 'system', content: [{ type: 'input_text', text: said }] },
       { type: 'response.create', response: { instructions: `Tell them now, as yourself in the first person and in your own natural speech, keeping every fact, what you found for "${job.text}". Never speak of yourself by name or in the third person. If it failed, say so plainly.` } }, { answer: true });
-  } else if (!failed) addMsg('assistant', answer);  // the talk ended meanwhile: the answer stays in the chat
-  else addMsg('error', answer);
+  } else { movesWithAnswer(); addMsg(failed ? 'error' : 'assistant', answer); }  // the talk ended meanwhile: the answer stays in the chat
   pumpAsks();
 }
 
@@ -2858,6 +2945,7 @@ vr = new VR({
   onPoint: (ray) => {
     const p = pick(ray, { set: stageSet, body: vrm?.scene, agent: status?.agent });
     if (!p || adventurePoint(p)) return;
+    spotFromRay(ray);
     // In a headset there is no button to press: the trigger on a room prop uses it (again: stands up).
     const choices = p.mark ? placeChoices(p.mark) : [];
     if (choices.length === 1) { choices[0].fn(); return; }  // one thing to do: the trigger does it
