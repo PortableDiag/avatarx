@@ -46,7 +46,7 @@ fn now_ms() -> u128 {
 }
 
 /// Keep one: `by` owner or agent, the room it was taken in, `request` the agent's ask it answers (if any).
-pub fn save(data: &Path, bytes: &[u8], by: &str, set: &str, request: &str, seconds: Option<f64>) -> Result<Value, String> {
+pub fn save(data: &Path, bytes: &[u8], by: &str, set: &str, request: &str, seconds: Option<f64>, private: bool) -> Result<Value, String> {
     let (kind, ext) = sniff(bytes).ok_or("a capture is a JPEG or PNG photo, or a WebM or MP4 video")?;
     let max = if kind == "photo" { MAX_PHOTO } else { MAX_CLIP };
     if bytes.len() as u64 > max {
@@ -61,6 +61,8 @@ pub fn save(data: &Path, bytes: &[u8], by: &str, set: &str, request: &str, secon
         "taken_at": (now_ms() / 1000) as u64, "by": if by == "agent" { "agent" } else { "owner" },
         "set": clean(set, 64), "request": clean(request, 32),
         "seconds": seconds.filter(|s| s.is_finite() && *s > 0.0).map(|s| (s * 10.0).round() / 10.0),
+        // The owner's own capture with a body shown in detail: his alone, never public or sent to anyone else.
+        "private": private && by != "agent",
     });
     std::fs::write(d.join(format!("{id}.{ext}")), bytes).map_err(|e| e.to_string())?;
     std::fs::write(d.join(format!("{id}.json")), meta.to_string()).map_err(|e| e.to_string())?;
@@ -118,17 +120,17 @@ mod tests {
     fn captures_are_kept_listed_fetched_and_deleted() {
         let d = dir();
         let jpg = [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3];
-        let a = save(&d, &jpg, "owner", "board-room", "", None).unwrap();
+        let a = save(&d, &jpg, "owner", "board-room", "", None, false).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(3));
         let mut webm = vec![0x1A, 0x45, 0xDF, 0xA3];
         webm.extend_from_slice(&[0; 40]);
-        let b = save(&d, &webm, "agent", "night-train", "r1", Some(4.04)).unwrap();
+        let b = save(&d, &webm, "agent", "night-train", "r1", Some(4.04), false).unwrap();
         assert_eq!((a["kind"].as_str(), b["kind"].as_str(), b["seconds"].as_f64()), (Some("photo"), Some("clip"), Some(4.0)));
         let l = list(&d);
         assert_eq!(l.iter().map(|v| v["id"].clone()).collect::<Vec<_>>(), vec![b["id"].clone(), a["id"].clone()], "newest first");
         let (p, ct) = file(&d, a["id"].as_str().unwrap()).unwrap();
         assert_eq!((std::fs::read(p).unwrap(), ct.as_str()), (jpg.to_vec(), "image/jpeg"));
-        assert!(save(&d, b"<html>", "owner", "", "", None).is_err(), "only photos and videos");
+        assert!(save(&d, b"<html>", "owner", "", "", None, false).is_err(), "only photos and videos");
         assert!(file(&d, "../../etc").is_none() && !remove(&d, "zz"));
         assert!(remove(&d, a["id"].as_str().unwrap()));
         assert_eq!(list(&d).len(), 1);

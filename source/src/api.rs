@@ -1593,7 +1593,7 @@ fn capture_upload(app: &App, mut req: tiny_http::Request, url: &str) {
         return err(req, 400, "the capture did not arrive");
     }
     let q = |k: &str| query_param(url, k).unwrap_or_default();
-    match crate::captures::save(&app.data, &buf, &q("by"), &q("set"), &q("request"), q("seconds").parse().ok()) {
+    match crate::captures::save(&app.data, &buf, &q("by"), &q("set"), &q("request"), q("seconds").parse().ok(), q("private") == "1") {
         Ok(meta) => {
             log("capture", &format!("{} {} by {}", meta["kind"].as_str().unwrap_or(""), meta["id"].as_str().unwrap_or(""), meta["by"].as_str().unwrap_or("")));
             broadcast(app, json!({ "type": "captures", "new": meta }));

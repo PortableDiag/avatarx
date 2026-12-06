@@ -321,6 +321,10 @@ def _capture_row(c: dict) -> dict:
            "taken": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(c.get("taken_at") or 0)))}
     if c.get("seconds"):
         row["seconds"] = c["seconds"]
+    if c.get("private"):
+        # The owner's own capture with a body in detail: his alone. Show or send it to him only; never post it,
+        # never make it a picture, sticker or profile, never send it to anyone else.
+        row["private"] = "the owner's only: to him alone, never public or to anyone else"
     return row
 
 

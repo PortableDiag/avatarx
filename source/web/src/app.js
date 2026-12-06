@@ -106,6 +106,14 @@ const key = new THREE.DirectionalLight(0xffffff, 2.0);
 key.position.set(1, 2, 2);
 scene.add(key);
 const FOV = camera.fov, FAR = camera.far;
+// How far a room is seen (#4784 383: full-scale places, a 500 m array): a set's own view_distance_m (50 to 5000),
+// else 1000 m; with no set, the stage's 100 m. Near stays 0.05: depth holds to about a centimetre at 100 m.
+function viewFar() {
+  const d = stageSet?.doc;
+  if (!d) return FAR;
+  const v = Number(d.view_distance_m);
+  return Number.isFinite(v) && v > 0 ? Math.min(5000, Math.max(50, v)) : 1000;
+}
 const stageSet = new StageSet(scene, [fill0, key]);
 stageSet.renderer = renderer;  // a set's live surfaces draw into their pictures with it
 // Someone who asked their device for less motion sees a set's screens still.
@@ -1046,6 +1054,7 @@ function agentAimWatch() {
 }
 window.__agentAim = () => agentAim.on && { thing: agentAim.on.thing.name, done: !!agentAim.on.done };
 window.__findThing = (w) => { const t = findThing(w); return t && t.name; };
+window.__viewFar = () => ({ camera: camera.far, set: viewFar() });
 window.__laserSpot = () => laser.spot && { id: laser.spot.id, words: laser.spot.words, node: laser.spot.node, node_path: laser.spot.node_path, point_set: laser.spot.point_set, on: laser.spot.on, material: laser.spot.material };
 $('pointing-x').addEventListener('click', () => setPointed(null));
 window.__pointAt = (x, y) => { pointRay.setFromCamera(new THREE.Vector2(x, y), camera); const p = pick(pointRay, { set: stageSet, body: vrm?.scene, agent: status?.agent }); if (p && !adventurePoint(p)) { setPointed(p); spotFromRay(pointRay); } return p; };  // tests too
@@ -1078,7 +1087,7 @@ function showSet(doc) {
   playAmbience(doc);
   const ticket = ++setNow.ticket;
   const settle = () => {
-    camera.far = stageSet.doc ? 400 : FAR;
+    camera.far = viewFar();
     camera.fov = FOV;
     camera.updateProjectionMatrix();
     if (controls && !stageSet.doc) freeControls();
@@ -1288,6 +1297,14 @@ async function loadTwin(id) {
   } catch (e) { report('detail_twin', e.message); }
 }
 
+// The owner's own photo or video: the detail body is seen by that camera, the plain twin is not (he pictures what he
+// sees). Put back after the frame.
+function detailToCamera(on) {
+  if (!vrmDetail || !vrm) return;
+  vrm.scene.traverse((o) => (on ? o.layers.enable(CAMERA_ONLY) : o.layers.disable(CAMERA_ONLY)));
+  if (twin) twin.scene.visible = !on;
+}
+window.__ownerPhoto = async () => { const r = await shooter.photo(camera, { by: 'owner' }); return r.meta; };
 // Before a photo or a video frame: the twin takes the detail body's place, pose and face.
 window.__twinAt = () => { if (!twin || !vrm) return null; const w = (v, b) => v.humanoid.getNormalizedBoneNode(b).getWorldPosition(new THREE.Vector3()).toArray().map((x) => +x.toFixed(2)); return { twin: [...w(twin, "rightHand"), ...w(twin, "hips")], body: [...w(vrm, "rightHand"), ...w(vrm, "hips")] }; };
 function poseTwin() {
@@ -1852,14 +1869,16 @@ function tellAgent(t) {
 // Photos and videos kept on the server (#4784 165-170): the camera toy's and the agent's.
 const shooter = new Shooter({
   renderer, scene,
-  prep: () => poseTwin(),
+  far: () => viewFar(),
+  prep: (own) => (own ? detailToCamera(true) : poseTwin()),
+  after: (own) => own && detailToCamera(false),
   // A video's sound: the room (ambience, music, a film that may be tapped), the agent's voice, your mic.
   audio: () => sound.mix([ambience, ...(music.el.dataset.tapped ? [music.el] : []), ...(film.el.src && !film.el.crossOrigin ? [film.el] : [])], [$('voice').srcObject, call?.mic,
     // In a meeting: your mic and every agent's voice there (the meeting's clips came out with the room's sound only).
     ...(meeting.on ? [meeting.voice?.mic, ...meeting.members.map((m) => m.audio?.srcObject)] : [])]),
   note: (k, t) => report(k, t),
   upload: async (blob, meta) => {
-    const q = new URLSearchParams({ by: meta.by || 'owner', set: stageSet.doc?.id || '', request: meta.request || '', seconds: meta.seconds || '' });
+    const q = new URLSearchParams({ by: meta.by || 'owner', set: stageSet.doc?.id || '', request: meta.request || '', seconds: meta.seconds || '', private: meta.by !== 'agent' && vrmDetail ? '1' : '' });
     const r = await fetch(`/api/captures?${q}`, { method: 'POST', body: blob, headers: { 'Content-Type': blob.type || 'application/octet-stream' } });
     const v = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(v.error || `${r.status}`);

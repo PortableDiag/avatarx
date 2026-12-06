@@ -13,11 +13,16 @@ export class Shooter {
   }
 
   // The camera's view now, in a canvas (the scene drawn once more, outside the headset's own view).
-  draw(cam, [w, h], canvas = null, scene = this.scene) {
-    this.prep?.();  // a private body's plain twin takes its pose first
+  // own: the owner's own photo or video (his camera): it shows what he sees, a body in detail too. Anything the agent
+  // takes (to send, to post) shows the plain body (the operator, 2026-12-06: detail is never public, never correspondence).
+  draw(cam, [w, h], canvas = null, scene = this.scene, own = false) {
+    this.prep?.(own);  // a private body's plain twin takes its pose first, or, his own, the detail body shows
     const rt = new THREE.WebGLRenderTarget(w, h); rt.texture.colorSpace = THREE.SRGBColorSpace;
     const xrOn = this.renderer.xr.enabled, was = this.renderer.getRenderTarget();
     const aspect = cam.aspect;
+    // Every capture camera sees as far as the room's own view does (a far landmark in a full-scale set, #4784 383).
+    const far = this.far?.() || 0;
+    if (cam.isPerspectiveCamera && far > cam.far) { cam.far = far; cam.updateProjectionMatrix(); }
     if (cam.isPerspectiveCamera && Math.abs(cam.aspect - w / h) > 1e-3) { cam.aspect = w / h; cam.updateProjectionMatrix(); }
     cam.updateMatrixWorld(true);
     const px = new Uint8Array(w * h * 4);
@@ -37,6 +42,7 @@ export class Shooter {
       this.renderer.setRenderTarget(was); this.renderer.xr.enabled = xrOn;
       for (const o of hidden) o.visible = true;
       cam.layers.mask = mask;
+      this.after?.(own);
       if (cam.isPerspectiveCamera && cam.aspect !== aspect) { cam.aspect = aspect; cam.updateProjectionMatrix(); }
     }
     const c = canvas || Object.assign(document.createElement('canvas'), { width: w, height: h });
@@ -50,7 +56,7 @@ export class Shooter {
 
   // A photo: kept on the server; returns { texture (for a print), meta }.
   async photo(cam, meta = {}, scene = undefined) {
-    const { canvas, rt } = this.draw(cam, PHOTO, null, scene);
+    const { canvas, rt } = this.draw(cam, PHOTO, null, scene, meta.by === 'owner');
     const blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.9));
     const kept = blob ? await this.upload(blob, meta).catch((e) => { this.note?.('capture_failed', e.message); return null; }) : null;
     return { texture: rt.texture, meta: kept };
@@ -62,7 +68,7 @@ export class Shooter {
   startClip(camFn, meta = {}, seconds = MAX_CLIP) {
     if (this.rec || typeof MediaRecorder === 'undefined') return false;
     const canvas = Object.assign(document.createElement('canvas'), { width: CLIP[0], height: CLIP[1] });
-    this.draw(camFn(), CLIP, canvas);
+    this.draw(camFn(), CLIP, canvas, undefined, meta.by === 'owner');
     const stream = canvas.captureStream(FPS);
     // With the sound: the room, the agent's voice and your mic, as heard (#4784: a clip came out silent).
     const audio = this.audio?.() || null;
@@ -72,7 +78,7 @@ export class Shooter {
     const mr = new MediaRecorder(stream, type ? { mimeType: type, videoBitsPerSecond: 2_500_000, audioBitsPerSecond: 96_000 } : undefined);
     const parts = [];
     mr.ondataavailable = (e) => { if (e.data?.size) parts.push(e.data); };
-    const rec = { mr, canvas, camFn, meta, sound, t0: performance.now(), next: 0, max: Math.min(MAX_CLIP, seconds) };
+    const rec = { mr, canvas, camFn, meta, own: meta.by === 'owner', sound, t0: performance.now(), next: 0, max: Math.min(MAX_CLIP, seconds) };
     rec.done = new Promise((res) => {
       mr.onstop = async () => {
         audio?.stop();
@@ -102,7 +108,7 @@ export class Shooter {
     if ((now - r.t0) / 1000 >= r.max) { this.stopClip(); return; }
     if (now < r.next) return;
     r.next = now + 1000 / FPS;
-    const { rt } = this.draw(r.camFn(), CLIP, r.canvas);
+    const { rt } = this.draw(r.camFn(), CLIP, r.canvas, undefined, r.own);
     rt.dispose();
   }
 }
