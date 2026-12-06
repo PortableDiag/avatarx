@@ -441,6 +441,13 @@ fn handle(app: &App, req: tiny_http::Request) {
         ("PATCH", "/api/state") | ("PATCH", "/agent/v1/state") => patch_state(app, req),
         ("POST", "/agent/v1/expression") => expression(app, req),
         ("POST", "/agent/v1/gesture") | ("POST", "/api/gesture") => gesture(app, req),
+        // Reload the room in place (#4784 289): the page fetches the room again and rebuilds it where you stand.
+        ("POST", "/agent/v1/room/reload") | ("POST", "/api/room/reload") => {
+            let room = app.store.lock().unwrap().state.background.clone();
+            log("room reload", &room);
+            broadcast(app, json!({ "type": "reload_room", "room": room }));
+            send(req, 200, json!({ "ok": true, "room": room, "pages": app.subs.lock().unwrap().len() }))
+        }
         ("POST", "/agent/v1/use") => room_use(app, req),
         ("POST", "/agent/v1/wear") | ("POST", "/api/wear") => wear(app, req),
         ("POST", "/agent/v1/grab") | ("POST", "/api/grab") => grab(app, req),
@@ -2423,7 +2430,7 @@ mod tests {
         for (m, p) in [
             ("GET", "/api/state"), ("PATCH", "/api/state"), ("POST", "/api/chat"), ("POST", "/api/ask"), ("GET", "/api/chat"),
             ("GET", "/api/sessions"), ("DELETE", "/api/sessions"), ("POST", "/api/password"), ("POST", "/api/avatars"),
-            ("GET", "/api/avatars/x/file"), ("GET", "/api/events"), ("POST", "/api/tts"), ("POST", "/api/client-log"), ("POST", "/api/gesture"), ("GET", "/api/animations/x/file"), ("DELETE", "/api/animations/x"), ("GET", "/api/props/x/file"), ("GET", "/api/sets/x/file"), ("DELETE", "/api/sets/x"), ("POST", "/api/sets"), ("POST", "/api/stage-key"), ("DELETE", "/api/stage-key"), ("DELETE", "/api/props/x"), ("POST", "/api/props"), ("POST", "/api/voice/session"), ("GET", "/api/anything-new"),
+            ("GET", "/api/avatars/x/file"), ("GET", "/api/events"), ("POST", "/api/tts"), ("POST", "/api/client-log"), ("POST", "/api/gesture"), ("POST", "/api/room/reload"), ("GET", "/api/animations/x/file"), ("DELETE", "/api/animations/x"), ("GET", "/api/props/x/file"), ("GET", "/api/sets/x/file"), ("DELETE", "/api/sets/x"), ("POST", "/api/sets"), ("POST", "/api/stage-key"), ("DELETE", "/api/stage-key"), ("DELETE", "/api/props/x"), ("POST", "/api/props"), ("POST", "/api/voice/session"), ("GET", "/api/anything-new"),
             ("GET", "/api/render/x"), ("GET", "/api/render/x/audio"), ("POST", "/api/render/x/frame"), ("POST", "/api/render/x/done"), ("POST", "/render/x"),
             ("POST", "/app.js"),
         ] {
@@ -2433,7 +2440,7 @@ mod tests {
 
     #[test]
     fn the_agent_key_reaches_only_its_own_routes() {
-        for p in ["/agent/v1/state", "/agent/v1/expression", "/agent/v1/gesture", "/agent/v1/avatars", "/agent/v1/animations", "/agent/v1/video", "/agent/v1/props", "/agent/v1/sets", "/agent/v1/clip-info", "/agent/v1/stage-key", "/agent/v1/use", "/agent/v1/wear", "/agent/v1/grab"] {
+        for p in ["/agent/v1/state", "/agent/v1/expression", "/agent/v1/gesture", "/agent/v1/room/reload", "/agent/v1/avatars", "/agent/v1/animations", "/agent/v1/video", "/agent/v1/props", "/agent/v1/sets", "/agent/v1/clip-info", "/agent/v1/stage-key", "/agent/v1/use", "/agent/v1/wear", "/agent/v1/grab"] {
             assert_eq!(access("POST", p), Access::AgentKey);
         }
         for p in ["/api/sessions", "/api/password", "/api/logout"] {

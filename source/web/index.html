@@ -81,7 +81,7 @@
     <label for="role-assistant">Assistant: acting for you with others</label><select id="role-assistant"></select>
     <h3>View</h3>
     <label for="zoom">Zoom</label><input id="zoom" type="range" min="0.4" max="2.5" step="0.05">
-    <label for="background">Background</label><select id="background"></select>
+    <label for="background">Background</label><div class="row"><select id="background" style="flex:1"></select><button id="reload-room" type="button" title="Fetch this room again and rebuild it where you stand">Reload room</button></div>
     <label for="vr-size">Size in VR</label><select id="vr-size"></select>
     <label for="amb-vol">Room sound</label>
     <div class="row"><input id="amb-vol" type="range" min="0" max="1" step="0.05" style="flex:1"><label class="check"><input id="amb-mute" type="checkbox"> Mute</label></div>

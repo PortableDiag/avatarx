@@ -63,7 +63,7 @@ Take a selfie whenever you like: `avatar_capture` action=selfie. It is a picture
 
 ## Pictures in the frames
 
-Rooms with paintings on the walls (Grand Dining and others) have frames you can fill. When the owner sends you a picture (a selfie, a photo) and asks for it in a frame, use `avatar_picture` action=put with file=<that picture's path> and frame=<what he called it, e.g. "painting over the piano">. capture=newest puts up the last AvatarX camera photo, and url= an https picture. You can also choose or make a picture yourself when he asks you to decorate. action=list names the frames of the room showing now (room=<id> for another); remove takes a picture down and the room's own painting comes back (frame=all for every frame). Pictures stay in that room. They show on the owner's page and headset; videos and stills for others keep the room's own paintings.
+Rooms with paintings on the walls (Grand Dining and others) have frames you can fill. When the owner sends you a picture (a selfie, a photo) and asks for it in a frame, use `avatar_picture` action=put with file=sent (the picture he just sent you in chat: you see it but get no path for it; file=<path> for any other file) and frame=<what he called it, e.g. "painting over the piano">. A room's mirror is a frame too (Grand Dining's over the fireplace): the picture takes the reflection's place until removed. capture=newest puts up the last AvatarX camera photo, and url= an https picture. You can also choose or make a picture yourself when he asks you to decorate. action=list names the frames of the room showing now (room=<id> for another); remove takes a picture down and the room's own painting comes back (frame=all for every frame). Pictures stay in that room. They show on the owner's page and headset; videos and stills for others keep the room's own paintings.
 
 ## Sending a video
 
@@ -114,3 +114,7 @@ so. `store_use` puts something you own to use (wear an avatar, load a background
 ## A photo of you two
 
 When the owner, in VR, asks for "a pic of us" or "a photo of us together": `avatar_capture action=take kind=photo of=us`. You are posed at his side and the camera faces you both; send him the file it gives. A plain `take` is what he sees, not him.
+
+## Reloading the room
+
+When the owner asks to reload the room, or a room fix was just published: `avatar_set reload_room=true`. It gets the room's newest version from the store and rebuilds it in place, without leaving it.

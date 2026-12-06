@@ -261,16 +261,29 @@ function dropMirrors() {
   for (const m of mirrors) { m.r.parent?.remove(m.r); m.r.getRenderTarget().dispose(); m.r.dispose(); m.orig.visible = true; }
   mirrors.length = 0;
 }
+const MIRROR_GLASS = /^mirror[_-]?(face|glass)([_-]?\d+)?$/i, MIRROR_PLAIN = /^mirror([_-]?\d+)?$/i;
+// The room's mirror glass by node name (as the server's pictures::mirror_glass): frames a picture can go in.
+function mirrorGlassNodes(doc) {
+  const names = Object.keys(doc?.labels || {});
+  const glass = names.filter((n) => MIRROR_GLASS.test(n));
+  return glass.length ? glass : names.filter((n) => MIRROR_PLAIN.test(n));
+}
+function mirrorPictured() {
+  const doc = stageSet.doc, have = (!RENDER && doc && state?.pictures?.[doc.id]) || {};
+  return mirrorGlassNodes(doc).filter((n) => have[n]);
+}
+let mirrorKey = '';
 function setupMirrors() {
   dropMirrors();
   if (RENDER || !stageSet.world) return 0;
   // The glass: a mesh named (or under a node named) mirror_face / mirror_glass, else a plain "mirror" with no glass of
   // its own. A set's "mirror" with a glass is its frame, kept as it is (#4784 287: the gilt frame was swapped out).
   const named = (o, re) => [o, o.parent].some((x) => x && re.test(x.userData?.name || x.name || ''));
-  const GLASS = /^mirror[_-]?(face|glass)([_-]?\d+)?$/i, PLAIN = /^mirror([_-]?\d+)?$/i;
   const glass = [], plain = [];
-  stageSet.world.traverse((o) => { if (!o.isMesh) return; if (named(o, GLASS)) glass.push(o); else if (named(o, PLAIN)) plain.push(o); });
-  const found = (glass.length ? glass : plain).slice(0, 4);
+  stageSet.world.traverse((o) => { if (!o.isMesh) return; if (named(o, MIRROR_GLASS)) glass.push(o); else if (named(o, MIRROR_PLAIN)) plain.push(o); });
+  // A mirror with a picture put in it shows the picture, not a reflection (#4784 288).
+  const pictured = mirrorPictured();
+  const found = (glass.length ? glass : plain).filter((o) => ![o, o.parent].some((x) => x && pictured.includes(x.name))).slice(0, 4);
   stageSet.world.updateMatrixWorld(true);
   for (const o of found) {
     const box = new THREE.Box3().setFromObject(o), size = box.getSize(new THREE.Vector3()), c = box.getCenter(new THREE.Vector3());
@@ -307,7 +320,9 @@ function showPictures() {
   const doc = stageSet.doc;
   if (!doc) { picMat.clear(); return 0; }
   const have = RENDER ? {} : state?.pictures?.[doc.id] || {};  // videos and stills for others keep the room's own paintings
-  const frames = [...(doc.pictures || []), ...(doc.screens || [])].filter((f, i, all) => f?.node && all.findIndex((g) => g?.node === f.node) === i);
+  // A mirror's glass takes a picture too, at the glass's own shape.
+  const glassAspect = (node) => { const n = stageSet.nodesNamed(node)[0]; if (!n) return null; const z = new THREE.Box3().setFromObject(n).getSize(new THREE.Vector3()); return z.y > 0 ? Math.max(z.x, z.z) / z.y : null; };  // a glass on a wall: its width over its height
+  const frames = [...(doc.pictures || []), ...(doc.screens || []), ...mirrorGlassNodes(doc).map((node) => ({ node, aspect: glassAspect(node) }))].filter((f, i, all) => f?.node && all.findIndex((g) => g?.node === f.node) === i);
   let shown = 0;
   for (const f of frames) {
     const want = have[f.node] || '';
@@ -760,7 +775,7 @@ function showSet(doc) {
     adventure.start(doc);  // an escape room starts in its start state
     if (film.el.src) filmChanged();  // a film playing goes on this room's screens
     picMat.clear(); showPictures();  // the owner's pictures in this room's frames
-    setupMirrors();
+    setupMirrors(); mirrorKey = `${stageSet.doc?.id}|${mirrorPictured().join(',')}`;
     $('room-uses').dataset.key = ''; fillRoomUses();
     scene.background = new THREE.Color(0x000000);
     settle();
@@ -1196,6 +1211,7 @@ function applyState() {
   music_.tempo = state.tempo || {};
   setBackground(state.background);
   showPictures();
+  { const k = `${stageSet.doc?.id}|${mirrorPictured().join(',')}`; if (k !== mirrorKey && stageSet.world) { mirrorKey = k; setupMirrors(); } }  // a picture into a mirror, or out
   if (stageSet.doc) fillRoomUses();  // a clip that came in makes its room prop usable
   $('zoom').value = state.zoom;
   $('look').checked = state.look_at_you;
@@ -1779,8 +1795,19 @@ function button(label, fn) {
 let stateAsked = 0;
 async function newest(p) { const n = ++stateAsked; const s = await p; if (n !== stateAsked) return; state = s; applyState(); }
 async function refresh() { return newest(api('GET', '/api/state')); }
+// The room fetched again and rebuilt where you stand (#4784 289): an updated room shows without going to another.
+let roomReloads = 0;
+async function reloadRoom() {
+  setNow.key = '';
+  await refresh();
+  if (setNow.key === '' && stageSet.doc) showSet(stageSet.doc);  // the state did not move: rebuild what is there
+  roomReloads++;
+  vrNote('room', 'reloaded');
+}
+window.__roomReloads = () => roomReloads;
 async function patch(p) { return newest(api('PATCH', '/api/state', p)); }
 
+$('reload-room').addEventListener('click', () => api('POST', '/api/room/reload').catch((err) => report('room_reload', err.message)));
 $('open-settings').addEventListener('click', () => { $('settings').hidden = false; $('pair-box').hidden = true; loadSessions(); loadMeetGuests(); fillMics(); });
 $('mic-pick').addEventListener('change', () => { keepMic($('mic-pick').value); if (micTest) { stopMicTest(); startMicTest(); } });
 // Settings › Microphone › Test: the chosen mic's level, live, for 20 s; says plainly if the browser gets silence.
@@ -1960,6 +1987,7 @@ function connectEvents() {
   es.onmessage = (m) => {
     const e = JSON.parse(m.data);
     if (e.type === 'state') refresh();
+    if (e.type === 'reload_room') reloadRoom();
     if (e.type === 'clip') forgetClip(e.name); // replaced or removed: the next play fetches it again
     if (e.type === 'expression') {
       moodHold = { name: e.name, until: performance.now() + e.seconds * 1000 };
@@ -2673,7 +2701,7 @@ vr = new VR({
     ...(meeting.on ? [{ label: meetStarting ? 'Connecting' : meeting.voice ? 'Stop' : 'Talk', fn: meetVoice }, { label: 'Leave', fn: toggleMeeting }]
       : [{ label: talkStarting ? 'Connecting' : call ? 'Stop' : 'Talk', fn: () => (talkStarting ? null : call ? stopTalk() : startTalk()) }, ...(meetGuests.length ? [{ label: 'Meet', fn: toggleMeeting }] : [])]),
     ...(call ? [{ label: call.muted ? 'Unmute' : 'Mute', fn: () => setMute(!call.muted) }] : []),
-    ...(state?.sets?.length ? [{ label: 'Room', fn: nextRoom }] : [{ label: 'Nod', fn: () => playGesture('nod') }]),
+    ...(state?.sets?.length ? [{ label: 'Room', fn: nextRoom }, { label: 'Reload room', fn: () => api('POST', '/api/room/reload').catch((err) => report('room_reload', err.message)) }] : [{ label: 'Nod', fn: () => playGesture('nod') }]),
     { label: 'Things', fn: () => { vrMenu = { items: thingsMenu(0) }; vr.lastDrawn = ''; } },
     { label: 'Photos', fn: () => { vrMenu = { items: capturesMenu() }; vr.lastDrawn = ''; } },
     { label: vr?.moving ? 'Point at floor' : 'Move', fn: () => { vr.moving = !vr.moving; vr.lastDrawn = ''; } },

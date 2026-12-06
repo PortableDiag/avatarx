@@ -11,6 +11,7 @@ import json
 import os
 import ssl
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -179,9 +180,31 @@ def avatar_set(args: dict, **kw) -> str:
     if not _owner_turn(kw.get("turn_id", "")):
         return REFUSED
     patch = {k: args[k] for k in ("active", "background", "zoom", "look_at_you", "mood", "speak_replies", "voice", "idle", "roles") if k in args}
-    if not patch:
+    reload = args.get("reload_room") is True
+    if not patch and not reload:
         return json.dumps({"error": "nothing to change"})
-    return _call("PATCH", "/agent/v1/state", patch)
+    out = _call("PATCH", "/agent/v1/state", patch) if patch else None
+    if reload:
+        return json.dumps({**({"set": json.loads(out)} if out and out.startswith("{") else {}), **_reload_room()})
+    return out
+
+
+def _reload_room() -> dict:
+    """The room's newest version from the store (the store plugin's library sync, when it is here), then the page
+    rebuilds it in place (#4784 289)."""
+    synced = None
+    store = next((m for n, m in list(sys.modules.items()) if n.endswith("store") and hasattr(m, "_library_sync")), None)
+    if store is not None:
+        try:
+            r = store._library_sync()
+            synced = [u.get("variant") for u in (r or {}).get("updated") or [] if isinstance(u, dict)]
+        except Exception as e:  # the room still reloads from what is here
+            synced = f"store sync failed: {str(e)[:160]}"
+    try:
+        r = json.loads(_call("POST", "/agent/v1/room/reload", {}))
+    except ValueError:
+        return {"error": "the AvatarX server did not answer"}
+    return {"reloaded": r.get("room"), "pages": r.get("pages"), "store_updated": synced if synced is not None else "no store plugin here: reloaded from the copy on this server"}
 
 
 def avatar_expression(args: dict, **kw) -> str:
@@ -542,6 +565,7 @@ SET = {
         "speak_replies": {"type": "boolean", "description": "Whether typed replies are spoken aloud"},
         "idle": {"type": "string", "description": "A clip from avatar_state's animations to loop while standing; empty for the built-in casual stance"},
         "voice": {"type": "string", "description": "The voice of the avatar showing now, from avatar_state's voices. It must suit that body; each avatar keeps its own."},
+        "reload_room": {"type": "boolean", "description": "true: fetch the newest version of the room you are in from the store and rebuild it in place, where you both stand (after a room fix is published, or when he asks to reload the room)"},
         "roles": {"type": "object", "description": "Only when the owner assigns them: which avatar each audience sees, as {role: avatar id}. Roles: public (strangers, profile pictures), assistant (you acting for the owner with others: texts, calls, videos to contacts), personal (the owner and the page; the same as active). An empty id unsets public or assistant, which then show the page's avatar.",
                   "properties": {"public": {"type": "string"}, "assistant": {"type": "string"}, "personal": {"type": "string"}}},
     }},
@@ -682,14 +706,26 @@ MEET_INVITE = {"name": "avatar_meet_invite", "description": "When the owner asks
                "parameters": {"type": "object", "properties": {"page": {"type": "string", "description": "the hosting page's name, if the owner said one"}}}}
 
 PICTURE = {"name": "avatar_picture",
-           "description": "Put a picture in a room's picture frames (the paintings on the walls), or take it down. Any picture: one the owner sent you (a selfie, a photo; pass its file path), one from the AvatarX camera (capture=newest or a capture id), a picture at an https link, or one you choose or make yourself. action=list says the room's frames (by label, e.g. 'painting over the piano') and what is in them; put needs a picture; remove takes it down and the room's own painting comes back. room: a room id (default the one showing now); frame: a frame's label or name, or all (default the room's first). Shows on the owner's own page and headset; videos and stills made for others keep the room's own paintings. Owner's own turn only.",
+           "description": "Put a picture in a room's picture frames (the paintings on the walls), or take it down. Any picture: one the owner sent you in chat (a selfie, a photo: file=sent, as you get no path for it), one from the AvatarX camera (capture=newest or a capture id), a picture at an https link, or one you choose or make yourself. action=list says the room's frames (by label, e.g. 'painting over the piano') and what is in them; put needs a picture; remove takes it down and the room's own painting comes back. room: a room id (default the one showing now); frame: a frame's label or name, or all (default the room's first); a room's mirror is a frame too (\"over the fireplace\"), the picture in place of the reflection. Shows on the owner's own page and headset; videos and stills made for others keep the room's own paintings. Owner's own turn only.",
            "parameters": {"type": "object", "properties": {
                "action": {"type": "string", "enum": ["list", "put", "remove"]},
-               "file": {"type": "string", "description": "put: a picture's file path (JPEG, PNG or WebP; other kinds are converted when possible)"},
+               "file": {"type": "string", "description": "put: a picture's file path (JPEG, PNG or WebP; other kinds are converted when possible), or \"sent\" for the picture the owner just sent you in chat (you see it, but have no path for it)"},
                "capture": {"type": "string", "description": "put: an AvatarX camera photo, newest or its id"},
                "url": {"type": "string", "description": "put: an https link to a picture"},
                "room": {"type": "string", "description": "a room id; default the room showing now"},
                "frame": {"type": "string", "description": "a frame's label or name, or all; default the room's first"}}, "required": ["action"]}}
+
+
+def _sent_picture(max_age: float = 86400):
+    """The newest picture the owner sent in chat: the chat platforms keep each one in <HERMES_HOME>/cache/images."""
+    home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+    d = os.path.join(home, "cache", "images")
+    try:
+        files = [os.path.join(d, n) for n in os.listdir(d) if n.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))]
+    except OSError:
+        return None
+    files = [f for f in files if time.time() - os.path.getmtime(f) < max_age]
+    return max(files, key=os.path.getmtime) if files else None
 
 
 def _picture_bytes(args: dict):
@@ -719,6 +755,13 @@ def _picture_bytes(args: dict):
             return f"could not fetch that picture: {e}"
     elif args.get("file"):
         path = os.path.expanduser(str(args["file"]))
+        # The picture the owner just sent in chat (#4784 288): a vision model gets it inline, with no path, but the
+        # chat keeps it in the image cache. "sent" (or "newest") is the latest one from the last day.
+        if str(args["file"]).strip().lower() in ("sent", "newest", "latest", "last", "the one he sent", "just sent"):
+            got = _sent_picture()
+            if not got:
+                return "no picture sent in chat in the last day: ask him to send it again"
+            path = got
         if not os.path.isfile(path):
             return f"no file at {path}"
         with open(path, "rb") as f:

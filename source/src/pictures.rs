@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 pub const MAX_PICTURE: u64 = 15 * 1024 * 1024;
 
-/// The frames of a room: its pictures, then its screens, each once.
+/// The frames of a room: its pictures, then its screens, then its mirrors' glass (a picture there takes the place of
+/// the reflection: "the frame over the fireplace", #4784 288), each once.
 pub fn frames(set: &Value) -> Vec<Value> {
     let mut out: Vec<Value> = vec![];
     for k in ["pictures", "screens"] {
@@ -16,7 +17,33 @@ pub fn frames(set: &Value) -> Vec<Value> {
             }
         }
     }
+    for node in mirror_glass(set) {
+        if out.iter().any(|o| o["node"] == node.as_str()) {
+            continue;
+        }
+        let about = set["labels"][&node]["about"].as_str().unwrap_or("");
+        let label = if about.is_empty() { "the mirror".to_string() } else { format!("the mirror ({})", about.trim_end_matches('.')) };
+        out.push(json!({ "node": node, "label": label, "aspect": null, "mirror": true }));
+    }
     out
+}
+
+/// The glass of a room's mirrors by node name: mirror_face / mirror_glass (with a number or not), else a plain
+/// mirror where the room names no glass. The page draws the reflection on the same nodes.
+pub fn mirror_glass(set: &Value) -> Vec<String> {
+    let names: Vec<String> = set["labels"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+    let kind = |n: &str| -> Option<bool> {
+        let l = n.to_lowercase();
+        let rest = l.strip_prefix("mirror")?.trim_start_matches(['_', '-']);
+        let rest = rest.trim_end_matches(|c: char| c.is_ascii_digit()).trim_end_matches(['_', '-']);
+        match rest {
+            "" => Some(false),
+            "face" | "glass" => Some(true),
+            _ => None,
+        }
+    };
+    let glass: Vec<String> = names.iter().filter(|n| kind(n) == Some(true)).cloned().collect();
+    if !glass.is_empty() { glass } else { names.into_iter().filter(|n| kind(n) == Some(false)).collect() }
 }
 
 /// The frames asked for: a node, a label (several frames can share one), "all", or empty for the first.
@@ -116,6 +143,12 @@ mod tests {
         assert_eq!(pick(&f, "all").unwrap().len(), 3);
         assert!(pick(&f, "ceiling").unwrap_err().contains("painting over the piano"));
         assert!(pick(&[], "").is_err());
+        let dining = json!({ "screens": [{"node": "picture_left", "label": "painting over the piano"}],
+            "labels": { "mirror": {"label": "gilt mirror"}, "mirror_face": {"label": "mirror", "about": "The silvered glass of the mirror over the mantel."}, "mirror_rug": {} } });
+        let f = frames(&dining);
+        assert_eq!(f.len(), 2, "the glass is a frame; the gilt frame and other names are not: {f:?}");
+        assert_eq!(pick(&f, "mantel").unwrap(), vec!["mirror_face"]);
+        assert_eq!(mirror_glass(&json!({ "labels": { "mirror_2": {}, "mirrorball": {} } })), vec!["mirror_2"]);
     }
 
     #[test]
