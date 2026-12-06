@@ -1586,13 +1586,81 @@ function viewCamera() {
   eye.matrixWorld.decompose(c.position, c.quaternion, c.scale); c.scale.set(1, 1, 1);
   return c;
 }
+// "A photo of us" (the owner's ask, 2026-12-05): a camera out in front of the owner and the agent, far enough to have
+// both heads and shoulders in, on the side they face (else the side with more room). The owner's own body shows, as
+// in a mirror (Shooter draws layer 10). Out of VR there is no "us" in the room: the view, as before.
+function usCamera() {
+  if (!renderer.xr.isPresenting || !vrm) return null;
+  const xc = renderer.xr.getCamera(), eye = xc.cameras?.[0] || xc;
+  const a = new THREE.Vector3().setFromMatrixPosition(eye.matrixWorld);
+  const b = (vrm.humanoid.getRawBoneNode('head') || vrm.scene).getWorldPosition(new THREE.Vector3());
+  const flat = (v) => { v.y = 0; return v.lengthSq() > 1e-6 ? v.normalize() : v; };
+  const across = flat(b.clone().sub(a)); if (!across.lengthSq()) across.set(1, 0, 0);
+  const n = new THREE.Vector3(-across.z, 0, across.x);
+  const facing = flat(eye.getWorldDirection(new THREE.Vector3())).add(flat(vrm.scene.getWorldDirection(new THREE.Vector3())));
+  let side = facing.dot(n);
+  if (Math.abs(side) < 0.3 && stageSet.group) {
+    const mid = a.clone().lerp(b, 0.5), ray = new THREE.Raycaster(), free = (d) => { ray.set(mid, d); ray.far = 5; return ray.intersectObject(stageSet.group, true)[0]?.distance ?? 5; };
+    side = free(n) - free(n.clone().negate());
+  }
+  if (side < 0) n.negate();
+  const c = new THREE.PerspectiveCamera(50, 4 / 3, 0.05, 200);
+  const half = Math.atan(Math.tan(25 * Math.PI / 180) * 4 / 3);
+  const dist = Math.max(1.2, (a.distanceTo(b) / 2 + 0.45) / Math.tan(half));
+  const look = a.clone().lerp(b, 0.5); look.y -= 0.2;
+  c.position.copy(look).addScaledVector(n, dist); c.position.y = look.y + 0.15;
+  c.lookAt(look);
+  c.userData.why = { eye: a.toArray().map((x) => +x.toFixed(3)), agent: b.toArray().map((x) => +x.toFixed(3)), look: look.toArray().map((x) => +x.toFixed(3)) };
+  return c;
+}
+// A posed photo of you both: for the one frame the picture is drawn in, the agent stands at your side facing the way your
+// body faces, and the camera is out in front of you two; then it is back where it was. The headset never shows a frame
+// of that (the photo is drawn outside the headset's own frames). Without your body (out of VR, AR) there is no pose.
+function usPose() {
+  const o = ownerBody.vrm;
+  if (!renderer.xr.isPresenting || !vrm || !o) return null;
+  const at = o.scene.getWorldPosition(new THREE.Vector3()), q = o.scene.getWorldQuaternion(new THREE.Quaternion());
+  const f = new THREE.Vector3(0, 0, 1).applyQuaternion(q); f.y = 0; f.normalize();
+  const head = (o.humanoid.getRawBoneNode('head') || o.scene).getWorldPosition(new THREE.Vector3());
+  const ray = new THREE.Raycaster(), free = (from, d) => { if (!stageSet.group) return 5; ray.set(from, d); ray.far = 5; return ray.intersectObject(stageSet.group, true)[0]?.distance ?? 5; };
+  const chest = at.clone(); chest.y = head.y - 0.3;
+  // At your side with more room (the right first).
+  const r = new THREE.Vector3(-f.z, 0, f.x);
+  if (free(chest, r) < free(chest, r.clone().negate())) r.negate();
+  const gap = 0.6, spot = at.clone().addScaledVector(r, gap);
+  const v = vrm.scene, keep = { p: v.position.clone(), q: v.quaternion.clone() };
+  const parent = v.parent || scene;
+  parent.updateMatrixWorld(true);
+  v.position.copy(parent.worldToLocal(spot.clone()));
+  v.quaternion.copy(parent.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(q));
+  v.updateMatrixWorld(true);
+  const mid = at.clone().addScaledVector(r, gap / 2); mid.y = head.y - 0.25;
+  // Far enough for both, heads to waists; nearer, and wider, where a wall is close in front.
+  let dist = 1.5, fov = 50;
+  const room = free(mid, f) - 0.15;
+  if (room < dist) { fov = Math.min(90, 2 * Math.atan(Math.tan(fov * Math.PI / 360) * dist / Math.max(0.5, room)) * 180 / Math.PI); dist = Math.max(0.5, room); }
+  const c = new THREE.PerspectiveCamera(fov, 4 / 3, 0.05, 200);
+  c.position.copy(mid).addScaledVector(f, dist); c.position.y = head.y - 0.05;
+  c.lookAt(mid);
+  c.userData.why = { you: at.toArray().map((x) => +x.toFixed(3)), agent: spot.toArray().map((x) => +x.toFixed(3)), cam: c.position.toArray().map((x) => +x.toFixed(3)), fov: +fov.toFixed(1) };
+  return { cam: c, restore: () => { v.position.copy(keep.p); v.quaternion.copy(keep.q); v.updateMatrixWorld(true); } };
+}
+window.__usPose = () => { const p = usPose(); if (!p) return null; p.restore(); return p.cam.userData.why; };
+window.__usCamera = () => { const c = usCamera(); const r = (v) => v.toArray().map((x) => +x.toFixed(3)); return c && { at: r(c.position), ...c.userData.why }; };
 // The agent's ask for a photo or a video (avatar_capture take): from the view shown now, kept with its ask's id.
 async function captureFor(e) {
   const meta = { by: 'agent', request: e.request };
   if (e.kind === 'ink') { const ink = inkShot(); await shooter.photo(ink?.cam || viewCamera(), meta, ink?.scene); return; }
-  vrNote('capture', `${e.kind} for the agent`);
-  if (e.kind === 'clip') { if (!shooter.startClip(viewCamera, meta, e.seconds || 5)) report('capture_failed', 'already recording'); return; }
-  await shooter.photo(viewCamera(), meta);
+  vrNote('capture', `${e.kind}${e.frame === 'us' ? ' of you both' : ''} for the agent`);
+  if (e.kind === 'clip') {
+    const us = e.frame === 'us' ? usCamera() : null;
+    if (!shooter.startClip(us ? () => us : viewCamera, meta, e.seconds || 5)) report('capture_failed', 'already recording');
+    return;
+  }
+  const pose = e.frame === 'us' ? usPose() : null;
+  let shot;
+  try { shot = shooter.photo(pose?.cam || viewCamera(), meta); } finally { pose?.restore(); }  // drawn at once: put back before the next frame
+  await shot;
 }
 const toyCtx = {
   ink: () => hands.room(),

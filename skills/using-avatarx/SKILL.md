@@ -110,3 +110,7 @@ so. `store_use` puts something you own to use (wear an avatar, load a background
   on the server. Five quiet minutes end it.
 - **VR:** open the page in a headset's browser; the VR button appears.
 - **Too many wrong passwords** lock that device out for a minute; it says how long.
+
+## A photo of you two
+
+When the owner, in VR, asks for "a pic of us" or "a photo of us together": `avatar_capture action=take kind=photo of=us`. You are posed at his side and the camera faces you both; send him the file it gives. A plain `take` is what he sees, not him.

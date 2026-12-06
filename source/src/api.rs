@@ -1515,7 +1515,9 @@ fn capture_ask(app: &App, mut req: tiny_http::Request) {
         Err(e) => return err(req, 500, &e),
     };
     log("capture asked", &format!("{kind} {seconds}s {request}"));
-    broadcast(app, json!({ "type": "capture", "kind": kind, "seconds": seconds, "request": request }));
+    // frame "us": a camera in front of the owner and the agent together, the owner's body seen (in VR).
+    let frame = if v["frame"].as_str() == Some("us") { "us" } else { "view" };
+    broadcast(app, json!({ "type": "capture", "kind": kind, "seconds": seconds, "request": request, "frame": frame }));
     let until = std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds + 25.0);
     while std::time::Instant::now() < until {
         if let Some(meta) = crate::captures::list(&app.data).into_iter().find(|m| m["request"] == request.as_str()) {

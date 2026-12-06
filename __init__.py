@@ -315,7 +315,10 @@ def avatar_capture(args: dict, **kw) -> str:
     if action == "take":
         seconds = max(1.0, min(30.0, float(args.get("seconds") or 5)))
         try:
-            meta = json.loads(_call("POST", "/agent/v1/capture", {"kind": kind, "seconds": seconds}, timeout=seconds + 40))
+            ask = {"kind": kind, "seconds": seconds}
+            if str(args.get("of") or "").lower() in ("us", "both", "together"):
+                ask["frame"] = "us"
+            meta = json.loads(_call("POST", "/agent/v1/capture", ask, timeout=seconds + 40))
         except ValueError:
             return json.dumps({"error": "the AvatarX server did not answer"})
         if meta.get("error"):
@@ -657,7 +660,7 @@ WEAR = {"name": "avatar_wear",
         "parameters": {"type": "object", "properties": {"prop": {"type": "string", "description": "the prop's name (king_crown, mug...) or none"}, "off": {"type": "boolean", "description": "true to take this one off"}}}}
 
 CAPTURE = {"name": "avatar_capture",
-           "description": "Photos and videos taken with the page's cameras: the owner's camera in VR (a quick trigger press is a photo, holding it records a video) and ones you take. action=list shows them, newest first; action=send id=<id> or id=newest (kind=photo|video) gives you the file to send the owner in this chat; action=take kind=photo|video seconds=<1-30> takes one now from the view the page shows (in VR, where the owner is looking) and gives it to send; action=selfie takes a picture of yourself whenever you like (no need to be asked): you in the room you are in, head and shoulders unless framing says otherwise, doing move= if given; it gives a file to send. action=drawing photographs what the owner wrote or drew with the marker in VR and lets you see it (read it with vision_analyze); action=look id=<id> or id=newest lets you SEE one (a photo, or frames of a video: then call vision_analyze on them); action=delete id=<id> deletes one. Use it when the owner asks you to take a picture, send them a picture or video, look at or talk about one, or clear some out. Owner's own turn only, except list and selfie (any time; off the owner's turn it shows your public body).",
+           "description": "Photos and videos taken with the page's cameras: the owner's camera in VR (a quick trigger press is a photo, holding it records a video) and ones you take. action=list shows them, newest first; action=send id=<id> or id=newest (kind=photo|video) gives you the file to send the owner in this chat; action=take kind=photo|video seconds=<1-30> takes one now from the view the page shows (in VR, where the owner is looking) and gives it to send; add of=us for a picture of the two of you together (\"take a pic of us\": a camera out in front of you both, the owner's body in it); action=selfie takes a picture of yourself whenever you like (no need to be asked): you in the room you are in, head and shoulders unless framing says otherwise, doing move= if given; it gives a file to send. action=drawing photographs what the owner wrote or drew with the marker in VR and lets you see it (read it with vision_analyze); action=look id=<id> or id=newest lets you SEE one (a photo, or frames of a video: then call vision_analyze on them); action=delete id=<id> deletes one. Use it when the owner asks you to take a picture, send them a picture or video, look at or talk about one, or clear some out. Owner's own turn only, except list and selfie (any time; off the owner's turn it shows your public body).",
            "parameters": {"type": "object", "properties": {
                "action": {"type": "string", "enum": ["list", "take", "selfie", "send", "look", "drawing", "delete"]},
                "framing": {"type": "string", "enum": ["portrait", "head", "waist", "full"], "description": "selfie: how much of you shows (default portrait)"},
@@ -665,6 +668,7 @@ CAPTURE = {"name": "avatar_capture",
                "room": {"type": "string", "description": "selfie: a room or background; default the one you are in"},
                "id": {"type": "string", "description": "a capture's id from list, or newest"},
                "kind": {"type": "string", "enum": ["photo", "video"]},
+               "of": {"type": "string", "enum": ["view", "us"], "description": "take: us = a picture of you and the owner together (a camera out in front of you both, his body in it; in VR). view (default) = what he sees"},
                "seconds": {"type": "number", "description": "a video's length to take, 1-30"}}}}
 
 GRAB = {"name": "avatar_grab",
