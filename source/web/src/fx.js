@@ -17,9 +17,23 @@ export const muzzleOf = (obj) => findNode(obj, MUZZLE);
 export const emitterOf = (obj) => findNode(obj, EMITTER);
 
 // A node's aim in the world: its own axis (extras aim, else -Z) turned by its world rotation.
-export function aimOf(node) {
-  const a = AXES[String(node.userData?.aim || '-z').toLowerCase()] || AXES['-z'];
-  return new THREE.Vector3(...a).applyQuaternion(node.getWorldQuaternion(new THREE.Quaternion())).normalize();
+// With no extras aim, the node's own axis that points most nearly from the thing's middle out through the node (a
+// muzzle is at the barrel's end): the store's props face +Z, the page's toys -Z, and either works (#2119 770).
+export function aimOf(node, root = null) {
+  const q = node.getWorldQuaternion(new THREE.Quaternion());
+  const said = AXES[String(node.userData?.aim || '').toLowerCase()];
+  if (said) return new THREE.Vector3(...said).applyQuaternion(q).normalize();
+  if (root) {
+    const box = new THREE.Box3().setFromObject(root);
+    const out = box.isEmpty() ? new THREE.Vector3() : node.getWorldPosition(new THREE.Vector3()).sub(box.getCenter(new THREE.Vector3()));
+    if (out.length() > 0.02) {
+      out.normalize();
+      let best = null, dot = -2;
+      for (const v of Object.values(AXES)) { const d = new THREE.Vector3(...v).applyQuaternion(q).dot(out); if (d > dot) { dot = d; best = v; } }
+      if (dot > 0.5) return new THREE.Vector3(...best).applyQuaternion(q).normalize();
+    }
+  }
+  return new THREE.Vector3(0, 0, -1).applyQuaternion(q).normalize();
 }
 
 // Shown: every parent visible up to the scene.
@@ -77,7 +91,7 @@ export class Fx {
     const m = muzzleOf(obj);
     if (!m) return false;
     const at = m.getWorldPosition(new THREE.Vector3());
-    const dir = aimOf(m);
+    const dir = aimOf(m, obj);
     const mesh = new THREE.Mesh(this.shotGeo, this.shotMat);
     const trail = new THREE.Mesh(this.trailGeo, this.trailMat);
     trail.scale.set(1, 1, 0.25);
@@ -151,7 +165,7 @@ export class Fx {
       b.hit = null;
       if (!on) continue;
       const at = e.getWorldPosition(new THREE.Vector3());
-      const dir = aimOf(e);
+      const dir = aimOf(e, b.from);
       const hit = this.cast(at, dir, FAR, b.from);
       const len = hit ? hit.distance : FAR;
       b.beam.position.copy(at);

@@ -552,8 +552,12 @@ function seatCamera() {
   const seat = typeof s.uses?.seat_height_m === 'number' ? s.uses.seat_height_m : 0.45;
   const dir = new THREE.Vector3(Math.sin(s.yaw), 0, Math.cos(s.yaw));
   if (renderer.xr.isPresenting && vr?.rig) {
-    vr.rig.position.copy(s.pos);
-    vr.rig.rotation.set(0, s.yaw + Math.PI, 0);  // the rig looks down -Z
+    // The rig lives in the turning space (the agent turns to you by turning it, room and all): the seat, a world
+    // point, taken into it. Set as world, it landed off the chair whenever the agent had turned (2026-12-05).
+    vr.pivot.updateMatrixWorld(true);
+    vr.rig.position.copy(vr.pivot.worldToLocal(s.pos.clone()));
+    vr.rig.rotation.set(0, s.yaw + Math.PI - vr.pivot.rotation.y, 0);  // the rig looks down -Z
+    vr.bringPanel?.();
     if (sits) {
       // Your eyes where a seated person's are, standing or sitting where you are; your body sits on the seat.
       const local = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld).y - vr.rig.position.y;
@@ -1420,6 +1424,7 @@ function adventurePoint(p) {
 const fx = new Fx({ scene, targets: () => [stageSet.world, vrm?.scene, vr?.world, hands?.room?.()] });
 window.__fx = () => fx.snapshot();
 window.__fxLayer = fx;  // for the tests
+window.__fxMesh = THREE.Mesh;
 window.__fxFire = () => { let n = 0; for (const h of motion?.props?.held.values() || []) if (h.frame?.visible && fx.fire(h.obj)) n++; for (const x of hands.loose) if (fx.fire(x.node)) n++; return n; };
 const hands = new Hands({
   set: stageSet,
@@ -3052,6 +3057,23 @@ async function seatMember(m, want = 'any') {
   $('room-uses').dataset.key = ''; fillRoomUses();
   return ok ? `Done: you are sitting on ${pick.label}.` : `Not done: ${pick.label} needs a sitting move ${m.own ? 'you' : m.agent} does not have.`;
 }
+// What the room calls a mark: its seat's label, else its name.
+function markLabel(id) {
+  const k = stageSet.doc?.marks.find((x) => x.id === id);
+  return k?.uses?.label || stageSet.doc?.labels?.[id]?.label || stageSet.doc?.labels?.[k?.uses?.node]?.label || String(id).replace(/[-_]+/g, ' ');
+}
+// Who is where in the meeting, for every agent's ears (Meeting.tellPlaces), checked each second and said on a change.
+function meetPlaces() {
+  const at = (mark, sitting) => (mark ? `${sitting ? 'is sitting on' : 'is at'} ${markLabel(mark)}` : 'is standing in the line facing the owner');
+  const own = meeting.members.find((m) => m.own);
+  return [
+    ...(own ? [{ name: own.name, agent: own.agent, where: at(roomUse?.mark, roomUse?.seat != null) }] : []),
+    ...meeting.members.filter((m) => !m.own).map((m) => ({ name: m.name, agent: m.agent, where: m.vrm || m.present ? at(m.spot?.mark, /seat|sit/.test(m.spot?.clip || '')) : 'has not arrived yet' })),
+    { name: 'owner', agent: 'your owner', where: ownerSeat ? `is sitting on ${markLabel(ownerSeat)}` : 'is standing' },
+  ];
+}
+setInterval(() => { if (meeting.on) meeting.tellPlaces(meetPlaces()); }, 1000);
+window.__meetPlaces = () => meetPlaces();
 window.__seatMember = (who, want) => seatMember(meeting.member(who) || meeting.members.find((x) => x.agent?.toLowerCase() === String(who).toLowerCase()), want);// Who is coming into the meeting (#4784 310), on the page and at the top of the VR panel.
 let meetStatus = [];
 const STATUS_KIND = (st) => (st === 'failed' ? 'failed' : /^in/.test(st) ? 'on' : 'coming');

@@ -301,7 +301,7 @@ export class Hands {
       if (ray && aimer && x.node.parent === grip) {
         x.node.updateMatrixWorld(true);
         const want = new THREE.Vector3(0, 0, -1).applyQuaternion(ray.getWorldQuaternion(new THREE.Quaternion()));
-        const turn = new THREE.Quaternion().setFromUnitVectors(aimOf(aimer), want);
+        const turn = new THREE.Quaternion().setFromUnitVectors(aimOf(aimer, x.node), want);
         const world = turn.multiply(x.node.getWorldQuaternion(new THREE.Quaternion()));
         x.node.quaternion.copy(grip.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(world));
       }

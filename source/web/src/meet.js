@@ -488,7 +488,7 @@ export class Meeting {
     return m?.analyser ? levelOf(m.analyser, m.levels) : 0;
   }
 
-  context(m) { const c = m.pending; m.pending = []; return c; }
+  context(m) { const c = m.pending; m.pending = []; return m.places ? [{ name: 'the room', text: m.places }, ...c] : c; }
 
   // What one agent said goes to everyone else as a named line: context, never an instruction.
   heard(from, text) {
@@ -531,6 +531,19 @@ export class Meeting {
   }
 
   // Ask a voice for a reply: once the one it is giving ends, never a second at once (the service refuses it).
+  // Where everyone is, told to every agent when it changes (2026-12-05: the agents could not tell where the others
+  // were). Each hears it with itself as "you". As a system note: the room's word, not a person's.
+  tellPlaces(list) {
+    if (!this.on) return;
+    for (const m of this.members) {
+      const text = 'Where everyone in this meeting is now (the room tells you; it is true): ' + list.map((p) => (p.name === m.name ? `you (${p.agent}) ${p.where.replace(/^is /, "are ").replace(/^has /, "have ")}` : `${p.agent} ${p.where}`)).join('; ') + '.';
+      if (m.placesSaid === text) continue;
+      m.placesSaid = text;
+      m.places = text;
+      if (m.rt?.open) this.send(m, { type: 'conversation.item.create', item: { type: 'message', role: 'system', content: [{ type: 'input_text', text }] } });
+    }
+  }
+
   // One voice at a time across the meeting (2026-12-05: they all talked over each other): while another agent is
   // answering or its voice still plays, this one waits its turn.
   reply(m, response) {

@@ -96,8 +96,15 @@ export class VR {
       con.addEventListener('selectstart', () => { this.lastHand = i; if (!this.hit(con) && this.onUse?.(i, this.gripOf(i), true)) { con.userData.using = true; return; } this.press(con); });
       con.addEventListener('selectend', () => { if (con.userData.using) { con.userData.using = false; this.onUse?.(i, this.gripOf(i), false); } });
       // The grip button: take a thing (onGrab), let go of it (onRelease).
-      con.addEventListener('squeezestart', () => this.onGrab?.(i, this.gripOf(i), this.rayFrom(con)));
-      con.addEventListener('squeezeend', () => this.onRelease?.(i, this.gripOf(i)));
+      // On the menu, the grip takes the menu itself: it moves with your hand until you let go (#4784 313).
+      con.addEventListener('squeezestart', () => {
+        if (!this.panelHeld && this.hit(con)) { this.panelHeld = { con, home: this.panel.parent }; this.panelGo = null; con.attach(this.panel); this.buzz(i, 0.3, 30); return; }
+        this.onGrab?.(i, this.gripOf(i), this.rayFrom(con));
+      });
+      con.addEventListener('squeezeend', () => {
+        if (this.panelHeld?.con === con) { this.panelHeld.home.attach(this.panel); this.panelHeld = null; this.panelMoved = true; return; }
+        this.onRelease?.(i, this.gripOf(i));
+      });
       this.rig.add(con);
       const grip = this.renderer.xr.getControllerGrip(i);
       // A plain marker: the browser's own controller models come from a CDN the page's policy refuses.
@@ -183,6 +190,7 @@ export class VR {
     const step = want;
     this.rig.position.add(step.applyAxisAngle(new THREE.Vector3(0, 1, 0), -(this.pivot?.rotation.y || 0)));
     this.onNote?.('vr_move', `to ${hit.point.toArray().map((v) => v.toFixed(2)).join(' ')}`);
+    this.bringPanel();
     return true;
   }
 
@@ -377,12 +385,17 @@ export class VR {
   // Where the head is, as a look target; null outside VR.
   // The menu stays to hand (#4784 303): walked or moved more than PANEL_REACH from it, it comes back in front of you,
   // a little to the right, at chest height, facing you. Never while a ray is on it (a press would miss).
+  // The menu comes to you now: you were seated or moved (the chair, a teleport), so where it was is no use.
+  bringPanel() { this.panelForce = true; }
+
   followPanel(dt) {
+    if (this.panelHeld) return;  // in your hand
     const cam = this.renderer.xr.getCamera();
     const eye = new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld);
     const at = this.panel.getWorldPosition(new THREE.Vector3());
     if (!this.panelGo) {
-      if (this.hover || Math.hypot(at.x - eye.x, at.z - eye.z) < PANEL_REACH) return;
+      if (!this.panelForce && (this.hover || Math.hypot(at.x - eye.x, at.z - eye.z) < PANEL_REACH)) return;
+      this.panelForce = false;
       const f = cam.getWorldDirection(new THREE.Vector3()); f.y = 0;
       if (f.lengthSq() < 1e-6) f.set(0, 0, -1);
       f.normalize().applyAxisAngle(new THREE.Vector3(0, 1, 0), -0.5);
