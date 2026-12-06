@@ -730,9 +730,13 @@ SPOT = {"name": "avatar_spot",
                        "action=show (id, default newest): the spot and a photo of it from where he stood, the point in "
                        "red, to look at with vision_analyze. action=refine (owner's turn only): sends the spot, his words "
                        "exactly as he said them (words), and the photo to the room's maker (Bots & Borgs) to fix; tell "
-                       "him what it answered. action=status (id): how a refine request stands (open, in_progress, done, declined).",
+                       "him what it answered. action=status (id): how a refine request stands (open, in_progress, done, declined). "
+                       "action=point (at: a thing in the room by name, 'the piano'): point YOUR laser at it; the laser must be "
+                       "in your hand. Your beam lands on it and a spot is raised there, the same as his (by=agent), so show "
+                       "and refine work on it. It answers the spot, or why not (no laser in hand, no such thing, blocked by).",
         "parameters": {"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["list", "show", "refine", "status"]},
+            "action": {"type": "string", "enum": ["list", "show", "refine", "status", "point"]},
+            "at": {"type": "string", "description": "point: the thing to point your laser at, by name or label"},
             "id": {"type": "string", "description": "a spot's id; default the newest"},
             "words": {"type": "string", "description": "refine: everything the owner said is wrong with this part, in his own words, verbatim (all of it, not only his go-ahead such as 'submit it'); the maker reads only this"}}, "required": ["action"]}}
 
@@ -740,12 +744,15 @@ SPOT = {"name": "avatar_spot",
 ROOMS = {"name": "avatar_rooms",
          "description": "The rooms (sets) you and the owner have been in: per room, visits, minutes spent (counted only "
                         "while a page was open), the longest stay, first and last seen, and his favourite marks. "
-                        "action=list for 'somewhere we haven't been' (never_visited, else the oldest last_seen) and 'our "
+                        "action=new when he asks to go somewhere you have not been: it picks a room with no visit (else the "
+                        "one seen longest ago) and takes you both there (go=false only names it); say the room's title. "
+                        "action=list to read the record: never_visited, and 'our "
                         "favourites' (his marks first, then most minutes). action=favourite when he says to mark a room as "
                         "a favourite (room: id or title; left out, the room you are in now); favourite=false unmarks it. "
                         "Times are unix seconds.",
          "parameters": {"type": "object", "properties": {
-             "action": {"type": "string", "enum": ["list", "favourite"]},
+             "action": {"type": "string", "enum": ["list", "new", "favourite"]},
+             "go": {"type": "boolean", "description": "new: true (default) moves you both there; false only names it"},
              "room": {"type": "string", "description": "favourite: the room's id or title; default the room showing now"},
              "favourite": {"type": "boolean", "description": "favourite: true marks it (default), false unmarks it"}}, "required": ["action"]}}
 
@@ -773,17 +780,55 @@ def avatar_rooms(args: dict, **kw) -> str:
             if str(args.get("room") or "").strip():
                 body["room"] = str(args["room"]).strip()
             return _call("POST", "/agent/v1/rooms/favourite", body)
+        if str(args.get("action") or "").strip().lower() == "new":
+            return _rooms_new(args, kw)
         return _call("GET", "/agent/v1/rooms")
     except Exception as e:
         return json.dumps({"error": str(e)})
 
 
+def _rooms_new(args: dict, kw: dict) -> str:
+    """A room we have not been in (#4784 371): one with no visit, else the one seen longest ago; and there."""
+    import random
+    rep = json.loads(_call("GET", "/agent/v1/rooms"))
+    here = (rep.get("here") or {}).get("room")
+    never = [r for r in rep.get("never_visited") or [] if r.get("room") != here]
+    if never:
+        pick, why = random.choice(never), f"never visited ({len(never)} rooms we have not been in)"
+    else:
+        seen = sorted((r for r in rep.get("rooms") or [] if r.get("room") != here), key=lambda r: r.get("last_seen") or 0)
+        if not seen:
+            return json.dumps({"error": "no other room to go to"})
+        pick, why = seen[0], "every room has been visited: this one was seen longest ago"
+    out = {"room": pick.get("room"), "title": pick.get("title") or pick.get("room"), "why": why}
+    if args.get("go") is False:
+        return json.dumps(out)
+    if not _owner_turn(kw.get("turn_id", "")):
+        return REFUSED
+    moved = json.loads(_call("PATCH", "/agent/v1/state", {"background": pick.get("room")}))
+    out["moved"] = "error" not in moved
+    if not out["moved"]:
+        out["error"] = moved.get("error")
+    return json.dumps(out)
+
+
 def _spot_row(s: dict) -> dict:
-    return {k: s.get(k) for k in ("id", "words", "set", "node", "node_path", "label", "material", "point_set", "normal", "on", "photo", "refine") if s.get(k) not in (None, "", [])}
+    return {k: s.get(k) for k in ("id", "by", "words", "set", "node", "node_path", "label", "material", "point_set", "normal", "on", "also", "photo", "refine") if s.get(k) not in (None, "", [])}
 
 
 def avatar_spot(args: dict, **kw) -> str:
     action = str(args.get("action") or "list").strip().lower()
+    if action == "point":
+        at = str(args.get("at") or "").strip()
+        if not at:
+            return json.dumps({"error": "at: the thing to point at, by name (the piano)"})
+        try:
+            r = json.loads(_call("POST", "/agent/v1/point", {"at": at}, timeout=15))
+        except Exception as e:
+            return json.dumps({"error": str(e)})
+        if r.get("spot"):
+            r["spot"] = _spot_row(r["spot"])
+        return json.dumps(r)
     try:
         spots = json.loads(_call("GET", "/agent/v1/spots")).get("spots") or []
     except ValueError:
@@ -832,7 +877,7 @@ def avatar_spot(args: dict, **kw) -> str:
         # A go-ahead alone tells the maker nothing (rfn_c7thnpxp4rk9: "Go ahead and have it refined; submit a bug report.").
         if len(words) < 80 and re.search(r"\b(go ahead|submit|file|send|report it|have it (refined|fixed)|do it)\b", words, re.I) and not re.search(r"\b(sloppy|wrong|broken|clip|flat|ugly|looks|should|missing|too|isn't|not)\b", words, re.I):
             return json.dumps({"error": "words: that is his go-ahead, not what is wrong. Put in what he said about this part (his description of the problem, verbatim), then refine again."})
-        req = {k: spot.get(k) for k in ("set", "set_sha256", "set_title", "node", "node_path", "label", "material", "face", "point_set", "point_local", "normal", "eye", "distance", "on")}
+        req = {k: spot.get(k) for k in ("set", "set_sha256", "set_title", "node", "node_path", "label", "material", "face", "point_set", "point_local", "normal", "eye", "distance", "on", "also")}
         req.update({"spot": spot["id"], "words": words, "agent": _env("AVATARX_AGENT_NAME", "") or "", "page_version": ""})
         store_mod = sys.modules.get("hermes_plugins.store")
         got = None

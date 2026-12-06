@@ -493,6 +493,8 @@ fn handle(app: &App, req: tiny_http::Request) {
         // Captures (#4784 165-170): the page keeps photos and videos; the agent lists, fetches, deletes and asks.
         // Laser spots (2026-12-06): where the owner's laser rests; the agent reads them and has them refined.
         ("POST", "/api/spots") => spot_add(app, req),
+        ("POST", "/api/point-answer") => point_answer(req),
+        ("POST", "/agent/v1/point") => agent_point(app, req),
         // Rooms been in (#4784 335/338): time and visits per room, and the owner's favourites.
         ("GET", "/agent/v1/rooms") => send(req, 200, rooms_report(app)),
         ("POST", "/agent/v1/rooms/favourite") => rooms_favourite(app, req),
@@ -1602,6 +1604,57 @@ fn capture_upload(app: &App, mut req: tiny_http::Request, url: &str) {
 }
 
 /// A laser spot from the owner's page.
+// The agent points her laser at a thing by name (#4784 370). The page finds it, turns the laser in her hand onto it
+// and answers with the spot where the beam lands (or why it could not); the call waits for that answer.
+fn point_answers() -> &'static std::sync::Mutex<std::collections::HashMap<String, Value>> {
+    static A: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Value>>> = std::sync::OnceLock::new();
+    A.get_or_init(Default::default)
+}
+fn point_answer(mut req: tiny_http::Request) {
+    match read_json(&mut req) {
+        Ok(v) => {
+            let ask = v["ask"].as_str().unwrap_or("").to_string();
+            if ask.is_empty() {
+                return err(req, 400, "no ask");
+            }
+            let mut m = point_answers().lock().unwrap();
+            if m.len() > 50 {
+                m.clear();
+            }
+            m.insert(ask, v);
+            send(req, 200, json!({ "ok": true }))
+        }
+        Err(e) => err(req, 400, &e),
+    }
+}
+fn agent_point(app: &App, mut req: tiny_http::Request) {
+    let v = read_json(&mut req).unwrap_or_default();
+    let at = v["at"].as_str().unwrap_or("").trim().chars().take(120).collect::<String>();
+    if at.is_empty() {
+        return err(req, 400, "say what to point at: at=\"the piano\"");
+    }
+    let pages = app.subs.lock().unwrap().len();
+    if pages == 0 {
+        return send(req, 200, json!({ "ok": false, "error": "no page is open to point in" }));
+    }
+    let ask = crate::config::random_hex(6).unwrap_or_default();
+    log("point", &at);
+    broadcast(app, json!({ "type": "agent_point", "at": at, "ask": ask }));
+    for _ in 0..80 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Some(a) = point_answers().lock().unwrap().remove(&ask) {
+            let mut out = json!({ "ok": a.get("error").is_none(), "at": at });
+            for k in ["spot", "on", "blocked", "error"] {
+                if let Some(x) = a.get(k) {
+                    out[k] = x.clone();
+                }
+            }
+            return send(req, 200, out);
+        }
+    }
+    send(req, 200, json!({ "ok": false, "at": at, "error": "the page did not answer in 8 s" }))
+}
+
 fn spot_add(app: &App, mut req: tiny_http::Request) {
     match read_json(&mut req) {
         Ok(v) => match crate::spots::add(&app.data, &v) {
@@ -2612,7 +2665,7 @@ mod tests {
 
     #[test]
     fn the_agent_key_reaches_only_its_own_routes() {
-        for p in ["/agent/v1/state", "/agent/v1/expression", "/agent/v1/gesture", "/agent/v1/room/reload", "/agent/v1/reset", "/agent/v1/avatars", "/agent/v1/animations", "/agent/v1/video", "/agent/v1/props", "/agent/v1/sets", "/agent/v1/clip-info", "/agent/v1/stage-key", "/agent/v1/use", "/agent/v1/wear", "/agent/v1/grab"] {
+        for p in ["/agent/v1/state", "/agent/v1/expression", "/agent/v1/gesture", "/agent/v1/room/reload", "/agent/v1/reset", "/agent/v1/avatars", "/agent/v1/animations", "/agent/v1/video", "/agent/v1/props", "/agent/v1/sets", "/agent/v1/clip-info", "/agent/v1/stage-key", "/agent/v1/use", "/agent/v1/wear", "/agent/v1/grab", "/agent/v1/point"] {
             assert_eq!(access("POST", p), Access::AgentKey);
         }
         for p in ["/api/sessions", "/api/password", "/api/logout"] {

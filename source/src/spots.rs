@@ -27,6 +27,7 @@ fn clean(v: &Value) -> Value {
     json!({
         "set": s("set", 80), "set_sha256": s("set_sha256", 64), "set_title": s("set_title", 120),
         "on": s("on", 20),  // set, agent, prop, thing
+        "by": s("by", 10),  // owner, agent: whose laser
         "node": s("node", 120), "node_path": v["node_path"].as_array().map(|a| a.iter().take(12).filter_map(|x| x.as_str().map(|t| t.chars().take(120).collect::<String>())).collect::<Vec<_>>()),
         "label": s("label", 160), "about": s("about", 300), "material": s("material", 120), "face": v["face"].as_u64(),
         "point_set": nums("point_set"), "point_local": nums("point_local"), "normal": nums("normal"),

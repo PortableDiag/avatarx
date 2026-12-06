@@ -855,7 +855,7 @@ function laserWatch() {
   laser.since = now + 1e9;  // once per rest
   makeSpot(hit).catch((e) => report('spot', e.message));
 }
-function spotOf(hit) {
+function spotOf(hit, by = 'owner') {
   const world = stageSet.world, r3 = (v) => v.toArray().map((x) => +x.toFixed(3));
   const path = [];
   let inSet = false, onAgent = false;
@@ -880,7 +880,8 @@ function spotOf(hit) {
     eye: inSet ? r3(world.worldToLocal(eye.clone())) : r3(eye), distance: +hit.distance.toFixed(3),
   };
   const what = spot.on === 'agent' ? `your own body (${spot.node || 'a part'})` : spot.label ? `${spot.label} (node ${spot.node}${path.length > 1 ? ', in ' + path.slice(1, 4).join(' / ') : ''})` : spot.node ? `the node ${spot.node}${path.length > 1 ? ' in ' + path.slice(1, 4).join(' / ') : ''}` : 'a part with no name';
-  spot.words = `${what}${spot.material ? `, material ${spot.material}` : ''}${spot.point_set ? `, at ${spot.point_set.join(' ')} in the room ${spot.set}` : ''}, ${spot.distance} m from the owner.`;
+  spot.by = by;
+  spot.words = `${what}${spot.material ? `, material ${spot.material}` : ''}${spot.point_set ? `, at ${spot.point_set.join(' ')} in the room ${spot.set}` : ''}, ${spot.distance} m from ${by === 'agent' ? 'your laser' : 'the owner'}.`;
   // Everything else that is at that point too (#4784 366: two props clashing read as one): other parts of the room
   // whose bounds take in the point, a room's shell (floor, walls: big on two sides) left out. Nearest first.
   if (inSet) {
@@ -925,13 +926,14 @@ function spotFromRay(ray) {
     if (ok) { makeSpot(h, { quiet: true }).catch((e) => report('spot', e.message)); return; }
   }
 }
-async function makeSpot(hit, { quiet = false } = {}) {
-  const s = spotOf(hit);
+async function makeSpot(hit, { quiet = false, by = 'owner' } = {}) {
+  const s = spotOf(hit, by);
   const kept = await api('POST', '/api/spots', s);
   laser.spot = { ...kept, object: hit.object, point: hit.point.clone(), eyeW: new THREE.Vector3().setFromMatrixPosition((renderer.xr.isPresenting ? renderer.xr.getCamera() : camera).matrixWorld), t: performance.now() };
   laser.spots.set(kept.id, laser.spot);
   if (laser.spots.size > 40) laser.spots.delete(laser.spots.keys().next().value);
   vrNote('laser_spot', `${kept.id} ${s.words}`);
+  if (by === 'agent') return kept;  // her own point: the call that asked for it has the answer
   const text = `The owner's laser pointer is resting on: ${s.words} Spot id ${kept.id}. When the owner says this, here or that now, he means this spot. To show it: avatar_spot show; to have the room's maker fix it: avatar_spot refine with his words as he said them.`;
   const item = { type: 'message', role: 'system', content: [{ type: 'input_text', text }] };
   if (quiet) { if (call?.dc?.readyState === 'open') voiceSay(call, { ...item, content: [{ type: 'input_text', text: `That point is spot ${kept.id} (avatar_spot show or refine).` }] }, null, { spotNote: true }); }
@@ -955,6 +957,95 @@ function spotCamera(id) {
   dot.renderOrder = 999; dot.position.copy(sp.point); scene.add(dot);
   return { cam: c, restore: () => { for (const o of hidden) o.visible = true; scene.remove(dot); dot.geometry.dispose(); dot.material.dispose(); } };
 }
+// The agent points her laser at a thing by name (#4784 370: "point the laser at the piano"; the beam could only go
+// where her clip held it). The thing is found by its label or node name; the laser in her hand is turned so its beam
+// runs to the thing's middle and held there; where it lands is a spot, raised as the owner's are (one path).
+const agentAim = { on: null };
+const wordsOf = (x) => String(x || '').toLowerCase().replace(/[_\-.]+/g, ' ').replace(/\b(the|a|an|that|this|at|to|on)\b/g, ' ').replace(/\s+/g, ' ').trim();
+function findThing(asked) {
+  const world = stageSet.world, labels = stageSet.doc?.labels || {}, a = wordsOf(asked);
+  if (!world || !a) return null;
+  const nodes = new Map();
+  world.traverse((o) => { const n = o.userData?.name ?? o.name; if (n && !nodes.has(n)) nodes.set(n, o); });
+  const score = (name) => {
+    const l = wordsOf(labels[name]?.label), n = wordsOf(name);
+    if (l === a || n === a) return 4;
+    if ((l && (` ${l} `).includes(` ${a} `)) || (` ${n} `).includes(` ${a} `)) return 3 - Math.min(1, ((l || n).length - a.length) / 40);
+    const words = a.split(' ').filter((w) => w.length > 2);
+    const hit = words.filter((w) => (` ${l} ${n} `).includes(` ${w}`)).length;
+    return hit ? hit / words.length : 0;
+  };
+  let best = null, top = 0;
+  for (const [name, o] of nodes) {
+    let shown = true; for (let x = o; x && x !== world; x = x.parent) if (!x.visible) { shown = false; break; }
+    if (!shown) continue;
+    const sc = score(name) + (labels[name] ? 0.01 : 0);
+    if (sc > top) { top = sc; best = { name, obj: o, label: labels[name]?.label || name }; }
+  }
+  return top >= 0.5 ? best : null;
+}
+function agentLaser() {
+  for (const [side, a] of hands.agentHolds) { const e = emitterOf(a.x.node); if (e) return { side, node: a.x.node, e }; }
+  return null;
+}
+async function pointAnswer(ask, body) { try { await api('POST', '/api/point-answer', { ask, ...body }); } catch (e) { report('point', e.message); } }
+function agentPointAt(asked, ask) {
+  const t = findThing(asked);
+  if (!t) return pointAnswer(ask, { error: `no ${JSON.stringify(asked)} in this room` });
+  const l = agentLaser();
+  if (!l) return pointAnswer(ask, { error: 'no laser in your hand: take the laser pointer first, then point' });
+  // Its middle, else the first part of it her laser can see (a stool behind a piano: its top, a corner, an edge).
+  const box = new THREE.Box3().setFromObject(t.obj), mid = box.getCenter(new THREE.Vector3()), from = l.e.getWorldPosition(new THREE.Vector3());
+  const k = [0.5, 0.85, 0.15], tries = [mid, new THREE.Vector3(mid.x, box.min.y + (box.max.y - box.min.y) * 0.95, mid.z)];
+  for (const x of k) for (const y of k) for (const z of k) tries.push(new THREE.Vector3(box.min.x + (box.max.x - box.min.x) * x, box.min.y + (box.max.y - box.min.y) * y, box.min.z + (box.max.z - box.min.z) * z));
+  const sees = (pt) => { const d = pt.clone().sub(from), h = fx.cast(from, d.clone().normalize(), d.length() + 1, l.node); return h && under(h.object, t.obj); };
+  const c = tries.find(sees) || mid;
+  l.e.userData.beamOff = false; fx.watch(l.node);
+  if (agentAim.on && agentAim.on.ask !== ask) { agentAim.on.node.quaternion.copy(agentAim.on.q0); }
+  agentAim.on = { ...l, thing: t, target: stageSet.world.worldToLocal(c), q0: l.node.quaternion.clone(), ask, t0: performance.now(), since: 0, done: false };
+  vrNote('agent_point', `${t.label} (${t.name})`);
+}
+function under(o, root) { for (let x = o; x; x = x.parent) if (x === root) return true; return false; }
+const _q = new THREE.Quaternion(), _pq = new THREE.Quaternion();
+function agentAimStep() {
+  const A = agentAim.on;
+  if (!A) return;
+  const now = performance.now();
+  if (!A.node.parent || ![...hands.agentHolds.values()].some((h) => h.x.node === A.node) || (A.done && now - A.done > 8000)) {
+    if (A.node.parent) A.node.quaternion.copy(A.q0);
+    if (!A.done) pointAnswer(A.ask, { error: 'the laser left your hand before it landed' });
+    agentAim.on = null; return;
+  }
+  // Turn the laser in her hand so the beam runs to the thing, from where her hand is this frame (twice: the turn
+  // moves the emitter a little).
+  const want = stageSet.world.localToWorld(A.target.clone());
+  A.node.quaternion.copy(A.q0);
+  for (let i = 0; i < 2; i++) {
+    A.node.updateMatrixWorld(true);
+    const at = A.e.getWorldPosition(new THREE.Vector3()), dir = aimOf(A.e, A.node), to = want.clone().sub(at).normalize();
+    _q.setFromUnitVectors(dir, to);
+    A.node.parent.getWorldQuaternion(_pq);
+    A.node.quaternion.premultiply(_pq.clone().invert().multiply(_q).multiply(_pq));
+  }
+  A.node.updateMatrixWorld(true);
+}
+function agentAimWatch() {
+  const A = agentAim.on;
+  if (!A || A.done) return;
+  const b = fx.emitters.get(A.e), now = performance.now();
+  const hit = b?.hitFull;
+  const onIt = hit && under(hit.object, A.thing.obj);
+  if (onIt) { A.since ||= now; } else A.since = 0;
+  const landed = onIt && now - A.since > 400, late = now - A.t0 > 4000;
+  if (!landed && !late) return;
+  A.done = now;
+  if (!hit) { pointAnswer(A.ask, { error: `the beam reaches nothing on the way to ${A.thing.label}` }); return; }
+  makeSpot(hit, { by: 'agent' }).then((kept) => pointAnswer(A.ask, onIt ? { spot: kept, on: A.thing.name }
+    : { spot: kept, on: A.thing.name, blocked: `the beam stops on ${kept.label || kept.node || 'something'} before ${A.thing.label}` }))
+    .catch((e) => pointAnswer(A.ask, { error: e.message }));
+}
+window.__agentAim = () => agentAim.on && { thing: agentAim.on.thing.name, done: !!agentAim.on.done };
+window.__findThing = (w) => { const t = findThing(w); return t && t.name; };
 window.__laserSpot = () => laser.spot && { id: laser.spot.id, words: laser.spot.words, node: laser.spot.node, node_path: laser.spot.node_path, point_set: laser.spot.point_set, on: laser.spot.on, material: laser.spot.material };
 $('pointing-x').addEventListener('click', () => setPointed(null));
 window.__pointAt = (x, y) => { pointRay.setFromCamera(new THREE.Vector2(x, y), camera); const p = pick(pointRay, { set: stageSet, body: vrm?.scene, agent: status?.agent }); if (p && !adventurePoint(p)) { setPointed(p); spotFromRay(pointRay); } return p; };  // tests too
@@ -1371,8 +1462,10 @@ function animate() {
     for (const h of motion.props.held.values()) if (h.obj) fx.watch(h.obj);
   }
   agentHeldFire(dt);
+  agentAimStep();
   fx.update(dt);
   laserWatch(dt);
+  agentAimWatch();
   shooter.update();
   fitToViewer(head);
   // In AR your own floor is the floor: no patch of ours on it.
@@ -2336,6 +2429,7 @@ function connectEvents() {
     if (e.type === 'state') refresh();
     if (e.type === 'reload_room') reloadRoom();
     if (e.type === 'reset') resetFor(e.what);
+    if (e.type === 'agent_point') agentPointAt(e.at, e.ask);
     // A guest added in any tab (the link opens a new one): this tab's meeting brings it in now.
     if (e.type === 'meet_guest') { loadMeetGuests(); if (meeting.on) meeting.addGuest(e).then((n) => { if (n) fillRoomUses(); }); }
     if (e.type === 'clip') forgetClip(e.name); // replaced or removed: the next play fetches it again
