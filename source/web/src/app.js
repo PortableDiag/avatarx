@@ -23,6 +23,7 @@ import { Fx, muzzleOf, emitterOf, aimOf } from './fx.js';
 import { TOYS, makeToy } from './toys.js';
 import { loadModel } from './props.js';
 import { Shooter } from './capture.js';
+import { Watch } from './watch.js';
 import { wearLook, closeOpenShells } from './look.js';
 import { attach as puppetAttach, connect as puppetConnect } from './vendor/bnb-puppet-1.1.0.js';
 
@@ -1481,6 +1482,7 @@ function animate() {
   agentHeldFire(dt);
   agentAimStep();
   stepFinders();
+  stepWatch();
   fx.update(dt);
   laserWatch(dt);
   agentAimWatch();
@@ -2184,6 +2186,26 @@ function stepFinders() {
   }
   for (const [node, f] of finders) if (!live.has(node)) { f.plane.visible = false; if (!node.parent) { node.remove(f.plane); f.rt.dispose(); finders.delete(node); } }
 }
+// Your wristwatch in VR (#4784 398): on your left forearm, your local time.
+const watch = new Watch();
+function leftIndex() {
+  const src = renderer.xr.getSession?.()?.inputSources;
+  if (src) for (let i = 0; i < src.length; i++) if (src[i]?.handedness === 'left') return i;
+  return 0;
+}
+function stepWatch() {
+  if (!renderer.xr.isPresenting) { watch.hide(); return; }
+  if (!watch.root) { watch.load().catch((e) => report('watch', e.message)); return; }
+  const eye = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
+  watch.step(ownerBody?.vrm || null, vr?.gripOf(leftIndex()) || null, eye);
+}
+window.__watch = () => watch.root && { on: watch.on, shown: watch.root.visible, at: watch.root.getWorldPosition(new THREE.Vector3()).toArray().map((x) => +x.toFixed(3)), face: !!watch.face, drawn: watch.drawn };
+window.__ownerBodyVrm = () => ownerBody?.vrm || null;
+window.__dropOwnerBody = () => ownerBody?.drop();
+window.__watchShot = async () => { if (!watch.root) return null; const at = watch.root.getWorldPosition(new THREE.Vector3()), up = new THREE.Vector3(0, 1, 0).transformDirection(watch.root.matrixWorld);
+  const c = new THREE.PerspectiveCamera(30, 4 / 3, 0.01, 50); c.position.copy(at).addScaledVector(up, 0.2); c.up.set(1, 0, 0).transformDirection(watch.root.matrixWorld); c.lookAt(at.clone().addScaledVector(up, 0.03)); c.updateMatrixWorld(true);
+  return (await shooter.photo(c, { by: 'owner' })).meta; };
+window.__watchFace = () => watch.ctx && watch.ctx.canvas.toDataURL('image/png');
 window.__BoxGeo = THREE.BoxGeometry;
 window.__finderPixels = () => { const f = [...finders.values()][0]; if (!f) return null; const w = f.rt.width, h = f.rt.height, px = new Uint8Array(w * h * 4); renderer.readRenderTargetPixels(f.rt, 0, 0, w, h, px); let sum = 0, sq = 0, n = 0; for (let i = 0; i < px.length; i += 4 * 37) { const v = (px[i] + px[i + 1] + px[i + 2]) / 3; sum += v; sq += v * v; n++; } const m = sum / n; return { mean: +m.toFixed(1), spread: +Math.sqrt(sq / n - m * m).toFixed(1) }; };
 window.__vrmNow = () => vrm;

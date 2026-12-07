@@ -402,6 +402,9 @@ fn handle(app: &App, req: tiny_http::Request) {
         ("GET", "/app.js") => asset(req, include_bytes!("../web/app.js"), "text/javascript; charset=utf-8"),
         ("GET", "/style.css") => asset(req, include_bytes!("../web/style.css"), "text/css; charset=utf-8"),
         ("GET", "/favicon.svg") => asset(req, include_bytes!("../web/favicon.svg"), "image/svg+xml"),
+        // The owner's wristwatch (#4784 398): Bots & Borgs' model and plain dial; the page draws the time on it.
+        ("GET", "/assets/watch.glb") => asset(req, include_bytes!("../web/assets/watch.glb"), "model/gltf-binary"),
+        ("GET", "/assets/watch-face.png") => asset(req, include_bytes!("../web/assets/watch-face.png"), "image/png"),
         // A bare VR check: is it the headset and browser, or this page? (no data, nothing but a cube)
         ("GET", "/vr-check") => asset(req, include_bytes!("../web/vrcheck.html"), "text/html; charset=utf-8"),
         ("GET", "/vrcheck.js") => asset(req, include_bytes!("../web/vrcheck.js"), "text/javascript; charset=utf-8"),
