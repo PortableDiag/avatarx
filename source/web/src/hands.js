@@ -260,7 +260,11 @@ export class Hands {
     const to = node.position.clone().sub(grip.worldToLocal(c));
     const gs = grip.getWorldScale(new THREE.Vector3());
     node.scale.set(ws.x / gs.x, ws.y / gs.y, ws.z / gs.z);
-    this.held.set(grip, { g, node, samples: [], snap: { from: node.position.clone(), to, t: 0 }, toy: this.loose.find((l) => l.node === node)?.toy || null });
+    // Picked up again (off the floor, out of the air): it is the same thing it was, its prop name and all (#4784 418: a
+    // dropped camera phone, blaster or pointer came back without it, and its trigger did nothing), aimed by this hand.
+    const was = this.loose.find((l) => l.node === node);
+    if (node.userData.lensR || node.userData.aimer) node.userData.aimRay = this.h.rayOf?.(i) || null;
+    this.held.set(grip, { g, node, samples: [], snap: { from: node.position.clone(), to, t: 0 }, toy: was?.toy || null, prop: was?.prop || null });
     this.h.buzz?.(i);
     this.h.took?.(g.node);
     return true;

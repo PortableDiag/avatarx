@@ -12,7 +12,7 @@ import { StageSet, fitDistance } from './set.js';
 import { Sound, Music } from './sound.js';
 import { lighten, capTextures, textureBudget, loadStarted, loadHeld } from './lite.js';
 import { VR } from './vr.js';
-import { Meeting, OwnerBody } from './meet.js';
+import { Meeting, OwnerBody, THIRD_PERSON } from './meet.js';
 import { openMic, keepMic, mics, loudest } from './mic.js';
 import { makeShadow, placeShadow } from './shadow.js';
 import { pick, pointingWords, marker } from './pick.js';
@@ -21,7 +21,7 @@ import { Film } from './film.js';
 import { Hands } from './hands.js';
 import { Fx, muzzleOf, emitterOf, aimOf } from './fx.js';
 import { TOYS, makeToy } from './toys.js';
-import { loadModel } from './props.js';
+import { loadModel, Props } from './props.js';
 import { Shooter } from './capture.js';
 import { Watch } from './watch.js';
 import { wearLook, closeOpenShells } from './look.js';
@@ -925,6 +925,7 @@ function thingsAt(point, first) {
 }
 window.__setWorld = () => stageSet.world;
 window.__Box3 = THREE.Box3;
+window.__Mat4 = THREE.Matrix4; window.__Quat = THREE.Quaternion;
 window.__thingsAt = (x, y, z, first = []) => thingsAt(stageSet.world.localToWorld(new THREE.Vector3(x, y, z)), first);
 // The trigger's point is a spot too (2026-12-06: the owner pointed the controller's own ray at the frosted glass,
 // not the laser toy, and the agent had no spot to file): the first shown part of the room or a body on that ray.
@@ -1484,6 +1485,7 @@ function animate() {
   agentAimStep();
   stepFinders();
   stepWatch(dt);
+  stepOwnerWear(dt);
   fx.update(dt);
   laserWatch(dt);
   agentAimWatch();
@@ -1634,6 +1636,69 @@ function askLink() {
 }
 $('link-locker').addEventListener('click', askLink);
 // In VR: every body here, yours first, to show now.
+// You, in VR (#4784 419: no crown and no outfit without an agent or a desktop): your outfit (your body's other
+// versions first, from the store's same body), and head props put on and taken off, each in a tap or two.
+const OWNER_WORN = 'avatarx.ownerWorn';
+const ownerWorn = () => { try { const v = JSON.parse(localStorage.getItem(OWNER_WORN) || '[]'); return Array.isArray(v) ? v : []; } catch { return []; } };
+const isHeadProp = (p) => p.keep_on?.slot === 'head' || p.keep_on?.placement?.bone === 'head' || Object.values(p.clips || {}).some((c) => c?.bone === 'head');
+function youMenu() {
+  const again = (items) => { vrMenu = { items }; vr.lastDrawn = ''; };
+  const back = { label: 'Back', fn: () => again(thingsMenu(0)) };
+  const mine = state?.avatars?.find((a) => a.id === ownerBody.id);
+  const heads = (state?.props || []).filter(isHeadProp);
+  const worn = ownerWorn();
+  return [
+    { label: `Outfit${mine ? `: ${mine.name.replace(/ — VRM Avatar$/, '')}` : ''}`, fn: () => again(outfitMenu()) },
+    ...heads.slice(0, 6).map((p) => {
+      const on = worn.includes(p.name), label = p.name.replace(/[_-]+/g, ' ');
+      return { label: `${on ? 'Take off' : 'Put on'} ${label}`, caption: ownerBody.vrm ? '' : 'needs a body: pick an outfit', fn: () => { setOwnerWorn(on ? worn.filter((n) => n !== p.name) : [...worn.filter((n) => !heads.some((h) => h.name === n)), p.name]); again(youMenu()); } };
+    }),
+    back,
+  ];
+}
+// Bodies for you: the versions of the body you wear first (the same store body: a cape, a cheerleader), then the rest.
+function outfitMenu() {
+  const again = (items) => { vrMenu = { items }; vr.lastDrawn = ''; };
+  const mine = state?.avatars?.find((a) => a.id === ownerBody.id);
+  const list = [...(state?.avatars || [])].sort((x, y) => (y.store && y.store === mine?.store) - (x.store && x.store === mine?.store)).slice(0, 10);
+  return [...list.map((a) => ({ label: `${a.id === ownerBody.id ? '✓ ' : ''}${a.name.replace(/ — VRM Avatar$/, '')}`, fn: () => { pickOwnerBody(a.id); again(youMenu()); } })),
+    { label: 'Back', fn: () => again(youMenu()) }];
+}
+function pickOwnerBody(id) {
+  localStorage.setItem('avatarx.ownerBody', id);
+  if ($('owner-body')) $('owner-body').value = id;
+  if (renderer.xr.isPresenting && !vr?.ar) loadOwnerBody();
+}
+function setOwnerWorn(list) { localStorage.setItem(OWNER_WORN, JSON.stringify(list)); ownerWearKey = ''; }
+// What you wear on your body, placed as the store places it on an agent's (the same props code), seen as your body is:
+// by mirrors, photos and the agents, not by your own eyes.
+let ownerProps = null, ownerPropsFor = null, ownerWearKey = '';
+function stepOwnerWear(dt) {
+  const v = ownerBody.vrm;
+  if (ownerPropsFor !== v) {
+    ownerProps?.dispose?.(); ownerProps = null; ownerPropsFor = v; ownerWearKey = '';
+    if (v) {
+      const keep = ['__propsBody', '__flipProps', '__bone', '__propsWhy', '__props'].map((k) => [k, window[k]]);
+      ownerProps = new Props(v, report);
+      for (const [k, f] of keep) window[k] = f;  // the agent's own test hooks stay the agent's
+      ownerProps.store = state?.avatars?.find((a) => a.id === ownerBody.id)?.store || null;
+      ownerProps.onLoad = (obj) => obj.traverse((o) => { if (o.isMesh) o.layers.set(THIRD_PERSON); });
+    }
+  }
+  if (!ownerProps) return;
+  const worn = ownerWorn(), key = `${worn.join(',')}|${(state?.props || []).map((p) => `${p.name}@${p.rev}`).join(',')}`;
+  if (key !== ownerWearKey) {
+    ownerWearKey = key;
+    const list = (state?.props || []).filter((p) => worn.includes(p.name));
+    ownerProps.worn = list.map((p) => p.name);
+    ownerProps.sync(list);
+  }
+  ownerProps.update([], dt);
+}
+window.__youMenu = () => youMenu().map((x) => x.label);
+window.__openThings = () => { vrMenu = { items: thingsMenu(0) }; if (vr) vr.lastDrawn = ''; };
+window.__ownerWear = () => ownerProps && [...ownerProps.held].map(([n, h]) => ({ name: n, shown: !!h.frame?.visible, bone: h.frame?.parent?.name || null, at: h.holder ? h.holder.getWorldPosition(new THREE.Vector3()).toArray().map((x) => +x.toFixed(3)) : null }));
+window.__ownerHead = () => ownerBody.vrm?.humanoid?.getNormalizedBoneNode('head')?.getWorldPosition(new THREE.Vector3()).toArray().map((x) => +x.toFixed(3)) || null;
 function bodiesMenu() {
   const back = { label: 'Back', fn: () => { vrMenu = { items: thingsMenu(0) }; vr.lastDrawn = ''; } };
   const list = [...(state?.avatars || [])].sort((x, y) => !!y.link - !!x.link).slice(0, 12);
@@ -2135,6 +2200,14 @@ function lensOf(node) {
   node.traverse((o) => { if (!o.isCamera) return; const n = `${o.name} ${o.parent?.name || ''}`; if (/front/i.test(n)) front ||= o; else rear ||= o; });
   return rear || front;
 }
+// The headset furniture showing now (userData.ui), the list found again once a second (a walk of the whole scene each
+// viewfinder frame would cost).
+let uiList = [], uiAt = 0;
+function uiShown() {
+  const now = performance.now();
+  if (now - uiAt > 1000) { uiAt = now; uiList = []; scene.traverse((o) => { if (o.userData?.ui) uiList.push(o); }); }
+  return uiList.filter((o) => o.visible);
+}
 function finderFor(x) {
   let f = finders.get(x.node);
   if (f) return f;
@@ -2182,8 +2255,13 @@ function stepFinders() {
     e.aspect = f.rt.width / f.rt.height; if (viewFar() > e.far) e.far = viewFar(); e.updateProjectionMatrix(); e.updateMatrixWorld(true);
     e.layers.mask = camera.layers.mask;
     f.plane.visible = false;
+    // The headset's own furniture (the controllers' rays, the menu, its handle) is not in the phone's view, as it is
+    // not in its photos (#4784 417: the blue rays showed on its screen).
+    const ui = uiShown();
+    for (const o of ui) o.visible = false;
+    window.__finderHid = ui.length;
     renderer.xr.enabled = false;
-    try { renderer.setRenderTarget(f.rt); renderer.render(scene, e); } finally { renderer.setRenderTarget(was); renderer.xr.enabled = xrOn; e.layers.mask = mask; f.plane.visible = true; }
+    try { renderer.setRenderTarget(f.rt); renderer.render(scene, e); } finally { renderer.setRenderTarget(was); renderer.xr.enabled = xrOn; e.layers.mask = mask; f.plane.visible = true; for (const o of ui) o.visible = true; }
   }
   for (const [node, f] of finders) if (!live.has(node)) { f.plane.visible = false; if (!node.parent) { node.remove(f.plane); f.rt.dispose(); finders.delete(node); } }
 }
@@ -2199,6 +2277,7 @@ async function watchRefresh() {
   } catch (e) { report('watch', e.message); }
 }
 function handIndex(side) {
+  for (let i = 0; i < 2; i++) if (renderer.xr.getControllerGrip(i).userData.hand === side || renderer.xr.getController(i).userData.hand === side) return i;
   const src = renderer.xr.getSession?.()?.inputSources;
   if (src) for (let i = 0; i < src.length; i++) if (src[i]?.handedness === side) return i;
   return side === 'left' ? 0 : 1;
@@ -2320,6 +2399,7 @@ function thingsMenu(page = 0) {
   const items = [
     ...(page === 0 ? TOYS.map((t) => ({ label: t.label, fn: into((i, grip) => { const toy = makeToy(t.id, toyCtx); if (toy) hands.spawn(i, grip, toy.obj, toy.label, toy); }) })) : []),
     ...props.slice(page * per, page * per + per).map((p) => ({ label: p.name.replace(/[_-]+/g, ' '), fn: into((i, grip) => spawnProp(p, i, grip)) })),
+    ...(page === 0 ? [{ label: 'You', fn: () => { vrMenu = { items: youMenu() }; vr.lastDrawn = ''; } }] : []),
     ...(page === 0 ? [{ label: 'Photos', fn: () => { vrMenu = { items: capturesMenu('things') }; vr.lastDrawn = ''; } }, { label: 'Bodies', fn: () => { vrMenu = { items: bodiesMenu() }; vr.lastDrawn = ''; } }] : []),
     ...(pages > 1 ? [{ label: 'More', fn: () => { vrMenu = { items: thingsMenu((page + 1) % pages) }; vr.lastDrawn = ''; } }] : []),
     // Put away: everything brought out, in any room and either of you holding it, and what the agent wears (#4784 175).

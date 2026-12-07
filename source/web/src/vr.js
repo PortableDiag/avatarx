@@ -93,6 +93,8 @@ export class VR {
   buildControllers() {
     this.controllers = [0, 1].map((i) => {
       const con = this.renderer.xr.getController(i);
+      // Which hand this slot is, as the headset says (slots are in the order the controllers woke, not left then right).
+      for (const o of [con, this.renderer.xr.getControllerGrip(i)]) { o.addEventListener('connected', (e) => { o.userData.hand = e.data?.handedness || ''; }); o.addEventListener('disconnected', () => { o.userData.hand = ''; }); }
       const ray = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 0, -1)]), new THREE.LineBasicMaterial({ color: 0x22d3ee }));
       ray.scale.z = 3;
       ray.userData.ui = true;  // headset furniture: not in a photo (capture.js)
@@ -418,11 +420,13 @@ export class VR {
   // The menu comes to you now: you were seated or moved (the chair, a teleport), so where it was is no use.
   bringPanel() { this.panelForce = true; }
   // How far off you keep the menu: what you set it to last, kept on this device (0.8 m at first).
-  panelDist() { const d = +(localStorage.getItem('avatarx.panelDist') || 0); return d >= 0.3 && d <= 3 ? d : 0.8; }
+  panelDist() { const d = +(localStorage.getItem('avatarx.panelDist') || 0); return d >= 0.3 && d <= 3.5 ? d : 0.8; }
   keepPanelDist() {
     const eye = new THREE.Vector3().setFromMatrixPosition(this.renderer.xr.getCamera().matrixWorld), at = this.panel.getWorldPosition(new THREE.Vector3());
     const d = Math.hypot(at.x - eye.x, at.z - eye.z);
-    if (d >= 0.3 && d <= 3) try { localStorage.setItem('avatarx.panelDist', d.toFixed(2)); } catch { /* private mode */ }
+    // Kept within reach of the stick's own range (the stick's 3 m runs from the hand, a little ahead of the eyes: a
+    // panel pushed all the way out was 3.1-3.3 m off them, and was thrown back to 0.8 m).
+    if (Number.isFinite(d)) try { localStorage.setItem('avatarx.panelDist', THREE.MathUtils.clamp(d, 0.3, 3.5).toFixed(2)); } catch { /* private mode */ }
   }
 
   followPanel(dt) {
