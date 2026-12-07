@@ -816,6 +816,34 @@ def _rooms_new(args: dict, kw: dict) -> str:
     return json.dumps(out)
 
 
+NOTIFY = {"name": "avatar_notify",
+          "description": "Put a short note on the owner's wristwatch in VR (it shows an unread count and the list): for "
+                         "something he should see when he looks at his wrist, such as a fit done, a purchase landed or a "
+                         "reminder. Not for chat: your chat replies reach him as they are. text: one or two lines; "
+                         "kind: message (from you), store (a purchase or fit), alert.",
+          "parameters": {"type": "object", "properties": {
+              "text": {"type": "string"}, "kind": {"type": "string", "enum": ["message", "store", "alert"]}}, "required": ["text"]}}
+
+
+def avatar_notify(args: dict, **kw) -> str:
+    text = str(args.get("text") or "").strip()
+    if not text:
+        return json.dumps({"error": "text: what to put on his watch"})
+    try:
+        return _call("POST", "/agent/v1/notify", {"text": text[:400], "kind": str(args.get("kind") or "message"),
+                                                  "from": _env("AVATARX_AGENT_NAME", "") or "agent"})
+    except Exception as e:
+        return json.dumps({"error": str(e)})
+
+
+def notify_owner(text: str, kind: str = "store") -> None:
+    """For other plugins (the store's notes): a line on the owner's watch; quiet if the page is not there."""
+    try:
+        _call("POST", "/agent/v1/notify", {"text": str(text)[:400], "kind": kind, "from": "store" if kind == "store" else "agent"}, timeout=5)
+    except Exception:
+        pass
+
+
 def _spot_row(s: dict) -> dict:
     return {k: s.get(k) for k in ("id", "by", "words", "set", "node", "node_path", "label", "material", "point_set", "normal", "on", "also", "photo", "refine") if s.get(k) not in (None, "", [])}
 
@@ -1162,5 +1190,5 @@ def register(ctx) -> None:
                                "your page's address and the phone app. Read it when the owner asks about any of these.")
         except Exception as e:  # an older Hermes, or a clash: the tools still work without it
             print(f"avatarx: skill not registered: {e}", file=sys.stderr)
-    for schema, fn, emoji in ((MEET_INVITE, avatar_meet_invite, "🤝"), (DETAIL, avatar_detail, "🔒"), (SPOT, avatar_spot, "🔴"), (ROOMS, avatar_rooms, "🗺"), (RESET, avatar_reset, "↩"), (PICTURE, avatar_picture, "🖼"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (CAPTURE, avatar_capture, "📷"), (VIDEO, avatar_video, "🎬")):
+    for schema, fn, emoji in ((MEET_INVITE, avatar_meet_invite, "🤝"), (NOTIFY, avatar_notify, "⌚"), (DETAIL, avatar_detail, "🔒"), (SPOT, avatar_spot, "🔴"), (ROOMS, avatar_rooms, "🗺"), (RESET, avatar_reset, "↩"), (PICTURE, avatar_picture, "🖼"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (CAPTURE, avatar_capture, "📷"), (VIDEO, avatar_video, "🎬")):
         ctx.register_tool(name=schema["name"], toolset="avatarx", schema=schema, handler=fn, check_fn=_available, emoji=emoji)

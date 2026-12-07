@@ -497,6 +497,38 @@ fn handle(app: &App, req: tiny_http::Request) {
         // Laser spots (2026-12-06): where the owner's laser rests; the agent reads them and has them refined.
         ("POST", "/api/spots") => spot_add(app, req),
         ("POST", "/api/point-answer") => point_answer(req),
+        // The owner's wristwatch (#4784 405): its settings and its notifications.
+        ("GET", "/api/watch") => send(req, 200, json!({ "settings": crate::notices::settings(&app.data), "notices": crate::notices::list(&app.data).into_iter().take(20).collect::<Vec<_>>(), "unread": crate::notices::unread(&app.data) })),
+        ("PATCH", "/api/watch") => {
+            let mut req = req;
+            match read_json(&mut req).and_then(|v| crate::notices::set(&app.data, &v)) {
+                Ok(s) => { broadcast(app, json!({ "type": "watch", "settings": s })); send(req, 200, s) }
+                Err(e) => err(req, 400, &e),
+            }
+        }
+        ("POST", "/api/notices/read") => {
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            let ids: Vec<String> = v["ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+            match crate::notices::read_all(&app.data, &ids) {
+                Ok(n) => send(req, 200, json!({ "read": n, "unread": crate::notices::unread(&app.data) })),
+                Err(e) => err(req, 500, &e),
+            }
+        }
+        ("POST", "/api/notices") | ("POST", "/agent/v1/notify") => {
+            let agent = path.starts_with("/agent/");
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            let from = v["from"].as_str().map(String::from).unwrap_or_else(|| if agent { "agent".into() } else { "AvatarX".into() });
+            match crate::notices::add(&app.data, v["kind"].as_str().unwrap_or(if agent { "message" } else { "alert" }), v["text"].as_str().unwrap_or(""), &from) {
+                Ok(n) => {
+                    log("notice", &format!("{} {}", n["kind"].as_str().unwrap_or(""), n["text"].as_str().unwrap_or("").chars().take(80).collect::<String>()));
+                    broadcast(app, json!({ "type": "notice", "notice": n, "unread": crate::notices::unread(&app.data) }));
+                    send(req, 200, n)
+                }
+                Err(e) => err(req, 400, &e),
+            }
+        }
         ("POST", "/agent/v1/point") => agent_point(app, req),
         // Rooms been in (#4784 335/338): time and visits per room, and the owner's favourites.
         ("GET", "/agent/v1/rooms") => send(req, 200, rooms_report(app)),
