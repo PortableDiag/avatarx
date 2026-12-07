@@ -108,7 +108,7 @@ export class VR {
         this.onGrab?.(i, this.gripOf(i), this.rayFrom(con));
       });
       con.addEventListener('squeezeend', () => {
-        if (this.panelHeld?.con === con) { this.panelHeld.home.attach(this.panel); this.panelHeld = null; this.panelMoved = true; return; }
+        if (this.panelHeld?.con === con) { this.panelHeld.home.attach(this.panel); this.panelHeld = null; this.panelMoved = true; this.keepPanelDist(); return; }
         this.onRelease?.(i, this.gripOf(i));
       });
       this.rig.add(con);
@@ -245,6 +245,15 @@ export class VR {
       // The thumbstick (2, 3), else a touchpad (0, 1): PC controllers report theirs on either (#4784 233).
       const stick = axes.length >= 4 && Math.hypot(axes[2], axes[3]) > 0.05;
       const x = stick ? axes[2] : axes[0], y = stick ? axes[3] : axes[1];
+      // Holding the menu: a stick pushes it out or pulls it in along your hand (#4784 411: it went only as far
+      // as an arm reaches), 0.25 to 3 m; it does not walk or turn you meanwhile.
+      if (this.panelHeld) {
+        if (Math.abs(y) > 0.2) {
+          const d = THREE.MathUtils.clamp(-this.panel.position.z - y * dt * 1.2, 0.25, 3);
+          this.panel.position.z = -d;
+        }
+        continue;
+      }
       if (src.handedness === 'left' && Math.hypot(x, y) > 0.2) {
         // From the matrix itself: getWorldDirection works it out again without the rig's and the room's turn.
         const e = this.renderer.xr.getCamera().matrixWorld.elements;
@@ -408,6 +417,13 @@ export class VR {
   // a little to the right, at chest height, facing you. Never while a ray is on it (a press would miss).
   // The menu comes to you now: you were seated or moved (the chair, a teleport), so where it was is no use.
   bringPanel() { this.panelForce = true; }
+  // How far off you keep the menu: what you set it to last, kept on this device (0.8 m at first).
+  panelDist() { const d = +(localStorage.getItem('avatarx.panelDist') || 0); return d >= 0.3 && d <= 3 ? d : 0.8; }
+  keepPanelDist() {
+    const eye = new THREE.Vector3().setFromMatrixPosition(this.renderer.xr.getCamera().matrixWorld), at = this.panel.getWorldPosition(new THREE.Vector3());
+    const d = Math.hypot(at.x - eye.x, at.z - eye.z);
+    if (d >= 0.3 && d <= 3) try { localStorage.setItem('avatarx.panelDist', d.toFixed(2)); } catch { /* private mode */ }
+  }
 
   followPanel(dt) {
     if (this.panelHeld) return;  // in your hand
@@ -415,12 +431,13 @@ export class VR {
     const eye = new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld);
     const at = this.panel.getWorldPosition(new THREE.Vector3());
     if (!this.panelGo) {
-      if (!this.panelForce && (this.hover || Math.hypot(at.x - eye.x, at.z - eye.z) < PANEL_REACH)) return;
+      // Where you put it stays (#4784 411): it comes back only when you are a metre further off than you set it.
+      if (!this.panelForce && (this.hover || Math.hypot(at.x - eye.x, at.z - eye.z) < Math.max(PANEL_REACH, this.panelDist() + 1))) return;
       this.panelForce = false;
       const f = cam.getWorldDirection(new THREE.Vector3()); f.y = 0;
       if (f.lengthSq() < 1e-6) f.set(0, 0, -1);
       f.normalize().applyAxisAngle(new THREE.Vector3(0, 1, 0), -0.5);
-      const go = eye.clone().addScaledVector(f, 0.8); go.y = eye.y - 0.3;
+      const go = eye.clone().addScaledVector(f, this.panelDist()); go.y = eye.y - 0.3;
       // Kept in the space you and the room share (the avatar turning to you turns it too).
       this.panel.parent.updateMatrixWorld(true);
       this.panelGo = this.panel.parent.worldToLocal(go);

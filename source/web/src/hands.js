@@ -61,6 +61,57 @@ function gripInHand(bone, holder, node, side) {
   holder.position.add(holder.parent.worldToLocal(mid.clone()).sub(holder.parent.worldToLocal(c)));
 }
 
+// A thing with a rear lens camera in it (a camera phone): the turn from its own frame to one where the lens looks down
+// -Z and its long side runs up +Y, the screen facing +Z. Null when it has no lens.
+function lensFrame(obj) {
+  let lens = null, front = null;
+  obj.traverse((o) => { if (!o.isCamera) return; if (/front/i.test(`${o.name} ${o.parent?.name || ''}`)) front ||= o; else lens ||= o; });
+  lens ||= front;
+  if (!lens) return null;
+  obj.updateMatrixWorld(true);
+  const inv = new THREE.Matrix4().copy(obj.matrixWorld).invert();
+  const toObj = new THREE.Quaternion().setFromRotationMatrix(inv).multiply(lens.getWorldQuaternion(new THREE.Quaternion()));
+  const f = new THREE.Vector3(0, 0, -1).applyQuaternion(toObj).normalize();
+  if (lens === front) f.negate();
+  // The long side: the longest of the box's axes across the lens's look, pointing toward the lens (it sits high).
+  const box = new THREE.Box3();
+  obj.traverse((o) => { if (o.isMesh && o.geometry) { if (!o.geometry.boundingBox) o.geometry.computeBoundingBox(); box.union(o.geometry.boundingBox.clone().applyMatrix4(new THREE.Matrix4().multiplyMatrices(inv, o.matrixWorld))); } });
+  const size = box.getSize(new THREE.Vector3()), mid = box.getCenter(new THREE.Vector3());
+  const lensAt = lens.getWorldPosition(new THREE.Vector3()).applyMatrix4(inv);
+  let u = null, best = -1;
+  for (const [k, v] of [['x', new THREE.Vector3(1, 0, 0)], ['y', new THREE.Vector3(0, 1, 0)], ['z', new THREE.Vector3(0, 0, 1)]]) {
+    if (Math.abs(v.dot(f)) > 0.7) continue;
+    if (size[k] > best) { best = size[k]; u = v; }
+  }
+  if (!u) return null;
+  if (lensAt.clone().sub(mid).dot(u) < 0) u.negate();
+  u.addScaledVector(f, -u.dot(f)).normalize();
+  const src = new THREE.Matrix4().makeBasis(f.clone().cross(u), u, f.clone().negate());   // (side, up, back) in the phone's frame
+  return new THREE.Quaternion().setFromRotationMatrix(src).invert();                      // phone frame -> (side, up, back) = (X, Y, Z)
+}
+
+// A thing's mesh moved so its middle is at its own origin (its children shifted; the thing itself is not moved).
+function centreOn(obj) {
+  obj.updateMatrixWorld(true);
+  const inv = new THREE.Matrix4().copy(obj.matrixWorld).invert(), box = new THREE.Box3();
+  obj.traverse((o) => { if (o.isMesh && o.geometry) { if (!o.geometry.boundingBox) o.geometry.computeBoundingBox(); box.union(o.geometry.boundingBox.clone().applyMatrix4(new THREE.Matrix4().multiplyMatrices(inv, o.matrixWorld))); } });
+  if (box.isEmpty()) return;
+  const mid = box.getCenter(new THREE.Vector3());
+  if (mid.length() < 0.005) return;
+  for (const c of obj.children) c.position.sub(mid);
+  obj.updateMatrixWorld(true);
+}
+// The long side of a long thing (one side over 1.4 times either other), in its own frame; null when it is not long.
+function longAxis(obj) {
+  obj.updateMatrixWorld(true);
+  const inv = new THREE.Matrix4().copy(obj.matrixWorld).invert(), box = new THREE.Box3();
+  obj.traverse((o) => { if (o.isMesh && o.geometry) { if (!o.geometry.boundingBox) o.geometry.computeBoundingBox(); box.union(o.geometry.boundingBox.clone().applyMatrix4(new THREE.Matrix4().multiplyMatrices(inv, o.matrixWorld))); } });
+  if (box.isEmpty()) return null;
+  const s = box.getSize(new THREE.Vector3()), ax = ['x', 'y', 'z'].sort((a, b) => s[b] - s[a]);
+  if (s[ax[0]] < 1.4 * s[ax[1]]) return null;
+  return new THREE.Vector3(ax[0] === 'x' ? 1 : 0, ax[0] === 'y' ? 1 : 0, ax[0] === 'z' ? 1 : 0);
+}
+
 export class Hands {
   // h: { set, agentNode(name) -> its node while the agent holds it, fromAgent(name), toAgent(name), agentAt() -> world
   //      position of the agent's chest or null, took(name), buzz(i) }
@@ -90,6 +141,9 @@ export class Hands {
     const x = { g: { node: `loose-${this.loose.length}-${label}`, label, home: false, loose: true }, node: obj, toy, prop };
     obj.userData.loose = true;
     this.loose.push(x);
+    // A store prop held, thrown and turned about its own middle: its mesh centred on its origin (#4784 413: the
+    // football's node sits 1.05 m from the ball, and a throw turned it about that far point: a weird spiral).
+    if (prop) centreOn(obj);
     grip.add(obj);
     obj.position.set(0, 0, -0.04);
     this.h.watch?.(obj);
@@ -97,6 +151,11 @@ export class Hands {
     const aimer = muzzleOf(obj) || emitterOf(obj);
     obj.userData.aimRay = aimer ? this.h.rayOf?.(i) || null : null;
     obj.userData.aimer = aimer;
+    // A phone with a lens is held as a person holds one to take a picture (#4784 408: it lay flat in the palm, its
+    // lens at the ceiling and its screen at the floor): upright, its rear lens along your pointing ray, its screen
+    // to you. lensR turns the phone's own frame to that one: the lens's look to -Z, the phone's long side to +Y.
+    const lensR = lensFrame(obj);
+    if (lensR) { obj.userData.lensR = lensR; obj.userData.aimRay = this.h.rayOf?.(i) || null; obj.position.set(0, 0.02, -0.06); }
     this.held.set(grip, { g: x.g, node: obj, samples: [], snap: null, toy, prop });
     this.h.buzz?.(i);
     return true;
@@ -226,7 +285,20 @@ export class Hands {
     if (v.length() < SLOW && this.setDown(node, g)) return true;
     this.room().attach(node);
     const s = new THREE.Box3().setFromObject(node).getSize(new THREE.Vector3());
-    const spin = new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(Math.min(12, v.length() * 3));
+    // Thrown straight, it flies straight (#4784 412: every throw got a random tumble of up to 12 turns a second). A long
+    // ball (a football: one side well over the others) turns its long side along the throw and spirals about it, as
+    // a thrown one does; anything else keeps the turn your hand gave it, none.
+    let spin = new THREE.Vector3();
+    const long = longAxis(node);
+    if (long && v.length() > 1.5) {
+      const dir = v.clone().normalize();
+      const now = long.clone().transformDirection(node.matrixWorld);
+      const qw = node.getWorldQuaternion(new THREE.Quaternion()).premultiply(new THREE.Quaternion().setFromUnitVectors(now.dot(dir) < 0 ? now.negate() : now, dir));
+      node.quaternion.copy(node.parent.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(qw));
+      node.updateMatrixWorld(true);
+      // The spin turns the thing in its parent's frame (the room, which may be turned): the axis taken into it.
+      spin = dir.applyQuaternion(node.parent.getWorldQuaternion(new THREE.Quaternion()).invert()).multiplyScalar(Math.min(10, v.length() * 1.5));
+    }
     this.flying.push({ g, node, v, spin, r: Math.max(0.01, Math.min(s.x, s.y, s.z) / 2), rest: 0, t: 0, k: { ...kindOf(g.label), ...(this.loose.find((l) => l.node === node)?.toy?.bounce != null && { bounce: this.loose.find((l) => l.node === node).toy.bounce }) } });
     return true;
   }
@@ -344,7 +416,10 @@ export class Hands {
       while (x.samples.length > 2 && now - x.samples[0][0] > 0.1) x.samples.shift();
       if (x.snap && x.snap.t < 1) { x.snap.t = Math.min(1, x.snap.t + dt / 0.15); x.node.position.lerpVectors(x.snap.from, x.snap.to, x.snap.t); }
       const ray = x.node.userData.aimRay, aimer = x.node.userData.aimer;
-      if (ray && aimer && x.node.parent === grip) {
+      if (ray && x.node.userData.lensR && x.node.parent === grip) {
+        const world = ray.getWorldQuaternion(new THREE.Quaternion()).multiply(x.node.userData.lensR);
+        x.node.quaternion.copy(grip.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(world));
+      } else if (ray && aimer && x.node.parent === grip) {
         x.node.updateMatrixWorld(true);
         const want = new THREE.Vector3(0, 0, -1).applyQuaternion(ray.getWorldQuaternion(new THREE.Quaternion()));
         const turn = new THREE.Quaternion().setFromUnitVectors(aimOf(aimer, x.node), want);

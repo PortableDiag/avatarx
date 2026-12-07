@@ -8,7 +8,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 
-const REF_HIPS = 0.8792, AT = [0.21607, 0.00034, 0.00599], ROT_Y = -1.421 * Math.PI / 180;
+const REF_HIPS = 0.8792;
 
 export class Watch {
   constructor() {
@@ -66,43 +66,37 @@ export class Watch {
     }
     this.tex.needsUpdate = true;
   }
-  // Each frame in VR: on the body's forearm (the wrist the settings say) when there is a body, else on that hand's
-  // controller; awake (bright) while you look at it, dim otherwise, unless it is set to stay on.
+  // Each frame in VR: on that hand's controller, rigidly, so it turns one-for-one with your wrist (#4784 407: on the
+  // body's forearm it never turned, because the body's arm follows where your hand is, not its twist). It sits
+  // behind the grip on the back of the wrist: the grip's -X on the left hand, +X on the right (WebXR grip space: X
+  // runs out of the back of the hand that way), sized to the body when there is one.
   step(body, grip, eye, view, dt) {
     if (!this.root) return;
     this.draw();
-    const side = this.settings.wrist === 'right' ? 'right' : 'left', sz = this.settings.size || 1;
-    const arm = body?.humanoid?.getNormalizedBoneNode(`${side}LowerArm`);
-    if (arm) {
-      if (this.root.parent !== arm || this.on !== `body-${side}`) {
-        arm.add(this.root); this.on = `body-${side}`;
-        const hips = body.humanoid.getNormalizedBoneNode('hips');
-        const hy = hips ? hips.getWorldPosition(new THREE.Vector3()).y - body.scene.getWorldPosition(new THREE.Vector3()).y : REF_HIPS;
-        this.k = THREE.MathUtils.clamp((hy > 0.4 ? hy : REF_HIPS) / REF_HIPS, 0.6, 1.6) / (arm.getWorldScale(new THREE.Vector3()).x || 1);
-        // The right arm runs the other way in the body's own frame (+X is the body's left): mirrored along it.
-        this.root.position.set(side === 'left' ? AT[0] : -AT[0], AT[1], AT[2]).multiplyScalar(this.k);
-        this.root.rotation.set(0, side === 'left' ? ROT_Y : Math.PI - ROT_Y, 0);
-      }
-      this.root.scale.setScalar(this.k * sz);
-    } else if (grip) {
-      if (this.root.parent !== grip || this.on !== `hand-${side}`) { grip.add(this.root); this.on = `hand-${side}`; }
-      // Behind the grip, along the forearm (+Z of the grip); the crown toward the hand (-Z); the face rolled about the
-      // forearm toward your eyes.
-      this.root.scale.setScalar(sz);
-      this.root.position.set(0, -0.01, 0.1);
-      const toEye = grip.worldToLocal(eye.clone()).sub(this.root.position); toEye.z = 0;
-      const roll = toEye.lengthSq() > 1e-6 ? Math.atan2(toEye.x, toEye.y) : 0;
+    const side = this.settings.wrist === 'right' ? 'right' : 'left', sz = this.settings.size || 1, out = side === 'left' ? -1 : 1;
+    if (!grip) { this.root.visible = false; return; }
+    if (this.root.parent !== grip || this.on !== `hand-${side}`) {
+      grip.add(this.root); this.on = `hand-${side}`;
+      // Face (+Y) to the back of the hand, the band across the forearm, the crown toward the hand.
       this.root.rotation.set(0, 0, 0);
       this.root.rotateY(Math.PI / 2);
-      this.root.rotateX(roll);
-    } else { this.root.visible = false; return; }
+      this.root.rotateX(out * Math.PI / 2);
+      // On the right wrist the face turns half round, so the time reads upright with the hand to your left.
+      if (out > 0) this.root.rotateY(Math.PI);
+    }
+    const hips = body?.humanoid?.getNormalizedBoneNode('hips');
+    const hy = hips ? hips.getWorldPosition(new THREE.Vector3()).y - body.scene.getWorldPosition(new THREE.Vector3()).y : REF_HIPS;
+    const k = THREE.MathUtils.clamp((hy > 0.4 ? hy : REF_HIPS) / REF_HIPS, 0.75, 1.3);
+    this.root.position.set(out * 0.028 * k, -0.012, 0.085 * k);
+    this.root.scale.setScalar(sz * k);
     this.root.visible = true;
     // Awake: its face toward your eyes and it near the middle of your view.
     this.root.updateMatrixWorld(true);
     const at = this.root.getWorldPosition(new THREE.Vector3()), n = new THREE.Vector3(0, 1, 0).transformDirection(this.root.matrixWorld);
     const to = eye.clone().sub(at).normalize(), fwd = view ? new THREE.Vector3(0, 0, -1).transformDirection(view.matrixWorld) : to.clone().negate();
     this.awake = this.settings.wake === 'always' || (n.dot(to) > 0.5 && fwd.dot(to.clone().negate()) > Math.cos(35 * Math.PI / 180));
-    const want = (this.awake ? 1 : 0.06) * (this.settings.brightness || 1);
+    // Dim, not dark: it reads as on at a glance, and full when you look (#4784 407: at 6% it read as dead).
+    const want = (this.awake ? 1 : 0.3) * (this.settings.brightness || 1);
     this.level += (want - this.level) * Math.min(1, (dt || 0.016) * 8);
     if (this.face) this.face.material.color.setScalar(this.level);
   }

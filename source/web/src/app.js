@@ -2281,7 +2281,7 @@ window.__watchFace = () => watch.ctx && watch.ctx.canvas.toDataURL('image/png');
 window.__BoxGeo = THREE.BoxGeometry;
 window.__finderPixels = () => { const f = [...finders.values()][0]; if (!f) return null; const w = f.rt.width, h = f.rt.height, px = new Uint8Array(w * h * 4); renderer.readRenderTargetPixels(f.rt, 0, 0, w, h, px); let sum = 0, sq = 0, n = 0; for (let i = 0; i < px.length; i += 4 * 37) { const v = (px[i] + px[i + 1] + px[i + 2]) / 3; sum += v; sq += v * v; n++; } const m = sum / n; return { mean: +m.toFixed(1), spread: +Math.sqrt(sq / n - m * m).toFixed(1) }; };
 window.__vrmNow = () => vrm;
-window.__finders = () => [...finders.values()].map((f) => ({ shown: f.plane.visible, w: +f.plane.geometry.parameters.width.toFixed(3), h: +f.plane.geometry.parameters.height.toFixed(3), rt: [f.rt.width, f.rt.height] }));
+window.__finders = () => [...finders.values()].map((f) => ({ shown: f.plane.visible, w: +f.plane.geometry.parameters.width.toFixed(3), h: +f.plane.geometry.parameters.height.toFixed(3), rt: [f.rt.width, f.rt.height], rec: f.dot.visible }));
 const toyCtx = {
   fx,
   ink: () => hands.room(),
@@ -2307,6 +2307,7 @@ const toyCtx = {
 let photos = 0;
 window.__photos = () => photos;
 // For the tests: a page toy into your hand i, and your trigger on it.
+window.__propInHand = (name, i = 1) => { const p = (state?.props || []).find((q) => q.name === name); if (!p) return false; spawnProp(p, i, vr.gripOf(i)); return true; };
 window.__toyInHand = (id, i = 1) => { const toy = makeToy(id, toyCtx); return !!(toy && hands.spawn(i, vr.gripOf(i), toy.obj, toy.label, toy)); };
 window.__trigger = (i = 1, on = true) => hands.use(vr.gripOf(i), on);
 window.__fxProps = () => motion?.props;
