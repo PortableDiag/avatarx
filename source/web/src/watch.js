@@ -45,6 +45,13 @@ export class Watch {
   }
 
   // The display: the time in big digits (24 h by default), seconds and AM/PM if set, the unread count in a red badge.
+  // The time as the face shows it (its HUD's title).
+  timeText() {
+    const d = new Date(); let h = d.getHours();
+    const m = String(d.getMinutes()).padStart(2, '0');
+    if (this.settings.hours === '12') return `${h % 12 || 12}:${m} ${h < 12 ? 'AM' : 'PM'}`;
+    return `${String(h).padStart(2, '0')}:${m}`;
+  }
   draw(force = false) {
     if (!this.ctx) return;
     const d = new Date(), st = this.settings, sec = d.getSeconds(), key = `${d.getHours()}:${d.getMinutes()}:${st.seconds ? sec : ''}:${this.unread}:${st.hours}:${st.color}`;

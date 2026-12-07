@@ -4,6 +4,7 @@
 import * as THREE from 'three';
 
 const PANEL_W = 0.9, PANEL_H = 0.75, PX = 720, PY = 600, PANEL_REACH = 1.6;
+const WPANEL_W = 0.22, WPX = 540, WPY = 600;  // the watch's HUD
 
 export class VR {
   constructor({ renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint, onGrab, onRelease, onUse, onNote }) {
@@ -88,6 +89,18 @@ export class VR {
     this.panel.add(bar);
     this.handle = bar;
     this.world.add(this.panel);
+    // The watch's HUD (the owner, 2026-12-06): a panel of its own, apart from the room's menu, pinned over the watch.
+    const wc = document.createElement('canvas');
+    wc.width = WPX; wc.height = WPY;
+    this.wctx = wc.getContext('2d');
+    this.wtex = new THREE.CanvasTexture(wc);
+    this.wtex.colorSpace = THREE.SRGBColorSpace;
+    this.wpanel = new THREE.Mesh(new THREE.PlaneGeometry(WPANEL_W, WPANEL_W * WPY / WPX), new THREE.MeshBasicMaterial({ map: this.wtex, transparent: true, side: THREE.DoubleSide }));
+    this.wpanel.userData.ui = true;
+    this.wpanel.visible = false;
+    this.wpanel.renderOrder = 5;
+    this.world.add(this.wpanel);
+    this.wristMenu = null; this.wristAnchor = null; this.wbuttons = []; this.wDrawn = '';
   }
 
   buildControllers() {
@@ -232,6 +245,10 @@ export class VR {
     const m = new THREE.Matrix4().extractRotation(con.matrixWorld);
     this.raycaster.ray.origin.setFromMatrixPosition(con.matrixWorld);
     this.raycaster.ray.direction.set(0, 0, -1).applyMatrix4(m);
+    if (this.wpanel.visible) {
+      const w = this.raycaster.intersectObject(this.wpanel)[0];
+      if (w?.uv) { const x = w.uv.x * WPX, y = (1 - w.uv.y) * WPY; return this.wbuttons.find((b) => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) || { label: '', fn: () => {} }; }
+    }
     const h = this.raycaster.intersectObject(this.panel)[0];
     if (!h?.uv) return null;
     const x = h.uv.x * PX, y = (1 - h.uv.y) * PY;
@@ -429,6 +446,57 @@ export class VR {
     if (Number.isFinite(d)) try { localStorage.setItem('avatarx.panelDist', THREE.MathUtils.clamp(d, 0.3, 3.5).toFixed(2)); } catch { /* private mode */ }
   }
 
+  // The watch's HUD: shown while it has a menu and the watch shows; just over the watch, turned to your eyes.
+  stepWrist() {
+    const on = !!(this.wristMenu && this.wristAnchor);
+    this.wpanel.visible = on;
+    if (!on) return;
+    const eye = new THREE.Vector3().setFromMatrixPosition(this.renderer.xr.getCamera().matrixWorld);
+    const a = this.wristAnchor.getWorldPosition(new THREE.Vector3());
+    const to = eye.clone().sub(a); to.y = 0; if (to.lengthSq() < 1e-6) to.set(0, 0, 1);
+    const go = a.addScaledVector(to.normalize(), -0.02); go.y += 0.05 + WPANEL_W * WPY / WPX / 2;
+    this.wpanel.parent.updateMatrixWorld(true);
+    this.wpanel.position.copy(this.wpanel.parent.worldToLocal(go));
+    this.wpanel.updateMatrixWorld(true);
+    this.wpanel.lookAt(eye);
+    this.drawWrist();
+  }
+
+  drawWrist() {
+    const acts = this.wristMenu?.items || [], title = this.wristTitle?.() || '';
+    const stamp = JSON.stringify([acts.map((a) => [a.label, a.caption, a.badge]), title, this.hover?.label]);
+    if (stamp === this.wDrawn) return;
+    this.wDrawn = stamp;
+    const g = this.wctx;
+    g.clearRect(0, 0, WPX, WPY);
+    g.fillStyle = 'rgba(8,12,22,0.94)'; g.beginPath(); g.roundRect(0, 0, WPX, WPY, 36); g.fill();
+    g.strokeStyle = this.wristColor || '#7fe3ff'; g.globalAlpha = 0.6; g.lineWidth = 4; g.stroke(); g.globalAlpha = 1;
+    g.fillStyle = '#E6EDF7'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.font = '700 64px system-ui, sans-serif';
+    g.fillText(title, WPX / 2, 58);
+    const top = 108, gap = 10, cols = acts.length > 6 ? 2 : 1, rows = Math.max(1, Math.ceil(acts.length / cols));
+    const h = Math.min(90, (WPY - top - 18 - (rows - 1) * gap) / rows), w = (WPX - 36 - (cols - 1) * gap) / cols;
+    this.wbuttons = [];
+    for (const [k, a] of acts.entries()) {
+      const b = { x: 18 + (k % cols) * (w + gap), y: top + Math.floor(k / cols) * (h + gap), w, h, label: a.label, fn: a.fn };
+      this.wbuttons.push(b);
+      const lit = this.hover?.label === a.label;
+      g.fillStyle = lit ? '#22D3EE' : '#1E2942'; g.beginPath(); g.roundRect(b.x, b.y, b.w, b.h, 14); g.fill();
+      if (a.badge) { g.fillStyle = '#ef4444'; g.beginPath(); g.arc(b.x + b.w - 20, b.y + 20, 9, 0, Math.PI * 2); g.fill(); }
+      let px = Math.min(36, Math.floor(h * (a.caption ? 0.34 : 0.42)));
+      g.font = `600 ${px}px system-ui, sans-serif`;
+      const tw = g.measureText(a.label).width;
+      if (tw > b.w - 20) { px = Math.max(16, Math.floor(px * (b.w - 20) / tw)); g.font = `600 ${px}px system-ui, sans-serif`; }
+      g.fillStyle = lit ? '#05070D' : '#E6EDF7';
+      if (a.caption) {
+        g.fillText(a.label, b.x + b.w / 2, b.y + b.h * 0.36);
+        g.font = `${Math.round(px * 0.72)}px system-ui, sans-serif`; g.fillStyle = lit ? '#05070D' : '#94A3B8';
+        g.fillText(a.caption, b.x + b.w / 2, b.y + b.h * 0.74);
+      } else g.fillText(a.label, b.x + b.w / 2, b.y + b.h / 2);
+    }
+    g.textAlign = 'left'; g.textBaseline = 'top';
+    this.wtex.needsUpdate = true;
+  }
+
   followPanel(dt) {
     if (this.panelHeld) return;  // in your hand
     const cam = this.renderer.xr.getCamera();
@@ -463,6 +531,7 @@ export class VR {
     this.handle.scale.setScalar(lit ? 1.25 : 1);
     this.followPanel(dt);
     this.draw();
+    this.stepWrist();
     this.turn(dt);
     this.touch(performance.now());
     return new THREE.Vector3().setFromMatrixPosition(this.renderer.xr.getCamera().matrixWorld);

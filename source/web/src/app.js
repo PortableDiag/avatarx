@@ -835,7 +835,7 @@ function laserRay() {
   return null;
 }
 function ownerPoint(ray0) {
-    if (watch.root?.visible && ray0 && ray0.intersectObject(watch.root, true).length) { openWatchMenu(); return; }
+    if (watch.root?.visible && ray0 && ray0.intersectObject(watch.root, true).length) { if (vr?.wristMenu) watchMenuTo(null); else openWatchMenu(); return; }
     // With a lit laser in your hand, the point is where its beam lands, not the controller's own ray: they part by
     // the prop's angle in the hand, and the caption said floor while the spot said the wall (#4784 345).
     const ray = laserRay() || ray0;
@@ -2284,32 +2284,35 @@ function handIndex(side) {
 }
 let watchTouch = false;
 function stepWatch(dt) {
-  if (!renderer.xr.isPresenting) { watch.hide(); return; }
+  if (!renderer.xr.isPresenting) { watch.hide(); if (vr?.wpanel) vr.wpanel.visible = false; return; }
   if (!watch.root) { watch.load().catch((e) => report('watch', e.message)); if (!watchLoaded) { watchLoaded = true; watchRefresh(); } return; }
   const side = watch.settings.wrist === 'right' ? 'right' : 'left', xc = renderer.xr.getCamera();
   const eye = new THREE.Vector3().setFromMatrixPosition(xc.matrixWorld);
   watch.step(ownerBody?.vrm || null, vr?.gripOf(handIndex(side)) || null, eye, xc, dt);
+  // Its HUD rides the watch while the menu shows the watch's own functions.
+  if (vr && !vr.wristTitle) vr.wristTitle = () => watch.timeText?.() || '';
+  if (vr) { vr.wristColor = watch.settings.color; vr.wristAnchor = watch.root.visible ? watch.root : null; vr.stepWrist(); }  // its HUD, after the watch moved this frame
   // Your other hand on it: its menu, once a touch.
   const other = vr?.gripOf(handIndex(side === 'left' ? 'right' : 'left'));
   if (other && watch.root.visible) {
     const d = other.getWorldPosition(new THREE.Vector3()).distanceTo(watch.root.getWorldPosition(new THREE.Vector3()));
-    if (d < 0.08 && !watchTouch) { watchTouch = true; openWatchMenu(); }
+    if (d < 0.08 && !watchTouch) watchTouch = true;  // (opened by pointing at it and pulling the trigger, the owner 2026-12-06)
     else if (d > 0.14) watchTouch = false;
   }
 }
 // Tiles: more of the watch's functions, added as {label, fn} (a timer and others later).
 const watchTiles = [
-  { label: 'Quick photo', fn: () => { photos++; shooter.photo(viewCamera(), { by: 'owner' }).then(() => watchNotice('alert', 'Photo saved to your captures')).catch((e) => report('capture_failed', e.message)); vrMenu = null; vr.lastDrawn = ''; } },
-  { label: 'Room menu', fn: () => { vrMenu = { items: thingsMenu(0) }; vr.lastDrawn = ''; } },
+  { label: 'Quick photo', fn: () => { photos++; shooter.photo(viewCamera(), { by: 'owner' }).then(() => watchNotice('alert', 'Photo saved to your captures')).catch((e) => report('capture_failed', e.message)); watchMenuTo(null); } },
+  { label: 'Room menu', fn: () => { watchMenuTo(null); vrMenu = { items: thingsMenu(0) }; vr.lastDrawn = ''; vr.panelForce = true; } },
   { label: 'Timer (soon)', fn: () => {} },
 ];
-function watchMenuTo(items) { vrMenu = { items }; if (vr) vr.lastDrawn = ''; }
+function watchMenuTo(items) { if (vr) { vr.wristMenu = items ? { items } : null; vr.wDrawn = ''; } }
 function openWatchMenu() {
   watchMenuTo([
     { label: `Notifications${watch.unread ? ` (${watch.unread})` : ''}`, fn: () => watchMenuTo(noticeMenu()) },
     ...watchTiles,
     { label: 'Watch settings', fn: () => watchMenuTo(watchSettingsMenu()) },
-    { label: 'Close', fn: () => { vrMenu = null; vr.lastDrawn = ''; } },
+    { label: 'Close', fn: () => watchMenuTo(null) },
   ]);
 }
 const when = (t) => { const s = Math.max(0, Date.now() / 1000 - t); return s < 60 ? 'now' : s < 3600 ? `${Math.round(s / 60)} min ago` : s < 86400 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} d ago`; };
@@ -2345,11 +2348,14 @@ function onNotice(e) {
   if (e.notice) { watchNotices = [e.notice, ...watchNotices.filter((n) => n.id !== e.notice.id)].slice(0, 20); watch.unread = e.unread ?? watch.unread + 1; watch.draw(true); }
 }
 window.__watchMenu = () => openWatchMenu();
+window.__watchHud = () => { if (!vr) return null; const w = watch.root?.getWorldPosition(new THREE.Vector3()), d = (o) => w ? +o.getWorldPosition(new THREE.Vector3()).distanceTo(w).toFixed(3) : null; return { hud: vr.wpanel.visible, hudFromWatch: d(vr.wpanel), panelFromWatch: d(vr.panel), panelScale: vr.panel.scale.x, main: vrMenu ? vrMenu.items.map((x) => x.label).slice(0, 3) : null }; };
 window.__watchWake = (look) => { const w = watch.root; if (!w) return null; w.updateMatrixWorld(true); const at = w.getWorldPosition(new THREE.Vector3()), n = new THREE.Vector3(0, 1, 0).transformDirection(w.matrixWorld);
   const c = new THREE.PerspectiveCamera(70, 1, 0.01, 50); c.position.copy(at).addScaledVector(n, 0.35); if (look) c.lookAt(at); else c.lookAt(at.clone().addScaledVector(n, 2)); c.updateMatrixWorld(true);
   const side = watch.settings.wrist === 'right' ? 'right' : 'left'; for (let i = 0; i < 40; i++) watch.step(ownerBody?.vrm || null, vr?.gripOf(handIndex(side)) || null, c.position.clone(), c, 0.05); return { awake: watch.awake, level: +watch.level.toFixed(2) }; };
 window.__watchObj = () => watch;
-window.__watchOpen = (label) => { const it = vrMenu?.items?.find((x) => x.label.startsWith(label)); if (!it) return false; it.fn(); return true; };
+window.__watchOpen = (label) => { const it = (vr?.wristMenu?.items || []).find((x) => x.label.startsWith(label)) || vrMenu?.items?.find((x) => x.label.startsWith(label)); if (!it) return false; it.fn(); return true; };
+window.__wristButtonAt = (label) => { const p = vr?.wpanel, b = vr?.wbuttons.find((x) => x.label.startsWith(label)); if (!p || !b) return null; const W = p.geometry.parameters.width, H = p.geometry.parameters.height, c = p.material.map.image; p.updateMatrixWorld(true); return p.localToWorld(new THREE.Vector3(((b.x + b.w / 2) / c.width - 0.5) * W, (0.5 - (b.y + b.h / 2) / c.height) * H, 0)).toArray(); };
+window.__wristMenu = () => vr?.wristMenu && vr.wristMenu.items.map((c) => c.label);
 window.__watch = () => watch.root && { on: watch.on, shown: watch.root.visible, awake: watch.awake, level: +watch.level.toFixed(2), unread: watch.unread, settings: watch.settings, at: watch.root.getWorldPosition(new THREE.Vector3()).toArray().map((x) => +x.toFixed(3)), face: !!watch.face, drawn: watch.drawn };
 window.__ownerBodyVrm = () => ownerBody?.vrm || null;
 window.__dropOwnerBody = () => ownerBody?.drop();
@@ -3288,6 +3294,9 @@ function lensCam() {
       cam.layers.mask = camera.layers.mask; cam.layers.enable(CAMERA_ONLY); cam.layers.disable(OWNER_ONLY);
       cam.userData.ready = true;
     }
+    // As far as the room's own view sees (the phone's lens ends at 100 m; the Titanic's sky dome is 140 m off and
+    // a selfie's sky came out black, #4784 421).
+    if (cam.far < viewFar()) { cam.far = viewFar(); cam.updateProjectionMatrix(); }
     return cam;
   }
   return null;
