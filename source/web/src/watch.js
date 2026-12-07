@@ -37,6 +37,10 @@ export class Watch {
       this.face.rotation.x = -Math.PI / 2; this.face.position.y = 0.0037;
       this.face.userData.watchFace = true;
       this.root.add(band, ...edges, back, this.face);
+      // What a pointing ray takes for the watch: a ball round the wrist, not only the slim band (#4784 423).
+      this.target = new THREE.Mesh(new THREE.SphereGeometry(0.07, 12, 8), new THREE.MeshBasicMaterial({ visible: false }));
+      this.target.userData.ui = true;
+      this.root.add(this.target);
       this.root.traverse((o) => { if (o.isMesh) o.frustumCulled = false; });
       this.draw(true);
       return this.root;
@@ -105,7 +109,7 @@ export class Watch {
     this.root.updateMatrixWorld(true);
     const at = this.root.getWorldPosition(new THREE.Vector3()), n = new THREE.Vector3(0, 1, 0).transformDirection(this.root.matrixWorld);
     const to = eye.clone().sub(at).normalize(), fwd = view ? new THREE.Vector3(0, 0, -1).transformDirection(view.matrixWorld) : to.clone().negate();
-    this.awake = this.settings.wake === 'always' || (n.dot(to) > 0.5 && fwd.dot(to.clone().negate()) > Math.cos(35 * Math.PI / 180));
+    this.awake = this.aimed || this.settings.wake === 'always' || (n.dot(to) > 0.5 && fwd.dot(to.clone().negate()) > Math.cos(35 * Math.PI / 180));
     // Dim, not dark: it reads as on at a glance, and full when you look (#4784 407: at 6% it read as dead).
     const want = (this.awake ? 1 : 0.3) * (this.settings.brightness || 1);
     this.level += (want - this.level) * Math.min(1, (dt || 0.016) * 8);

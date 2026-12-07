@@ -835,7 +835,7 @@ function laserRay() {
   return null;
 }
 function ownerPoint(ray0) {
-    if (watch.root?.visible && ray0 && ray0.intersectObject(watch.root, true).length) { if (vr?.wristMenu) watchMenuTo(null); else openWatchMenu(); return; }
+    if (watch.root?.visible && ray0 && ray0.intersectObject(watch.root, true).length) { clickWatch('point'); return; }
     // With a lit laser in your hand, the point is where its beam lands, not the controller's own ray: they part by
     // the prop's angle in the hand, and the caption said floor while the spot said the wall (#4784 345).
     const ray = laserRay() || ray0;
@@ -2291,6 +2291,9 @@ function stepWatch(dt) {
   watch.step(ownerBody?.vrm || null, vr?.gripOf(handIndex(side)) || null, eye, xc, dt);
   // Its HUD rides the watch while the menu shows the watch's own functions.
   if (vr && !vr.wristTitle) vr.wristTitle = () => watch.timeText?.() || '';
+  if (vr && !vr.watchButton) vr.watchButton = { label: '\u231a watch', fn: () => clickWatch('ray') };
+  if (vr) { vr.watchTarget = watch.target; vr.onWristPress ||= (l) => report('watch_hud', `pressed ${l}`); }
+  watch.aimed = vr?.hover === vr?.watchButton;
   if (vr) { vr.wristColor = watch.settings.color; vr.wristAnchor = watch.root.visible ? watch.root : null; vr.stepWrist(); }  // its HUD, after the watch moved this frame
   // Your other hand on it: its menu, once a touch.
   const other = vr?.gripOf(handIndex(side === 'left' ? 'right' : 'left'));
@@ -2306,6 +2309,8 @@ const watchTiles = [
   { label: 'Room menu', fn: () => { watchMenuTo(null); vrMenu = { items: thingsMenu(0) }; vr.lastDrawn = ''; vr.panelForce = true; } },
   { label: 'Timer (soon)', fn: () => {} },
 ];
+// A click on the watch: its HUD, or, open, closed. Each step is in the page's log, so a report of a fault has them.
+function clickWatch(how) { const open = !!vr?.wristMenu; if (open) watchMenuTo(null); else openWatchMenu(); report('watch_hud', `${open ? 'closed' : 'opened'} (${how})`); }
 function watchMenuTo(items) { if (vr) { vr.wristMenu = items ? { items } : null; vr.wDrawn = ''; } }
 function openWatchMenu() {
   watchMenuTo([
@@ -2484,6 +2489,16 @@ function playGesture(name, seconds) {
   window.__lastGesture = name;
   if (!motion) return;
   if (motion.play(name)) return;
+  // A pole routine in a room with a pole of its own: danced on the room's (its mark, fitted to this body), not on a
+  // second pole the clip brings (#4784 424: two poles in the Velvet Club).
+  if (POLE_CLIP.test(name)) {
+    const u = roomUses().find((x) => POLE_CLIP.test(x.play || ''));
+    if (u) {
+      if (roomUse?.mark !== u.mark) useRoom(u.mark);
+      if (u.play === name) { vrNote('pole_room', `${name} on the room's pole (${u.mark})`); return; }
+      motion.roomPole = true;
+    }
+  }
   motion.playClip(name, seconds).catch((err) => { report('motion_failed', `${name}: ${err.message}`); addMsg('error', `That motion did not play: ${err.message}`); });
 }
 function fill(sel, items, value, titles = {}) {

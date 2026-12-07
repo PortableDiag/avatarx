@@ -190,7 +190,7 @@ export class VR {
     if (now - (this.lastPress || 0) < 350) return;
     this.lastPress = now;
     const b = this.hit(con);
-    if (b) { b.fn(); this.lastDrawn = ''; return; }
+    if (b) { if (this.wbuttons.includes(b)) this.onWristPress?.(b.label); b.fn(); this.lastDrawn = ''; return; }
     // Move armed (the panel's Move): the trigger on a floor takes you there (#4784 233).
     if (this.moving) { this.moving = false; this.lastDrawn = ''; if (this.goTo(this.raycaster)) return; }
     // Not on the panel: the trigger points at whatever the ray meets in the room.
@@ -248,6 +248,12 @@ export class VR {
     if (this.wpanel.visible) {
       const w = this.raycaster.intersectObject(this.wpanel)[0];
       if (w?.uv) { const x = w.uv.x * WPX, y = (1 - w.uv.y) * WPY; return this.wbuttons.find((b) => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) || { label: '', fn: () => {} }; }
+    }
+    // The watch itself, from the other hand: a button like any other (it wins over a prop in that hand, and lights up
+    // when the ray is on it), #4784 423.
+    if (this.watchTarget?.parent && this.wristAnchor && this.raycaster.intersectObject(this.watchTarget, false).length) {
+      const own = this.wristAnchor.getWorldPosition(new THREE.Vector3()).distanceTo(this.raycaster.ray.origin) < 0.2;
+      if (!own) return this.watchButton;
     }
     const h = this.raycaster.intersectObject(this.panel)[0];
     if (!h?.uv) return null;
