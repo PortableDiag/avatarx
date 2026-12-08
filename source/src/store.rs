@@ -1162,7 +1162,7 @@ pub fn fx_name(f: &str) -> Option<String> {
     (h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())).then(|| format!("{h}.glb"))
 }
 
-pub const MAX_FX: u64 = 8 * 1024 * 1024;
+pub const MAX_FX: u64 = MAX_PROP;
 
 /// A weapon definition's `components.weapon` (Weapons v2) as the page gets it: plain JSON kept as it is (the page
 /// reads only the numbers and names it knows), bounded in depth, size and length, every model it names <sha256>.glb.
@@ -1248,6 +1248,14 @@ fn parse_item(v: &serde_json::Value) -> Result<serde_json::Value, String> {
             return Err("item handling is too big".into());
         }
         out["handling"] = h;
+    }
+    // Its worn accessories (a sword's scabbard and belt hanger on the hips): each {id, bone, glb, kind}, kept as sent.
+    if let Some(a) = o.get("accessories").filter(|a| a.is_array()) {
+        let a = clean_weapon(a, 0)?;
+        if serde_json::to_vec(&a).map(|b| b.len()).unwrap_or(usize::MAX) > 16 * 1024 {
+            return Err("item accessories is too big".into());
+        }
+        out["accessories"] = a;
     }
     if let Some(n) = o.get("version").and_then(|x| x.as_u64()) {
         out["version"] = serde_json::json!(n.min(1_000_000));
@@ -1640,7 +1648,7 @@ fn item_here(folder: &std::path::Path, name: &str, item: &serde_json::Value) -> 
     }
     out["sounds"] = serde_json::json!(sounds);
     // The effect models that are here (Weapons v2): the page draws a stand-in for one that is not.
-    if !item["weapon"].is_null() {
+    if !item["weapon"].is_null() || !item["accessories"].is_null() {
         let pre = format!("{name}~");
         let here: Vec<String> = std::fs::read_dir(folder).map(|r| r.filter_map(|e| e.ok())
             .filter_map(|e| e.file_name().to_string_lossy().strip_prefix(&pre).and_then(|x| x.strip_suffix(".fx")).map(|h| format!("{h}.glb"))).collect()).unwrap_or_default();
@@ -2498,6 +2506,25 @@ mod tests {
         assert!(parse_attach(r#"{"keep_on":{"placements":{"bone":"rightHand"}},"item":{"serial":"A1","def":"a","sounds":{"fire":["x.mp3"]}}}"#).is_err());
         assert!(remove_prop(&d, "wayfarer-longsword"));
         assert!(prop_sound(&d, "wayfarer-longsword", &format!("{sha}.ogg")).is_none(), "its sounds go with it");
+    }
+
+    #[test]
+    fn a_sword_keeps_its_worn_accessories_and_a_big_scabbard_goes_up() {
+        use sha2::Digest;
+        let d = dir();
+        let big = glb(&format!(r#"{{"asset":{{"version":"2.0"}},"extras":{{"pad":"{}"}}}}"#, "x".repeat(12 * 1024 * 1024)));
+        let sha = format!("{:x}", sha2::Sha256::digest(&big));
+        let attach = format!(r##"{{"keep_on":{{"slot":"hand_right","placements":{{"standard":{{"bone":"rightHand"}}}}}},
+            "item":{{"serial":"WLS-000007","def":"wayfarer-longsword","kind":"weapon","class":"melee","weapon":{{"class":"melee"}},
+                "accessories":[{{"id":"wayfarer-scabbard","bone":"hips","kind":"worn","glb":"{sha}.glb"}}]}}}}"##);
+        receive_prop(&d, "wayfarer-longsword.glb", &mut glb(r#"{"asset":{"version":"2.0"}}"#).as_slice()).unwrap();
+        receive_prop(&d, "wayfarer-longsword", &mut attach.as_bytes()).unwrap();
+        // 12 MB, as the store's scabbard is (#2119 801): an effect model may be as big as a prop.
+        receive_prop_build(&d, "wayfarer-longsword", Some(&format!("{sha}.glb")), &mut big.as_slice()).unwrap();
+        let it = &props(&d)[0]["item"];
+        assert_eq!(it["accessories"][0]["bone"], "hips");
+        assert_eq!(it["fx_files"], serde_json::json!([format!("{sha}.glb")]));
+        assert!(parse_attach(r#"{"keep_on":{"placements":{"bone":"rightHand"}},"item":{"serial":"A1","def":"a","accessories":[{"glb":"../x.glb"}]}}"#).is_err());
     }
 
     #[test]
