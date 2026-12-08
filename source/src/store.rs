@@ -1164,6 +1164,40 @@ pub fn fx_name(f: &str) -> Option<String> {
 
 pub const MAX_FX: u64 = MAX_PROP;
 
+/// A skin's texture name (store 0.99): <sha256>.png, .jpg or .webp, lower case.
+pub fn tex_name(f: &str) -> Option<String> {
+    let (h, e) = f.rsplit_once('.')?;
+    let (h, e) = (h.to_ascii_lowercase(), e.to_ascii_lowercase());
+    (h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()) && ["png", "jpg", "webp"].contains(&e.as_str())).then(|| format!("{h}.{e}"))
+}
+
+pub const MAX_TEX: u64 = 16 * 1024 * 1024;
+
+/// An item's skin (store 0.99): its top layer's materials, slot (a material name in the gun's model) -> role
+/// (base_color, normal, metallic_roughness, emissive, occlusion) -> <sha256>.png|jpg|webp; its def, name, layer.
+fn clean_skin(v: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let roles = ["base_color", "normal", "metallic_roughness", "emissive", "occlusion"];
+    let mut mats = serde_json::Map::new();
+    for (slot, r) in v["materials"].as_object().into_iter().flatten().take(16) {
+        if slot.is_empty() || slot.len() > 64 || slot.chars().any(|c| c.is_control()) {
+            continue;
+        }
+        let mut m = serde_json::Map::new();
+        for (role, f) in r.as_object().into_iter().flatten() {
+            if !roles.contains(&role.as_str()) {
+                continue;
+            }
+            let f = f.as_str().and_then(tex_name).ok_or(format!("item skin {slot}.{role}: a <sha256>.png|jpg|webp name"))?;
+            m.insert(role.clone(), serde_json::json!(f));
+        }
+        if !m.is_empty() {
+            mats.insert(slot.clone(), serde_json::Value::Object(m));
+        }
+    }
+    let text = |k: &str| v[k].as_str().map(|t| t.chars().filter(|c| !c.is_control()).take(120).collect::<String>());
+    Ok(serde_json::json!({ "materials": mats, "def": text("def"), "name": text("name"), "layer": v["layer"].as_u64() }))
+}
+
 /// A weapon definition's `components.weapon` (Weapons v2) as the page gets it: plain JSON kept as it is (the page
 /// reads only the numbers and names it knows), bounded in depth, size and length, every model it names <sha256>.glb.
 fn clean_weapon(v: &serde_json::Value, depth: usize) -> Result<serde_json::Value, String> {
@@ -1248,6 +1282,18 @@ fn parse_item(v: &serde_json::Value) -> Result<serde_json::Value, String> {
             return Err("item handling is too big".into());
         }
         out["handling"] = h;
+    }
+    // Its installed parts (store 0.99): each {socket, mount_node, serial, def, name, glb, mods}, the part's model put
+    // at the gun's mount_node; and its skin, the textures of its top layer on the gun's materials.
+    if let Some(a) = o.get("attachments").filter(|a| a.is_array()) {
+        let a = clean_weapon(a, 0)?;
+        if serde_json::to_vec(&a).map(|b| b.len()).unwrap_or(usize::MAX) > 16 * 1024 {
+            return Err("item attachments is too big".into());
+        }
+        out["attachments"] = a;
+    }
+    if let Some(sk) = o.get("skin").filter(|x| x.is_object()) {
+        out["skin"] = clean_skin(sk)?;
     }
     // Its worn accessories (a sword's scabbard and belt hanger on the hips): each {id, bone, glb, kind}, kept as sent.
     if let Some(a) = o.get("accessories").filter(|a| a.is_array()) {
@@ -1521,6 +1567,33 @@ pub fn receive_prop_build(dir: &std::path::Path, name: &str, file: Option<&str>,
         std::fs::rename(&tmp, folder.join(format!("{name}~{h}.fx"))).map_err(|e| e.to_string())?;
         return Ok((name, "fx"));
     }
+    // A skin's texture (?file=<sha256>.png|jpg|webp): image bytes of that kind whose sha256 is their name.
+    if let Some(tx) = file.and_then(tex_name) {
+        let folder = dir.join("props");
+        std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+        let mut data = Vec::new();
+        body.take(MAX_TEX + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
+        if data.len() as u64 > MAX_TEX {
+            return Err(format!("a skin texture is at most {} MB", MAX_TEX / 1024 / 1024));
+        }
+        let kind_ok = match tx.rsplit_once('.').map(|x| x.1) {
+            Some("png") => data.starts_with(b"\x89PNG\r\n\x1a\n"),
+            Some("jpg") => data.starts_with(&[0xFF, 0xD8, 0xFF]),
+            Some("webp") => data.len() > 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP",
+            _ => false,
+        };
+        if !kind_ok {
+            return Err("a skin texture is a PNG, JPEG or WebP image, as its name says".into());
+        }
+        use sha2::Digest;
+        if format!("{:x}", sha2::Sha256::digest(&data)) != tx.rsplit_once('.').map(|x| x.0).unwrap_or_default() {
+            return Err("the texture's sha256 is not its name".into());
+        }
+        let tmp = folder.join(format!("{}.part", random_hex(6)?));
+        std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, folder.join(format!("{name}~{tx}.tex"))).map_err(|e| e.to_string())?;
+        return Ok((name, "texture"));
+    }
     // An item's sound (?file=<sha256>.ogg): Ogg bytes whose sha256 is their name.
     if let Some(snd) = file.and_then(sound_name) {
         let folder = dir.join("props");
@@ -1603,6 +1676,12 @@ pub fn prop_fx(dir: &std::path::Path, name: &str, file: &str) -> Option<PathBuf>
         .filter(|p| p.exists())
 }
 
+pub fn prop_tex(dir: &std::path::Path, name: &str, file: &str) -> Option<PathBuf> {
+    (clean_name(name).as_deref() == Some(name) && tex_name(file).as_deref() == Some(file))
+        .then(|| dir.join("props").join(format!("{name}~{file}.tex")))
+        .filter(|p| p.exists())
+}
+
 pub fn prop_sound(dir: &std::path::Path, name: &str, file: &str) -> Option<PathBuf> {
     (clean_name(name).as_deref() == Some(name) && sound_name(file).as_deref() == Some(file))
         .then(|| dir.join("props").join(format!("{name}~{file}")))
@@ -1656,7 +1735,14 @@ fn item_here(folder: &std::path::Path, name: &str, item: &serde_json::Value) -> 
     }
     out["sounds"] = serde_json::json!(sounds);
     // The effect models that are here (Weapons v2): the page draws a stand-in for one that is not.
-    if !item["weapon"].is_null() || !item["accessories"].is_null() {
+    // The skin textures that are here (store 0.99): the page leaves a material as it is until its textures come.
+    if !item["skin"].is_null() {
+        let pre = format!("{name}~");
+        let here: Vec<String> = std::fs::read_dir(folder).map(|r| r.filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().to_string_lossy().strip_prefix(&pre).and_then(|x| x.strip_suffix(".tex")).map(str::to_string)).collect()).unwrap_or_default();
+        out["tex_files"] = serde_json::json!(here);
+    }
+    if !item["weapon"].is_null() || !item["accessories"].is_null() || !item["attachments"].is_null() {
         let pre = format!("{name}~");
         let here: Vec<String> = std::fs::read_dir(folder).map(|r| r.filter_map(|e| e.ok())
             .filter_map(|e| e.file_name().to_string_lossy().strip_prefix(&pre).and_then(|x| x.strip_suffix(".fx")).map(|h| format!("{h}.glb"))).collect()).unwrap_or_default();
@@ -1679,7 +1765,7 @@ pub fn remove_prop(dir: &std::path::Path, name: &str) -> bool {
         .unwrap_or_default();
     for p in builds {
         let n = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-        if n.strip_suffix(".glb").or_else(|| n.strip_suffix(".ogg")).or_else(|| n.strip_suffix(".fx")).and_then(|x| x.split_once('~')).map(|(a, _)| a) == Some(name) {
+        if n.strip_suffix(".glb").or_else(|| n.strip_suffix(".ogg")).or_else(|| n.strip_suffix(".fx")).or_else(|| n.strip_suffix(".tex")).and_then(|x| x.split_once('~')).map(|(a, _)| a) == Some(name) {
             any |= std::fs::remove_file(&p).is_ok();
         }
     }
@@ -2534,6 +2620,39 @@ mod tests {
         assert_eq!(it["stats"], serde_json::json!({"recoil_mult": 0.8, "sound_db": -12.5}), "numbers only, by clean names");
         assert_eq!(it["fx_files"], serde_json::json!([format!("{sha}.glb")]));
         assert!(parse_attach(r#"{"keep_on":{"placements":{"bone":"rightHand"}},"item":{"serial":"A1","def":"a","accessories":[{"glb":"../x.glb"}]}}"#).is_err());
+    }
+
+    #[test]
+    fn a_gun_carries_its_installed_parts_and_its_skin() {
+        use sha2::Digest;
+        let d = dir();
+        let png = b"\x89PNG\r\n\x1a\nfake png body".to_vec();
+        let psha = format!("{:x}", sha2::Sha256::digest(&png));
+        let part = glb(r#"{"asset":{"version":"2.0"},"nodes":[{"name":"suppressor"}]}"#);
+        let gsha = format!("{:x}", sha2::Sha256::digest(&part));
+        let attach = format!(r##"{{"keep_on":{{"slot":"hand_right","placements":{{"standard":{{"bone":"rightHand"}}}}}},
+            "item":{{"serial":"AKM-1","def":"akm-rifle","kind":"weapon","class":"ranged","weapon":{{"class":"ranged","magazine":30,"fire_control":{{"default_mode":"auto"}}}},
+                "attachments":[{{"socket":"muzzle","mount_node":"muzzle","serial":"SUP-1","def":"suppressor-a","glb":"{gsha}.glb","mods":{{"sound_db":-20}}}}],
+                "skin":{{"def":"tiger","layer":2,"materials":{{"Receiver":{{"base_color":"{psha}.png","sparkle":"x.png"}},"Empty":{{}}}}}}}}}}"##);
+        receive_prop(&d, "akm-rifle.glb", &mut glb(r#"{"asset":{"version":"2.0"}}"#).as_slice()).unwrap();
+        receive_prop(&d, "akm-rifle", &mut attach.as_bytes()).unwrap();
+        assert_eq!(receive_prop_build(&d, "akm-rifle", Some(&format!("{gsha}.glb")), &mut part.as_slice()).unwrap().1, "fx");
+        assert_eq!(receive_prop_build(&d, "akm-rifle", Some(&format!("{psha}.png")), &mut png.as_slice()).unwrap().1, "texture");
+        // Under another name, or not the image its name says, it is refused.
+        assert!(receive_prop_build(&d, "akm-rifle", Some(&format!("{}.png", "ab".repeat(32))), &mut png.as_slice()).is_err());
+        let jpg_named = format!("{psha}.jpg");
+        assert!(receive_prop_build(&d, "akm-rifle", Some(&jpg_named), &mut png.as_slice()).is_err());
+        let it = &props(&d)[0]["item"];
+        assert_eq!(it["attachments"][0]["mount_node"], "muzzle");
+        assert_eq!(it["skin"]["materials"], serde_json::json!({"Receiver": {"base_color": format!("{psha}.png")}}), "only known roles, only slots with one");
+        assert_eq!(it["skin"]["layer"], 2);
+        assert_eq!(it["tex_files"], serde_json::json!([format!("{psha}.png")]));
+        assert_eq!(it["fx_files"], serde_json::json!([format!("{gsha}.glb")]));
+        assert!(prop_tex(&d, "akm-rifle", &format!("{psha}.png")).is_some());
+        assert!(prop_tex(&d, "akm-rifle", "../x.png").is_none());
+        assert!(parse_attach(r#"{"keep_on":{"placements":{"bone":"rightHand"}},"item":{"serial":"A1","def":"a","skin":{"materials":{"S":{"normal":"../n.png"}}}}}"#).is_err());
+        assert!(remove_prop(&d, "akm-rifle"));
+        assert!(prop_tex(&d, "akm-rifle", &format!("{psha}.png")).is_none(), "its textures go with it");
     }
 
     #[test]

@@ -641,6 +641,20 @@ fn handle(app: &App, req: tiny_http::Request) {
                 None => err(req, 404, "no such effect model"),
             }
         }
+        ("GET", p) if p.starts_with("/api/props/") && p.ends_with("/tex") => {
+            let n = p.trim_start_matches("/api/props/").trim_end_matches("/tex");
+            let f = query_file(&url);
+            match f.as_deref().and_then(|f| store::prop_tex(&app.data, n, f)).and_then(|p| std::fs::File::open(p).ok()) {
+                Some(file) => {
+                    let ct = match f.as_deref().and_then(|f| f.rsplit_once('.')).map(|x| x.1) { Some("png") => "image/png", Some("webp") => "image/webp", _ => "image/jpeg" };
+                    let r = with_security(tiny_http::Response::from_file(file))
+                        .with_header(h("Content-Type", ct))
+                        .with_header(h("Cache-Control", "private, max-age=31536000, immutable"));
+                    let _ = req.respond(r);
+                }
+                None => err(req, 404, "no such texture"),
+            }
+        }
         ("GET", p) if p.starts_with("/api/props/") && p.ends_with("/sound") => {
             let n = p.trim_start_matches("/api/props/").trim_end_matches("/sound");
             match query_file(&url).and_then(|f| store::prop_sound(&app.data, n, &f)).and_then(|p| std::fs::File::open(p).ok()) {

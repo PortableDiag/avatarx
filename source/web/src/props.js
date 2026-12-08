@@ -8,6 +8,9 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 
 const DEG = Math.PI / 180;
 const cache = new Map();  // "name@rev" -> Promise<{root, animations}>
+// A store gun's installed parts and skin (store 0.99), by prop name: put on the model once, as it loads, so every copy
+// of it (the agent's hand, yours in VR) shows them. A new part or skin changes the prop's rev, so it loads again.
+const looks = new Map();
 
 export function loadModel(name, rev, file = null) {
   const key = `${name}~${file || ''}@${rev}`;
@@ -20,6 +23,7 @@ export function loadModel(name, rev, file = null) {
       if (!root) throw new Error('no scene in the model');
       root.traverse((o) => { o.frustumCulled = false; });
       root.userData.prop = name;  // which prop a clone of it is (an item's sounds, items.js)
+      if (!file && looks.has(name)) await dress(name, root, looks.get(name)).catch((e) => console.warn(`${name}: its parts or skin: ${e.message}`));
       return { root, animations: g.animations || [] };
     }).catch((err) => { cache.delete(key); throw err; }));
   }
@@ -41,6 +45,61 @@ function loadFx(name, file) {
     }).catch((err) => { fxCache.delete(key); throw err; }));
   }
   return fxCache.get(key);
+}
+
+// Each installed part's model at the gun's mount node, its own origin there (the part's author puts the mount at its
+// origin, BnB #3910 8613); the skin's textures on the gun's materials of those names. A file not here yet is left out.
+const ROLES = {
+  base_color: (m, t) => { t.colorSpace = THREE.SRGBColorSpace; m.map = t; m.color?.set(0xffffff); },
+  normal: (m, t) => { m.normalMap = t; },
+  metallic_roughness: (m, t) => { m.metalnessMap = t; m.roughnessMap = t; m.metalness = 1; m.roughness = 1; },
+  emissive: (m, t) => { t.colorSpace = THREE.SRGBColorSpace; m.emissiveMap = t; m.emissive?.set(0xffffff); },
+  occlusion: (m, t) => { m.aoMap = t; },
+};
+async function dress(name, root, item) {
+  const jobs = [];
+  for (const a of Array.isArray(item.attachments) ? item.attachments : []) {
+    if (!a?.glb || !item.fx_files?.includes(a.glb) || !a.mount_node) continue;
+    const want = THREE.PropertyBinding.sanitizeNodeName(String(a.mount_node));
+    const node = root.getObjectByName(want) || root.getObjectByName(String(a.mount_node));
+    if (!node) { console.warn(`${name}: no mount node ${a.mount_node} for its ${a.def || 'part'}`); continue; }
+    jobs.push(loadFx(name, a.glb).then((part) => {
+      const c = part.clone(true);
+      c.userData.part = a.socket || a.mount_node;
+      c.userData.prop = name;
+      node.add(c);
+    }));
+  }
+  const mats = item.skin?.materials && typeof item.skin.materials === 'object' ? item.skin.materials : {};
+  const loader = new THREE.TextureLoader();
+  const done = new Map();
+  for (const [slot, roles] of Object.entries(mats)) {
+    root.traverse((o) => {
+      if (!o.isMesh) return;
+      const list = Array.isArray(o.material) ? o.material : [o.material];
+      list.forEach((m, i) => {
+        if (m?.name !== slot) return;
+        // One painted copy per material, shared by every mesh that uses it.
+        let painted = done.get(m);
+        if (!painted) {
+          painted = m.clone();
+          done.set(m, painted);
+          for (const [role, f] of Object.entries(roles || {})) {
+            if (!ROLES[role] || !item.tex_files?.includes(f)) continue;
+            jobs.push(loader.loadAsync(`/api/props/${encodeURIComponent(name)}/tex?file=${encodeURIComponent(f)}`).then((t) => {
+              t.flipY = false;  // glTF's texture convention
+              ROLES[role](painted, t);
+              painted.needsUpdate = true;
+            }));
+          }
+        }
+        if (Array.isArray(o.material)) o.material[i] = painted; else o.material = painted;
+      });
+    });
+  }
+  const r = await Promise.allSettled(jobs);
+  const bad = r.filter((x) => x.status === 'rejected');
+  if (bad.length) throw new Error(`${bad.length} of ${r.length} files did not load: ${bad[0].reason?.message || bad[0].reason}`);
 }
 
 // A talk loop (talk-loop, talk-loop-2, store-talk-loop...): ordinary talking. It never brings a prop
@@ -136,6 +195,9 @@ export class Props {
   // The props in the state: new ones load, gone ones go. Loading never blocks a clip.
   sync(list) {
     this.list = Array.isArray(list) ? list : [];
+    for (const p of this.list) {
+      if (p.item && (p.item.attachments?.length || p.item.skin)) looks.set(p.name, p.item); else looks.delete(p.name);
+    }
     const want = new Map(this.list.flatMap((p) => slots(p).map((s) => [s.key, s.rev])));
     for (const [n, h] of this.held) {
       if (want.get(n) !== h.rev) this.drop(n);
