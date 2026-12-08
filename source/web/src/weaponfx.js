@@ -12,6 +12,9 @@ const MAX_DECALS = 80, MAX_CASINGS = 60, GRAVITY = 9.8;
 const AXIS = { '+x': [1, 0, 0], '-x': [-1, 0, 0], '+y': [0, 1, 0], '-y': [0, -1, 0], '+z': [0, 0, 1], '-z': [0, 0, -1] };
 const axisOf = (s, d = '+z') => new THREE.Vector3(...(AXIS[String(s || d).toLowerCase()] || AXIS[d]));
 const num = (x, d) => (typeof x === 'number' && Number.isFinite(x) ? x : d);
+// The store's effective stats (store 0.99: the weapon with its installed parts): a magazine, a range, else the weapon's.
+const magOf = (wd) => Math.max(1, Math.round(num(wd.item.stats?.magazine, num(wd.w.magazine, 30))));
+const rangeOf = (wd, d) => num(wd.item.stats?.range_m, num(wd.w.range_m, d));
 
 // What a hit landed on, as the definition's surfaces name them: a body is flesh; else the hit mesh's and its
 // material's names; else the first of concrete, stone the weapon knows.
@@ -71,7 +74,7 @@ export class WeaponFx {
       const order = fc.selector?.order || fc.mode_order || [fc.default_mode || 'semi'];
       const fuel = wd.w.fuel;
       s = { mode: fc.selector?.default || fc.default_mode || order.find((m) => m !== 'safe') || 'semi', order,
-        rounds: fuel ? num(fuel.capacity_units, 100) : num(wd.w.magazine, 30), reloading: 0, next: 0, n: 0, spin: 0, yaw: 1, held: false, pressed: false };
+        rounds: fuel ? num(fuel.capacity_units, 100) : magOf(wd), reloading: 0, next: 0, n: 0, spin: 0, yaw: 1, held: false, pressed: false };
       this.state.set(obj, s);
     }
     return s;
@@ -178,7 +181,7 @@ export class WeaponFx {
     if (s.held) { this.release(obj, wd, s); s.held = false; }
     this.h.items.play(wd.prop, ['mag_out', 'reload']);
     s.onReloaded = () => {
-      s.rounds = fuel ? num(fuel.capacity_units, 100) : num(wd.w.magazine, 30);
+      s.rounds = fuel ? num(fuel.capacity_units, 100) : magOf(wd);
       this.h.items.play(wd.prop, ['mag_in']);
       setTimeout(() => this.h.items.play(wd.prop, ['rack', 'charge', 'slide_release']), 250);
       const loaded = wd.w.projectile?.loaded_node && findNode(wd.root, new RegExp(wd.w.projectile.loaded_node, 'i'));
@@ -203,7 +206,7 @@ export class WeaponFx {
     if (p.kind === 'rocket') this.rocket(wd, s, at, dir);
     else {
       const speed = Math.min(num(p.speed_mps, 300), 400);
-      const shot = this.h.fx.launch(obj, at, dir, { speed, life: Math.min(3, num(w.range_m, 200) / speed), gravity: 0.3, onHit: (hit, d) => this.impact(wd, hit, d) });
+      const shot = this.h.fx.launch(obj, at, dir, { speed, life: Math.min(3, rangeOf(wd, 200) / speed), gravity: 0.3, onHit: (hit, d) => this.impact(wd, hit, d) });
       const t = w.tracer;
       if (t && (s.n - 1 - num(t.first_round, 0)) % Math.max(1, num(t.every_nth_round, 1)) === 0) this.tracer(wd, shot, t);
     }
@@ -254,7 +257,8 @@ export class WeaponFx {
     const r = wd.w.fire_control?.recoil;
     if (!r) return;
     s.yaw = r.yaw_policy === 'alternating-per-shot' ? -s.yaw : (Math.random() < 0.5 ? -1 : 1);
-    s.kick = { pitch: THREE.MathUtils.degToRad(num(r.pitch_deg, 1)), yaw: THREE.MathUtils.degToRad(num(r.yaw_deg, 0)) * s.yaw, rec: Math.max(0.02, num(r.recovery_s, 0.1)), t: 0 };
+    const m = num(wd.item.stats?.recoil_mult, 1);
+    s.kick = { pitch: THREE.MathUtils.degToRad(num(r.pitch_deg, 1)) * m, yaw: THREE.MathUtils.degToRad(num(r.yaw_deg, 0)) * s.yaw * m, rec: Math.max(0.02, num(r.recovery_s, 0.1)), t: 0 };
     this.recoils.add(obj);
     this.h.buzz?.(obj);
   }
@@ -292,7 +296,7 @@ export class WeaponFx {
     const g = this.spawn(wd, p.glb, () => new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.5, 8).rotateX(Math.PI / 2), new THREE.MeshStandardMaterial({ color: 0x4b5320 })));
     g.position.copy(at);
     g.quaternion.setFromUnitVectors(axisOf(p.forward_axis), dir);
-    const r = { obj: g, t: 0, life: Math.min(6, num(wd.w.range_m, 500) / num(p.cruise_speed_mps, 200)), dir: dir.clone(), speed: num(p.speed_mps, 115), cruise: num(p.cruise_speed_mps, 295), wd, smoke: 0, rocket: true };
+    const r = { obj: g, t: 0, life: Math.min(6, rangeOf(wd, 500) / num(p.cruise_speed_mps, 200)), dir: dir.clone(), speed: num(p.speed_mps, 115), cruise: num(p.cruise_speed_mps, 295), wd, smoke: 0, rocket: true };
     r.onEnd = (at2) => this.explode(wd, at2 || g.position.clone());
     this.live.push(r);
   }
@@ -346,7 +350,7 @@ export class WeaponFx {
     const due = Math.floor(s.acc);
     const dir = aimOf(muzzle, wd.root);
     const at = muzzle.getWorldPosition(new THREE.Vector3());
-    const spread = THREE.MathUtils.degToRad(num(p.spread_deg, 6));
+    const spread = THREE.MathUtils.degToRad(num(p.spread_deg, 6)) * num(wd.item.stats?.spread_mult, 1);
     while (s.acc >= 1) {
       s.acc -= 1;
       this.flames++;
@@ -366,7 +370,7 @@ export class WeaponFx {
     s.scorch = (s.scorch || 0) + dt;
     if (s.scorch > num(p.tick_s, 0.1)) {
       s.scorch = 0;
-      const hit = this.h.fx.cast(at, dir, num(wd.w.range_m, 8), wd.root);
+      const hit = this.h.fx.cast(at, dir, rangeOf(wd, 8), wd.root);
       if (hit) this.h.fx.hits++;
     }
   }

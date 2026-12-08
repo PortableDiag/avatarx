@@ -54,7 +54,9 @@ export class ItemSounds {
       const src = ctx.createBufferSource();
       src.buffer = buf;
       const g = ctx.createGain();
-      g.gain.value = take.gain ?? 1;
+      // A suppressor (store 0.99 stats.sound_db, the weapon with its parts) quietens its own shots.
+      const db = /^(fire|shot|shoot)/.test(action) ? Number(item.stats?.sound_db) || 0 : 0;
+      g.gain.value = (take.gain ?? 1) * 10 ** (Math.max(-60, Math.min(30, db)) / 20);
       src.connect(g).connect(this.sound.sfx());
       src.start(ctx.currentTime + delay);
     }).catch((e) => this.report('item_sound', `${prop} ${action}: ${e.message}`));

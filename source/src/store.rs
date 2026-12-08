@@ -1257,6 +1257,14 @@ fn parse_item(v: &serde_json::Value) -> Result<serde_json::Value, String> {
         }
         out["accessories"] = a;
     }
+    // The store's effective stats (store 0.99: the weapon with its installed parts): numbers only.
+    if let Some(m) = o.get("stats").and_then(|x| x.as_object()) {
+        let st: serde_json::Map<String, serde_json::Value> = m.iter().take(32)
+            .filter(|(k, _)| clean_name(k).as_deref() == Some(k.as_str()))
+            .filter_map(|(k, x)| Some((k.clone(), serde_json::json!(x.as_f64().filter(|f| f.is_finite())?))))
+            .collect();
+        out["stats"] = serde_json::json!(st);
+    }
     if let Some(n) = o.get("version").and_then(|x| x.as_u64()) {
         out["version"] = serde_json::json!(n.min(1_000_000));
     }
@@ -2515,7 +2523,7 @@ mod tests {
         let big = glb(&format!(r#"{{"asset":{{"version":"2.0"}},"extras":{{"pad":"{}"}}}}"#, "x".repeat(12 * 1024 * 1024)));
         let sha = format!("{:x}", sha2::Sha256::digest(&big));
         let attach = format!(r##"{{"keep_on":{{"slot":"hand_right","placements":{{"standard":{{"bone":"rightHand"}}}}}},
-            "item":{{"serial":"WLS-000007","def":"wayfarer-longsword","kind":"weapon","class":"melee","weapon":{{"class":"melee"}},
+            "item":{{"serial":"WLS-000007","def":"wayfarer-longsword","kind":"weapon","class":"melee","weapon":{{"class":"melee"}},"stats":{{"recoil_mult":0.8,"magazine":null,"sound_db":-12.5,"../x":1}},
                 "accessories":[{{"id":"wayfarer-scabbard","bone":"hips","kind":"worn","glb":"{sha}.glb"}}]}}}}"##);
         receive_prop(&d, "wayfarer-longsword.glb", &mut glb(r#"{"asset":{"version":"2.0"}}"#).as_slice()).unwrap();
         receive_prop(&d, "wayfarer-longsword", &mut attach.as_bytes()).unwrap();
@@ -2523,6 +2531,7 @@ mod tests {
         receive_prop_build(&d, "wayfarer-longsword", Some(&format!("{sha}.glb")), &mut big.as_slice()).unwrap();
         let it = &props(&d)[0]["item"];
         assert_eq!(it["accessories"][0]["bone"], "hips");
+        assert_eq!(it["stats"], serde_json::json!({"recoil_mult": 0.8, "sound_db": -12.5}), "numbers only, by clean names");
         assert_eq!(it["fx_files"], serde_json::json!([format!("{sha}.glb")]));
         assert!(parse_attach(r#"{"keep_on":{"placements":{"bone":"rightHand"}},"item":{"serial":"A1","def":"a","accessories":[{"glb":"../x.glb"}]}}"#).is_err());
     }
