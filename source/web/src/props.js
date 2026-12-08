@@ -26,6 +26,23 @@ export function loadModel(name, rev, file = null) {
   return cache.get(key);
 }
 
+// A store item's effect or accessory model (Weapons v2), by its sha256 name: the page's copy.
+const fxCache = new Map();
+function loadFx(name, file) {
+  const key = `${name}~${file}`;
+  if (!fxCache.has(key)) {
+    fxCache.set(key, fetch(`/api/props/${encodeURIComponent(name)}/fx?file=${encodeURIComponent(file)}`).then(async (r) => {
+      if (!r.ok) throw new Error(`the server answered ${r.status}`);
+      const g = await new GLTFLoader().parseAsync(await r.arrayBuffer(), '');
+      const root = g.scene || g.scenes?.[0];
+      if (!root) throw new Error('no scene in the model');
+      root.traverse((o) => { o.frustumCulled = false; });
+      return root;
+    }).catch((err) => { fxCache.delete(key); throw err; }));
+  }
+  return fxCache.get(key);
+}
+
 // A talk loop (talk-loop, talk-loop-2, store-talk-loop...): ordinary talking. It never brings a prop
 // unless the move is a performance (owner, 2026-11-15: no mic for normal talking).
 export const TALK_LOOP = /(^|[-_])talk[-_]loop([-_]\d+)?$/;
@@ -156,6 +173,43 @@ export class Props {
     const h = this.held.get(name);
     h?.frame?.parent?.remove(h.frame);
     this.held.delete(name);
+    for (const [k, g] of this.acc || []) if (k.startsWith(name + '|')) { g.frame.parent?.remove(g.frame); this.acc.delete(k); }
+  }
+
+  // An item's worn accessories (Weapons v2: a sword's scabbard and belt hanger on the hips), on their bone while
+  // the item is on this body, at the store's placement for it (placement.standard, BnB #3910 8585), in the same
+  // frame as a prop's. One whose model is not here yet waits for it.
+  wear(p, on) {
+    const acc = Array.isArray(p.item?.accessories) ? p.item.accessories : [];
+    if (!acc.length) return;
+    const have = (this.acc ||= new Map());
+    for (const a of acc) {
+      const key = `${p.name}|${a.id || a.glb}`;
+      let g = have.get(key);
+      const pl = a.placement?.standard;
+      if (!on || !pl || !a.glb || !p.item.fx_files?.includes(a.glb)) { if (g) g.frame.visible = false; continue; }
+      if (!g) {
+        g = { frame: new THREE.Group(), holder: new THREE.Group() };
+        g.frame.add(g.holder);
+        g.frame.userData.accessory = a.id || a.glb;
+        have.set(key, g);
+        loadFx(p.name, a.glb).then((root) => { if (have.get(key) === g) g.holder.add(root.clone(true)); })
+          .catch((e) => this.report('prop_failed', `${p.name} accessory ${a.id || a.glb}: ${e.message}`));
+      }
+      const hb = this.vrm.humanoid;
+      const bone = hb?.getNormalizedBoneNode(pl.bone || a.bone) || (a.fallback_bone ? hb?.getNormalizedBoneNode(a.fallback_bone) : null);
+      if (!bone) { g.frame.visible = false; continue; }
+      if (g.frame.parent !== bone) { bone.add(g.frame); g.frame.rotation.set(0, this.flip ? Math.PI : 0, 0); }
+      if (g.pl !== pl) {
+        const [x, y, z] = Array.isArray(pl.position) ? pl.position : [0, 0, 0];
+        const [rx, ry, rz] = Array.isArray(pl.rotation) ? pl.rotation : [0, 0, 0];
+        g.holder.position.set(x, y, z);
+        g.holder.rotation.set(rx * DEG, ry * DEG, rz * DEG, 'XYZ');
+        g.holder.scale.setScalar(typeof pl.scale === 'number' && pl.scale > 0 ? pl.scale : 1);
+        g.pl = pl;
+      }
+      g.frame.visible = true;
+    }
   }
 
   // Wait for the props these clips use (a video's first frame must have its phone in hand).
@@ -278,6 +332,7 @@ export class Props {
       // The build this placement names, when it is here; else the prop's own model.
       const h = (at?.file && mine.find((x) => x.file === at.file)) || base;
       for (const x of mine) if (x !== h || !at) { x.frame.visible = false; this.animate(x, null, null, dt); }
+      this.wear(p, !!at);
       if (!at) continue;
       const floor = at.bone === 'floor';
       const parent = floor ? this.floor : this.vrm.humanoid?.getNormalizedBoneNode(at.bone);
