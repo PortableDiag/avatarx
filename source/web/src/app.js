@@ -847,7 +847,7 @@ function ownerPoint(ray0) {
     const choices = p.mark ? placeChoices(p.mark) : [];
     if (choices.length === 1) { choices[0].fn(); return; }  // one thing to do: the trigger does it
     setPointed(p);
-    if (choices.length) { vrMenu = { mark: p.mark, items: choices }; vr.lastDrawn = ''; }
+    if (choices.length) { vrMenu = { mark: p.mark, items: choices }; vr.lastDrawn = ''; if (vr.panelHidden) vr.setPanelShown(true); }
 }
 // Tests: the trigger's point with a given controller ray (from, dir), and the caption the voice would get.
 window.__pointWithRay = (from, dir) => { ownerPoint(new THREE.Raycaster(new THREE.Vector3(...from), new THREE.Vector3(...dir).normalize())); return pointed && { label: pointed.label, at: pointed.at }; };
@@ -1645,7 +1645,7 @@ const OWNER_WORN = 'avatarx.ownerWorn';
 const ownerWorn = () => { try { const v = JSON.parse(localStorage.getItem(OWNER_WORN) || '[]'); return Array.isArray(v) ? v : []; } catch { return []; } };
 const isHeadProp = (p) => p.keep_on?.slot === 'head' || p.keep_on?.placement?.bone === 'head' || Object.values(p.clips || {}).some((c) => c?.bone === 'head');
 function youMenu() {
-  const again = (items) => { vrMenu = { items }; vr.lastDrawn = ''; };
+  const again = (items) => openMenu(items);
   const back = { label: 'Back', fn: () => again(thingsMenu(0)) };
   const mine = state?.avatars?.find((a) => a.id === ownerBody.id);
   const heads = (state?.props || []).filter(isHeadProp);
@@ -1661,7 +1661,7 @@ function youMenu() {
 }
 // Bodies for you: the versions of the body you wear first (the same store body: a cape, a cheerleader), then the rest.
 function outfitMenu() {
-  const again = (items) => { vrMenu = { items }; vr.lastDrawn = ''; };
+  const again = (items) => openMenu(items);
   const mine = state?.avatars?.find((a) => a.id === ownerBody.id);
   const list = [...(state?.avatars || [])].sort((x, y) => (y.store && y.store === mine?.store) - (x.store && x.store === mine?.store)).slice(0, 10);
   return [...list.map((a) => ({ label: `${a.id === ownerBody.id ? '✓ ' : ''}${a.name.replace(/ — VRM Avatar$/, '')}`, fn: () => { pickOwnerBody(a.id); again(youMenu()); } })),
@@ -1699,11 +1699,11 @@ function stepOwnerWear(dt) {
   ownerProps.update([], dt);
 }
 window.__youMenu = () => youMenu().map((x) => x.label);
-window.__openThings = () => { vrMenu = { items: thingsMenu(0) }; if (vr) vr.lastDrawn = ''; };
+window.__openThings = () => openMenu(() => thingsMenu(0), 'Things');
 window.__ownerWear = () => ownerProps && [...ownerProps.held].map(([n, h]) => ({ name: n, shown: !!h.frame?.visible, bone: h.frame?.parent?.name || null, at: h.holder ? h.holder.getWorldPosition(new THREE.Vector3()).toArray().map((x) => +x.toFixed(3)) : null }));
 window.__ownerHead = () => ownerBody.vrm?.humanoid?.getNormalizedBoneNode('head')?.getWorldPosition(new THREE.Vector3()).toArray().map((x) => +x.toFixed(3)) || null;
 function bodiesMenu() {
-  const back = { label: 'Back', fn: () => { vrMenu = { items: thingsMenu(0) }; vr.lastDrawn = ''; } };
+  const back = { label: 'Back', fn: () => openMenu(() => thingsMenu(0), 'Things') };
   const list = [...(state?.avatars || [])].sort((x, y) => !!y.link - !!x.link).slice(0, 12);
   return [...list.map((a) => ({ label: `${a.id === state.active ? '✓ ' : ''}${a.link ? '★ ' : ''}${a.name.replace(/ — VRM Avatar$/, '')}`, fn: () => { if (a.id !== state.active) patch({ active: a.id }); } })),
     ...(list.some((a) => a.link) ? [] : [{ label: 'Link mine', fn: askLink }]), back];
@@ -2022,7 +2022,7 @@ function capturesMenu(from = 'panel', page = 0) {
   const back = { label: 'Back', fn: () => { vrMenu = from === 'things' ? { items: thingsMenu(0) } : null; vr.lastDrawn = ''; } };
   if (!captures.length) return [{ label: 'No photos yet', fn: () => {} }, back];
   const per = 6, pages = Math.ceil(captures.length / per);
-  const again = (items) => { vrMenu = { items }; vr.lastDrawn = ''; };
+  const again = (items) => openMenu(items);
   return [...captures.slice(page * per, page * per + per).map((c) => ({ label: capName(c), image: thumbOf(c), badge: c.kind === 'clip' ? `▶ ${Math.round(c.seconds || 0)}s` : '', caption: capWhen(c), fn: () => again([
     { label: 'View', image: thumbOf(c), caption: 'View in your hand', fn: () => viewCapture(c) }, { label: 'Send to me', fn: () => askSend(c) }, { label: 'Show agent', fn: () => askLook(c) }, { label: 'Delete', fn: () => deleteCapture(c) },
     { label: 'Back', fn: () => again(capturesMenu(from, page)) }]) })),
@@ -2308,7 +2308,7 @@ function stepWatch(dt) {
   // Its HUD rides the watch while the menu shows the watch's own functions.
   if (vr && !vr.wristTitle) vr.wristTitle = () => watch.timeText?.() || '';
   if (vr && !vr.watchButton) vr.watchButton = { label: '\u231a watch', fn: () => clickWatch('ray') };
-  if (vr) { vr.watchTarget = watch.target; vr.onWristPress ||= (l) => report('watch_hud', `pressed ${l}`); }
+  if (vr) { vr.watchTarget = watch.target; vr.onWristPress ||= (l) => report('watch_hud', `pressed ${l}`); vr.onSurface ||= (w) => { menuSurface = w; }; }
   watch.aimed = vr?.hover === vr?.watchButton;
   if (vr) { vr.wristColor = watch.settings.color; vr.wristAnchor = watch.root.visible ? watch.root : null; vr.stepWrist(); }  // its HUD, after the watch moved this frame
   // Your other hand on it: its menu, once a touch.
@@ -2319,75 +2319,209 @@ function stepWatch(dt) {
     else if (d > 0.14) watchTouch = false;
   }
 }
-// Tiles: more of the watch's functions, added as {label, fn} (a timer and others later).
-const watchTiles = [
-  { label: 'Quick photo', fn: () => { photos++; shooter.photo(viewCamera(), { by: 'owner' }).then(() => watchNotice('alert', 'Photo saved to your captures')).catch((e) => report('capture_failed', e.message)); watchMenuTo(null); } },
-  { label: 'Room menu', fn: () => { watchMenuTo(null); vrMenu = { items: thingsMenu(0) }; vr.lastDrawn = ''; vr.panelForce = true; } },
-  { label: 'Timer (soon)', fn: () => {} },
-];
-// A click on the watch: its HUD, or, open, closed. Each step is in the page's log, so a report of a fault has them.
-function clickWatch(how) { const open = !!vr?.wristMenu; if (open) watchMenuTo(null); else openWatchMenu(); report('watch_hud', `${open ? 'closed' : 'opened'} (${how})`); }
-function watchMenuTo(items) { if (vr) { vr.wristMenu = items ? { items } : null; vr.wDrawn = ''; } }
-function openWatchMenu() {
-  watchMenuTo([
-    { label: `Notifications${watch.unread ? ` (${watch.unread})` : ''}`, fn: () => watchMenuTo(noticeMenu()) },
-    ...watchTiles,
-    ...itemTiles(),
-    { label: 'Watch settings', fn: () => watchMenuTo(watchSettingsMenu()) },
-    { label: 'Close', fn: () => watchMenuTo(null) },
-  ]);
+// One menu, two screens (the owner, 2026-12-07): the watch's HUD and the floating panel show the same pages, and a
+// page opens on the screen it was pressed on. The panel can be put away; the watch brings it back. The pages are
+// plain data ({label, caption, on, fn}), so another screen can draw them too.
+let menuSurface = 'panel';
+const wristStack = [];  // the watch's pages, home first: {title, build}
+const onWrist = () => menuSurface === 'wrist' && !!vr?.wristMenu;
+const asBuild = (x) => (typeof x === 'function' ? x : () => x);
+const firstLabel = (items) => items.find((x) => x.label !== 'Back' && x.label !== 'Cancel')?.label?.replace(/^✓ /, '') || '';
+function openMenu(items, title = '') {
+  if (onWrist()) {
+    const build = asBuild(items), head = firstLabel(build());
+    // The same page again (a switch flipped, a list re-made): back to it in place, not one more page to step back from.
+    const at = wristStack.findIndex((pg) => firstLabel(pg.build()) === head);
+    if (at > 0) wristStack.length = at;
+    wristStack.push({ title: title || wristStack[wristStack.length]?.title || '', build });
+    if (vr) vr.wPage = 0;
+    return showWrist();
+  }
+  vrMenu = { items: asBuild(items)() }; if (vr) { vr.lastDrawn = ''; if (vr.panelHidden) vr.setPanelShown(true); }
 }
-// The agent's XP and its weapons (Bots & Borgs Items and XP v1), on the watch.
-function itemTiles() {
-  const out = [], x = state?.xp, items = (state?.props || []).filter((p) => p.item);
-  if (x && x.enabled !== false) out.push({ label: `XP: level ${x.level}${x.rank ? ` ${x.rank}` : ''}`, caption: `${x.total} XP${x.xp_to_next_level != null ? ` · ${x.xp_to_next_level} to the next level` : ''}`, fn: () => {} });
-  if (items.length) out.push({ label: `Weapons (${items.length})`, fn: () => watchMenuTo(weaponsMenu()) });
-  return out;
+// The watch's page, made again from its builder (a switch shows its new state).
+// Every tile on the watch has an icon: its own, else one its name calls for.
+const ICON_WORDS = [[/sound|music|film/i, 'sound'], [/move|floor/i, 'move'], [/room|background/i, 'room'], [/photo|capture/i, 'photo'], [/panel/i, 'panel-on'],
+  [/voice|talk|speak|mic/i, 'talk'], [/mood|look|standing|nod|agent|body/i, 'agent'], [/size|outfit|you|me\b|wear|put on|take off/i, 'me'],
+  [/watch|clock|seconds|wrist|always|bright|dim|bigger|smaller|color/i, 'gear'], [/put away|delete|clear/i, 'trash'], [/read/i, 'check'], [/sword|pistol|rifle|weapon|hand/i, 'hand']];
+function iconFor(label) { if (/^\u2713/.test(label)) return 'check'; return (ICON_WORDS.find(([re]) => re.test(label)) || [null, 'list'])[1]; }
+function showWrist() {
+  if (!vr) return;
+  const top = wristStack[wristStack.length - 1];
+  if (!top) { vr.wristMenu = null; vr.wDrawn = ''; return; }
+  menuSurface = 'wrist';
+  const items = top.build().filter((x) => x.label !== 'Back' && x.label !== 'Cancel').map((it) => ({ ...it, icon: it.icon || iconFor(it.label), fn: () => {
+    const n = wristStack.length, was = vr.wristMenu;
+    it.fn();
+    if (vr.wristMenu && vr.wristMenu === was && wristStack.length === n) setTimeout(showWrist, 150);  // after the change lands
+  } }));
+  vr.wristMenu = { items, title: wristStack.length > 1 ? top.title : '' };
+  vr.wristNav = {
+    back: wristStack.length > 1 ? () => { wristStack.pop(); vr.wPage = 0; showWrist(); } : null,
+    home: () => { wristStack.length = 1; vr.wPage = 0; showWrist(); },
+    panel: () => setPanel(!!vr.panelHidden), panelShown: !vr.panelHidden,
+  };
+  vr.wDrawn = '';
 }
-function weaponsMenu() {
-  const items = (state?.props || []).filter((p) => p.item).slice(0, 6);
-  return [...items.map((p) => ({ label: propLabel(p), caption: p.item.serial, fn: () => watchMenuTo(weaponMenu(p)) })), { label: 'Back', fn: openWatchMenu }];
+function watchMenuTo(items) { if (!items) { wristStack.length = 0; if (vr) { vr.wristMenu = null; vr.wDrawn = ''; vr.projection = null; } return; } wristStack.length = 0; wristStack.push({ title: '', build: asBuild(items) }); if (vr) vr.wPage = 0; showWrist(); }
+function setPanel(on) { if (!vr) return; vr.setPanelShown(on); if (on) vrMenu = null; if (vr.wristMenu) showWrist(); report('vr_panel', on ? 'shown' : 'hidden'); }
+function quickPhoto() { photos++; shooter.photo(viewCamera(), { by: 'owner' }).then(() => watchNotice('alert', 'Photo saved to your captures')).catch((e) => report('capture_failed', e.message)); watchMenuTo(null); }
+// The settings panel's own controls, driven from the menu: the same thing happens as when the page's control is used.
+const fire = (el, ...kinds) => { for (const k of kinds) el.dispatchEvent(new Event(k, { bubbles: true })); };
+function choicePage(id) {
+  return () => { const el = $(id); if (!el) return []; return [...el.options].filter((o) => !o.disabled && o.value !== '').slice(0, 40).map((o) => ({ label: `${o.value === el.value ? '✓ ' : ''}${o.textContent}`, fn: () => { el.value = o.value; fire(el, 'input', 'change'); } })); };
+}
+function choiceItem(id, label, title) {
+  const el = $(id); if (!el || el.disabled || !el.options.length) return [];
+  return [{ label, caption: el.selectedOptions[0]?.textContent || '', fn: () => openMenu(choicePage(id), title || label) }];
+}
+function switchItem(id, label) { const el = $(id); return el && !el.disabled ? [{ label, on: !!el.checked, fn: () => { el.checked = !el.checked; fire(el, 'change'); } }] : []; }
+function levelItems(id, label) {
+  const el = $(id); if (!el || el.disabled) return [];
+  const v = Number(el.value), lo = Number(el.min || 0), hi = Number(el.max || 1), step = (hi - lo) / 10;
+  const set = (x) => { el.value = String(Math.min(hi, Math.max(lo, x))); fire(el, 'input', 'change'); };
+  return [{ icon: 'sound', label: `${label} −`, caption: `${Math.round((v - lo) / (hi - lo) * 100)}%`, fn: () => set(v - step) }, { label: `${label} +`, fn: () => set(v + step) }];
+}
+function clickItem(id, label) { const el = $(id); return el && !el.disabled ? [{ label: label || el.textContent, fn: () => el.click() }] : []; }
+// Home: the same on the watch and the panel.
+function homeItems(where) {
+  const weapons = (state?.props || []).filter((p) => p.item).length;
+  return [
+    ...(meeting.on ? [{ label: meetStarting ? 'Connecting' : meeting.voice ? 'Stop' : 'Talk', fn: meetVoice }, { label: 'Leave', fn: toggleMeeting }]
+      : [{ label: talkStarting ? 'Connecting' : call ? 'Stop' : 'Talk', icon: 'talk', caption: call ? 'talking now' : 'to the agent', fn: () => (talkStarting ? null : call ? stopTalk() : startTalk()) }, ...(meetGuests.length ? [{ label: 'Meet', icon: 'agent', fn: toggleMeeting }] : [])]),
+    ...(call ? [{ label: call.muted ? 'Unmute' : 'Mute', icon: 'mute', fn: () => setMute(!call.muted) }] : []),
+    ...(where === 'wrist' ? [{ label: 'Notifications', icon: 'bell', caption: watch.unread ? `${watch.unread} new` : 'all read', badge: watch.unread ? 'new' : '', fn: toggleNotices }] : []),
+    { label: 'Things', icon: 'hand', caption: 'into your hand', fn: () => openMenu(() => thingsMenu(0), 'Things') },
+    ...(weapons || state?.xp ? [{ label: 'Loadout', icon: 'sword', caption: `${weapons} weapon${weapons === 1 ? '' : 's'}${state?.xp ? ` · level ${state.xp.level}` : ''}`, fn: () => openMenu(loadoutPage, 'Loadout') }] : []),
+    { label: 'Me', icon: 'me', caption: 'outfit, hats', fn: () => openMenu(youMenu, 'Me') },
+    { label: 'Agent', icon: 'agent', caption: 'mood, voice', fn: () => openMenu(agentPage, 'Agent') },
+    { label: 'Room', icon: 'room', caption: 'sound, move', fn: () => openMenu(roomPage, 'Room') },
+    { label: 'Settings', icon: 'gear', caption: 'mic, panel', fn: () => openMenu(settingsPage, 'Settings') },
+    // On the watch these come on its second page: the first holds the eight most used.
+    { label: 'Photos', icon: 'photo', caption: `${captures.length} kept`, fn: () => openMenu(() => capturesMenu(), 'Photos') },
+    ...(where === 'wrist' ? [{ label: 'Quick photo', icon: 'shutter', caption: 'what you see', fn: quickPhoto }] : []),
+    { label: vr?.moving ? 'Point at floor' : 'Move', icon: 'move', caption: vr?.moving ? 'then pull the trigger' : 'jump to a spot', fn: () => { vr.moving = !vr.moving; vr.lastDrawn = ''; } },
+    ...(where === 'panel' ? [{ label: 'Hide panel', fn: () => setPanel(false) }] : []),
+    { label: 'Exit VR', icon: 'exit', caption: 'back to the page', fn: () => vr.exit() },
+  ];
+}
+function loadoutPage() {
+  const x = state?.xp, items = (state?.props || []).filter((p) => p.item), worn = state?.worn || [];
+  return [
+    ...(x && x.enabled !== false ? [{ icon: 'level', label: `Level ${x.level}${x.rank ? ` ${x.rank}` : ''}`, caption: `${x.total} XP${x.xp_to_next_level != null ? ` · ${x.xp_to_next_level} to go` : ''}`, fn: () => {} }] : []),
+    ...items.map((p) => ({ icon: 'sword', label: propLabel(p), caption: worn.includes(p.name) ? 'the agent holds it' : p.item.class || '', fn: () => openMenu(() => weaponMenu(p), p.item.name || p.name) })),
+    ...(items.some((p) => worn.includes(p.name)) ? [{ label: 'Agent puts all away', fn: () => api('POST', '/api/wear', { prop: 'none' }).catch((e) => report('wear', e.message)) }] : []),
+    ...(hands.loose.length ? [{ label: 'Put away mine', fn: () => hands.putAway() }] : []),
+  ];
 }
 function weaponMenu(p) {
   const on = (state?.worn || []).includes(p.name), hand = vr?.lastHand === 0 ? 1 : 0;
   return [
     { label: 'In my hand', fn: () => { spawnProp(p, hand, vr.gripOf(hand)); watchMenuTo(null); } },
-    { label: on ? 'Agent puts it away' : 'Agent holds it', fn: () => api('POST', '/api/wear', { prop: p.name, off: on }).then(() => watchMenuTo(weaponsMenu())).catch((e) => report('wear', e.message)) },
-    { label: 'Back', fn: () => watchMenuTo(weaponsMenu()) },
+    { label: on ? 'Agent puts it away' : 'Agent holds it', fn: () => api('POST', '/api/wear', { prop: p.name, off: on }).then(() => { if (onWrist()) showWrist(); }).catch((e) => report('wear', e.message)) },
+    { label: 'Back', fn: () => openMenu(loadoutPage, 'Loadout') },
   ];
 }
-window.__watchItems = () => itemTiles().map((t) => t.label);
+function agentPage() {
+  return [
+    { label: 'Body', icon: 'agent', caption: state?.avatars?.find((a) => a.id === state.active)?.name?.replace(/ — VRM Avatar$/, '') || '', fn: () => openMenu(bodiesMenu, 'Bodies') },
+    ...choiceItem('mood', 'Mood'), ...choiceItem('idle-pick', 'Standing'), ...switchItem('look', 'Look at me'),
+    ...choiceItem('voice-pick', 'Voice'), ...choiceItem('voice-model', 'Talking model'),
+    { label: 'Nod', fn: () => playGesture('nod') },
+  ];
+}
+function roomPage() {
+  return [
+    ...(state?.sets?.length ? [{ label: 'Next room', icon: 'room', fn: nextRoom }] : []),
+    ...choiceItem('background', 'Background'), ...clickItem('reload-room', 'Reload room'),
+    { label: vr?.moving ? 'Point at floor' : 'Move', fn: () => { vr.moving = !vr.moving; vr.lastDrawn = ''; } },
+    ...choiceItem('vr-size', 'Size in VR'),
+    ...levelItems('amb-vol', 'Room sound'), ...switchItem('amb-mute', 'Mute room sound'),
+    ...clickItem('music-toggle', 'Music: pause/play'), ...levelItems('music-vol', 'Music'),
+    ...clickItem('film-toggle', 'Film: pause/play'), ...levelItems('film-vol', 'Film'),
+  ];
+}
+function settingsPage() {
+  return [
+    ...choiceItem('mic-pick', 'Microphone'), ...switchItem('speak', 'Speak replies'),
+    ...choiceItem('owner-body', 'Your body', 'Your body'),
+    { label: 'Watch', icon: 'gear', caption: 'clock, wrist, color', fn: () => openMenu(watchSettingsMenu, 'Watch') },
+    { label: 'Floating panel', on: !vr?.panelHidden, fn: () => setPanel(!!vr?.panelHidden) },
+  ];
+}
+// The notifications (the owner, 2026-12-07: the text was too small and ran off the buttons): the watch projects a
+// table over itself, each row its sender, when, and the first two lines; a row opens it in full, with its actions.
+let noticeOpen = null, noticePage = 0;
+const KIND_ICON = { message: 'agent', store: 'store', alert: 'bell' };
+function toggleNotices() { if (vr?.projection) { vr.projection = null; return; } noticeOpen = null; noticePage = 0; showNotices(); }
+function showNotices() {
+  if (!vr) return;
+  const close = () => { vr.projection = null; noticeOpen = null; };
+  const per = 5, pages = Math.max(1, Math.ceil(watchNotices.length / per));
+  noticePage = Math.min(noticePage, pages - 1);
+  if (noticeOpen) {
+    const n = watchNotices.find((x) => x.id === noticeOpen);
+    if (!n) { noticeOpen = null; return showNotices(); }
+    vr.projection = { title: 'Notifications', open: { id: n.id, from: n.from || n.kind, when: when(n.at), text: n.text }, back: () => { noticeOpen = null; showNotices(); }, close,
+      actions: [
+        { label: 'Talk about it', icon: 'talk', fn: () => { tellAgent(`The owner is reading this on his watch, from ${n.from || n.kind}: "${n.text}"`); if (!call && !talkStarting) startTalk(); } },
+        { label: 'Delete', icon: 'trash', fn: () => api('POST', '/api/notices/delete', { ids: [n.id] }).then((r) => { watchNotices = watchNotices.filter((x) => x.id !== n.id); watch.unread = r.unread ?? watch.unread; watch.draw(true); noticeOpen = null; showNotices(); }).catch((e) => report('watch', e.message)) },
+      ] };
+    return;
+  }
+  vr.projection = { title: 'Notifications', count: watch.unread ? `${watch.unread} NEW` : '', page: noticePage, close, empty: 'Nothing new',
+    rows: watchNotices.map((n) => ({ id: n.id, from: n.from || n.kind, when: when(n.at), text: n.text, unread: !n.read, icon: KIND_ICON[n.kind] || 'bell', fn: () => {
+      noticeOpen = n.id;
+      if (!n.read) api('POST', '/api/notices/read', { ids: [n.id] }).then((r) => { n.read = true; watch.unread = r.unread ?? 0; watch.draw(true); if (onWrist()) showWrist(); }).catch(() => {});
+      showNotices();
+    } })),
+    actions: [
+      ...(pages > 1 ? [{ label: noticePage ? 'Newer' : 'Older', icon: noticePage ? 'back' : 'next', fn: () => { noticePage = (noticePage + 1) % pages; showNotices(); } }] : []),
+      ...(watch.unread ? [{ label: 'Mark all read', icon: 'check', fn: () => api('POST', '/api/notices/read', {}).then(() => { for (const n of watchNotices) n.read = true; watch.unread = 0; watch.draw(true); showNotices(); if (onWrist()) showWrist(); }) }] : []),
+      ...(watchNotices.some((n) => n.read) ? [{ label: 'Clear read', icon: 'trash', fn: () => api('POST', '/api/notices/delete', {}).then((r) => { watchNotices = watchNotices.filter((n) => !n.read); watch.unread = r.unread ?? watch.unread; showNotices(); }) }] : []),
+    ] };
+}
+window.__notices = () => vr?.projection && { title: vr.projection.title, open: vr.projection.open || null, rows: (vr.projection.rows || []).map((r) => ({ from: r.from, text: r.text, unread: r.unread })), actions: (vr.projection.actions || []).map((a) => a.label), shown: vr.ppanel.visible };
+window.__projButtonAt = (label) => { const p = vr?.ppanel, b = vr?.pbuttons.find((x) => x.label.startsWith(label)); if (!p || !b || !p.visible) return null; const W = p.geometry.parameters.width, H = p.geometry.parameters.height, c = p.material.map.image; p.updateMatrixWorld(true); return p.localToWorld(new THREE.Vector3(((b.x + b.w / 2) / c.width - 0.5) * W, (0.5 - (b.y + b.h / 2) / c.height) * H, 0)).toArray(); };
+window.__projImage = () => vr?.pctx && vr.pctx.canvas.toDataURL('image/png');
+// A click on the watch: its HUD, or, open, closed. Each step is in the page's log, so a report of a fault has them.
+function clickWatch(how) { const open = !!vr?.wristMenu; if (open) watchMenuTo(null); else openWatchMenu(); report('watch_hud', `${open ? 'closed' : 'opened'} (${how})`); }
+function openWatchMenu() { menuSurface = 'wrist'; watchMenuTo(() => homeItems('wrist')); }
+// The agent's XP and its weapons (Bots & Borgs Items and XP v1), on the watch.
+function itemTiles() { return loadoutPage(); }
+function weaponsMenu() { return loadoutPage(); }
+window.__watchItems = () => homeItems('wrist').filter((t) => /^Loadout/.test(t.label)).map((t) => `${t.label}: ${t.caption}`).concat(loadoutPage().map((t) => t.label));
 const when = (t) => { const s = Math.max(0, Date.now() / 1000 - t); return s < 60 ? 'now' : s < 3600 ? `${Math.round(s / 60)} min ago` : s < 86400 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} d ago`; };
 function noticeMenu() {
-  const back = { label: 'Back', fn: openWatchMenu };
+  const back = { label: 'Back', fn: () => openMenu(() => homeItems('wrist')) };
   if (!watchNotices.length) return [{ label: 'Nothing new', fn: () => {} }, back];
   const shown = watchNotices.slice(0, 6);
   // Seen now: marked read.
   const ids = shown.filter((n) => !n.read).map((n) => n.id);
   if (ids.length) api('POST', '/api/notices/read', { ids }).then((r) => { for (const n of shown) n.read = true; watch.unread = r.unread ?? 0; watch.draw(true); }).catch(() => {});
   return [...shown.map((n) => ({ label: n.text.length > 60 ? n.text.slice(0, 58) + '…' : n.text, caption: `${n.from || n.kind} · ${when(n.at)}`, badge: n.read ? '' : 'new', fn: () => {} })),
-    { label: 'Mark all read', fn: () => api('POST', '/api/notices/read', {}).then(() => { for (const n of watchNotices) n.read = true; watch.unread = 0; watch.draw(true); watchMenuTo(noticeMenu()); }) }, back];
+    { label: 'Mark all read', fn: () => api('POST', '/api/notices/read', {}).then(() => { for (const n of watchNotices) n.read = true; watch.unread = 0; watch.draw(true); if (onWrist()) showWrist(); }) }, back];
 }
 const WATCH_COLORS = ['#7fe3ff', '#ffffff', '#9dff8a', '#ffd166', '#ff8fb1', '#c3a6ff'];
 function watchSettingsMenu() {
-  const st = watch.settings, set = (p) => api('PATCH', '/api/watch', p).then((v) => { watch.configure(v); watchMenuTo(watchSettingsMenu()); }).catch((e) => report('watch', e.message));
+  const st = watch.settings, set = (p) => api('PATCH', '/api/watch', p).then((v) => { watch.configure(v); if (onWrist()) showWrist(); }).catch((e) => report('watch', e.message));
   return [
     { label: `Clock: ${st.hours} h`, fn: () => set({ hours: st.hours === '24' ? '12' : '24' }) },
-    { label: `Seconds: ${st.seconds ? 'on' : 'off'}`, fn: () => set({ seconds: !st.seconds }) },
+    { label: 'Seconds', on: !!st.seconds, fn: () => set({ seconds: !st.seconds }) },
     { label: `Wrist: ${st.wrist}`, fn: () => set({ wrist: st.wrist === 'left' ? 'right' : 'left' }) },
-    { label: `Wake: ${st.wake === 'look' ? 'when you look' : 'always on'}`, fn: () => set({ wake: st.wake === 'look' ? 'always' : 'look' }) },
+    { label: 'Always on', caption: st.wake === 'look' ? 'lights when you look' : '', on: st.wake !== 'look', fn: () => set({ wake: st.wake === 'look' ? 'always' : 'look' }) },
     { label: `Brighter (${Math.round(st.brightness * 100)}%)`, fn: () => set({ brightness: Math.min(1, st.brightness + 0.2) }) },
     { label: 'Dimmer', fn: () => set({ brightness: Math.max(0.2, st.brightness - 0.2) }) },
     { label: `Bigger (${st.size.toFixed(1)}x)`, fn: () => set({ size: Math.min(1.6, st.size + 0.15) }) },
     { label: 'Smaller', fn: () => set({ size: Math.max(0.7, st.size - 0.15) }) },
     { label: 'Color', caption: st.color, fn: () => set({ color: WATCH_COLORS[(WATCH_COLORS.indexOf(st.color) + 1) % WATCH_COLORS.length] }) },
-    { label: 'Back', fn: openWatchMenu },
+    { label: 'Back', fn: () => openMenu(() => homeItems('wrist')) },
   ];
 }
 // An alert of the page's own (a photo saved): kept with the others.
 function watchNotice(kind, text) { api('POST', '/api/notices', { kind, text }).catch(() => {}); }
 function onNotice(e) {
-  if (e.notice) { watchNotices = [e.notice, ...watchNotices.filter((n) => n.id !== e.notice.id)].slice(0, 20); watch.unread = e.unread ?? watch.unread + 1; watch.draw(true); }
+  if (e.notice) { watchNotices = [e.notice, ...watchNotices.filter((n) => n.id !== e.notice.id)].slice(0, 20); watch.unread = e.unread ?? watch.unread + 1; watch.draw(true); if (vr?.projection && !noticeOpen) showNotices(); if (onWrist()) showWrist(); }
 }
 window.__watchMenu = () => openWatchMenu();
 window.__watchHud = () => { if (!vr) return null; const w = watch.root?.getWorldPosition(new THREE.Vector3()), d = (o) => w ? +o.getWorldPosition(new THREE.Vector3()).distanceTo(w).toFixed(3) : null; return { hud: vr.wpanel.visible, hudFromWatch: d(vr.wpanel), panelFromWatch: d(vr.panel), panelScale: vr.panel.scale.x, main: vrMenu ? vrMenu.items.map((x) => x.label).slice(0, 3) : null }; };
@@ -2395,8 +2529,12 @@ window.__watchWake = (look) => { const w = watch.root; if (!w) return null; w.up
   const c = new THREE.PerspectiveCamera(70, 1, 0.01, 50); c.position.copy(at).addScaledVector(n, 0.35); if (look) c.lookAt(at); else c.lookAt(at.clone().addScaledVector(n, 2)); c.updateMatrixWorld(true);
   const side = watch.settings.wrist === 'right' ? 'right' : 'left'; for (let i = 0; i < 40; i++) watch.step(ownerBody?.vrm || null, vr?.gripOf(handIndex(side)) || null, c.position.clone(), c, 0.05); return { awake: watch.awake, level: +watch.level.toFixed(2) }; };
 window.__watchObj = () => watch;
-window.__watchOpen = (label) => { const it = (vr?.wristMenu?.items || []).find((x) => x.label.startsWith(label)) || vrMenu?.items?.find((x) => x.label.startsWith(label)); if (!it) return false; it.fn(); return true; };
+window.__watchOpen = (label) => { const w = (vr?.wristMenu?.items || []).find((x) => x.label.startsWith(label)); if (w) menuSurface = 'wrist'; const it = w || vrMenu?.items?.find((x) => x.label.startsWith(label)); if (!it) return false; it.fn(); return true; };
+window.__wristNav = (k) => { const f = vr?.wristNav?.[k]; if (typeof f !== 'function') return false; menuSurface = 'wrist'; f(); return true; };
+window.__wristPage = () => vr && { page: vr.wPage, title: vr.wristMenu?.title || '', items: (vr.wristMenu?.items || []).map((x) => x.label), depth: wristStack.length, panelHidden: !!vr.panelHidden };
 window.__wristButtonAt = (label) => { const p = vr?.wpanel, b = vr?.wbuttons.find((x) => x.label.startsWith(label)); if (!p || !b) return null; const W = p.geometry.parameters.width, H = p.geometry.parameters.height, c = p.material.map.image; p.updateMatrixWorld(true); return p.localToWorld(new THREE.Vector3(((b.x + b.w / 2) / c.width - 0.5) * W, (0.5 - (b.y + b.h / 2) / c.height) * H, 0)).toArray(); };
+window.__panelButtonAt = (label) => { const p = vr?.panel, b = vr?.buttons.find((x) => x.label.startsWith(label)); if (!p || !b || !p.visible) return null; const W = p.geometry.parameters.width, H = p.geometry.parameters.height, c = p.material.map.image; p.updateMatrixWorld(true); return p.localToWorld(new THREE.Vector3(((b.x + b.w / 2) / c.width - 0.5) * W, (0.5 - (b.y + b.h / 2) / c.height) * H, 0)).toArray(); };
+window.__panelItems = () => vr && !vr.panelHidden ? vr.buttons.map((b) => b.label) : null;
 window.__wristMenu = () => vr?.wristMenu && vr.wristMenu.items.map((c) => c.label);
 window.__watch = () => watch.root && { on: watch.on, shown: watch.root.visible, awake: watch.awake, level: +watch.level.toFixed(2), unread: watch.unread, settings: watch.settings, at: watch.root.getWorldPosition(new THREE.Vector3()).toArray().map((x) => +x.toFixed(3)), face: !!watch.face, drawn: watch.drawn };
 window.__ownerBodyVrm = () => ownerBody?.vrm || null;
@@ -2442,14 +2580,14 @@ window.__heldNode = (i = 1) => hands.held.get(vr.gripOf(i))?.node || null;
 // The Things menu in VR: the page's toys and every store prop this agent has, into the hand that pressed.
 function thingsMenu(page = 0) {
   const props = (state?.props || []).filter((p) => p.name !== 'chair' && p.name !== 'desk');
-  const per = 8, pages = Math.max(1, Math.ceil(props.length / per));
+  const per = onWrist() ? 999 : 8, pages = Math.max(1, Math.ceil(props.length / per));
   const into = (fn) => () => fn(vr.lastHand ?? 1, vr.gripOf(vr.lastHand ?? 1));
   const items = [
     ...(page === 0 ? TOYS.map((t) => ({ label: t.label, fn: into((i, grip) => { const toy = makeToy(t.id, toyCtx); if (toy) hands.spawn(i, grip, toy.obj, toy.label, toy); }) })) : []),
     ...props.slice(page * per, page * per + per).map((p) => ({ label: propLabel(p), fn: into((i, grip) => spawnProp(p, i, grip)) })),
-    ...(page === 0 ? [{ label: 'You', fn: () => { vrMenu = { items: youMenu() }; vr.lastDrawn = ''; } }] : []),
-    ...(page === 0 ? [{ label: 'Photos', fn: () => { vrMenu = { items: capturesMenu('things') }; vr.lastDrawn = ''; } }, { label: 'Bodies', fn: () => { vrMenu = { items: bodiesMenu() }; vr.lastDrawn = ''; } }] : []),
-    ...(pages > 1 ? [{ label: 'More', fn: () => { vrMenu = { items: thingsMenu((page + 1) % pages) }; vr.lastDrawn = ''; } }] : []),
+    ...(page === 0 ? [{ label: 'You', fn: () => openMenu(youMenu, 'Me') }] : []),
+    ...(page === 0 ? [{ label: 'Photos', fn: () => openMenu(() => capturesMenu('things'), 'Photos') }, { label: 'Bodies', fn: () => openMenu(bodiesMenu, 'Bodies') }] : []),
+    ...(pages > 1 && !onWrist() ? [{ label: 'More', fn: () => openMenu(() => thingsMenu((page + 1) % pages), 'Things') }] : []),
     // Put away: everything brought out, in any room and either of you holding it, and what the agent wears (#4784 175).
     ...(hands.loose.length || state?.worn?.length ? [{ label: 'Put away', fn: () => { hands.putAway(); clearInk(); if (state?.worn?.length) api('POST', '/api/wear', { prop: 'none' }).catch(() => {}); } }] : []),
   ];
@@ -2468,7 +2606,7 @@ function clearInk() { const dead = []; hands.room().traverse((o) => { if (o.user
 window.__vrMenuClear = () => { vrMenu = null; if (vr) vr.lastDrawn = ""; };
 window.__things = (page = 0) => thingsMenu(page).map((x) => x.label);
 window.__thing = (label) => { const x = [0, 1, 2, 3, 4, 5].flatMap((pg) => thingsMenu(pg)).find((t) => t.label === label); if (x) x.fn(); return !!x; };
-window.__vrOpen = (label) => { if (label === 'Photos') { vrMenu = { items: capturesMenu() }; if (vr) vr.lastDrawn = ''; return true; } return false; };
+window.__vrOpen = (label) => { if (label === 'Photos') { menuSurface = 'panel'; openMenu(() => capturesMenu(), 'Photos'); return true; } return false; };
 
 // Things the agent picks up from the room (set.json grabbables): in its hand at the set's grip until put down; its
 // use_clip plays when it has it (the mug: mug-sip-idle). none puts everything down. A room change drops them.
@@ -3558,17 +3696,7 @@ vr = new VR({
     if (stageSet.group) stageSet.group.visible = true;
     placeCamera(); resize();
   },
-  actions: () => vrMenu ? [...vrMenu.items.map((c) => ({ ...c, fn: () => { vrMenu = null; c.fn(); } })), { label: 'Cancel', fn: () => { vrMenu = null; } }] : [
-    ...(meeting.on ? [{ label: meetStarting ? 'Connecting' : meeting.voice ? 'Stop' : 'Talk', fn: meetVoice }, { label: 'Leave', fn: toggleMeeting }]
-      : [{ label: talkStarting ? 'Connecting' : call ? 'Stop' : 'Talk', fn: () => (talkStarting ? null : call ? stopTalk() : startTalk()) }, ...(meetGuests.length ? [{ label: 'Meet', fn: toggleMeeting }] : [])]),
-    ...(call ? [{ label: call.muted ? 'Unmute' : 'Mute', fn: () => setMute(!call.muted) }] : []),
-    ...(state?.sets?.length ? [{ label: 'Room', fn: nextRoom }, { label: 'Reload room', fn: () => api('POST', '/api/room/reload').catch((err) => report('room_reload', err.message)) }] : [{ label: 'Nod', fn: () => playGesture('nod') }]),
-    { label: 'Things', fn: () => { vrMenu = { items: thingsMenu(0) }; vr.lastDrawn = ''; } },
-    { label: 'Photos', fn: () => { vrMenu = { items: capturesMenu() }; vr.lastDrawn = ''; } },
-    { label: vr?.moving ? 'Point at floor' : 'Move', fn: () => { vr.moving = !vr.moving; vr.lastDrawn = ''; } },
-    { label: `Size ${vrSize}x`, fn: nextVrSize },
-    { label: 'Exit', fn: () => vr.exit() },
-  ],
+  actions: () => vrMenu ? [...vrMenu.items.map((c) => ({ ...c, fn: () => { vrMenu = null; c.fn(); } })), { label: 'Cancel', fn: () => { vrMenu = null; } }] : homeItems('panel'),
   walk: (at, step) => stageSet.walk(at, step),
   onNote: (k, t) => vrNote(k, t),
   doorstep: () => stageSet.doorstep(),

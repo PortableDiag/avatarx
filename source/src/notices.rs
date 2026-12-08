@@ -85,6 +85,16 @@ pub fn read_all(data: &Path, ids: &[String]) -> Result<usize, String> {
     Ok(n)
 }
 
+/// Deleted: these ids, or every one already read when none are given. How many went.
+pub fn delete(data: &Path, ids: &[String]) -> Result<usize, String> {
+    let all = list(data);
+    let n = all.len();
+    let keep: Vec<Value> = all.into_iter().filter(|x| if ids.is_empty() { x["read"] != true } else { !ids.iter().any(|i| x["id"] == i.as_str()) }).collect();
+    let gone = n - keep.len();
+    write(data, "notices.json", &Value::Array(keep))?;
+    Ok(gone)
+}
+
 pub fn unread(data: &Path) -> usize {
     list(data).iter().filter(|x| x["read"] != true).count()
 }
@@ -92,6 +102,21 @@ pub fn unread(data: &Path) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleted_by_id_or_every_read_one() {
+        let d = std::env::temp_dir().join(format!("avatarx-notices-del-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let a = add(&d, "message", "one", "x").unwrap();
+        let b = add(&d, "message", "two", "x").unwrap();
+        add(&d, "message", "three", "x").unwrap();
+        assert_eq!(delete(&d, &[a["id"].as_str().unwrap().to_string()]).unwrap(), 1);
+        assert_eq!(list(&d).len(), 2);
+        read_all(&d, &[b["id"].as_str().unwrap().to_string()]).unwrap();
+        assert_eq!(delete(&d, &[]).unwrap(), 1);
+        assert_eq!(list(&d).iter().map(|x| x["text"].as_str().unwrap()).collect::<Vec<_>>(), vec!["three"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn watch_settings_and_notices() {

@@ -516,6 +516,15 @@ fn handle(app: &App, req: tiny_http::Request) {
                 Err(e) => err(req, 500, &e),
             }
         }
+        ("POST", "/api/notices/delete") => {
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            let ids: Vec<String> = v["ids"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+            match crate::notices::delete(&app.data, &ids) {
+                Ok(n) => send(req, 200, json!({ "deleted": n, "unread": crate::notices::unread(&app.data) })),
+                Err(e) => err(req, 500, &e),
+            }
+        }
         ("POST", "/api/notices") | ("POST", "/agent/v1/notify") => {
             let agent = path.starts_with("/agent/");
             let mut req = req;
@@ -523,7 +532,7 @@ fn handle(app: &App, req: tiny_http::Request) {
             let from = v["from"].as_str().map(String::from).unwrap_or_else(|| if agent { "agent".into() } else { "AvatarX".into() });
             match crate::notices::add(&app.data, v["kind"].as_str().unwrap_or(if agent { "message" } else { "alert" }), v["text"].as_str().unwrap_or(""), &from) {
                 Ok(n) => {
-                    log("notice", &format!("{} {}", n["kind"].as_str().unwrap_or(""), n["text"].as_str().unwrap_or("").chars().take(80).collect::<String>()));
+                    log("notice", &format!("{} ({} chars)", n["kind"].as_str().unwrap_or(""), n["text"].as_str().map(|t| t.chars().count()).unwrap_or(0)));  // never what it says
                     broadcast(app, json!({ "type": "notice", "notice": n, "unread": crate::notices::unread(&app.data) }));
                     send(req, 200, n)
                 }
