@@ -1848,6 +1848,7 @@ const fx = new Fx({ scene, targets: () => [stageSet.world, vrm?.scene, vr?.world
 // A weapon's own sounds (Items v1): every shot from anything held goes through fx.fire, so its fire and casing play there.
 const itemSounds = new ItemSounds(sound, report);
 { const fire0 = fx.fire.bind(fx); fx.fire = (o) => { const ok = fire0(o); if (ok) itemSounds.fired(o); return ok; }; }
+fx.h.isItem = (o) => !!itemSounds.itemOf(itemSounds.propOf(o));
 window.__itemSounds = () => itemSounds.played.slice();
 window.__itemFire = (n) => { const h = motion?.props?.held.get(n); return h?.obj && h.frame?.visible ? fx.fire(h.obj) : null; };
 // Blades held and showing: yours in VR, the agent's worn one and one handed to it.

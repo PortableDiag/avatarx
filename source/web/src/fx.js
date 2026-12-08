@@ -121,6 +121,9 @@ export class Fx {
     mesh.position.copy(at);
     mesh.lookAt(at.clone().add(dir));
     mesh.userData.fx = true;
+    // A store weapon (an item) has its own tracer, flash and casing to come (Weapons v2, BnB #3910 8547): until its
+    // definition carries them, no blaster round; the shot still travels and hits, unseen, and the muzzle still flashes.
+    if (this.h.isItem?.(obj)) mesh.visible = false;
     this.layer.add(mesh);
     this.shots.push({ mesh, v: dir.multiplyScalar(SPEED), life: LIFE, from: obj });
     this.flash(at, 0.035, 0xfff0b0);
