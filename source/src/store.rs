@@ -1155,6 +1155,47 @@ pub fn sound_name(f: &str) -> Option<String> {
 
 pub const MAX_SOUND: u64 = 4 * 1024 * 1024;
 
+/// A weapon's effect model (Weapons v2: its tracer, muzzle flash, casing, impact decal and burst, rocket, flame,
+/// smoke and explosion), named by the store as `<sha256>.glb`.
+pub fn fx_name(f: &str) -> Option<String> {
+    let h = f.strip_suffix(".glb")?.to_ascii_lowercase();
+    (h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())).then(|| format!("{h}.glb"))
+}
+
+pub const MAX_FX: u64 = 8 * 1024 * 1024;
+
+/// A weapon definition's `components.weapon` (Weapons v2) as the page gets it: plain JSON kept as it is (the page
+/// reads only the numbers and names it knows), bounded in depth, size and length, every model it names <sha256>.glb.
+fn clean_weapon(v: &serde_json::Value, depth: usize) -> Result<serde_json::Value, String> {
+    if depth > 7 {
+        return Err("item weapon: nested too deep".into());
+    }
+    Ok(match v {
+        serde_json::Value::Object(m) => {
+            let mut out = serde_json::Map::new();
+            for (k, x) in m.iter().take(80) {
+                if k.is_empty() || k.len() > 48 || !k.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) {
+                    continue;
+                }
+                if k.ends_with("glb") {
+                    match x.as_str() {
+                        Some(g) => { out.insert(k.clone(), serde_json::json!(fx_name(g).ok_or(format!("item weapon {k}: {g:?} is not <sha256>.glb"))?)); }
+                        None if x.is_null() => {}
+                        None => return Err(format!("item weapon {k}: a <sha256>.glb name")),
+                    }
+                    continue;
+                }
+                out.insert(k.clone(), clean_weapon(x, depth + 1)?);
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(a) => serde_json::Value::Array(a.iter().take(64).map(|x| clean_weapon(x, depth + 1)).collect::<Result<_, _>>()?),
+        serde_json::Value::String(t) => serde_json::json!(t.chars().filter(|c| !c.is_control()).take(240).collect::<String>()),
+        serde_json::Value::Number(n) => if n.as_f64().is_some_and(|f| f.is_finite()) { v.clone() } else { serde_json::Value::Null },
+        _ => v.clone(),
+    })
+}
+
 /// A unique item's own part of its attach.json (Bots & Borgs Items v1): its serial, definition, name, kind, weapon
 /// class, edition and its sounds (action -> its .ogg files, the store's names). Only those fields, each checked.
 fn parse_item(v: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -1187,11 +1228,37 @@ fn parse_item(v: &serde_json::Value) -> Result<serde_json::Value, String> {
             }
         }
     }
-    Ok(serde_json::json!({
+    let mut out = serde_json::json!({
         "serial": id("serial", 64)?, "def": id("def", 64)?, "name": text("name", 120), "kind": text("kind", 24),
         "class": if ["melee", "ranged"].contains(&class.as_str()) { class } else { String::new() },
         "edition": text("edition", 40), "credit": text("credit", 400), "sounds": sounds,
-    }))
+    });
+    // Weapons v2: the definition's weapon part (fire modes, recoil, its effects) and version, and its sockets.
+    if let Some(w) = o.get("weapon").filter(|w| w.is_object()) {
+        let w = clean_weapon(w, 0)?;
+        if serde_json::to_vec(&w).map(|b| b.len()).unwrap_or(usize::MAX) > 64 * 1024 {
+            return Err("item weapon is too big".into());
+        }
+        out["weapon"] = w;
+    }
+    // Its handling clips (Weapons v2), stance-action -> {clip, loop, duration_s, events}: the agent's body plays them.
+    if let Some(h) = o.get("handling").filter(|h| h.is_object()) {
+        let h = clean_weapon(h, 0)?;
+        if serde_json::to_vec(&h).map(|b| b.len()).unwrap_or(usize::MAX) > 64 * 1024 {
+            return Err("item handling is too big".into());
+        }
+        out["handling"] = h;
+    }
+    if let Some(n) = o.get("version").and_then(|x| x.as_u64()) {
+        out["version"] = serde_json::json!(n.min(1_000_000));
+    }
+    if let Some(m) = o.get("sockets").and_then(|x| x.as_object()) {
+        let sk: serde_json::Map<String, serde_json::Value> = m.iter().take(24)
+            .filter_map(|(k, x)| Some((clean_name(k)?, serde_json::json!(x.as_str().filter(|t| t.len() <= 64 && t.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)))?))))
+            .collect();
+        out["sockets"] = serde_json::json!(sk);
+    }
+    Ok(out)
 }
 
 fn vec3(v: &serde_json::Value, what: &str) -> Result<serde_json::Value, String> {
@@ -1410,6 +1477,34 @@ pub fn receive_prop(dir: &std::path::Path, name: &str, body: &mut dyn Read) -> R
 /// The same, with `file`: another build of the prop's model (only a .glb), worn by a placement that names it.
 pub fn receive_prop_build(dir: &std::path::Path, name: &str, file: Option<&str>, body: &mut dyn Read) -> Result<(String, &'static str), String> {
     let name = prop_name(name).ok_or("the prop needs a name")?;
+    // A weapon's effect model (?file=<sha256>.glb): glTF bytes whose sha256 is their name, kept as <name>~<sha>.fx
+    // (not a build of the prop: builds are <name>~<file>.glb).
+    if let Some(fx) = file.and_then(fx_name) {
+        let folder = dir.join("props");
+        std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+        let mut data = Vec::new();
+        body.take(MAX_FX + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
+        if data.len() as u64 > MAX_FX {
+            return Err(format!("an effect model is at most {} MB", MAX_FX / 1024 / 1024));
+        }
+        if !data.starts_with(b"glTF") {
+            return Err("an effect model is a glTF model (.glb)".into());
+        }
+        use sha2::Digest;
+        if format!("{:x}.glb", sha2::Sha256::digest(&data)) != fx {
+            return Err("the effect model's sha256 is not its name".into());
+        }
+        let tmp = folder.join(format!("{}.part", random_hex(6)?));
+        std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
+        let text = glb_json(&tmp).map_err(|_| "that is not a glTF model (.glb)".to_string());
+        if !matches!(&text, Ok(t) if !t.contains("VRMC_vrm") && !t.contains("\"VRM\"")) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("an effect model is a plain glTF model".into());
+        }
+        let h = fx.trim_end_matches(".glb");
+        std::fs::rename(&tmp, folder.join(format!("{name}~{h}.fx"))).map_err(|e| e.to_string())?;
+        return Ok((name, "fx"));
+    }
     // An item's sound (?file=<sha256>.ogg): Ogg bytes whose sha256 is their name.
     if let Some(snd) = file.and_then(sound_name) {
         let folder = dir.join("props");
@@ -1486,6 +1581,12 @@ pub fn prop_build(dir: &std::path::Path, name: &str, file: &str) -> Option<PathB
         .filter(|p| p.exists())
 }
 
+pub fn prop_fx(dir: &std::path::Path, name: &str, file: &str) -> Option<PathBuf> {
+    (clean_name(name).as_deref() == Some(name) && fx_name(file).as_deref() == Some(file))
+        .then(|| dir.join("props").join(format!("{name}~{}.fx", file.trim_end_matches(".glb"))))
+        .filter(|p| p.exists())
+}
+
 pub fn prop_sound(dir: &std::path::Path, name: &str, file: &str) -> Option<PathBuf> {
     (clean_name(name).as_deref() == Some(name) && sound_name(file).as_deref() == Some(file))
         .then(|| dir.join("props").join(format!("{name}~{file}")))
@@ -1538,6 +1639,13 @@ fn item_here(folder: &std::path::Path, name: &str, item: &serde_json::Value) -> 
         }
     }
     out["sounds"] = serde_json::json!(sounds);
+    // The effect models that are here (Weapons v2): the page draws a stand-in for one that is not.
+    if !item["weapon"].is_null() {
+        let pre = format!("{name}~");
+        let here: Vec<String> = std::fs::read_dir(folder).map(|r| r.filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().to_string_lossy().strip_prefix(&pre).and_then(|x| x.strip_suffix(".fx")).map(|h| format!("{h}.glb"))).collect()).unwrap_or_default();
+        out["fx_files"] = serde_json::json!(here);
+    }
     out
 }
 
@@ -1555,7 +1663,7 @@ pub fn remove_prop(dir: &std::path::Path, name: &str) -> bool {
         .unwrap_or_default();
     for p in builds {
         let n = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-        if n.strip_suffix(".glb").or_else(|| n.strip_suffix(".ogg")).and_then(|x| x.split_once('~')).map(|(a, _)| a) == Some(name) {
+        if n.strip_suffix(".glb").or_else(|| n.strip_suffix(".ogg")).or_else(|| n.strip_suffix(".fx")).and_then(|x| x.split_once('~')).map(|(a, _)| a) == Some(name) {
             any |= std::fs::remove_file(&p).is_ok();
         }
     }

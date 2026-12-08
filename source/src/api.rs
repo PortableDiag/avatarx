@@ -629,6 +629,18 @@ fn handle(app: &App, req: tiny_http::Request) {
                 None => err(req, 404, "no such prop"),
             }
         }
+        ("GET", p) if p.starts_with("/api/props/") && p.ends_with("/fx") => {
+            let n = p.trim_start_matches("/api/props/").trim_end_matches("/fx");
+            match query_file(&url).and_then(|f| store::prop_fx(&app.data, n, &f)).and_then(|p| std::fs::File::open(p).ok()) {
+                Some(f) => {
+                    let r = with_security(tiny_http::Response::from_file(f))
+                        .with_header(h("Content-Type", "model/gltf-binary"))
+                        .with_header(h("Cache-Control", "private, max-age=31536000, immutable"));
+                    let _ = req.respond(r);
+                }
+                None => err(req, 404, "no such effect model"),
+            }
+        }
         ("GET", p) if p.starts_with("/api/props/") && p.ends_with("/sound") => {
             let n = p.trim_start_matches("/api/props/").trim_end_matches("/sound");
             match query_file(&url).and_then(|f| store::prop_sound(&app.data, n, &f)).and_then(|p| std::fs::File::open(p).ok()) {

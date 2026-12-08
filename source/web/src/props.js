@@ -307,9 +307,10 @@ export class Props {
     const t = typeof by?.t === 'number' ? by.t : null;
     const prev = h.fireT;
     h.fireT = t;
-    if (t === null || !this.onFire || !/(^|[-_])(fire|shoot|shot)([-_]|$)/i.test(by.name || '')) return;
+    // A store weapon's handling clip (weapon-<id>-<stance>-<action>) with its own fire times fires at them, auto too.
+    if (t === null || !this.onFire || !((Array.isArray(at.fire_at) && /^weapon-/.test(by.name || '')) || /(^|[-_])(fire|shoot|shot)([-_]|$)/i.test(by.name || ''))) return;
     const times = [].concat(at.fire_at ?? at.prop_anim?.at ?? 0.1).filter((x) => typeof x === 'number');
-    const crossed = times.some((x) => (prev === null || prev === undefined || prev > t) ? (x <= t && x > t - Math.max(dt, 1e-3)) : (x > prev && x <= t));
+    const crossed = times.some((x) => (prev === null || prev === undefined || prev > t) ? (x <= t && x >= t - Math.max(dt, 1e-3)) : (x > prev && x <= t));
     if (crossed) this.onFire(h.obj);
   }
 

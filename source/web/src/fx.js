@@ -131,6 +131,17 @@ export class Fx {
     return true;
   }
 
+  // A shot no one sees (Weapons v2 draws its own tracer): it travels and hits as a shot does, then onHit(hit, dir).
+  launch(obj, at, dir, { speed = SPEED, life = LIFE, gravity = GRAVITY, onHit = null } = {}) {
+    const mesh = new THREE.Object3D();
+    mesh.position.copy(at);
+    mesh.userData.fx = true;
+    this.layer.add(mesh);
+    const s = { mesh, v: dir.clone().multiplyScalar(speed), life, from: obj, gravity, onHit };
+    this.shots.push(s);
+    return s;
+  }
+
   flash(at, size, color) {
     const mesh = new THREE.Mesh(this.flashGeo, new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.9, toneMapped: false, depthWrite: false }));
     mesh.position.copy(at); mesh.scale.setScalar(size * 0.4); mesh.userData.fx = true; mesh.userData.size = size;
@@ -171,12 +182,18 @@ export class Fx {
     const scene = this.h.scene;
     for (const s of this.shots) {
       const from = s.mesh.position.clone();
-      s.v.y -= GRAVITY * dt;
+      s.v.y -= (s.gravity ?? GRAVITY) * dt;
       const step = s.v.clone().multiplyScalar(dt);
       const len = step.length();
       const hit = len > 0 ? this.cast(from, step.clone().normalize(), len, s.from) : null;
       s.life -= dt;
-      if (hit) {
+      if (hit && s.onHit) {
+        this.hits++;
+        this.lastHit = { at: hit.point.toArray().map((v) => +v.toFixed(3)), on: hit.object.name || hit.object.parent?.name || '' };
+        s.mesh.position.copy(hit.point);
+        s.onHit(hit, step.clone().normalize());
+        s.life = 0;
+      } else if (hit) {
         this.flash(hit.point, 0.09, 0xffb347);
         this.hits++;
         this.lastHit = { at: hit.point.toArray().map((v) => +v.toFixed(3)), on: hit.object.name || hit.object.parent?.name || '' };

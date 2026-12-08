@@ -181,6 +181,8 @@ export class Hands {
   // The trigger on a held toy uses it (draw, light, photo). False when that hand holds no toy that does something.
   use(grip, on) {
     const x = grip && this.held.get(grip);
+    // A store weapon (Weapons v2): its fire modes, hold to fire, a round a press, safe (weaponfx.js).
+    if (x?.node && this.h.trigger?.(x.node, on)) return true;
     // A store prop with a move of its own (foam finger: the cheer): your body does it (#4784 235).
     // A prop with a muzzle fires, one with an emitter turns its beam off and on (#4784 305); its move plays as well.
     // A store prop with a camera of its own (the camera phone's lenses) works as the Camera does (#4784 362).

@@ -1,0 +1,516 @@
+// Weapons v2 (Bots & Borgs store 0.98.0): a store weapon fires as its definition says. Its item part carries
+// `weapon` (the definition's components.weapon): fire modes and the selector, magazine, recoil, the tracer, muzzle
+// flash and casing, an impact decal and burst per surface, the RPG's rocket, trail and explosion, the flamethrower's
+// stream and fuel, the minigun's spin. Each effect is a model the store names by sha256, kept beside the prop
+// (/api/props/<name>/fx?file=<sha>.glb); one that is not here yet is drawn as a plain stand-in. A shot still travels
+// and hits through fx.js (its ray), unseen: this draws what is seen and plays what is heard.
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { muzzleOf, aimOf, findNode } from './fx.js';
+
+const MAX_DECALS = 80, MAX_CASINGS = 60, GRAVITY = 9.8;
+const AXIS = { '+x': [1, 0, 0], '-x': [-1, 0, 0], '+y': [0, 1, 0], '-y': [0, -1, 0], '+z': [0, 0, 1], '-z': [0, 0, -1] };
+const axisOf = (s, d = '+z') => new THREE.Vector3(...(AXIS[String(s || d).toLowerCase()] || AXIS[d]));
+const num = (x, d) => (typeof x === 'number' && Number.isFinite(x) ? x : d);
+
+// What a hit landed on, as the definition's surfaces name them: a body is flesh; else the hit mesh's and its
+// material's names; else the first of concrete, stone the weapon knows.
+const SURFACES = [['flesh', /skin|body|face|flesh|hand|arm|leg/i], ['glass', /glass|window|mirror|screen/i], ['metal', /metal|steel|iron|chrome|alumin|pipe|rail|car|machine/i],
+  ['wood', /wood|timber|plank|table|desk|door|crate|shelf|floor_?board/i], ['water', /water|pool|lake|sea|ocean|river/i],
+  ['dirt', /dirt|soil|sand|grass|mud|ground|earth|terrain/i], ['concrete', /concrete|asphalt|cement/i], ['stone', /stone|brick|rock|marble|tile|wall/i]];
+export function surfaceOf(hit, surfaces) {
+  const have = Object.keys(surfaces || {});
+  if (!have.length) return null;
+  if (hit?.object?.isBone || hit?.object?.isSkinnedMesh) return have.includes('flesh') ? 'flesh' : have[0];
+  const names = [];
+  for (let o = hit?.object; o && names.length < 6; o = o.parent) names.push(o.name || '');
+  for (const m of [].concat(hit?.object?.material || [])) names.push(m?.name || '');
+  const text = names.join(' ');
+  for (const [s, re] of SURFACES) if (have.includes(s) && re.test(text)) return s;
+  return ['concrete', 'stone', 'wood', 'dirt'].find((s) => have.includes(s)) || have[0];
+}
+
+export class WeaponFx {
+  // h: { scene, fx (fx.js), items (items.js ItemSounds), buzz?(obj), report? }
+  constructor(h) {
+    this.h = h;
+    this.layer = new THREE.Group();
+    this.layer.name = 'avatarx-weapon-fx';
+    this.layer.userData.fx = true;
+    h.scene.add(this.layer);
+    this.models = new Map();   // "prop/sha" -> Promise<Object3D|null>
+    this.state = new WeakMap();  // held object -> its weapon state
+    this.live = [];            // short-lived things: { obj, t, life, v?, spin?, grow?, fade?, onEnd? }
+    this.decals = [];
+    this.casings = [];
+    this.firing = new Set();   // objects with the trigger held
+    this.recoils = new Set();
+    this.shots = 0; this.tracers = 0; this.impacts = []; this.explosions = 0; this.flames = 0;
+    this.std = { flash: new THREE.SphereGeometry(1, 10, 8), unit: new THREE.BoxGeometry(1, 1, 1) };
+  }
+
+  // The weapon part of a held object's item (v2 only: it has fire_control, a tracer, a flash or a stream), else null.
+  of(obj) {
+    const prop = this.h.items.propOf(obj);
+    const item = this.h.items.itemOf(prop);
+    const w = item?.weapon;
+    if (!w || w.class === 'melee' || !(w.fire_control || w.tracer || w.muzzle_flash || w.projectile?.kind)) return null;
+    return { prop, item, w, root: this.rootOf(obj, prop) };
+  }
+
+  rootOf(obj, prop) {
+    let r = obj;
+    for (let o = obj; o; o = o.parent) if (o.userData?.prop === prop) r = o;
+    return r;
+  }
+
+  st(obj, wd) {
+    let s = this.state.get(obj);
+    if (!s) {
+      const fc = wd.w.fire_control || {};
+      const order = fc.selector?.order || fc.mode_order || [fc.default_mode || 'semi'];
+      const fuel = wd.w.fuel;
+      s = { mode: fc.selector?.default || fc.default_mode || order.find((m) => m !== 'safe') || 'semi', order,
+        rounds: fuel ? num(fuel.capacity_units, 100) : num(wd.w.magazine, 30), reloading: 0, next: 0, n: 0, spin: 0, yaw: 1, held: false, pressed: false };
+      this.state.set(obj, s);
+    }
+    return s;
+  }
+
+  // An effect model: its scene, loaded once a prop (cloned for each use), else null when the page does not have it.
+  model(prop, sha, item) {
+    if (!sha) return Promise.resolve(null);
+    const key = `${prop}/${sha}`;
+    if (!this.models.has(key)) {
+      const here = !item?.fx_files || item.fx_files.includes(sha);
+      this.models.set(key, !here ? Promise.resolve(null) : fetch(`/api/props/${encodeURIComponent(prop)}/fx?file=${encodeURIComponent(sha)}`)
+        .then((r) => { if (!r.ok) throw new Error(`the server answered ${r.status}`); return r.arrayBuffer(); })
+        .then((b) => new GLTFLoader().parseAsync(b, ''))
+        .then((g) => { g.scene.traverse((o) => { o.userData.fx = true; if (o.material) { for (const m of [].concat(o.material)) { m.depthWrite = false; m.transparent = true; } } }); return g.scene; })
+        .catch((e) => { this.h.report?.('weapon_fx', `${prop} ${sha.slice(0, 8)}: ${e.message}`); return null; }));
+    }
+    return this.models.get(key);
+  }
+
+  // A copy of that model into the scene now (a stand-in meanwhile, swapped when it loads), or the stand-in alone.
+  // The stand-in comes at its own size in metres; the model at the definition's scale (modelScale). The group's own
+  // scale is left for the effect's growth (1 at its start), so it grows either the same way.
+  spawn(wd, sha, standIn, modelScale = 1) {
+    const g = new THREE.Group();
+    g.userData.fx = true;
+    const s = standIn?.();
+    if (s) { s.userData.fx = true; g.add(s); }
+    this.layer.add(g);
+    if (sha) this.model(wd.prop, sha, wd.item).then((m) => { if (m && g.parent) { if (s) g.remove(s); const c = m.clone(true); c.scale.multiplyScalar(modelScale); g.add(c); } });
+    return g;
+  }
+
+  // A stand-in ball of light, r metres.
+  ball(color, r, opacity = 0.9, add = false) {
+    const m = new THREE.Mesh(this.std.flash, this.glow(color, opacity));
+    m.scale.setScalar(r);
+    if (add) m.material.blending = THREE.AdditiveBlending;
+    return m;
+  }
+
+  glow(color, opacity = 0.9) {
+    return new THREE.MeshBasicMaterial({ color, transparent: true, opacity, toneMapped: false, depthWrite: false });
+  }
+
+  socket(wd, name, re) {
+    const n = wd.item.sockets?.[name] || name;
+    return findNode(wd.root, new RegExp(`(^|[_\\-.\\s])${n}$`, 'i')) || (re ? findNode(wd.root, re) : null);
+  }
+
+  // The trigger on a store weapon (owner in VR, or the agent's clip): true when this handled it.
+  trigger(obj, on) {
+    const wd = this.of(obj);
+    if (!wd) return false;
+    const s = this.st(obj, wd);
+    const fc = wd.w.fire_control || {};
+    const mode = fc.modes?.[s.mode] || { trigger: 'press', rounds_per_second: num(wd.w.rate, 4) };
+    if (!on) {
+      if (s.held) this.release(obj, wd, s);
+      s.held = false; s.pressed = false;
+      return true;
+    }
+    s.pressed = true;
+    if (mode.trigger === 'blocked') { this.h.items.play(wd.prop, ['safety', 'dry_fire']); return true; }
+    if (s.reloading > 0) return true;
+    if (s.rounds <= 0) { this.h.items.play(wd.prop, ['dry_fire']); this.reload(obj); return true; }
+    if (mode.trigger === 'hold' || wd.w.projectile?.kind === 'flame_stream') {
+      s.held = true;
+      this.firing.add(obj);
+      const spin = fc.spin;
+      if (spin) this.h.items.play(wd.prop, [fc.sound_cycle?.start || 'spin_up']);
+      return true;
+    }
+    this.shot(obj);   // semi or a single: one round a press
+    return true;
+  }
+
+  release(obj, wd, s) {
+    this.firing.delete(obj);
+    const fc = wd.w.fire_control || {};
+    if (fc.spin) this.h.items.play(wd.prop, [fc.sound_cycle?.end || 'spin_down']);
+    if (wd.w.projectile?.kind === 'flame_stream') this.flameOff(obj);
+  }
+
+  // The selector: the next mode in its order (safe, auto, semi...), with its click.
+  cycleMode(obj) {
+    const wd = this.of(obj);
+    if (!wd) return null;
+    const s = this.st(obj, wd);
+    if (s.order.length < 2) return s.mode;
+    s.mode = s.order[(s.order.indexOf(s.mode) + 1) % s.order.length];
+    this.h.items.play(wd.prop, [wd.w.fire_control?.selector?.sound_action || 'select_fire', 'safety']);
+    if (s.held) { this.release(obj, wd, s); s.held = false; }
+    return s.mode;
+  }
+
+  reload(obj) {
+    const wd = this.of(obj);
+    if (!wd) return false;
+    const s = this.st(obj, wd);
+    if (s.reloading > 0) return true;
+    const fuel = wd.w.fuel;
+    s.reloading = fuel ? num(fuel.reload_s, 4) : wd.w.projectile?.kind === 'rocket' ? 2.6 : 1.8;
+    if (s.held) { this.release(obj, wd, s); s.held = false; }
+    this.h.items.play(wd.prop, ['mag_out', 'reload']);
+    s.onReloaded = () => {
+      s.rounds = fuel ? num(fuel.capacity_units, 100) : num(wd.w.magazine, 30);
+      this.h.items.play(wd.prop, ['mag_in']);
+      setTimeout(() => this.h.items.play(wd.prop, ['rack', 'charge', 'slide_release']), 250);
+      const loaded = wd.w.projectile?.loaded_node && findNode(wd.root, new RegExp(wd.w.projectile.loaded_node, 'i'));
+      if (loaded && wd.w.projectile.restore_loaded_on_reload !== false) loaded.visible = true;
+    };
+    return true;
+  }
+
+  // One round out of the muzzle: the shot (fx.js: its ray and hit), the flash, the tracer, the casing, the kick.
+  shot(obj) {
+    const wd = this.of(obj);
+    if (!wd) return false;
+    const s = this.st(obj, wd);
+    const { w } = wd;
+    const muzzle = this.socket(wd, 'muzzle') || muzzleOf(wd.root);
+    if (!muzzle) return false;
+    const at = muzzle.getWorldPosition(new THREE.Vector3());
+    const dir = aimOf(muzzle, wd.root);
+    s.rounds = Math.max(0, s.rounds - 1); s.n++;
+    this.shots++;
+    const p = w.projectile || {};
+    if (p.kind === 'rocket') this.rocket(wd, s, at, dir);
+    else {
+      const speed = Math.min(num(p.speed_mps, 300), 400);
+      const shot = this.h.fx.launch(obj, at, dir, { speed, life: Math.min(3, num(w.range_m, 200) / speed), gravity: 0.3, onHit: (hit, d) => this.impact(wd, hit, d) });
+      const t = w.tracer;
+      if (t && (s.n - 1 - num(t.first_round, 0)) % Math.max(1, num(t.every_nth_round, 1)) === 0) this.tracer(wd, shot, t);
+    }
+    this.flash(wd, muzzle, w.muzzle_flash);
+    if (w.casing) this.casing(wd, w.casing);
+    this.kick(obj, wd, s);
+    this.h.items.fired(obj);
+    this.h.fx.fired++;
+    if (p.kind === 'rocket' && p.hide_loaded_on_fire) { const l = findNode(wd.root, new RegExp(p.loaded_node || 'loaded', 'i')); if (l) l.visible = false; }
+    if (w.backblast) this.backblast(wd, w.backblast);
+    if (s.rounds <= 0 && w.fire_control?.clip_cycle?.stop_at_empty !== false && s.held) { this.release(obj, wd, s); s.held = false; }
+    return true;
+  }
+
+  flash(wd, muzzle, f) {
+    const g = this.spawn(wd, f?.glb, () => this.ball(0xfff0b0, 0.035, 0.9, true), num(f?.scale, 1));
+    muzzle.getWorldPosition(g.position);
+    g.quaternion.copy(muzzle.getWorldQuaternion(new THREE.Quaternion()));
+    if (f?.random_roll) g.rotateOnAxis(axisOf(f.forward_axis), Math.random() * Math.PI * 2);
+    this.live.push({ obj: g, t: 0, life: num(f?.duration_s, 0.05), follow: muzzle, fade: true });
+  }
+
+  tracer(wd, shot, t) {
+    const len = num(t.length_m, 0.35), dia = Math.max(num(t.diameter_m, 0.002), 0.002) * 2;
+    const c = t.color_rgba || [1, 0.6, 0.2, 1];
+    const g = this.spawn(wd, t.glb, () => {
+      const m = new THREE.Mesh(new THREE.CylinderGeometry(dia, dia, 1, 6, 1, true).rotateX(Math.PI / 2).translate(0, 0, -0.5), this.glow(new THREE.Color(c[0], c[1], c[2]), num(c[3], 1)));
+      m.scale.set(1, 1, len);
+      return m;
+    });
+    this.tracers++;
+    this.live.push({ obj: g, t: 0, life: Math.max(num(t.duration_s, 0.04), 0.05) * 3, shot, axis: axisOf(t.forward_axis) });
+  }
+
+  casing(wd, c) {
+    const at = this.socket(wd, c.socket || 'ejection');
+    const from = (at || this.socket(wd, 'muzzle') || wd.root);
+    const g = this.spawn(wd, c.glb, () => new THREE.Mesh(new THREE.CylinderGeometry(0.005, 0.005, 0.03, 6), new THREE.MeshStandardMaterial({ color: 0xc9a14a, metalness: 0.8, roughness: 0.3 })));
+    from.getWorldPosition(g.position);
+    const q = (c.space === 'weapon-local' ? wd.root : from).getWorldQuaternion(new THREE.Quaternion());
+    const d = new THREE.Vector3(...(Array.isArray(c.direction) ? c.direction : [1, 0.6, 0])).normalize().applyQuaternion(q);
+    const v = d.multiplyScalar(num(c.velocity_mps, 3) * (0.85 + Math.random() * 0.3));
+    this.casings.push({ obj: g, v, spin: new THREE.Vector3(Math.random() * 20, Math.random() * 20, 0), t: 0, life: 6, rest: g.position.y - 3 });
+    while (this.casings.length > MAX_CASINGS) { const o = this.casings.shift(); this.layer.remove(o.obj); }
+  }
+
+  kick(obj, wd, s) {
+    const r = wd.w.fire_control?.recoil;
+    if (!r) return;
+    s.yaw = r.yaw_policy === 'alternating-per-shot' ? -s.yaw : (Math.random() < 0.5 ? -1 : 1);
+    s.kick = { pitch: THREE.MathUtils.degToRad(num(r.pitch_deg, 1)), yaw: THREE.MathUtils.degToRad(num(r.yaw_deg, 0)) * s.yaw, rec: Math.max(0.02, num(r.recovery_s, 0.1)), t: 0 };
+    this.recoils.add(obj);
+    this.h.buzz?.(obj);
+  }
+
+  impact(wd, hit, dir) {
+    const surfaces = wd.w.impact?.surfaces || {};
+    const kind = surfaceOf(hit, surfaces);
+    const sf = surfaces[kind] || {};
+    this.impacts.push(kind); if (this.impacts.length > 50) this.impacts.shift();
+    if (sf.sound_action) this.h.items.play(wd.prop, [sf.sound_action]);
+    const normal = hit.face?.normal ? hit.face.normal.clone().transformDirection(hit.object.matrixWorld) : dir.clone().negate();
+    const d = typeof sf.decal === 'object' ? sf.decal : null;
+    if (d && !(hit.object?.isBone && d.follow_hit_bone === false && kind === 'flesh' && false)) {
+      const size = num(d.size_m, 0.02);
+      const g = this.spawn(wd, d.glb, () => { const m = new THREE.Mesh(new THREE.CircleGeometry(0.5, 12), new THREE.MeshBasicMaterial({ color: 0x1a1612, transparent: true, opacity: 0.85, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4 })); m.scale.setScalar(size); return m; });
+      g.position.copy(hit.point).addScaledVector(normal, num(d.depth_bias_m, 0.0005) + 0.0005);
+      g.quaternion.setFromUnitVectors(axisOf(d.normal_axis), normal);
+      g.rotateOnAxis(axisOf(d.normal_axis), Math.random() * Math.PI * 2);
+      if (d.follow_hit_bone && hit.object?.isBone) hit.object.attach(g);
+      this.decals.push({ obj: g, t: 0, life: num(d.lifetime_s, 30) });
+      while (this.decals.length > MAX_DECALS) { const o = this.decals.shift(); o.obj.parent?.remove(o.obj); }
+    }
+    const f = typeof sf.fx === 'object' ? sf.fx : null;
+    const count = Math.min(num(f?.count, 3), 12);
+    for (let i = 0; i < count; i++) {
+      const g = this.spawn(wd, f?.glb, () => { const m = new THREE.Mesh(this.std.unit, this.glow(kind === 'flesh' ? 0x7a1010 : 0xbfb6a8, 0.8)); m.scale.setScalar(0.008); return m; });
+      g.position.copy(hit.point);
+      const out = normal.clone().add(new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(0.8)).normalize();
+      this.live.push({ obj: g, t: 0, life: num(f?.lifetime_s, 0.35), v: out.multiplyScalar(num(f?.speed_mps, 2)), fade: true, fall: true });
+    }
+  }
+
+  rocket(wd, s, at, dir) {
+    const p = wd.w.projectile;
+    const g = this.spawn(wd, p.glb, () => new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.5, 8).rotateX(Math.PI / 2), new THREE.MeshStandardMaterial({ color: 0x4b5320 })));
+    g.position.copy(at);
+    g.quaternion.setFromUnitVectors(axisOf(p.forward_axis), dir);
+    const r = { obj: g, t: 0, life: Math.min(6, num(wd.w.range_m, 500) / num(p.cruise_speed_mps, 200)), dir: dir.clone(), speed: num(p.speed_mps, 115), cruise: num(p.cruise_speed_mps, 295), wd, smoke: 0, rocket: true };
+    r.onEnd = (at2) => this.explode(wd, at2 || g.position.clone());
+    this.live.push(r);
+  }
+
+  explode(wd, at) {
+    const e = wd.w.explosive || {};
+    const fx = e.fx || {};
+    this.explosions++;
+    const rad = num(fx.radius_m, num(e.blast_radius_m, 2));
+    const g = this.spawn(wd, fx.glb, () => this.ball(0xff8a2a, rad * 0.5, 0.9, true));
+    g.position.copy(at);
+    g.scale.setScalar(0.2);
+    this.live.push({ obj: g, t: 0, life: num(fx.duration_s, 0.8), grow: 1, fade: true });
+    for (let i = 0; i < Math.min(num(fx.smoke_count, 12), 32); i++) {
+      const sm = this.spawn(wd, fx.smoke_glb, () => this.ball(0x555555, 0.3, 0.5));
+      sm.position.copy(at).add(new THREE.Vector3(Math.random() - 0.5, Math.random() * 0.5, Math.random() - 0.5).multiplyScalar(rad * 0.5));
+      this.live.push({ obj: sm, t: 0, life: 1.5 + Math.random(), v: new THREE.Vector3(0, 0.6 + Math.random(), 0), grow: 2.5, fade: true });
+    }
+    this.h.items.play(wd.prop, [e.sound_action || 'explosion', 'impact_stone']);
+    this.h.onExplode?.(at, rad);
+  }
+
+  backblast(wd, b) {
+    const at = this.socket(wd, b.socket || 'backblast');
+    if (!at) return;
+    const q = wd.root.getWorldQuaternion(new THREE.Quaternion());
+    const d = new THREE.Vector3(...(Array.isArray(b.direction) ? b.direction : [0, 0, -1])).normalize().applyQuaternion(q);
+    for (let i = 0; i < 8; i++) {
+      const g = this.spawn(wd, null, () => this.ball(i < 3 ? 0xffb050 : 0x777777, 0.08, 0.6));
+      at.getWorldPosition(g.position);
+      this.live.push({ obj: g, t: 0, life: 0.6, v: d.clone().add(new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(0.5)).multiplyScalar(4), grow: 6, fade: true });
+    }
+  }
+
+  // The flamethrower while its trigger is held: particles out of the nozzle, fuel going down; its flame stays lit.
+  flameTick(obj, wd, s, dt) {
+    const p = wd.w.projectile, v = p.visual || {};
+    const muzzle = this.socket(wd, 'muzzle') || muzzleOf(wd.root);
+    if (!muzzle) return;
+    const use = num(wd.w.fuel?.units_per_second, 10) * dt;
+    if (s.rounds <= 0) { this.h.items.play(wd.prop, ['dry_fire']); this.release(obj, wd, s); s.held = false; return; }
+    s.rounds = Math.max(0, s.rounds - use);
+    if (!s.lit) {
+      const mf = wd.w.muzzle_flash || {};
+      s.lit = this.spawn(wd, mf.glb, () => this.ball(0xffb040, 0.015, 0.7, true), num(mf.scale, 0.4));
+      this.h.items.play(wd.prop, ['fire_start', 'fire', 'ignite']);
+    }
+    muzzle.getWorldPosition(s.lit.position);
+    // The stand-in needs more, smaller puffs than the store's flame model to read as one stream.
+    s.acc = (s.acc || 0) + dt * num(v.particles_per_second, 60) * (v.glb && wd.item.fx_files?.includes(v.glb) ? 1 : 3);
+    const due = Math.floor(s.acc);
+    const dir = aimOf(muzzle, wd.root);
+    const at = muzzle.getWorldPosition(new THREE.Vector3());
+    const spread = THREE.MathUtils.degToRad(num(p.spread_deg, 6));
+    while (s.acc >= 1) {
+      s.acc -= 1;
+      this.flames++;
+      // The stand-in: a small glowing puff, added light (a jet, not a ball), hot near the nozzle and orange out.
+      const hot = Math.random();
+      const g = this.spawn(wd, v.glb, () => this.ball(hot < 0.35 ? 0xffe08a : hot < 0.8 ? 0xff8a1c : 0xd8400c, 0.018, 0.55, true), num(v.scale, 1) * 0.15);
+      const d = dir.clone().add(new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(spread * 2)).normalize();
+      const tur = num(v.turbulence_mps, 0.6);
+      const vel = d.multiplyScalar(num(p.speed_mps, 20) * (0.8 + Math.random() * 0.3));
+      // Spread over the frame it was due in: a slow frame still makes a stream, not a clump at the nozzle.
+      const age = Math.random() * Math.min(dt, 0.1);
+      g.position.copy(at).addScaledVector(vel, age);
+      this.live.push({ obj: g, t: age, life: num(v.particle_lifetime_s, num(p.lifetime_s, 0.75)), v: vel,
+        tur, from: at.clone(), fade: true, up: 1.2, flame: true });
+    }
+    // The stream's reach: one ray each tick, scorch where it stops.
+    s.scorch = (s.scorch || 0) + dt;
+    if (s.scorch > num(p.tick_s, 0.1)) {
+      s.scorch = 0;
+      const hit = this.h.fx.cast(at, dir, num(wd.w.range_m, 8), wd.root);
+      if (hit) this.h.fx.hits++;
+    }
+  }
+
+  flameOff(obj) {
+    const s = this.state.get(obj);
+    if (s?.lit) { this.layer.remove(s.lit); s.lit = null; }
+    const wd = this.of(obj);
+    if (wd) this.h.items.play(wd.prop, ['fire_end']);
+  }
+
+  update(dt) {
+    const now = performance.now() / 1000;
+    for (const obj of [...this.firing]) {
+      const wd = this.of(obj);
+      const s = wd && this.state.get(obj);
+      if (!wd || !s?.held || !obj.parent) { this.firing.delete(obj); if (s?.lit) this.flameOff(obj); continue; }
+      if (wd.w.projectile?.kind === 'flame_stream') { this.flameTick(obj, wd, s, dt); continue; }
+      const fc = wd.w.fire_control || {};
+      if (fc.spin) {
+        s.spin = Math.min(1, s.spin + dt / Math.max(0.05, num(fc.spin.up_s, 0.6)));
+        if (fc.spin.fire_only_at_full_speed && s.spin < 1) continue;
+      }
+      const rps = num(fc.modes?.[s.mode]?.rounds_per_second, num(wd.w.rate, 8));
+      // Every round due since the last frame (a slow frame still fires the weapon's rate), a few at most.
+      const gap = 1 / Math.max(0.5, rps);
+      if (s.next < now - 0.25) s.next = now;
+      for (let k = 0; k < 8 && now >= s.next && s.rounds > 0 && s.held; k++) { s.next += gap; this.shot(obj); }
+    }
+    // The minigun's barrels: up to speed while held, down after.
+    for (const [obj] of [...this.firing].map((o) => [o])) void obj;
+    for (const o of this.spinning || []) void o;
+    for (const obj of this.recoils) {
+      const s = this.state.get(obj), k = s?.kick;
+      if (!k) { this.recoils.delete(obj); continue; }
+      const was = k.t / k.rec;
+      k.t += dt;
+      const f = (x) => (x < 0.15 ? x / 0.15 : Math.max(0, 1 - (x - 0.15) / 0.85));
+      const d = f(Math.min(1, k.t / k.rec)) - f(Math.min(1, was));
+      obj.rotateX(-k.pitch * d); obj.rotateY(k.yaw * d);
+      if (k.t >= k.rec) { s.kick = null; this.recoils.delete(obj); }
+    }
+    this.tickSpin(dt);
+    for (const obj of this.reloadingList()) {
+      const s = this.state.get(obj);
+      s.reloading -= dt;
+      if (s.reloading <= 0) { s.reloading = 0; s.onReloaded?.(); s.onReloaded = null; }
+    }
+    for (const x of this.live) {
+      x.t += dt;
+      const k = Math.min(1, x.t / x.life);
+      if (x.follow) { x.follow.getWorldPosition(x.obj.position); }
+      if (x.shot) {
+        const m = x.shot.mesh;
+        x.obj.position.copy(m.position);
+        if (x.shot.v.lengthSq() > 0) x.obj.quaternion.setFromUnitVectors(x.axis, x.shot.v.clone().normalize());
+        if (x.shot.life <= 0) x.t = x.life;
+      }
+      if (x.rocket) {
+        x.speed = Math.min(x.cruise, x.speed + (x.cruise - x.speed) * dt * 3);
+        const from = x.obj.position.clone(), step = x.dir.clone().multiplyScalar(x.speed * dt);
+        const hit = this.h.fx.cast(from, x.dir, step.length(), x.wd.root);
+        if (hit) { x.t = x.life; x.at = hit.point.clone(); this.h.fx.hits++; } else x.obj.position.add(step);
+        x.smoke += dt;
+        const tr = x.wd.w.projectile.trail || {};
+        if (x.t > num(tr.starts_after_s, 0.05) && x.smoke > 1 / num(tr.smoke_rate_hz, 24)) {
+          x.smoke = 0;
+          const sm = this.spawn(x.wd, tr.smoke_glb, () => this.ball(0x8a8a8a, 0.05, 0.45), 0.6);
+          sm.position.copy(x.obj.position);
+          this.live.push({ obj: sm, t: 0, life: num(tr.smoke_lifetime_s, 1.2), grow: 4, fade: true, v: new THREE.Vector3(0, 0.3, 0) });
+        }
+      }
+      if (x.v) {
+        if (x.fall) x.v.y -= GRAVITY * 0.3 * dt;
+        if (x.up) x.v.y += x.up * dt;
+        if (x.tur) x.v.add(new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(x.tur * dt * 6));
+        if (x.flame) x.v.multiplyScalar(Math.max(0, 1 - dt * 0.9));
+        x.obj.position.addScaledVector(x.v, dt);
+      }
+      if (x.grow) { const s0 = x.s0 ?? (x.s0 = x.obj.scale.x); x.obj.scale.setScalar(s0 + (x.grow - s0) * k); }
+      // A flame widens with the way it has come, not with time: thin at the nozzle, a broad tongue metres out.
+      if (x.flame) {
+        // Stretched along its way, so the stream reads as a jet.
+        const r = 1 + Math.min(x.obj.position.distanceTo(x.from), 6) * 2.2;
+        x.obj.lookAt(x.obj.position.clone().add(x.v));
+        x.obj.scale.set(r, r, r * 2.5);
+      }
+      if (x.fade) x.obj.traverse((o) => { for (const m of [].concat(o.material || [])) if (m) { m.transparent = true; m.opacity = (m.userData.o0 ??= m.opacity) * (1 - k); } });
+    }
+    for (const x of this.live) if (x.t >= x.life) { x.onEnd?.(x.at); this.layer.remove(x.obj); }
+    this.live = this.live.filter((x) => x.t < x.life);
+    for (const c of this.casings) {
+      c.t += dt;
+      if (!c.resting) {
+        c.v.y -= GRAVITY * dt;
+        c.obj.position.addScaledVector(c.v, dt);
+        c.obj.rotation.x += c.spin.x * dt; c.obj.rotation.y += c.spin.y * dt;
+        const floor = this.h.floorAt?.(c.obj.position) ?? 0;
+        if (c.obj.position.y <= floor + 0.005) { c.obj.position.y = floor + 0.005; c.resting = true; }
+      }
+    }
+    for (const c of this.casings) if (c.t > c.life) this.layer.remove(c.obj);
+    this.casings = this.casings.filter((c) => c.t <= c.life);
+    for (const d of this.decals) {
+      d.t += dt;
+      if (d.t > d.life - 1) d.obj.traverse((o) => { for (const m of [].concat(o.material || [])) if (m) { m.transparent = true; m.opacity = (m.userData.o0 ??= m.opacity) * Math.max(0, d.life - d.t); } });
+    }
+    for (const d of this.decals) if (d.t >= d.life) d.obj.parent?.remove(d.obj);
+    this.decals = this.decals.filter((d) => d.t < d.life);
+  }
+
+  reloadingList() {
+    const out = [];
+    for (const obj of this.watched || []) { const s = this.state.get(obj); if (s?.reloading > 0) out.push(obj); }
+    return out;
+  }
+
+  // The minigun's barrel node turns with its spin; a held weapon is watched here so its reload and spin run.
+  tickSpin(dt) {
+    this.watched ||= new Set();
+    for (const obj of this.firing) this.watched.add(obj);
+    for (const obj of [...this.watched]) {
+      if (!obj.parent) { this.watched.delete(obj); continue; }
+      const wd = this.of(obj), s = wd && this.state.get(obj);
+      const spin = wd?.w.fire_control?.spin;
+      if (!spin || !s) continue;
+      if (!s.held) s.spin = Math.max(0, s.spin - dt / Math.max(0.05, num(spin.down_s, 0.8)));
+      const node = findNode(wd.root, new RegExp(spin.node || 'barrels', 'i'));
+      if (node && s.spin > 0) node.rotateOnAxis(axisOf(spin.axis || '+z'), s.spin * num(spin.revolutions_per_second, 8) * Math.PI * 2 * dt);
+    }
+  }
+
+  // Seen by the reload and spin ticks from the moment it is held (a reload can start with the trigger up).
+  hold(obj) { (this.watched ||= new Set()).add(obj); }
+
+  modeOf(obj) {
+    const wd = this.of(obj);
+    if (!wd) return null;
+    const s = this.st(obj, wd);
+    return { mode: s.mode, rounds: Math.round(s.rounds), reloading: s.reloading > 0 };
+  }
+
+  snapshot() {
+    return { shots: this.shots, tracers: this.tracers, impacts: this.impacts.slice(-10), decals: this.decals.length, casings: this.casings.length,
+      live: this.live.length, explosions: this.explosions, flames: this.flames, firing: this.firing.size };
+  }
+}

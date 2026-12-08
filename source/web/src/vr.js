@@ -8,8 +8,8 @@ const WPANEL_W = 0.24, WPX = 560, WPY = 720;  // the watch's HUD: a bar, 4 rows 
 const PPANEL_W = 0.34, PPX = 900, PPY = 1000;  // what the watch projects over itself: the notifications
 
 export class VR {
-  constructor({ renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint, onGrab, onRelease, onUse, onNote }) {
-    Object.assign(this, { renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint, onGrab, onRelease, onUse, onNote });
+  constructor({ renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint, onGrab, onRelease, onUse, onNote, onButton }) {
+    Object.assign(this, { renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint, onGrab, onRelease, onUse, onNote, onButton });
     this.lastHand = 1;
     this.away = 0; this.turning = false;
     this.hands = [0, 1].map(() => ({ track: [], side: 0, turns: [], patted: 0 }));
@@ -291,6 +291,17 @@ export class VR {
     const session = this.renderer.xr.getSession();
     if (!session) return;
     for (const src of session.inputSources) {
+      // The face buttons (xr-standard 4: A/X, 5: B/Y), on press: a weapon's reload and fire selector (onButton).
+      const bs = src.gamepad?.buttons;
+      if (bs && this.onButton) {
+        const i = this.controllers.findIndex((c) => c.userData.hand === src.handedness);
+        for (const [k, name] of [[4, 'a'], [5, 'b']]) {
+          const down = !!bs[k]?.pressed, key = `${src.handedness}${k}`;
+          this.btn ||= {};
+          if (down && !this.btn[key] && i >= 0) this.onButton(i, name);
+          this.btn[key] = down;
+        }
+      }
       const axes = src.gamepad?.axes;
       if (!axes || axes.length < 2) continue;
       // The thumbstick (2, 3), else a touchpad (0, 1): PC controllers report theirs on either (#4784 233).

@@ -11,6 +11,7 @@ import { fitState, fitUse } from './fit.js';
 import { StageSet, fitDistance } from './set.js';
 import { Sound, Music } from './sound.js';
 import { ItemSounds } from './items.js';
+import { WeaponFx } from './weaponfx.js';
 import { lighten, capTextures, textureBudget, loadStarted, loadHeld } from './lite.js';
 import { VR } from './vr.js';
 import { Meeting, OwnerBody, THIRD_PERSON } from './meet.js';
@@ -1494,6 +1495,7 @@ function animate() {
   stepWatch(dt);
   stepOwnerWear(dt);
   fx.update(dt);
+  wfx.update(dt);
   itemSounds.step(dt, heldBlades());
   laserWatch(dt);
   agentAimWatch();
@@ -1847,7 +1849,12 @@ function adventurePoint(p) {
 const fx = new Fx({ scene, targets: () => [stageSet.world, vrm?.scene, vr?.world, hands?.room?.()] });
 // A weapon's own sounds (Items v1): every shot from anything held goes through fx.fire, so its fire and casing play there.
 const itemSounds = new ItemSounds(sound, report);
-{ const fire0 = fx.fire.bind(fx); fx.fire = (o) => { const ok = fire0(o); if (ok) itemSounds.fired(o); return ok; }; }
+// Weapons v2: a store weapon whose definition has its fire control and effects fires as that says (weaponfx.js): the
+// owner's trigger in VR, and the agent's clip's fire events, both come here.
+const wfx = new WeaponFx({ scene, fx, items: itemSounds, report, buzz: (o) => { const i = [0, 1].find((k) => hands.held.get(vr?.gripOf(k))?.node === o); if (i !== undefined) vr?.buzz?.(i, 0.5, 25); } });
+window.__wfx = () => wfx.snapshot();
+window.__wfxObj = () => wfx;
+{ const fire0 = fx.fire.bind(fx); fx.fire = (o) => { if (wfx.of(o)) return wfx.shot(o); const ok = fire0(o); if (ok) itemSounds.fired(o); return ok; }; }
 fx.h.isItem = (o) => !!itemSounds.itemOf(itemSounds.propOf(o));
 window.__itemSounds = () => itemSounds.played.slice();
 window.__itemFire = (n) => { const h = motion?.props?.held.get(n); return h?.obj && h.frame?.visible ? fx.fire(h.obj) : null; };
@@ -1932,7 +1939,8 @@ const hands = new Hands({
   agentAt: () => vrm?.humanoid?.getNormalizedBoneNode('chest')?.getWorldPosition(new THREE.Vector3()) || null,
   took: (n) => adventure.took(n),
   buzz: (i) => vr?.buzz?.(i, 0.4, 40),
-  watch: (o) => fx.watch(o),
+  watch: (o) => { wfx.hold(o); return fx.watch(o); },
+  trigger: (o, on) => wfx.trigger(o, on),
   rayOf: (i) => (renderer.xr.isPresenting ? vr?.controllers?.[i] || null : null),
   fx: (o) => fx.fire(o) || fx.toggle(o),
 });
@@ -3693,6 +3701,13 @@ vr = new VR({
   onGrab: (i, grip, ray) => hands.grab(i, grip, ray),
   onRelease: (i, grip) => hands.release(grip),
   onUse: (i, grip, on) => hands.use(grip, on),
+  // A store weapon in that hand: A/X reloads it, B/Y turns its fire selector (safe, auto, semi), told on the wrist.
+  onButton: (i, b) => {
+    const o = hands.held.get(vr.gripOf(i))?.node;
+    if (!o || !wfx.of(o)) return;
+    if (b === 'a') { wfx.reload(o); vrNote('weapon', 'reload'); }
+    else { const m = wfx.cycleMode(o); if (m) { vrNote('weapon', `mode ${m}`); vr.buzz?.(i, 0.3, 20); } }
+  },
   onPoint: (ray0) => ownerPoint(ray0),
   onEnter: () => {
     vr.floorFor(BACKGROUNDS[state?.background] !== undefined ? state.background : 'picture');
