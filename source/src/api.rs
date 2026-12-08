@@ -516,6 +516,9 @@ fn handle(app: &App, req: tiny_http::Request) {
                 Err(e) => err(req, 500, &e),
             }
         }
+        // The agent's read of the owner's watch (#4784 430): each note, read or not, and the unread count, so it knows
+        // whether to send again, wait, or stop.
+        ("GET", "/agent/v1/notices") => send(req, 200, json!({ "notices": crate::notices::list(&app.data).into_iter().take(30).collect::<Vec<_>>(), "unread": crate::notices::unread(&app.data) })),
         ("POST", "/api/notices/delete") => {
             let mut req = req;
             let v = read_json(&mut req).unwrap_or_default();
@@ -533,8 +536,11 @@ fn handle(app: &App, req: tiny_http::Request) {
             match crate::notices::add(&app.data, v["kind"].as_str().unwrap_or(if agent { "message" } else { "alert" }), v["text"].as_str().unwrap_or(""), &from) {
                 Ok(n) => {
                     log("notice", &format!("{} ({} chars)", n["kind"].as_str().unwrap_or(""), n["text"].as_str().map(|t| t.chars().count()).unwrap_or(0)));  // never what it says
-                    broadcast(app, json!({ "type": "notice", "notice": n, "unread": crate::notices::unread(&app.data) }));
-                    send(req, 200, n)
+                    let unread = crate::notices::unread(&app.data);
+                    broadcast(app, json!({ "type": "notice", "notice": n, "unread": unread }));
+                    let mut out = n;
+                    out["unread"] = json!(unread);
+                    send(req, 200, out)
                 }
                 Err(e) => err(req, 400, &e),
             }

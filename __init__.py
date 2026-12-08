@@ -836,6 +836,27 @@ def avatar_notify(args: dict, **kw) -> str:
         return json.dumps({"error": str(e)})
 
 
+NOTICES = {"name": "avatar_notices",
+           "description": "What is on the owner's wristwatch and whether he has read it: each note you or the store put "
+                          "there (id, when, kind, from, text, read) newest first, and the unread count. Use it before "
+                          "sending again: a note he read needs no repeat; one still unread can wait or be followed up. "
+                          "id: just that note.",
+           "parameters": {"type": "object", "properties": {"id": {"type": "string"}}}}
+
+
+def avatar_notices(args: dict, **kw) -> str:
+    try:
+        v = json.loads(_call("GET", "/agent/v1/notices"))
+    except Exception as e:
+        return json.dumps({"error": str(e)})
+    want = str(args.get("id") or "").strip()
+    notes = [{k: n.get(k) for k in ("id", "at", "kind", "from", "text", "read")} for n in v.get("notices") or []]
+    if want:
+        hit = next((n for n in notes if n["id"] == want), None)
+        return json.dumps(hit or {"error": f"no note {want} on the watch (deleted, or older than the last 30)"})
+    return json.dumps({"unread": v.get("unread", 0), "notices": notes[:15]})
+
+
 def notify_owner(text: str, kind: str = "store") -> None:
     """For other plugins (the store's notes): a line on the owner's watch; quiet if the page is not there."""
     try:
@@ -1190,5 +1211,5 @@ def register(ctx) -> None:
                                "your page's address and the phone app. Read it when the owner asks about any of these.")
         except Exception as e:  # an older Hermes, or a clash: the tools still work without it
             print(f"avatarx: skill not registered: {e}", file=sys.stderr)
-    for schema, fn, emoji in ((MEET_INVITE, avatar_meet_invite, "🤝"), (NOTIFY, avatar_notify, "⌚"), (DETAIL, avatar_detail, "🔒"), (SPOT, avatar_spot, "🔴"), (ROOMS, avatar_rooms, "🗺"), (RESET, avatar_reset, "↩"), (PICTURE, avatar_picture, "🖼"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (CAPTURE, avatar_capture, "📷"), (VIDEO, avatar_video, "🎬")):
+    for schema, fn, emoji in ((MEET_INVITE, avatar_meet_invite, "🤝"), (NOTIFY, avatar_notify, "⌚"), (NOTICES, avatar_notices, "📬"), (DETAIL, avatar_detail, "🔒"), (SPOT, avatar_spot, "🔴"), (ROOMS, avatar_rooms, "🗺"), (RESET, avatar_reset, "↩"), (PICTURE, avatar_picture, "🖼"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (CAPTURE, avatar_capture, "📷"), (VIDEO, avatar_video, "🎬")):
         ctx.register_tool(name=schema["name"], toolset="avatarx", schema=schema, handler=fn, check_fn=_available, emoji=emoji)

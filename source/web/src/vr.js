@@ -518,7 +518,7 @@ export class VR {
     this.wPage = Math.min(Math.max(0, this.wPage || 0), pages - 1);
     const acts = all.slice(this.wPage * per, this.wPage * per + per);
     const time = this.wristTitle?.() || '';
-    const stamp = JSON.stringify([all.map((a) => [a.label, a.caption, a.badge, a.on, a.icon]), title, time, this.wPage, !!nav.back, nav.panelShown, this.hover?.label, this.wristColor]);
+    const stamp = JSON.stringify([all.map((a) => [a.label, a.caption, a.badge, a.on, a.icon, !!(a.image && (a.image.tagName === 'CANVAS' ? a.image.width : a.image.complete && a.image.naturalWidth))]), title, time, this.wPage, !!nav.back, nav.panelShown, this.hover?.label, this.wristColor]);
     if (stamp === this.wDrawn) return;
     this.wDrawn = stamp;
     const g = this.wctx, color = this.wristColor || '#7fe3ff';
@@ -718,9 +718,31 @@ function hudTile(g, b, a, color, lit) {
   else { const gr = g.createLinearGradient(b.x, b.y, b.x, b.y + b.h); gr.addColorStop(0, hexA(color, 0.11)); gr.addColorStop(1, hexA(color, 0.03)); g.fillStyle = gr; g.fill(); }
   g.strokeStyle = hexA(color, lit ? 1 : 0.42); g.lineWidth = 2; g.stroke();
   const ink = lit ? '#04070D' : '#E6F6FF', acc = lit ? '#04070D' : color;
-  const sw = a.on === true || a.on === false, ic = a.icon ? 52 : 0;
-  if (a.icon) icon(g, a.icon, b.x + 18 + 18, b.y + b.h / 2, 34, acc);
-  if (a.badge) { g.save(); g.shadowColor = '#ff3b4d'; g.shadowBlur = 12; g.fillStyle = '#ff3b4d'; g.beginPath(); g.arc(b.x + b.w - 18, b.y + 18, 9, 0, Math.PI * 2); g.fill(); g.restore(); }
+  const sw = a.on === true || a.on === false;
+  // A photo or a video's frame (#4784 431): the picture fills the tile, its name and time on a strip along the foot,
+  // a clip's length in the corner.
+  if (a.image) {
+    const pic = a.image.tagName === 'CANVAS' ? (a.image.width > 0 ? a.image : null) : (a.image.complete && a.image.naturalWidth > 0 ? a.image : null);
+    const x = b.x + 8, y = b.y + 8, w = b.w - 16, h = b.h - 16;
+    g.save(); chamfer(g, x, y, w, h, 10); g.clip();
+    if (pic) { const iw = pic.naturalWidth || pic.width, ih = pic.naturalHeight || pic.height, k = Math.max(w / iw, h / ih); g.drawImage(pic, x + (w - iw * k) / 2, y + (h - ih * k) / 2, iw * k, ih * k); }
+    else { g.fillStyle = hexA(color, 0.12); g.fillRect(x, y, w, h); icon(g, 'photo', x + w / 2, y + h / 2 - 10, h * 0.35, hexA(color, 0.6)); }
+    const sh = Math.min(48, h * 0.42), sg = g.createLinearGradient(0, y + h - sh - 10, 0, y + h); sg.addColorStop(0, 'rgba(2,6,14,0)'); sg.addColorStop(0.35, 'rgba(2,6,14,0.78)'); sg.addColorStop(1, 'rgba(2,6,14,0.9)');
+    g.fillStyle = sg; g.fillRect(x, y + h - sh - 10, w, sh + 10);
+    g.restore();
+    g.textAlign = 'left'; g.textBaseline = 'middle'; g.fillStyle = '#E6F6FF'; g.font = '650 20px system-ui, sans-serif';
+    g.fillText(clip(g, a.caption ? `${a.label} \u00b7 ${a.caption}` : a.label, w - 16), x + 10, y + h - 16);
+    if (a.badge && a.badge !== 'new') {
+      g.font = '700 20px ui-monospace, Menlo, monospace'; const bw = g.measureText(a.badge).width + 14;
+      g.fillStyle = 'rgba(2,6,14,0.8)'; g.beginPath(); g.roundRect(x + w - bw - 6, y + 6, bw, 26, 6); g.fill();
+      g.fillStyle = color; g.fillText(a.badge, x + w - bw + 1, y + 19);
+    }
+    return;
+  }
+  const ic = a.icon ? 52 : 0;
+  if (false) {
+  } else if (a.icon) icon(g, a.icon, b.x + 18 + 18, b.y + b.h / 2, 34, acc);
+  if (a.badge === 'new' || (a.badge && !a.image)) { g.save(); g.shadowColor = '#ff3b4d'; g.shadowBlur = 12; g.fillStyle = '#ff3b4d'; g.beginPath(); g.arc(b.x + b.w - 18, b.y + 18, 9, 0, Math.PI * 2); g.fill(); g.restore(); }
   if (sw) {
     const pw = 58, ph = 30, x = b.x + b.w - pw - 14, y = b.y + (b.h - ph) / 2;
     g.beginPath(); g.roundRect(x, y, pw, ph, ph / 2); g.fillStyle = a.on ? (lit ? '#04070D' : color) : 'rgba(51,65,85,0.9)'; g.fill();

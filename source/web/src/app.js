@@ -34,8 +34,14 @@ const RENDER = new URLSearchParams(location.search).get('render');
 
 // Problems reach the server's log so they can be read later: at most 20 a page load, and never what anyone said.
 let reported = 0;
+// Each kind of report has its own budget a page load: menu presses (many, to trace a fault the owner hits in VR) do not
+// use up the one errors have (the owner's test 2026-12-07 ran out after 20 presses).
+const reportBudget = new Map();
 function report(kind, note) {
-  if (reported++ >= 20) return;
+  const ui = /^(watch_hud|vr_panel|watch)$/.test(kind), k = ui ? 'ui' : /error|failed/.test(kind) ? 'error' : 'other';
+  const n = reportBudget.get(k) || 0;
+  if (n >= (k === 'ui' ? 300 : 40)) return;
+  reportBudget.set(k, n + 1); reported++;
   fetch('/api/client-log', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind, note: String(note || '').slice(0, 200) }) }).catch(() => {});
 }
 window.__report = report;
@@ -1903,6 +1909,10 @@ const hands = new Hands({
   },
   propUse: (grip, x) => {
     const p = (state?.props || []).find((q) => q.name === x.prop);
+    // A weapon (an item) fires from your hand and stays in it: its clips are the agent's to hold and fire it with. Your
+    // hand is its hold in VR; a move of your body would take it off your controller (#4784 434: the AKM fell out of
+    // the owner's hand after the first shot).
+    if (p?.item || x.node?.userData?.item) return false;
     const names = Object.keys(p?.clips || {});
     const main = names.find((n) => !/-(in|out|once)$/.test(n));
     // Seated or already in a move, the body keeps its pose (the prop still fires): no move to try, no note each pull.
@@ -2032,7 +2042,7 @@ function capturesMenu(from = 'panel', page = 0) {
 const thumbs = new Map();
 function thumbOf(c) {
   if (thumbs.has(c.id)) return thumbs.get(c.id);
-  const redraw = () => { if (vr) vr.lastDrawn = ''; };
+  const redraw = () => { if (vr) { vr.lastDrawn = ''; vr.wDrawn = ''; } };
   let el;
   if (c.kind === 'clip') {
     const v = Object.assign(document.createElement('video'), { src: `/api/captures/${c.id}#t=0.5`, muted: true, preload: 'auto', playsInline: true });
@@ -2350,7 +2360,7 @@ function showWrist() {
   const top = wristStack[wristStack.length - 1];
   if (!top) { vr.wristMenu = null; vr.wDrawn = ''; return; }
   menuSurface = 'wrist';
-  const items = top.build().filter((x) => x.label !== 'Back' && x.label !== 'Cancel').map((it) => ({ ...it, icon: it.icon || iconFor(it.label), fn: () => {
+  const items = top.build().filter((x) => x.label !== 'Back' && x.label !== 'Cancel').map((it) => ({ ...it, icon: it.icon || (it.image ? null : iconFor(it.label)), fn: () => {
     const n = wristStack.length, was = vr.wristMenu;
     it.fn();
     if (vr.wristMenu && vr.wristMenu === was && wristStack.length === n) setTimeout(showWrist, 150);  // after the change lands
