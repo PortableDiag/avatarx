@@ -143,7 +143,9 @@ export class Hands {
     this.loose.push(x);
     // A store prop held, thrown and turned about its own middle: its mesh centred on its origin (#4784 413: the
     // football's node sits 1.05 m from the ball, and a throw turned it about that far point: a weird spiral).
-    if (prop) centreOn(obj);
+    // An item (a weapon) is made with its grip at its origin: held there, not by its middle. A blade points ahead and
+    // a little up from the fist (+Y blade to the controller's -Z); a gun aims along the ray below.
+    if (prop && !obj.userData.item) centreOn(obj);
     grip.add(obj);
     obj.position.set(0, 0, -0.04);
     this.h.watch?.(obj);
@@ -151,6 +153,9 @@ export class Hands {
     const aimer = muzzleOf(obj) || emitterOf(obj);
     obj.userData.aimRay = aimer ? this.h.rayOf?.(i) || null : null;
     obj.userData.aimer = aimer;
+    // A blade follows your pointing ray as a gun does (the grip's own pose is tilted from it): +Y blade 20 deg above
+    // the ray, its edge down (#4784: Items v1).
+    if (obj.userData.item === 'melee') { obj.userData.rayR = new THREE.Quaternion().setFromEuler(new THREE.Euler(-70 * Math.PI / 180, 0, 0)); obj.userData.aimRay = this.h.rayOf?.(i) || null; }
     // A phone with a lens is held as a person holds one to take a picture (#4784 408: it lay flat in the palm, its
     // lens at the ceiling and its screen at the floor): upright, its rear lens along your pointing ray, its screen
     // to you. lensR turns the phone's own frame to that one: the lens's look to -Z, the phone's long side to +Y.
@@ -263,7 +268,7 @@ export class Hands {
     // Picked up again (off the floor, out of the air): it is the same thing it was, its prop name and all (#4784 418: a
     // dropped camera phone, blaster or pointer came back without it, and its trigger did nothing), aimed by this hand.
     const was = this.loose.find((l) => l.node === node);
-    if (node.userData.lensR || node.userData.aimer) node.userData.aimRay = this.h.rayOf?.(i) || null;
+    if (node.userData.lensR || node.userData.rayR || node.userData.aimer) node.userData.aimRay = this.h.rayOf?.(i) || null;
     this.held.set(grip, { g, node, samples: [], snap: { from: node.position.clone(), to, t: 0 }, toy: was?.toy || null, prop: was?.prop || null });
     this.h.buzz?.(i);
     this.h.took?.(g.node);
@@ -420,8 +425,8 @@ export class Hands {
       while (x.samples.length > 2 && now - x.samples[0][0] > 0.1) x.samples.shift();
       if (x.snap && x.snap.t < 1) { x.snap.t = Math.min(1, x.snap.t + dt / 0.15); x.node.position.lerpVectors(x.snap.from, x.snap.to, x.snap.t); }
       const ray = x.node.userData.aimRay, aimer = x.node.userData.aimer;
-      if (ray && x.node.userData.lensR && x.node.parent === grip) {
-        const world = ray.getWorldQuaternion(new THREE.Quaternion()).multiply(x.node.userData.lensR);
+      if (ray && (x.node.userData.lensR || x.node.userData.rayR) && x.node.parent === grip) {
+        const world = ray.getWorldQuaternion(new THREE.Quaternion()).multiply(x.node.userData.lensR || x.node.userData.rayR);
         x.node.quaternion.copy(grip.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(world));
       } else if (ray && aimer && x.node.parent === grip) {
         x.node.updateMatrixWorld(true);

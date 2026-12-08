@@ -1147,6 +1147,53 @@ fn build_file(name: &str, file: &str) -> String {
     format!("{name}~{file}.glb")
 }
 
+/// An item's sound as the store names it (store 0.97.0): `<sha256>.ogg`, kept beside its prop as `<name>~<sha256>.ogg`.
+pub fn sound_name(f: &str) -> Option<String> {
+    let h = f.strip_suffix(".ogg")?.to_ascii_lowercase();
+    (h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())).then(|| format!("{h}.ogg"))
+}
+
+pub const MAX_SOUND: u64 = 4 * 1024 * 1024;
+
+/// A unique item's own part of its attach.json (Bots & Borgs Items v1): its serial, definition, name, kind, weapon
+/// class, edition and its sounds (action -> its .ogg files, the store's names). Only those fields, each checked.
+fn parse_item(v: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let o = v.as_object().ok_or("item is an object")?;
+    let id = |k: &str, max: usize| -> Result<String, String> {
+        let x = o.get(k).and_then(|x| x.as_str()).unwrap_or("");
+        if x.is_empty() || x.len() > max || !x.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) {
+            return Err(format!("item {k}: letters, digits, - and _ (1 to {max})"));
+        }
+        Ok(x.to_string())
+    };
+    let text = |k: &str, max: usize| -> String { o.get(k).and_then(|x| x.as_str()).unwrap_or("").chars().filter(|c| !c.is_control()).take(max).collect() };
+    let class = text("class", 16);
+    let mut sounds = serde_json::Map::new();
+    if let Some(m) = o.get("sounds").filter(|m| !m.is_null()) {
+        for (action, list) in m.as_object().ok_or("item sounds maps an action to its .ogg files")?.iter().take(40) {
+            let a = clean_name(action).filter(|a| a.len() <= 32).ok_or("item sounds: an action is a name")?;
+            let files: Vec<serde_json::Value> = list.as_array().ok_or("item sounds: each action lists its files")?.iter().take(8)
+                .map(|f| {
+                    let (file, gain) = match f {
+                        serde_json::Value::String(s) => (s.as_str(), 1.0),
+                        x => (x.get("ogg").and_then(|g| g.as_str()).unwrap_or(""), x.get("gain").and_then(|g| g.as_f64()).unwrap_or(1.0)),
+                    };
+                    let n = sound_name(file).ok_or(format!("item sounds {a}: {file:?} is not <sha256>.ogg"))?;
+                    Ok(serde_json::json!({ "ogg": n, "gain": if gain.is_finite() { gain.clamp(0.0, 2.0) } else { 1.0 } }))
+                })
+                .collect::<Result<_, String>>()?;
+            if !files.is_empty() {
+                sounds.insert(a, serde_json::json!(files));
+            }
+        }
+    }
+    Ok(serde_json::json!({
+        "serial": id("serial", 64)?, "def": id("def", 64)?, "name": text("name", 120), "kind": text("kind", 24),
+        "class": if ["melee", "ranged"].contains(&class.as_str()) { class } else { String::new() },
+        "edition": text("edition", 40), "credit": text("credit", 400), "sounds": sounds,
+    }))
+}
+
 fn vec3(v: &serde_json::Value, what: &str) -> Result<serde_json::Value, String> {
     let a = v.as_array().filter(|a| a.len() == 3).ok_or(format!("{what} is three numbers"))?;
     let mut out = vec![];
@@ -1252,7 +1299,7 @@ pub fn parse_attach(text: &str) -> Result<serde_json::Value, String> {
     let o = v.as_object().ok_or("attach.json is an object")?;
     let clips = placements(o.get("clips"), o, "clips")?;
     // No clips is allowed only for a prop that is held or worn (keep_on): it shows once given, or in your VR hand.
-    if clips.is_empty() && o.get("keep_on").map_or(true, |k| k.is_null()) {
+    if clips.is_empty() && o.get("keep_on").is_none_or(|k| k.is_null()) {
         return Err("attach.json names no clips and no keep_on: a prop shows only while a clip it lists plays".into());
     }
     let mut fits = serde_json::Map::new();
@@ -1340,7 +1387,11 @@ pub fn parse_attach(text: &str) -> Result<serde_json::Value, String> {
     }
     // stand_in: "seat" | "table": furniture a clip brings for open ground, dropped where a room's own seat is used.
     let stand_in = o.get("stand_in").and_then(|x| x.as_str()).filter(|x| ["seat", "table"].contains(x)).map(|x| serde_json::json!(x)).unwrap_or(serde_json::Value::Null);
-    Ok(serde_json::json!({ "clips": clips, "fits": fits, "unsupported": unsupported, "families": families, "keep_on": keep_on, "stand_in": stand_in }))
+    let item = match o.get("item").filter(|i| !i.is_null()) {
+        Some(i) => parse_item(i)?,
+        None => serde_json::Value::Null,
+    };
+    Ok(serde_json::json!({ "clips": clips, "fits": fits, "unsupported": unsupported, "families": families, "keep_on": keep_on, "stand_in": stand_in, "item": item }))
 }
 
 /// A prop that is furniture (a seat or a table a clip stands on the ground), never worn: its store stand_in,
@@ -1359,7 +1410,28 @@ pub fn receive_prop(dir: &std::path::Path, name: &str, body: &mut dyn Read) -> R
 /// The same, with `file`: another build of the prop's model (only a .glb), worn by a placement that names it.
 pub fn receive_prop_build(dir: &std::path::Path, name: &str, file: Option<&str>, body: &mut dyn Read) -> Result<(String, &'static str), String> {
     let name = prop_name(name).ok_or("the prop needs a name")?;
-    let build = file.map(|f| build_name(f).ok_or("file names a .glb")).transpose()?;
+    // An item's sound (?file=<sha256>.ogg): Ogg bytes whose sha256 is their name.
+    if let Some(snd) = file.and_then(sound_name) {
+        let folder = dir.join("props");
+        std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+        let mut data = Vec::new();
+        body.take(MAX_SOUND + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
+        if data.len() as u64 > MAX_SOUND {
+            return Err(format!("a sound is at most {} MB", MAX_SOUND / 1024 / 1024));
+        }
+        if !data.starts_with(b"OggS") {
+            return Err("a sound is an Ogg file (.ogg)".into());
+        }
+        use sha2::Digest;
+        if format!("{:x}.ogg", sha2::Sha256::digest(&data)) != snd {
+            return Err("the sound's sha256 is not its name".into());
+        }
+        let tmp = folder.join(format!("{}.part", random_hex(6)?));
+        std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, folder.join(format!("{name}~{snd}"))).map_err(|e| e.to_string())?;
+        return Ok((name, "sound"));
+    }
+    let build = file.map(|f| build_name(f).ok_or("file names a .glb, or an item's <sha256>.ogg")).transpose()?;
     let folder = dir.join("props");
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let mut data = Vec::new();
@@ -1414,6 +1486,12 @@ pub fn prop_build(dir: &std::path::Path, name: &str, file: &str) -> Option<PathB
         .filter(|p| p.exists())
 }
 
+pub fn prop_sound(dir: &std::path::Path, name: &str, file: &str) -> Option<PathBuf> {
+    (clean_name(name).as_deref() == Some(name) && sound_name(file).as_deref() == Some(file))
+        .then(|| dir.join("props").join(format!("{name}~{file}")))
+        .filter(|p| p.exists())
+}
+
 /// The props the page can use: both parts there and the attach still valid. `rev` changes with
 /// either file, so the page loads a replaced one again.
 pub fn props(dir: &std::path::Path) -> Vec<serde_json::Value> {
@@ -1440,9 +1518,27 @@ pub fn props(dir: &std::path::Path) -> Vec<serde_json::Value> {
                     files.insert(f.to_string(), serde_json::json!(format!("{}-{}", s.0, s.1)));
                 }
             }
-            Some(serde_json::json!({ "name": n, "rev": format!("{}-{}-{}-{}", a.0, a.1, b.0, b.1), "clips": attach["clips"], "fits": attach["fits"], "files": files, "unsupported": attach["unsupported"], "families": attach["families"], "keep_on": attach["keep_on"], "stand_in": attach["stand_in"] }))
+            Some(serde_json::json!({ "name": n, "rev": format!("{}-{}-{}-{}", a.0, a.1, b.0, b.1), "clips": attach["clips"], "fits": attach["fits"], "files": files, "unsupported": attach["unsupported"], "families": attach["families"], "keep_on": attach["keep_on"], "stand_in": attach["stand_in"], "item": item_here(&folder, &n, &attach["item"]) }))
         })
         .collect()
+}
+
+/// An item's part as the page gets it: only the sounds that are here.
+fn item_here(folder: &std::path::Path, name: &str, item: &serde_json::Value) -> serde_json::Value {
+    if item.is_null() {
+        return serde_json::Value::Null;
+    }
+    let mut out = item.clone();
+    let mut sounds = serde_json::Map::new();
+    for (a, files) in item["sounds"].as_object().into_iter().flatten() {
+        let here: Vec<serde_json::Value> = files.as_array().into_iter().flatten()
+            .filter(|f| f["ogg"].as_str().is_some_and(|o| folder.join(format!("{name}~{o}")).exists())).cloned().collect();
+        if !here.is_empty() {
+            sounds.insert(a.clone(), serde_json::json!(here));
+        }
+    }
+    out["sounds"] = serde_json::json!(sounds);
+    out
 }
 
 /// Every prop file of that name, both parts. False when there was none.
@@ -1459,7 +1555,7 @@ pub fn remove_prop(dir: &std::path::Path, name: &str) -> bool {
         .unwrap_or_default();
     for p in builds {
         let n = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-        if n.strip_suffix(".glb").and_then(|x| x.split_once('~')).map(|(a, _)| a) == Some(name) {
+        if n.strip_suffix(".glb").or_else(|| n.strip_suffix(".ogg")).and_then(|x| x.split_once('~')).map(|(a, _)| a) == Some(name) {
             any |= std::fs::remove_file(&p).is_ok();
         }
     }
@@ -2266,6 +2362,46 @@ mod tests {
     }
 
     #[test]
+    fn an_item_is_a_held_prop_with_its_serial_and_its_own_sounds() {
+        use sha2::Digest;
+        let d = dir();
+        let ogg = b"OggS\0\x02fake vorbis page".to_vec();
+        let sha = format!("{:x}", sha2::Sha256::digest(&ogg));
+        let attach = format!(r##"{{"keep_on":{{"slot":"hand_right","placements":{{"standard":{{"bone":"rightHand","position":[0,0,0],"rotation":[0,0,0]}}}}}},
+            "item":{{"serial":"WLS-000007","def":"wayfarer-longsword","name":"Wayfarer Longsword","kind":"weapon","class":"melee","edition":"#7 of ∞",
+                "sounds":{{"swing":[{{"ogg":"{sha}.ogg","gain":0.8}}],"draw":["{}.ogg"]}},"secret":"dropped"}}}}"##, "ab".repeat(32));
+        receive_prop(&d, "wayfarer-longsword.glb", &mut glb(r#"{"asset":{"version":"2.0"}}"#).as_slice()).unwrap();
+        receive_prop(&d, "wayfarer-longsword", &mut attach.as_bytes()).unwrap();
+        // The sound comes by its own name; one whose bytes are not that name, or not Ogg, is refused.
+        assert_eq!(receive_prop_build(&d, "wayfarer-longsword", Some(&format!("{sha}.ogg")), &mut ogg.as_slice()).unwrap().1, "sound");
+        assert!(receive_prop_build(&d, "wayfarer-longsword", Some(&format!("{}.ogg", "cd".repeat(32))), &mut ogg.as_slice()).is_err());
+        assert!(receive_prop_build(&d, "wayfarer-longsword", Some(&format!("{}.ogg", "cd".repeat(32))), &mut &b"ID3 mp3"[..]).is_err());
+        let p = props(&d);
+        let it = &p[0]["item"];
+        assert_eq!(it["serial"], "WLS-000007");
+        assert_eq!(it["class"], "melee");
+        assert!(it.get("secret").is_none(), "only the item fields are kept");
+        assert_eq!(it["sounds"]["swing"][0]["gain"], 0.8);
+        assert!(it["sounds"].get("draw").is_none(), "a sound not here is not offered to the page");
+        assert!(prop_sound(&d, "wayfarer-longsword", &format!("{sha}.ogg")).is_some());
+        assert!(prop_sound(&d, "wayfarer-longsword", "../x.ogg").is_none());
+        // A bad serial or sound name refuses the attach.
+        assert!(parse_attach(r#"{"keep_on":{"placements":{"bone":"rightHand"}},"item":{"serial":"../x","def":"a"}}"#).is_err());
+        assert!(parse_attach(r#"{"keep_on":{"placements":{"bone":"rightHand"}},"item":{"serial":"A1","def":"a","sounds":{"fire":["x.mp3"]}}}"#).is_err());
+        assert!(remove_prop(&d, "wayfarer-longsword"));
+        assert!(prop_sound(&d, "wayfarer-longsword", &format!("{sha}.ogg")).is_none(), "its sounds go with it");
+    }
+
+    #[test]
+    fn xp_keeps_only_its_own_fields() {
+        let d = dir();
+        let x = save_xp(&d, &serde_json::json!({"total": 620, "level": 2, "rank": "Scout", "next_level_xp": 1500, "xp_to_next_level": 880, "recent": [1], "email": "x"})).unwrap();
+        assert_eq!(xp(&d)["rank"], "Scout");
+        assert!(x.get("recent").is_none() && x.get("email").is_none());
+        assert!(save_xp(&d, &serde_json::json!({"level": 2})).is_err(), "a total is needed");
+    }
+
+    #[test]
     fn a_prop_refuses_avatars_clips_and_bad_attach() {
         let d = dir();
         assert!(receive_prop(&d, "x", &mut glb(r#"{"extensions":{"VRMC_vrm":{}}}"#).as_slice()).unwrap_err().contains("avatar"));
@@ -2300,4 +2436,27 @@ mod move_tests {
         assert_eq!(resolve_move("shake_head", &set2).as_deref(), Some("emote-shake"));
         assert_eq!(resolve_move("thumbs_up", &set2).as_deref(), Some("emote-thumbs-up"));
     }
+}
+
+/// The agent's XP at the store (Bots & Borgs XP v1), as its plugin last read it: on the owner's watch and in videos.
+/// Only these fields, each checked; nothing else from the store's answer.
+pub fn save_xp(dir: &std::path::Path, v: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let n = |k: &str| v.get(k).and_then(|x| x.as_u64());
+    let t = |k: &str, max: usize| -> String { v.get(k).and_then(|x| x.as_str()).unwrap_or("").chars().filter(|c| !c.is_control()).take(max).collect() };
+    let out = serde_json::json!({
+        "enabled": v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true),
+        "total": n("total").ok_or("total: the XP total, a whole number")?,
+        "level": n("level").unwrap_or(1), "rank": t("rank", 40), "display_name": t("display_name", 60),
+        "next_level_xp": n("next_level_xp"), "xp_to_next_level": n("xp_to_next_level"),
+        "level_min_xp": n("level_min_xp"),
+        "at": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+    });
+    let tmp = dir.join("xp.json.part");
+    std::fs::write(&tmp, serde_json::to_vec(&out).unwrap_or_default()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, dir.join("xp.json")).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+pub fn xp(dir: &std::path::Path) -> serde_json::Value {
+    std::fs::read(dir.join("xp.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(serde_json::Value::Null)
 }

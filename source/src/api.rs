@@ -299,6 +299,7 @@ fn public_state(app: &App) -> Value {
     v["tempo"] = crate::stage::tempos(&app.data);
     v["fitted_animations"] = json!(store::fitted_clips(&app.data));
     v["props"] = json!(store::props(&app.data));
+    v["xp"] = store::xp(&app.data);
     // What each audience sees now, with the fallbacks applied (roles holds only what is assigned).
     v["role_avatars"] = json!(store::ROLES.iter().map(|r| (r.to_string(), json!(st.role_avatar(r)))).collect::<serde_json::Map<_, _>>());
     v
@@ -611,6 +612,33 @@ fn handle(app: &App, req: tiny_http::Request) {
                     let _ = req.respond(r);
                 }
                 None => err(req, 404, "no such prop"),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/props/") && p.ends_with("/sound") => {
+            let n = p.trim_start_matches("/api/props/").trim_end_matches("/sound");
+            match query_file(&url).and_then(|f| store::prop_sound(&app.data, n, &f)).and_then(|p| std::fs::File::open(p).ok()) {
+                Some(f) => {
+                    // Named by its sha256: the same name is always the same bytes.
+                    let r = with_security(tiny_http::Response::from_file(f))
+                        .with_header(h("Content-Type", "audio/ogg"))
+                        .with_header(h("Cache-Control", "private, max-age=31536000, immutable"));
+                    let _ = req.respond(r);
+                }
+                None => err(req, 404, "no such sound"),
+            }
+        }
+        ("POST", "/agent/v1/xp") => {
+            let mut req = req;
+            let v = match read_json(&mut req) {
+                Ok(v) => v,
+                Err(e) => return err(req, 400, &e),
+            };
+            match store::save_xp(&app.data, &v) {
+                Ok(x) => {
+                    broadcast(app, json!({ "type": "state" }));
+                    send(req, 200, json!({ "ok": true, "xp": x }))
+                }
+                Err(e) => err(req, 400, &e),
             }
         }
         ("DELETE", p) if p.starts_with("/api/props/") || p.starts_with("/agent/v1/props/") => {
@@ -2690,7 +2718,7 @@ mod tests {
         for (m, p) in [
             ("GET", "/api/state"), ("PATCH", "/api/state"), ("POST", "/api/chat"), ("POST", "/api/ask"), ("GET", "/api/chat"),
             ("GET", "/api/sessions"), ("DELETE", "/api/sessions"), ("POST", "/api/password"), ("POST", "/api/avatars"),
-            ("GET", "/api/avatars/x/file"), ("GET", "/api/events"), ("POST", "/api/tts"), ("POST", "/api/client-log"), ("POST", "/api/gesture"), ("POST", "/api/room/reload"), ("GET", "/api/animations/x/file"), ("DELETE", "/api/animations/x"), ("GET", "/api/props/x/file"), ("GET", "/api/sets/x/file"), ("DELETE", "/api/sets/x"), ("POST", "/api/sets"), ("POST", "/api/stage-key"), ("DELETE", "/api/stage-key"), ("DELETE", "/api/props/x"), ("POST", "/api/props"), ("POST", "/api/voice/session"), ("GET", "/api/anything-new"),
+            ("GET", "/api/avatars/x/file"), ("GET", "/api/events"), ("POST", "/api/tts"), ("POST", "/api/client-log"), ("POST", "/api/gesture"), ("POST", "/api/room/reload"), ("GET", "/api/animations/x/file"), ("DELETE", "/api/animations/x"), ("GET", "/api/props/x/file"), ("GET", "/api/props/x/sound"), ("GET", "/api/sets/x/file"), ("DELETE", "/api/sets/x"), ("POST", "/api/sets"), ("POST", "/api/stage-key"), ("DELETE", "/api/stage-key"), ("DELETE", "/api/props/x"), ("POST", "/api/props"), ("POST", "/api/voice/session"), ("GET", "/api/anything-new"),
             ("GET", "/api/render/x"), ("GET", "/api/render/x/audio"), ("POST", "/api/render/x/frame"), ("POST", "/api/render/x/done"), ("POST", "/render/x"),
             ("POST", "/app.js"),
         ] {

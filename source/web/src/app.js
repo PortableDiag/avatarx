@@ -10,6 +10,7 @@ import { Motion, forgetClip, GESTURES, setClipBody, music as music_, POLE_CLIP }
 import { fitState, fitUse } from './fit.js';
 import { StageSet, fitDistance } from './set.js';
 import { Sound, Music } from './sound.js';
+import { ItemSounds } from './items.js';
 import { lighten, capTextures, textureBudget, loadStarted, loadHeld } from './lite.js';
 import { VR } from './vr.js';
 import { Meeting, OwnerBody, THIRD_PERSON } from './meet.js';
@@ -1487,6 +1488,7 @@ function animate() {
   stepWatch(dt);
   stepOwnerWear(dt);
   fx.update(dt);
+  itemSounds.step(dt, heldBlades());
   laserWatch(dt);
   agentAimWatch();
   shooter.update();
@@ -1593,6 +1595,7 @@ function applyState() {
   fillGestures();
   motion?.props.setBody(state.avatars?.find((a) => a.id === vrmId));
   motion?.props.sync(state.props);
+  itemSounds.setProps(state.props);
   wearNow();
   pickIdle();
   fillVoices();
@@ -1836,6 +1839,19 @@ function adventurePoint(p) {
 // Your hands in VR on the room's things: grab, carry, throw, hand to the agent (hands.js).
 // Shots and beams (#4784 305): out of a pistol's muzzle, a laser's emitter, in your hand or the agent's.
 const fx = new Fx({ scene, targets: () => [stageSet.world, vrm?.scene, vr?.world, hands?.room?.()] });
+// A weapon's own sounds (Items v1): every shot from anything held goes through fx.fire, so its fire and casing play there.
+const itemSounds = new ItemSounds(sound, report);
+{ const fire0 = fx.fire.bind(fx); fx.fire = (o) => { const ok = fire0(o); if (ok) itemSounds.fired(o); return ok; }; }
+window.__itemSounds = () => itemSounds.played.slice();
+window.__itemFire = (n) => { const h = motion?.props?.held.get(n); return h?.obj && h.frame?.visible ? fx.fire(h.obj) : null; };
+// Blades held and showing: yours in VR, the agent's worn one and one handed to it.
+function heldBlades() {
+  if (!itemSounds.items.size) return [];
+  const out = [...(hands?.held?.values?.() || [])].map((h) => ({ obj: h.node, who: 'owner' }));
+  for (const a of hands?.agentHolds?.values?.() || []) out.push({ obj: a.x.node, who: 'agent' });
+  for (const p of motion?.props?.list || []) { const h = p.item && motion.props.held.get(p.name); if (h?.frame?.visible) out.push({ obj: h.obj, who: 'agent' }); }
+  return out;
+}
 window.__fx = () => fx.snapshot();
 window.__fxLayer = fx;  // for the tests
 window.__fxMesh = THREE.Mesh;
@@ -2316,10 +2332,31 @@ function openWatchMenu() {
   watchMenuTo([
     { label: `Notifications${watch.unread ? ` (${watch.unread})` : ''}`, fn: () => watchMenuTo(noticeMenu()) },
     ...watchTiles,
+    ...itemTiles(),
     { label: 'Watch settings', fn: () => watchMenuTo(watchSettingsMenu()) },
     { label: 'Close', fn: () => watchMenuTo(null) },
   ]);
 }
+// The agent's XP and its weapons (Bots & Borgs Items and XP v1), on the watch.
+function itemTiles() {
+  const out = [], x = state?.xp, items = (state?.props || []).filter((p) => p.item);
+  if (x && x.enabled !== false) out.push({ label: `XP: level ${x.level}${x.rank ? ` ${x.rank}` : ''}`, caption: `${x.total} XP${x.xp_to_next_level != null ? ` · ${x.xp_to_next_level} to the next level` : ''}`, fn: () => {} });
+  if (items.length) out.push({ label: `Weapons (${items.length})`, fn: () => watchMenuTo(weaponsMenu()) });
+  return out;
+}
+function weaponsMenu() {
+  const items = (state?.props || []).filter((p) => p.item).slice(0, 6);
+  return [...items.map((p) => ({ label: propLabel(p), caption: p.item.serial, fn: () => watchMenuTo(weaponMenu(p)) })), { label: 'Back', fn: openWatchMenu }];
+}
+function weaponMenu(p) {
+  const on = (state?.worn || []).includes(p.name), hand = vr?.lastHand === 0 ? 1 : 0;
+  return [
+    { label: 'In my hand', fn: () => { spawnProp(p, hand, vr.gripOf(hand)); watchMenuTo(null); } },
+    { label: on ? 'Agent puts it away' : 'Agent holds it', fn: () => api('POST', '/api/wear', { prop: p.name, off: on }).then(() => watchMenuTo(weaponsMenu())).catch((e) => report('wear', e.message)) },
+    { label: 'Back', fn: () => watchMenuTo(weaponsMenu()) },
+  ];
+}
+window.__watchItems = () => itemTiles().map((t) => t.label);
 const when = (t) => { const s = Math.max(0, Date.now() / 1000 - t); return s < 60 ? 'now' : s < 3600 ? `${Math.round(s / 60)} min ago` : s < 86400 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} d ago`; };
 function noticeMenu() {
   const back = { label: 'Back', fn: openWatchMenu };
@@ -2409,7 +2446,7 @@ function thingsMenu(page = 0) {
   const into = (fn) => () => fn(vr.lastHand ?? 1, vr.gripOf(vr.lastHand ?? 1));
   const items = [
     ...(page === 0 ? TOYS.map((t) => ({ label: t.label, fn: into((i, grip) => { const toy = makeToy(t.id, toyCtx); if (toy) hands.spawn(i, grip, toy.obj, toy.label, toy); }) })) : []),
-    ...props.slice(page * per, page * per + per).map((p) => ({ label: p.name.replace(/[_-]+/g, ' '), fn: into((i, grip) => spawnProp(p, i, grip)) })),
+    ...props.slice(page * per, page * per + per).map((p) => ({ label: propLabel(p), fn: into((i, grip) => spawnProp(p, i, grip)) })),
     ...(page === 0 ? [{ label: 'You', fn: () => { vrMenu = { items: youMenu() }; vr.lastDrawn = ''; } }] : []),
     ...(page === 0 ? [{ label: 'Photos', fn: () => { vrMenu = { items: capturesMenu('things') }; vr.lastDrawn = ''; } }, { label: 'Bodies', fn: () => { vrMenu = { items: bodiesMenu() }; vr.lastDrawn = ''; } }] : []),
     ...(pages > 1 ? [{ label: 'More', fn: () => { vrMenu = { items: thingsMenu((page + 1) % pages) }; vr.lastDrawn = ''; } }] : []),
@@ -2418,8 +2455,14 @@ function thingsMenu(page = 0) {
   ];
   return items;
 }
+// An item by its own name and edition ("Wayfarer Longsword #7 of ∞"); any other prop by its name.
+function propLabel(p) { return p.item ? `${p.item.name || p.name}${p.item.edition ? ` ${p.item.edition}` : ''}` : p.name.replace(/[_-]+/g, ' '); }
 function spawnProp(p, i, grip) {
-  loadModel(p.name, p.rev).then((m) => hands.spawn(i, grip, m.root.clone(true), p.name.replace(/[_-]+/g, ' '), null, p.name)).catch((e) => report('prop_failed', `${p.name}: ${e.message}`));
+  loadModel(p.name, p.rev).then((m) => {
+    const obj = m.root.clone(true);
+    if (p.item) obj.userData.item = p.item.class || 'item';
+    if (hands.spawn(i, grip, obj, propLabel(p), null, p.name) && p.item) itemSounds.play(p.name, ['draw', 'equip']);
+  }).catch((e) => report('prop_failed', `${p.name}: ${e.message}`));
 }
 function clearInk() { const dead = []; hands.room().traverse((o) => { if (o.userData.ink) dead.push(o); }); for (const o of dead) { o.parent.remove(o); o.geometry.dispose(); o.material.dispose(); } }
 window.__vrMenuClear = () => { vrMenu = null; if (vr) vr.lastDrawn = ""; };
@@ -2463,6 +2506,7 @@ function wearNow() {
   const before = wornSeen;
   wornSeen = now;
   if (!before || !motion) return;
+  itemSounds.wornChanged(before, now);
   const has = (c) => c && (state.animations || []).find((a) => a === c || a === `bnb-${c}`);
   const keep = (n) => (state.props || []).find((p) => p.name === n)?.keep_on || {};
   for (const n of now.filter((x) => !before.includes(x))) { const c = has(keep(n).put_on); if (c) playGesture(c); }

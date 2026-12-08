@@ -42,6 +42,12 @@ export class Sound {
     return this.ctx.state !== 'closed';
   }
 
+  /** Where short sounds (an item's shot, a blade's swing) play: one node to the speakers, which a video's mix hears too. */
+  sfx() {
+    if (!this.sfxNode && this.start()) { this.sfxNode = this.ctx.createGain(); this.sfxNode.connect(this.ctx.destination); }
+    return this.sfxNode;
+  }
+
   /** Route an element through the graph (it still plays as before) and let the analyser hear it. */
   hear(el) {
     if (!el || !this.start()) return false;
@@ -67,6 +73,7 @@ export class Sound {
       try { const s = this.ctx.createMediaElementSource(el); s.connect(this.ctx.destination); this.srcs.set(el, s); } catch { /* not tappable */ }
     }
     for (const s of this.srcs.values()) { s.connect(out); hooked.push(s); }
+    if (this.sfx()) { this.sfxNode.connect(out); hooked.push(this.sfxNode); }
     for (const st of streams) {
       if (!st?.getAudioTracks?.().length) continue;
       try { const s = this.ctx.createMediaStreamSource(st); s.connect(out); hooked.push(s); } catch { /* ended */ }

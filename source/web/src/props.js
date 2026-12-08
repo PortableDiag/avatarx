@@ -19,6 +19,7 @@ export function loadModel(name, rev, file = null) {
       const root = g.scene || g.scenes?.[0];
       if (!root) throw new Error('no scene in the model');
       root.traverse((o) => { o.frustumCulled = false; });
+      root.userData.prop = name;  // which prop a clone of it is (an item's sounds, items.js)
       return { root, animations: g.animations || [] };
     }).catch((err) => { cache.delete(key); throw err; }));
   }
@@ -239,6 +240,9 @@ export class Props {
 
   // active: the clips driving the body now, the one that shows most first ([{name, weight}]).
   update(active, dt = 0) {
+    // A hand holding a worn item (a weapon, #4784): another prop's clip placement on that hand stays away, so a
+    // blaster clip plays with the pistol in hand, not a second gun beside it.
+    const itemHands = new Set(this.list.filter((p) => p.item && this.worn.includes(p.name)).map((p) => this.wornAt(p)?.bone).filter((b) => b && b !== 'floor'));
     for (const p of this.list) {
       const base = this.held.get(p.name);
       if (!base?.frame) continue;
@@ -259,6 +263,7 @@ export class Props {
         // A hand already holding something (a room's cocoa mug handed over, #4784 291): the clip's own copy stays away,
         // and the clip plays with what is in the hand.
         if (at && at.bone !== 'floor' && this.handFull?.(at.bone)) at = null;
+        if (at && itemHands.has(at.bone) && !(p.item && this.worn.includes(p.name))) at = null;
         // show: [on, off] seconds into the clip: only then (a hand closing on it in an -in clip, opening in -out).
         if (at && Array.isArray(at.show) && typeof a.t === 'number' && (a.t < at.show[0] || a.t > at.show[1])) at = null;
         if (at) { by = a; break; }
