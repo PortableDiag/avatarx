@@ -552,7 +552,7 @@ export class Motion {
     const at = this.poleAt.get(name);
     if (at) this.pole.position.set(at[0], 1.5, at[1]);
     this.clip = { sample: sampler(clip, this.vrm.scene), fresh: true, t: 0, duration: clip.duration, total: clip.duration * Math.max(1, Math.ceil((seconds || 0) / (clip.duration || 1) - 1e-3)), name, pole: !!at,
-      hold: !!opts.hold, onEnd: opts.onEnd || null, upper: !!this.upperOnly?.(name) };
+      hold: !!opts.hold, onEnd: opts.onEnd || null, upper: !!this.upperOnly?.(name), cut: !!opts.cut };
     this.gesture = null;
     this.fidget = null;  // a fidget begun just before would otherwise play over the clip
   }
@@ -607,7 +607,9 @@ export class Motion {
       if (c.fresh) c.fresh = false; else c.t += dt * inTime.rate;  // its first frame starts at 0: the frame that prepared it was long
       const ending = c.t >= c.total;
       // A held clip shows fully to its last frame; on the frame it ends, the body is handed back at once (onEnd).
-      const w = c.hold ? (ending ? 0 : smooth(c.t / 0.5)) : smooth(c.t / 0.5) * smooth((c.total - c.t) / 0.6);
+      // opts.cut: taken over from a clip that ended in the same pose (a shot, then its aim): no fade in from the rest pose.
+      const fin = c.cut ? 1 : smooth(c.t / 0.5);
+      const w = c.hold ? (ending ? 0 : fin) : fin * smooth((c.total - c.t) / 0.6);
       const keep = [];
       for (const b of Object.keys(this.hum?.humanBones || {})) {
         const n = this.node(b);
@@ -627,7 +629,8 @@ export class Motion {
         try { c.onEnd?.(); } catch (err) { /* whoever moves the body never stops it */ }
       }
     }
-    const clipWeight = !this.clip ? 0 : this.clip.hold ? smooth(this.clip.t / 0.5) : smooth(this.clip.t / 0.5) * smooth((this.clip.total - this.clip.t) / 0.6);
+    const fin = !this.clip ? 0 : this.clip.cut ? 1 : smooth(this.clip.t / 0.5);
+    const clipWeight = !this.clip ? 0 : this.clip.hold ? fin : fin * smooth((this.clip.total - this.clip.t) / 0.6);
     // Props follow whichever clip shows most: a clip, else the talk loop, else the standing loop.
     // A video (propsClipOnly) shows a prop only with its own move: a loop fading in at the end of a
     // spoken line made the mic pop in for a moment (owner, 2026-11-15).

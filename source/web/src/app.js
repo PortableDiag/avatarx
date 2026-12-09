@@ -3519,6 +3519,9 @@ function lensCam() {
 }
 window.__lens = () => ({ wanted: lensWanted, found: !!lensCam() });
 
+const WEAPON_CLIP = /^(weapon-.+-(?:standing|crouching|prone|walking-aim))-[\w-]+$/;
+const WEAPON_ONCE = /^weapon-.*-(fire|auto|reload|draw|holster|fire_start|fire_end|strike[\w-]*|slash[\w-]*|block)$/;
+
 async function renderMain() {
   document.body.classList.add('render');
   const done = (error) => fetch(`/api/render/${RENDER}/done`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ error: error || '' }) });
@@ -3578,8 +3581,20 @@ async function renderMain() {
     }
     for (let i = 0; i < Math.round(job.fps * 0.3); i++) await frame();
     let seconds;
+    // A weapon in a spoken video stays in hand for the whole line (2026-12-08: the gun showed for a second of a
+    // ten-second line, then the standing loop took it away). Its hold clips (idle, aim) repeat; a one-shot (fire,
+    // reload, draw: "shoot at the camera") plays once, then its stance's aim holds the gun up, pointed ahead.
+    const weapon = WEAPON_CLIP.exec(job.name);
+    const lineSecs = lineLevels ? lineLevels.length / job.fps : 0;
     if (GESTURES[job.name]) { motion.play(job.name); seconds = GESTURES[job.name].seconds; }
-    else { await motion.playClip(job.name); seconds = motion.clip?.duration || 2; }
+    else if (weapon && lineSecs && !WEAPON_ONCE.test(job.name)) { await motion.playClip(job.name, lineSecs); seconds = motion.clip?.duration || 2; }
+    else if (weapon && lineSecs) {
+      const aim = `${weapon[1]}-aim`;
+      let then = null;
+      try { await motion.boneClip(aim); then = aim; } catch { /* no aim clip: it ends in the standing loop */ }
+      await motion.playClip(job.name, 0, then ? { hold: true, onEnd: () => motion.playClip(then, lineSecs, { cut: true }) } : {});
+      seconds = motion.clip?.duration || 2;
+    } else { await motion.playClip(job.name); seconds = motion.clip?.duration || 2; }
     // With a spoken line the video lasts as long as the line and no longer (the owner, 2026-11-15: past
     // the words it is only a body moving, mouth shut): a longer move is cut, a shorter one ends in the
     // standing loop. Without one, the move's own length.
