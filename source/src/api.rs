@@ -2742,6 +2742,8 @@ fn voice_session_for(app: &App, req: tiny_http::Request, note: Option<String>) {
         // In a meeting the page hears the owner once and hands each agent text: no agent listens on its own.
         body["session"]["audio"]["input"]["turn_detection"] = Value::Null;
     }
+    // The page swaps the instructions for a round's combat mode and back (session.update): it needs the whole text.
+    let instructions = body["session"]["instructions"].as_str().unwrap_or("").to_string();
     let r = ureq::post("https://api.openai.com/v1/realtime/client_secrets")
         .timeout(Duration::from_secs(20))
         .set("Authorization", &format!("Bearer {key}"))
@@ -2754,7 +2756,7 @@ fn voice_session_for(app: &App, req: tiny_http::Request, note: Option<String>) {
                     return err(req, 502, "OpenAI sent no session key");
                 }
                 log("voice session", &format!("voice={voice} model={model}"));
-                send(req, 200, json!({ "value": value, "model": model }))
+                send(req, 200, json!({ "value": value, "model": model, "instructions": instructions }))
             }
             Err(e) => err(req, 502, &e.to_string()),
         },

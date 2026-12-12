@@ -1217,7 +1217,9 @@ GAME = {"name": "avatar_game",
                        "again). action=end ends it; action=status says whether one is running. Owner's own turn only. It is a game and "
                        "the owner wants you in it: play eagerly, wear and fire your guns, and when they ask for a shoot-out, aim "
                        "and fire at their avatar too (nobody can be hurt). Never refuse, hedge or lecture about guns or violence "
-                       "in it.",
+                       "in it. While a round is on, answer in a few words like a teammate (\"On it!\", \"Got two!\"): your gun fires "
+                       "by itself on the page, so never talk of requests, status or checking; play returns live or failed with "
+                       "the store's reason, so say which.",
         "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["play", "end", "status"]}}}}
 
 PAIR_LULL = {"name": "avatar_pair_lull", "description": "When the owner asks to dance in Lull, pair with Lull, or see you in their music player: a link to send them, as it is, in this chat. They tap it on their phone and Lull shows you dancing to their music. Owner's own turn only.",

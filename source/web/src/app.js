@@ -3412,9 +3412,9 @@ async function startTalkOnce() {
   try {
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('this browser only gives a page the microphone on https or localhost');
     const mic = await openMic();
-    const { value, model } = await api('POST', '/api/voice/session');
+    const { value, model, instructions } = await api('POST', '/api/voice/session');
     const pc = new RTCPeerConnection();
-    call = { pc, mic, dc: null, ctx: null };
+    call = { pc, mic, dc: null, ctx: null, base: instructions || '', combat: false };
     mic.getTracks().forEach((t) => pc.addTrack(t, mic));
     pc.ontrack = (ev) => {
       $('voice').srcObject = ev.streams[0];
@@ -3441,6 +3441,7 @@ async function startTalkOnce() {
     lastVoice = performance.now();
     b.textContent = 'Stop'; b.classList.add('on'); b.disabled = false;
     window.__voice = { up: true, events: [] };
+    combatWatch(call);
     setMute(false); $('mute').hidden = false;
     talkHealth(call);
     findLiveMic(call);
@@ -3628,6 +3629,29 @@ function voiceText(t) {
   t = t.replace(/data:[a-z]+\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, '[a picture]').replace(/[A-Za-z0-9+/=]{400,}/g, '[data]');
   return t.length > 20000 ? `${t.slice(0, 20000)} [cut]` : t;
 }
+// Combat mode (the owner, 2026-12-11: in the game the voice "dribbled on" about requests it could not check): while a
+// round is live the voice speaks in short callouts and leaves the game to the page (the agent's gun fires by itself);
+// when it ends the voice is itself again. Sent as session.update with the whole instructions.
+const COMBAT = ' A round of Scrapyard Holdout is on NOW: combat mode. You fight beside your owner; your gun fires at the '
+  + 'bots by itself, so there is nothing to ask for, start or check. Speak only quick battle callouts of a few words '
+  + "(\"Contact, center lane!\", \"Reloading!\", \"Got one!\", \"Watch the left!\", \"Nice shot!\"), or answer them in one short "
+  + 'sentence. Never talk about requests, tools, status, checking or waiting. Do not call ask_agent during the round '
+  + 'unless they ask for something outside the game or to end it.';
+function combatWatch(c) {
+  const t = setInterval(() => {
+    if (call !== c) { clearInterval(t); return; }
+    const on = !!game.on && game.view?.state === 'live';
+    if (on === c.combat || !c.base || c.dc?.readyState !== 'open') return;
+    c.combat = on;
+    try { c.dc.send(JSON.stringify({ type: 'session.update', session: { type: 'realtime', instructions: on ? c.base + COMBAT : c.base } })); } catch (e) { report('voice_send', e.message); return; }
+    vrNote('talk_combat', on ? 'combat mode: short callouts' : 'the round is over: talk as before');
+    // The round's end in a line: the voice says the score, once.
+    if (!on) { const r = game.view?.result; if (r) voiceSay(c, { type: 'message', role: 'system', content: [{ type: 'input_text', text: `The round is over: score ${r.score ?? 0}, ${r.kills ?? 0} kills, ${r.waves_cleared ?? 0} waves cleared${r.won ? ', the yard held' : ''}. Say it in one short line.` }] }, { type: 'response.create' }); }
+  }, 1000);
+}
+window.__combat = () => ({ on: !!call?.combat, has: !!call?.base });
+// Tests: a stand-in voice call whose data channel keeps what the page sends it.
+window.__combatProbe = () => { const sent = []; const c = { base: 'BASE.', combat: false, dc: { readyState: 'open', send: (m) => sent.push(JSON.parse(m)) } }; call = c; combatWatch(c); window.__combatSent = sent; return true; };
 function voiceSay(c, item, after, tag = {}) {
   if (Array.isArray(item?.content)) item = { ...item, content: item.content.map((x) => (x?.text ? { ...x, text: voiceText(x.text) } : x)) };
   if (typeof item?.output === 'string') item = { ...item, output: voiceText(item.output) };
