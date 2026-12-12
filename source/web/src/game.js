@@ -215,6 +215,9 @@ export class Game {
     this.rules = rules; this.limits = g.limits || {};
     this.armor = s.combat_rules?.armor_classes || {};
     this.enemyTypes = new Map((g.enemies || []).map((e) => [e.type, e]));
+    // Every enemy's model from the start (the owner, 2026-12-11: some looked frozen): fetched only when the first of a
+    // type came on, each showed as its plain stand-in for the 7-9 MB download, gliding with nothing moving.
+    for (const e of g.enemies || []) loadAsset(e.asset)?.catch(() => {});
     this.paths = new Map((arena.paths || []).map((p) => [p.id, p.waypoints || []]));
     this.standY = num(arena.stand?.pos?.[1], 6);
     this.towerHp = num(g.tower?.hp, 1000);
