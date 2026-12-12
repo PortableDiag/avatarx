@@ -197,6 +197,7 @@ export class Game {
   }
 
   finished(v) {
+    this.h.agentAim?.(null, true);  // the round over: it stops aiming, turns back, its idle returns
     const r = v.result || {};
     const xp = (r.shooters || []).map((s) => s.xp).filter((x) => x != null).reduce((a, b) => a + b, 0);
     this.h.note?.(v.error ? `Game over. The store did not record it: ${v.error}`
@@ -241,6 +242,7 @@ export class Game {
   }
 
   stop(quiet) {
+    this.h.agentAim?.(null, true);
     if (this.arena) { this.arena.removeFromParent(); this.arena.traverse((o) => { o.geometry?.dispose?.(); }); this.arena = null; }
     if (this.on) this.h.setWorld?.(false);
     this.on = false;
@@ -307,7 +309,7 @@ export class Game {
     g.inMag += rounds; g.total += rounds;
     const origin = this.toArena(atWorld), dir = this.toArena(dirWorld, true).normalize();
     const e = this.push('shot', { serial, rounds, origin: v3(origin), dir: v3(dir) }, t);
-    const shot = { seq: e.seq, t, serial, origin, dir, hits: 0, rounds, gun: g };
+    const shot = { seq: e.seq, t, serial, origin, dir, hits: 0, rounds, gun: g, agent: agent || !!this.agentShooting };
     this.shots.set(e.seq, shot);
     this.stats.counted++;
     if (ray) this.rayHit(shot);
@@ -365,6 +367,7 @@ export class Game {
 
   hit(shot, b, part, point, t = this.now()) {
     if (shot.refused) return;
+    if (!shot.agent) b.ownerAt = t;  // the owner's target: the agent covers the others
     if (t > shot.t + num(this.limits.max_flight_ms, 6000)) return;
     const per = shot.gun.multi_hit ? num(this.limits.splash_max_hits, 8) : 1;
     if (shot.hits >= shot.rounds * per) return;
@@ -484,24 +487,37 @@ export class Game {
     return other ? { serial: other.serial, obj: a.obj } : null;
   }
 
+  // The agent's target (the owner, 2026-12-11: like a teammate, not a turret on the nearest bot): in range, the bot
+  // nearest the tower first (one at the tower before all), a boss over the rest at the same reach; the bot the owner
+  // hit in the last 1.5 s is theirs while another is there to cover.
+  agentTarget(t, from, range) {
+    const cands = [];
+    for (const b of this.bots) {
+      if (!this.alive(b, t)) continue;
+      const p = this.botPos(b, t);
+      if (p.distanceTo(from) > range) continue;
+      const toTower = Math.hypot(p.x, p.z);
+      cands.push({ b, p, d: toTower, score: (b.arrived ? -1000 : toTower) - (b.type.boss ? 8 : 0), owners: t - (b.ownerAt ?? -1e9) < 1500 });
+    }
+    cands.sort((x, y) => x.score - y.score);
+    return cands.find((c) => !c.owners) || cands[0] || null;
+  }
+
   agentStep(t) {
     if (!this.arena) return;  // the yard not built yet, or already gone
     const a = this.agentGunNow(t);
     if (!a) return;
     const g = this.armed.get(a.serial);
+    // Its target every frame, so the body turns smoothly; it fires at its gun's pace.
+    const from = new THREE.Vector3(0, this.standY + 1.4, 0.25);
+    const best = this.agentTarget(t, from, num(g.range_m, 100));
+    this.h.agentAim?.(best ? this.arena.localToWorld(best.p.clone().setY(best.p.y + 1)) : null);
     if (t < (this.agentNext || 0)) return;
     if (t < g.reloadUntil + num(this.limits.timing_slack_ms, 150) || (g.reloadSeq && !g.reloadHeard && t < g.reloadUntil + 4000)) return;
     if (g.magazine != null && g.inMag >= g.magazine) {
       this.agentShooting = true;
       try { this.reload(a.serial); this.h.wfx?.reload?.(a.obj); } finally { this.agentShooting = false; }
       this.agentNext = t + num(g.reload_s, 2) * 1000 + 200; return;
-    }
-    const from = new THREE.Vector3(0, this.standY + 1.4, 0.25);
-    let best = null;
-    for (const b of this.bots) {
-      if (!this.alive(b, t)) continue;
-      const p = this.botPos(b, t), d = p.distanceTo(from);
-      if (d <= num(g.range_m, 100) && (!best || d < best.d)) best = { b, p, d };
     }
     if (!best) return;
     this.agentNext = t + 2000 / Math.max(num(g.rate, 1), 0.1);

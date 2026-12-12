@@ -171,7 +171,9 @@ let vrmDetail = '', twin = null, twinFor = '';
 const OWNER_ONLY = 9, CAMERA_ONLY = 10;
 function detailWanted(id) {
   const a = state?.avatars?.find((x) => x.id === id);
-  return !RENDER && state?.adult_view && a?.detail ? a.detail : '';
+  // The owner's own page, and a video or still made for him (the owner, 2026-12-11: every picture or video he or the
+  // agent takes for him shows the detail body; only one made for others, or asked plain, shows the plain one).
+  return (!RENDER || renderJob?.detail) && state?.adult_view && a?.detail ? a.detail : '';
 }
 let loading = 0;
 let framing = { y: 1.3, dist: 2.2 };
@@ -1351,6 +1353,7 @@ function detailToCamera(on) {
   vrm.scene.traverse((o) => (on ? o.layers.enable(CAMERA_ONLY) : o.layers.disable(CAMERA_ONLY)));
   if (twin) twin.scene.visible = !on;
 }
+window.__eyeHides = () => { const c = viewCamera(), b = ownerBody?.vrm?.scene; if (!c.userData.eye || !b) return { eye: !!c.userData.eye, body: !!b }; const u = shooter.hideOwnHead(); const hid = !b.visible; u?.(); return { eye: true, body: true, hid, back: b.visible }; };
 window.__ownerPhoto = async () => { const r = await shooter.photo(camera, { by: 'owner' }); return r.meta; };
 // Before a photo or a video frame: the twin takes the detail body's place, pose and face.
 window.__twinAt = () => { if (!twin || !vrm) return null; const w = (v, b) => v.humanoid.getNormalizedBoneNode(b).getWorldPosition(new THREE.Vector3()).toArray().map((x) => +x.toFixed(2)); return { twin: [...w(twin, "rightHand"), ...w(twin, "hips")], body: [...w(vrm, "rightHand"), ...w(vrm, "hips")] }; };
@@ -1415,7 +1418,7 @@ async function loadAvatar(id) {
     v.scene.traverse((o) => { o.frustumCulled = false; });
     window.__openShells = closeOpenShells(v);  // an open garment drawn on both sides (#4784 20)
     // The detail body is for the owner's eyes only: no photo or video camera sees it (they see the twin).
-    if (vrmDetail) { v.scene.traverse((o) => o.layers.set(OWNER_ONLY)); loadTwin(id); }
+    if (vrmDetail) { v.scene.traverse((o) => o.layers.set(OWNER_ONLY)); if (!RENDER) loadTwin(id); }
     scene.add(v.scene);
     vrm = v;
     // A lent body may carry the owner's saved look (colours, shape keys) from his locker.
@@ -1454,6 +1457,8 @@ async function loadAvatar(id) {
     $('load-note').hidden = true;
     if (!RENDER) setTimeout(() => { if (vrmId === id) loadHeld(id, failed); }, 30000);
     wirePuppet(id);
+    // Which file this body drew (the owner, 2026-12-11: the detail body seemed not to be used), in the page's log.
+    if (!RENDER) report('avatar_loaded', `${id}: ${vrmDetail ? 'detail' : detailWanted(id) ? 'plain (the detail file was refused)' : state?.adult_view ? 'plain (this body has no detail file)' : 'plain'}${failed ? `, lightened ${failed}x after a crash` : ''}`);
     window.__avatar = { ready: true, id, presets: [...presets], lookAt: !!v.lookAt, look: { colors: wornLook.colors, morphs: wornLook.morphs, pieces: wornLook.pieces, hidden: wornLook.hidden } };
 
   } catch (err) {
@@ -1911,6 +1916,9 @@ const game = new Game({
   setWorld: (on) => gameWorld(on),
   place: () => gamePlace(),
   unplace: () => gameUnplace(),
+  // The agent faces and aims at its target while it fights (the owner, 2026-12-11): its body turns to the bot, and the
+  // worn gun's own fitted aim clip (the store's, per body) loops; done, it turns back and its idle returns.
+  agentAim: (at, done) => gameAimAt(at, done),
   agentGun: () => {
     for (const name of state?.worn || []) {
       const it = itemSounds.itemOf(name), h = motion?.props?.held.get(name);
@@ -1920,6 +1928,35 @@ const game = new Game({
   },
 });
 window.__gameObj = game;
+let gameAim = null;  // {yaw, clip}: what the agent's body is doing in the round
+function gameAimAt(at, done) {
+  if (!vrm || !motion) return;
+  if (!at) {
+    if (done && gameAim) { gameAim = null; faceTo(0); pickIdle(); }
+    return;
+  }
+  const me = vrm.scene.getWorldPosition(new THREE.Vector3());
+  const parentYaw = vrm.scene.parent ? new THREE.Euler().setFromQuaternion(vrm.scene.parent.getWorldQuaternion(new THREE.Quaternion()), 'YXZ').y : 0;
+  const yaw = Math.atan2(at.x - me.x, at.z - me.z) - parentYaw;
+  if (!gameAim) {
+    gameAim = { yaw };
+    // The worn gun's aim clip, fitted to this body, as the idle for the round.
+    const worn = (state?.worn || []).find((n) => itemSounds.itemOf(n)?.serial);
+    const p = (state?.props || []).find((x) => x.name === worn);
+    const c = p?.item?.handling?.['standing-aim']?.clip;
+    if (c && (state?.animations || []).includes(c) && !refused(c)) motion.useIdle(c).catch((e) => report('game_aim', e.message));
+  }
+  gameAim.yaw = yaw;
+  faceTo(yaw);
+}
+// Turn the body toward a yaw, eased (a new aim retargets it).
+function faceTo(want) {
+  const v = vrm?.scene; if (!v) return;
+  const from = v.rotation.y, d = Math.atan2(Math.sin(want - from), Math.cos(want - from));
+  if (Math.abs(d) < 0.02) return;
+  v.rotation.y = from + d * 0.12;  // a frame's share: about a quarter second to come round
+}
+window.__gameAim = () => (gameAim ? { yaw: +gameAim.yaw.toFixed(3), body: +vrm.scene.rotation.y.toFixed(3), idle: motion?.idleName } : null);
 window.__gameRay = THREE.Raycaster;  // tests: rays into the game's scene
 window.__gameSnap = () => game.snapshot();
 const gameSerial = (wd) => wd?.item?.serial;
@@ -2123,6 +2160,12 @@ const shooter = new Shooter({
   renderer, scene,
   far: () => viewFar(),
   prep: (own) => (own ? detailToCamera(true) : poseTwin()),
+  // His eyes see none of his own body (2026-12-05), and a photo from his eyes is what he sees.
+  hideOwnHead: () => {
+    const o = ownerBody?.vrm?.scene; if (!o || !o.visible) return null;
+    o.visible = false;
+    return () => { o.visible = true; };
+  },
   after: (own) => own && detailToCamera(false),
   // A video's sound: the room (ambience, music, a film that may be tapped), the agent's voice, your mic.
   audio: () => sound.mix([ambience, ...(music.el.dataset.tapped ? [music.el] : []), ...(film.el.src && !film.el.crossOrigin ? [film.el] : [])], [$('voice').srcObject, call?.mic,
@@ -2278,6 +2321,7 @@ function viewCamera() {
   const xc = renderer.xr.getCamera(), eye = xc.cameras?.[0] || xc;
   const c = new THREE.PerspectiveCamera(70, 4 / 3, 0.05, 200);
   eye.matrixWorld.decompose(c.position, c.quaternion, c.scale); c.scale.set(1, 1, 1);
+  c.userData.eye = true;  // at his eyes: his own head is left out of the picture
   return c;
 }
 // "A photo of us" (the owner's ask, 2026-12-05): a camera out in front of the owner and the agent, far enough to have
@@ -2343,7 +2387,7 @@ window.__usPose = () => { const p = usPose(); if (!p) return null; p.restore(); 
 window.__usCamera = () => { const c = usCamera(); const r = (v) => v.toArray().map((x) => +x.toFixed(3)); return c && { at: r(c.position), ...c.userData.why }; };
 // The agent's ask for a photo or a video (avatar_capture take): from the view shown now, kept with its ask's id.
 async function captureFor(e) {
-  const meta = { by: 'agent', request: e.request };
+  const meta = { by: 'agent', request: e.request, ...(e.plain ? { plain: true } : {}) };
   if (e.kind === 'ink') { const ink = inkShot(); await shooter.photo(ink?.cam || viewCamera(), meta, ink?.scene); return; }
   vrNote('capture', `${e.kind}${e.frame === 'us' ? ' of you both' : ''} for the agent`);
   if (e.kind === 'clip') {
@@ -3301,6 +3345,7 @@ $('say').addEventListener('submit', async (e) => {
 const VOICE_IDLE_MS = 5 * 60 * 1000;
 let lastVoice = 0;
 setInterval(() => {
+  if (call && game.on && game.view?.state === 'live') lastVoice = performance.now();  // a round is not quiet: the callouts stay on
   if (call && performance.now() - lastVoice > (window.__voiceIdleMs || VOICE_IDLE_MS)) stopTalk('Talk ended after five quiet minutes.');
 }, 1000);
 
@@ -3640,7 +3685,7 @@ const COMBAT = ' A round of Scrapyard Holdout is on NOW: combat mode. You fight 
 function combatWatch(c) {
   const t = setInterval(() => {
     if (call !== c) { clearInterval(t); return; }
-    const on = !!game.on && game.view?.state === 'live';
+    const on = !!game.on && ['live', 'ending'].includes(game.view?.state);  // off once the result is in (its score is said)
     if (on === c.combat || !c.base || c.dc?.readyState !== 'open') return;
     c.combat = on;
     try { c.dc.send(JSON.stringify({ type: 'session.update', session: { type: 'realtime', instructions: on ? c.base + COMBAT : c.base } })); } catch (e) { report('voice_send', e.message); return; }
@@ -3651,7 +3696,7 @@ function combatWatch(c) {
 }
 window.__combat = () => ({ on: !!call?.combat, has: !!call?.base });
 // Tests: a stand-in voice call whose data channel keeps what the page sends it.
-window.__combatProbe = () => { const sent = []; const c = { base: 'BASE.', combat: false, dc: { readyState: 'open', send: (m) => sent.push(JSON.parse(m)) } }; call = c; combatWatch(c); window.__combatSent = sent; return true; };
+window.__combatProbe = () => { const sent = []; const c = { base: 'BASE.', combat: false, dc: { readyState: 'open', send: (m) => sent.push(JSON.parse(m)) } }; call = c; lastVoice = performance.now(); combatWatch(c); window.__combatSent = sent; return true; };
 function voiceSay(c, item, after, tag = {}) {
   if (Array.isArray(item?.content)) item = { ...item, content: item.content.map((x) => (x?.text ? { ...x, text: voiceText(x.text) } : x)) };
   if (typeof item?.output === 'string') item = { ...item, output: voiceText(item.output) };
@@ -3748,7 +3793,7 @@ function lensCam() {
     if (!cam) continue;
     if (!cam.userData.ready) {
       cam.aspect = camera.aspect; cam.near = Math.min(cam.near || 0.05, 0.05); cam.updateProjectionMatrix();
-      cam.layers.mask = camera.layers.mask; cam.layers.enable(CAMERA_ONLY); cam.layers.disable(OWNER_ONLY);
+      cam.layers.mask = camera.layers.mask; cam.layers.enable(CAMERA_ONLY); if (!renderJob?.detail) cam.layers.disable(OWNER_ONLY);
       cam.userData.ready = true;
     }
     // As far as the room's own view sees (the phone's lens ends at 100 m; the Titanic's sky dome is 140 m off and

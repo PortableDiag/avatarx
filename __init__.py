@@ -490,6 +490,8 @@ def avatar_capture(args: dict, **kw) -> str:
             ask = {"kind": kind, "seconds": seconds}
             if str(args.get("of") or "").lower() in ("us", "both", "together"):
                 ask["frame"] = "us"
+            if args.get("plain"):
+                ask["plain"] = True
             meta = json.loads(_call("POST", "/agent/v1/capture", ask, timeout=seconds + 40))
         except ValueError:
             return json.dumps({"error": "the AvatarX server did not answer"})
@@ -602,6 +604,8 @@ def _selfie(args: dict, owner: bool) -> str:
         st = {}
     body = {"name": str(args.get("move") or "nod"), "still": True, "framing": framing,
             "role": "personal" if owner and str(args.get("role") or "") != "public" else "public"}
+    if args.get("plain"):
+        body["plain"] = True
     # With the Bots & Borgs camera phone (#4784 280): a real selfie, the phone held out and the picture taken
     # through its front lens at the thumb's tap. Without it, the page's camera, framed like one.
     have = set(st.get("animations") or [])
@@ -1194,6 +1198,7 @@ CAPTURE = {"name": "avatar_capture",
            "parameters": {"type": "object", "properties": {
                "action": {"type": "string", "enum": ["list", "take", "selfie", "send", "look", "drawing", "delete"]},
                "framing": {"type": "string", "enum": ["portrait", "head", "waist", "full"], "description": "selfie: how much of you shows (default portrait)"},
+               "plain": {"type": "boolean", "description": "take or selfie: show your plain body, not the detail one the owner turned on; only when he asks for it plain"},
                "move": {"type": "string", "description": "selfie: a gesture or animation you are doing (wave, a pose...); default a small nod"},
                "room": {"type": "string", "description": "selfie: a room or background; default the one you are in"},
                "id": {"type": "string", "description": "a capture's id from list, newest, several ids with commas, or meeting (every one from the last 3 hours) / today / all"},

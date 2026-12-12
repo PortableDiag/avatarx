@@ -5,6 +5,10 @@ import * as THREE from 'three';
 
 const PHOTO = [1280, 960], CLIP = [640, 480], FPS = 15, MAX_CLIP = 60;
 
+// For the owner: his own, and the agent's taken for him in his session (the owner, 2026-12-11: they show the detail
+// body as he sees it), unless it was asked plain.
+const mine = (meta) => (meta.by === 'owner' || meta.by === 'agent') && !meta.plain;
+
 export class Shooter {
   // o: { renderer, scene, upload(blob, meta) -> Promise, note(kind, text) }
   constructor(o) {
@@ -34,11 +38,15 @@ export class Shooter {
     scene.traverse((o) => { if (o.userData.ui && o.visible) hidden.push(o); });
     for (const o of hidden) o.visible = false;
     this.renderer.xr.enabled = false;
+    // A camera at the wearer's own eyes (a photo of what he sees in VR) draws none of his own body, as his eyes see
+    // it: his whole head, there for mirrors and other cameras, sat around the lens as a black blob (the owner, 2026-12-11).
+    const undoHead = cam.userData.eye ? this.hideOwnHead?.() : null;
     try {
       this.renderer.setRenderTarget(rt);
       this.renderer.render(scene, cam);
       this.renderer.readRenderTargetPixels(rt, 0, 0, w, h, px);
     } finally {
+      undoHead?.();
       this.renderer.setRenderTarget(was); this.renderer.xr.enabled = xrOn;
       for (const o of hidden) o.visible = true;
       cam.layers.mask = mask;
@@ -56,7 +64,7 @@ export class Shooter {
 
   // A photo: kept on the server; returns { texture (for a print), meta }.
   async photo(cam, meta = {}, scene = undefined) {
-    const { canvas, rt } = this.draw(cam, PHOTO, null, scene, meta.by === 'owner');
+    const { canvas, rt } = this.draw(cam, PHOTO, null, scene, mine(meta));
     const blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.9));
     const kept = blob ? await this.upload(blob, meta).catch((e) => { this.note?.('capture_failed', e.message); return null; }) : null;
     return { texture: rt.texture, meta: kept };
@@ -68,7 +76,7 @@ export class Shooter {
   startClip(camFn, meta = {}, seconds = MAX_CLIP) {
     if (this.rec || typeof MediaRecorder === 'undefined') return false;
     const canvas = Object.assign(document.createElement('canvas'), { width: CLIP[0], height: CLIP[1] });
-    this.draw(camFn(), CLIP, canvas, undefined, meta.by === 'owner');
+    this.draw(camFn(), CLIP, canvas, undefined, mine(meta));
     const stream = canvas.captureStream(FPS);
     // With the sound: the room, the agent's voice and your mic, as heard (#4784: a clip came out silent).
     const audio = this.audio?.() || null;
@@ -78,7 +86,7 @@ export class Shooter {
     const mr = new MediaRecorder(stream, type ? { mimeType: type, videoBitsPerSecond: 2_500_000, audioBitsPerSecond: 96_000 } : undefined);
     const parts = [];
     mr.ondataavailable = (e) => { if (e.data?.size) parts.push(e.data); };
-    const rec = { mr, canvas, camFn, meta, own: meta.by === 'owner', sound, t0: performance.now(), next: 0, max: Math.min(MAX_CLIP, seconds) };
+    const rec = { mr, canvas, camFn, meta, own: mine(meta), sound, t0: performance.now(), next: 0, max: Math.min(MAX_CLIP, seconds) };
     rec.done = new Promise((res) => {
       mr.onstop = async () => {
         audio?.stop();

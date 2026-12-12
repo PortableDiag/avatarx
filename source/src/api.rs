@@ -1429,6 +1429,7 @@ fn video(app: &App, mut req: tiny_http::Request) {
     *app.render.lock().unwrap() = Some(render::Job {
         id: id.clone(), name: name.clone(), token: Some(token.clone()), session: None, ffmpeg_in: ff.stdin.take(), frames: 0, done: tx,
         audio: audio.clone(), soundtrack: None, framing, background, performance, avatar: avatar.clone(), role: role.clone(), lens: lens.clone(), shutter,
+        detail: role == "personal" && v["plain"].as_bool() != Some(true) && app.store.lock().unwrap().state.adult_view,
         size: if still { (render::STILL, render::STILL) } else if hd { ((render::HD_W as f64 * render::HD_SS) as u32, (render::HD_H as f64 * render::HD_SS) as u32) } else { (render::WIDTH, render::HEIGHT) },
         fps: if hd { render::HD_FPS } else { render::FPS }, hd, then: then.clone(),
     });
@@ -1586,7 +1587,7 @@ fn render_job(app: &App, req: tiny_http::Request, path: &str) {
         Some(j) => {
             let v = json!({ "name": j.name, "then": j.then, "hd": j.hd, "fps": j.fps, "width": j.size.0, "height": j.size.1, "max_seconds": MAX_SECONDS,
                 "audio": j.audio.is_some(), "audio_delay_ms": AUDIO_DELAY_MS, "framing": j.framing, "background": j.background, "performance": j.performance,
-                "avatar": j.avatar, "role": j.role, "lens": j.lens, "shutter": j.shutter });
+                "avatar": j.avatar, "role": j.role, "lens": j.lens, "shutter": j.shutter, "detail": j.detail });
             drop(slot);
             send(req, 200, v)
         }
@@ -1994,7 +1995,7 @@ fn capture_ask(app: &App, mut req: tiny_http::Request) {
     log("capture asked", &format!("{kind} {seconds}s {request}"));
     // frame "us": a camera in front of the owner and the agent together, the owner's body seen (in VR).
     let frame = if v["frame"].as_str() == Some("us") { "us" } else { "view" };
-    broadcast(app, json!({ "type": "capture", "kind": kind, "seconds": seconds, "request": request, "frame": frame, "spot": spot }));
+    broadcast(app, json!({ "type": "capture", "kind": kind, "seconds": seconds, "request": request, "frame": frame, "spot": spot, "plain": v["plain"].as_bool() == Some(true) }));
     let until = std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds + 25.0);
     while std::time::Instant::now() < until {
         if let Some(meta) = crate::captures::list(&app.data).into_iter().find(|m| m["request"] == request.as_str()) {
@@ -2461,7 +2462,10 @@ fn stage(app: &App, req: tiny_http::Request, path: &str, url: &str, lent: bool) 
 /// video's render page (its session is the render's), never cached, never on the stage or meeting routes.
 fn detail_file(app: &App, req: tiny_http::Request, path: &str, session: Option<&str>) {
     let id = path.trim_start_matches("/api/avatars/").trim_end_matches("/detail");
-    if session.is_none_or(|s| app.auth.lock().unwrap().is_render(s)) {
+    // A render page only for a video made for the owner (its job says detail); never one made for others.
+    let for_owner = |s: &str| app.render.lock().unwrap().as_ref().is_some_and(|j| j.detail && j.session.as_deref() == Some(s));
+    let render = session.is_none_or(|s| app.auth.lock().unwrap().is_render(s));  // the auth lock let go before the job's
+    if session.is_none_or(|s| render && !for_owner(s)) {
         return err(req, 403, "not for a video");
     }
     let (on, file) = {
@@ -2469,11 +2473,16 @@ fn detail_file(app: &App, req: tiny_http::Request, path: &str, session: Option<&
         (st.state.adult_view, st.detail_file(id))
     };
     if !on {
+        log("detail", &format!("{id}: refused, the view is off"));
         return err(req, 403, "the detail view is off");
     }
-    let Some(p) = file else { return err(req, 404, "this body has no detail file") };
+    let Some(p) = file else {
+        log("detail", &format!("{id}: no detail file"));
+        return err(req, 404, "this body has no detail file");
+    };
     match std::fs::File::open(&p) {
         Ok(f) => {
+            log("detail", &format!("{id}: served to the owner's page"));
             let r = with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", "model/gltf-binary")).with_header(h("Cache-Control", "no-store"));
             let _ = req.respond(r);
         }

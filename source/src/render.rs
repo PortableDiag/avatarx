@@ -97,6 +97,8 @@ pub struct Job {
     /// not necessarily the page's own.
     pub avatar: String,
     pub role: String,
+    /// Made for the owner (role personal, his detail view on, not asked plain): the body shows its detail file.
+    pub detail: bool,
     /// A still taken through a held prop's camera (BnB camera phone, #4784 280): the glTF camera node to draw from
     /// (front_lens, rear_lens), empty for the page's own camera; and when, in seconds from the move's start (its
     /// clips.json shutter_at).
