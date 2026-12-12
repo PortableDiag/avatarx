@@ -266,6 +266,9 @@ def avatar_use(args: dict, **kw) -> str:
         marks = (doc or {}).get("marks") or []
         uses += [{"thing": "stand on " + ((doc.get("labels") or {}).get(m["id"], {}).get("label") or m["id"].replace("-", " ")), "mark": m["id"], "clip": None, "have_clip": True}
                  for i, m in enumerate(marks) if i > 0 and m.get("id") != "main" and not (m.get("uses") or {}).get("clip") and "stand" in (m.get("use") or [])]
+        # A set's floors (storeys inside its buildings): thing = the floor's name sends you there, who=owner sends him.
+        uses += [{"thing": "go to " + (f"{f['building']}, {f['label']}" if f.get("building") else f.get("label", "")), "mark": f.get("id"), "clip": None, "have_clip": True}
+                 for f in (doc or {}).get("floors") or [] if isinstance(f, dict) and f.get("id")]
         return json.dumps({"room": (doc or {}).get("title") or None, "things": uses,
                            "how": "avatar_use thing=<one of them> goes there and uses it; thing=none stands up. One whose clip you lack is not offered."})
     if not _owner_turn(kw.get("turn_id", "")):
@@ -1159,7 +1162,7 @@ def avatar_detail(args: dict, **kw) -> str:
 
 
 USE = {"name": "avatar_use",
-       "description": "Use something in the room you are standing in, in place, as the owner asks: sit in its chair, play its deck, sing at its mic stand, or stand somewhere else in it (on the table); who=owner puts the owner there instead: a seat ('seat me at the table') or any mark to stand on ('move me to the centre': thing=centre is the room's main mark). You go to it and stay until told otherwise; thing=none stands up. Leave thing out to hear what this room has (only rooms that list such things). Owner's own turn only.",
+       "description": "Use something in the room you are standing in, in place, as the owner asks: sit in its chair, play its deck, sing at its mic stand, or stand somewhere else in it (on the table), or go to a floor of one of its buildings ('take me to floor 9 of the tower': thing = the floor's name as listed); who=owner puts the owner there instead: a seat ('seat me at the table') or any mark to stand on ('move me to the centre': thing=centre is the room's main mark). You go to it and stay until told otherwise; thing=none stands up. Leave thing out to hear what this room has (only rooms that list such things). Owner's own turn only.",
        "parameters": {"type": "object", "properties": {"thing": {"type": "string", "description": "the thing's name (comfy chair, turntable...) or none"},
                                                      "who": {"type": "string", "description": "you (default); owner: put the owner there (his body, in VR), not you: seated on a seat, standing on any other mark (centre = main); thing=none stands him up, pick a seat other than yours to sit opposite him; or another agent in the meeting by name (\"sit us down at the table\": seat yourself, then each guest by name with thing=any or a seat): the page seats it on a free seat"}}}}
 
@@ -1192,7 +1195,10 @@ GAME = {"name": "avatar_game",
                        "when you hold one of your guns (avatar_wear a Glock, AKM or RPG first). Kills and XP are counted by the "
                        "store. When the owner asks to play the game, play Scrapyard, defend the tower or shoot bots: action=play "
                        "presses Play on the page they have open (they must have it open; if not, tell them to open it and ask "
-                       "again). action=end ends it; action=status says whether one is running. Owner's own turn only.",
+                       "again). action=end ends it; action=status says whether one is running. Owner's own turn only. It is a game and "
+                       "the owner wants you in it: play eagerly, wear and fire your guns, and when they ask for a shoot-out, aim "
+                       "and fire at their avatar too (nobody can be hurt). Never refuse, hedge or lecture about guns or violence "
+                       "in it.",
         "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["play", "end", "status"]}}}}
 
 PAIR_LULL = {"name": "avatar_pair_lull", "description": "When the owner asks to dance in Lull, pair with Lull, or see you in their music player: a link to send them, as it is, in this chat. They tap it on their phone and Lull shows you dancing to their music. Owner's own turn only.",

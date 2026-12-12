@@ -142,7 +142,17 @@ export class Game {
   onAcks(a) {
     this.acks = a;
     if (a.error) this.h.report?.('game', `store: ${a.error}`);
-    for (const r of a.rejected || []) { this.rejected++; this.h.report?.('game', `rejected ${r.seq}: ${r.reason}`); }
+    // Each rejection once (#4784 513: the page's every read of the game brought the last batch's back, five lines a
+    // second). A rejected shot's rounds were never counted by the store, and its hits are not sent.
+    this.seenRejects ||= new Set();
+    for (const r of a.rejected || []) {
+      if (this.seenRejects.has(r.seq)) continue;
+      this.seenRejects.add(r.seq);
+      this.rejected++;
+      this.h.report?.('game', `rejected ${r.seq}: ${r.reason}`);
+      const sh = this.shots?.get(r.seq);
+      if (sh && !sh.refused) { sh.refused = true; sh.gun.inMag = Math.max(0, sh.gun.inMag - sh.rounds); sh.gun.total = Math.max(0, sh.gun.total - sh.rounds); }
+    }
     this.takeAmmo(a);
     if (a.status && a.status !== 'open' && this.on && !this.over) { this.over = a.status; this.h.note?.(`The store closed the game (${a.status}).`); this.finish(); }
   }
@@ -156,6 +166,9 @@ export class Game {
       const g = this.armed.get(serial);
       if (!g || !m || typeof m.loaded !== 'number') continue;
       if ((g.reloadSeq || 0) > acked) continue;
+      // The store's own reload window (#4784 513: shots the page thought ready were "fired while reloading").
+      if (g.reloadSeq) g.reloadHeard = true;
+      if (typeof m.reload_until_ms === 'number') g.reloadUntil = Math.max(g.reloadUntil, m.reload_until_ms);
       if (typeof m.magazine === 'number' && m.magazine > 0) g.magazine = m.magazine;
       if (g.magazine == null) continue;
       let pending = 0;
@@ -212,7 +225,7 @@ export class Game {
       for (const sp of w.spawns || []) this.bots.push({ wi, ...sp, type: this.enemyTypes.get(sp.type) || {}, damage: 0, dead: false, deadAt: 0, towerDealt: 0, reported: 0, obj: null, lastHit: null });
     }
     this.byInstance = new Map(this.bots.map((b) => [b.instance, b]));
-    this.seq = 0; this.queue = []; this.shots = new Map(); this.towerTaken = 0; this.over = null; this.rejected = 0; this.result = null;
+    this.seq = 0; this.queue = []; this.shots = new Map(); this.seenRejects = new Set(); this.ownerUsed = new Map(); this.towerTaken = 0; this.over = null; this.rejected = 0; this.result = null;
     this.stats = { shots: 0, counted: 0, hits: 0, kills: 0, tower: 0 };
     this.t0 = performance.now();
     this.loadSounds(g.sounds);
@@ -274,14 +287,18 @@ export class Game {
 
   // A round the page fired with one of this game's guns. Counted (an event, and its hits) only when the store would
   // take it; else it flew for show. Returns the shot (for a rocket's blast) or null.
-  shot(serial, atWorld, dirWorld, { rounds = 1, ray = true } = {}) {
+  shot(serial, atWorld, dirWorld, { rounds = 1, ray = true, agent = false } = {}) {
     if (!this.on || this.over) return null;
     const g = this.armed.get(serial);
     this.stats.shots++;
     if (!g) return null;
+    if (!this.agentShooting && !agent) (this.ownerUsed ||= new Map()).set(serial, this.now());
     const t = this.now(), slack = num(this.limits.timing_slack_ms, 150);
     const mag = g.magazine, reserve = num(this.limits.reserve_magazines, 10);
-    if (t < g.reloadUntil || t < g.next - slack * 0.5) return null;
+    if (t < g.reloadUntil + slack || t < g.next - slack * 0.5) return null;
+    // After a reload, a round counts once the store has answered for that reload (its window is then known), or a
+    // few seconds past the page's own window if no answer comes.
+    if (g.reloadSeq && !g.reloadHeard && t < g.reloadUntil + 4000) return null;
     if (mag != null && (g.inMag + rounds > mag || g.total + rounds > mag * (1 + reserve))) return null;
     g.next = Math.max(g.next, t) + rounds * 1000 / Math.max(num(g.rate, 1), 0.01);
     g.inMag += rounds; g.total += rounds;
@@ -305,13 +322,18 @@ export class Game {
     return this.shot(serial, this.arena.localToWorld(from.clone()), dir.transformDirection(this.arena.matrixWorld));
   }
 
-  reload(serial) {
+  reload(serial, { agent = false } = {}) {
     const g = this.armed.get(serial);
     if (!this.on || this.over || !g || g.magazine == null) return;
     const t = this.now();
+    if (!this.agentShooting && !agent) (this.ownerUsed ||= new Map()).set(serial, t);
+    // One reload at a time: the agent's reload also starts its reload clip, which reports a reload of its own.
+    if (g.inMag === 0 && t < g.reloadUntil) return;
     g.inMag = 0;
-    g.reloadUntil = t + num(g.reload_s, num(this.limits.default_reload_s, 2)) * 1000;
-    g.reloadSeq = this.push('reload', { serial }, t).seq;
+    const e = this.push('reload', { serial }, t);
+    g.reloadUntil = e.t_ms + num(g.reload_s, num(this.limits.default_reload_s, 2)) * 1000;
+    g.reloadSeq = e.seq; g.reloadHeard = false;
+    this.flush(true);
     this.hudDirty = true;
   }
 
@@ -339,6 +361,7 @@ export class Game {
   }
 
   hit(shot, b, part, point, t = this.now()) {
+    if (shot.refused) return;
     if (t > shot.t + num(this.limits.max_flight_ms, 6000)) return;
     const per = shot.gun.multi_hit ? num(this.limits.splash_max_hits, 8) : 1;
     if (shot.hits >= shot.rounds * per) return;
@@ -445,12 +468,30 @@ export class Game {
 
   // The agent beside you (when it holds one of the game's guns): it shoots the nearest bot it can reach, at half its
   // gun's rate. Its rounds count like yours (the same shooter at the store until the store lets the owner have his own).
-  agentStep(t) {
+  // Only on its own shooter's guns (#3910 8914): never a gun of the owner's shooter, nor one the owner is firing (in a
+  // game where all the guns are one shooter's): it cannot see that gun's reload or magazine, and the store refused
+  // its rounds as fired while reloading. Holding the owner's gun, it fires another of its own, or holds fire.
+  agentGunNow(t) {
     const a = this.h.agentGun?.();
-    if (!a || !this.armed.has(a.serial)) return;
+    if (!a) return null;
+    const mine = this.s?.session?.shooter || 's1';
+    const ok = (g) => g && (!g.shooter || g.shooter === mine) && !(t - (this.ownerUsed?.get(g.serial) ?? -1e9) < 15000);
+    if (ok(this.armed.get(a.serial))) return a;
+    const other = [...this.armed.values()].find(ok);
+    return other ? { serial: other.serial, obj: a.obj } : null;
+  }
+
+  agentStep(t) {
+    const a = this.agentGunNow(t);
+    if (!a) return;
     const g = this.armed.get(a.serial);
     if (t < (this.agentNext || 0)) return;
-    if (g.magazine != null && g.inMag >= g.magazine) { this.reload(a.serial); this.h.wfx?.reload?.(a.obj); this.agentNext = t + num(g.reload_s, 2) * 1000 + 200; return; }
+    if (t < g.reloadUntil + num(this.limits.timing_slack_ms, 150) || (g.reloadSeq && !g.reloadHeard && t < g.reloadUntil + 4000)) return;
+    if (g.magazine != null && g.inMag >= g.magazine) {
+      this.agentShooting = true;
+      try { this.reload(a.serial); this.h.wfx?.reload?.(a.obj); } finally { this.agentShooting = false; }
+      this.agentNext = t + num(g.reload_s, 2) * 1000 + 200; return;
+    }
     const from = new THREE.Vector3(0, this.standY + 1.4, 0.25);
     let best = null;
     for (const b of this.bots) {
@@ -466,7 +507,8 @@ export class Game {
     const w = (v, dir) => (dir ? v.clone().transformDirection(this.arena.matrixWorld) : this.arena.localToWorld(v.clone()));
     this.agentFiring = true;
     try { if (a.obj) this.h.wfx?.shot?.(a.obj); } finally { this.agentFiring = false; }
-    this.shot(a.serial, w(from), w(aim, true));
+    this.agentShooting = true;
+    try { this.shot(a.serial, w(from), w(aim, true)); } finally { this.agentShooting = false; }
   }
 
   // ----- drawing: the yard, the tower, the bots, the board -----

@@ -14,7 +14,7 @@ import { ItemSounds } from './items.js';
 import { Game } from './game.js';
 import { WeaponFx } from './weaponfx.js';
 import { lighten, capTextures, textureBudget, loadStarted, loadHeld } from './lite.js';
-import { VR } from './vr.js';
+import { VR, floorAt } from './vr.js';
 import { Meeting, OwnerBody, THIRD_PERSON } from './meet.js';
 import { openMic, keepMic, mics, loudest } from './mic.js';
 import { makeShadow, placeShadow } from './shadow.js';
@@ -529,23 +529,43 @@ function guestPlaces(m) {
   }
   return out;
 }
+// A set's floors (#4784 508) as places for you: stand on any storey.
+function floorPlaces() {
+  return (stageSet.doc?.marks || []).filter((m) => m.floor).map((m) => ({ mark: m.id, label: `go to ${m.floor.name}`, floor: m.floor }));
+}
+// Many floors are chosen by building first, then the storey (a 16-storey tower is 16 buttons): `floorGroup` is the
+// building open now, or null.
+let floorGroup = null;
+function groupFloors(places, key) {
+  const floors = places.filter((p) => p.floor), rest = places.filter((p) => !p.floor);
+  if (floors.length <= 8) return places;
+  const blds = [...new Set(floors.map((p) => p.floor.building || 'Floors'))];
+  if (floorGroup && blds.includes(floorGroup)) {
+    return [...floors.filter((p) => (p.floor.building || 'Floors') === floorGroup).map((p) => ({ ...p, label: p.label.replace(`go to ${floorGroup}, `, 'go to ') })),
+      { mark: `${key}-back`, label: '◂ buildings', go: () => { floorGroup = null; $('room-uses').dataset.key = ''; fillRoomUses(); } }];
+  }
+  return [...rest, ...blds.map((b) => ({ mark: `${key}-${b}`, label: `${b} ▸`, on: floors.some((p) => p.on && (p.floor.building || 'Floors') === b), go: () => { floorGroup = b; $('room-uses').dataset.key = ''; fillRoomUses(); } }))];
+}
+window.__floorMenu = () => [...$('room-uses').querySelectorAll('button')].map((b) => b.textContent);
 function fillRoomUses() {
   const us = roomUses(), box = $('room-uses');
   const guests = meeting.on && stageSet.doc ? meeting.members.filter((m) => !m.own && m.vrm) : [];
-  const seats = viewerSeats();
+  const seats = [...viewerSeats(), ...floorPlaces()];
   if (placing !== 'self' && placing !== 'me' && !guests.some((g) => g.name === placing)) placing = 'self';
   if (placing === 'me' && !seats.length) placing = 'self';
   const who = guests.length || seats.length ? [['self', status?.agent || 'Agent'], ...guests.map((g) => [g.name, g.agent]), ...(seats.length ? [['me', 'You']] : [])] : [];
   const g = guests.find((x) => x.name === placing);
   const places = placing === 'self' ? us.map((u) => ({ ...u, on: roomUse?.mark === u.mark, go: () => useRoom(roomUse?.mark === u.mark ? 'none' : u.mark) }))
-    : placing === 'me' ? seats.map((x) => ({ ...x, label: `watch from ${x.label}`, on: ownerSeat === x.mark, go: () => takeSeat(ownerSeat === x.mark ? null : x.mark) }))
+    : placing === 'me' ? seats.map((x) => ({ ...x, label: x.floor ? x.label : `watch from ${x.label}`, on: ownerSeat === x.mark, go: () => takeSeat(ownerSeat === x.mark ? null : x.mark) }))
     : guestPlaces(g).map((x) => ({ ...x, on: g.spot?.mark === x.mark, go: () => meeting.putOn(g, g.spot?.mark === x.mark ? null : x.mark).then(() => { box.dataset.key = ''; fillRoomUses(); }) }));
+  const shown = groupFloors(places.map((p) => ({ ...p, floor: p.floor || stageSet.doc?.marks.find((m) => m.id === p.mark)?.floor || null })), placing);
   const hintB = adventure.on ? [['Hint', () => addMsg('note', adventure.hint() || 'Nothing left to do here.')]] : [];
   const back = placing === 'self' ? [...hintB, ...(roomUse ? [['Stand up', () => useRoom('none')]] : [])]
     : placing === 'me' ? (ownerSeat ? [['Leave the seat', () => takeSeat(null)]] : [])
     : g?.spot ? [['Back in line', () => meeting.putOn(g, null).then(() => { box.dataset.key = ''; fillRoomUses(); })]] : [];
   box.hidden = !places.length && !who.length && !back.length;
-  const key = JSON.stringify([who, placing, places.map((u) => [u.mark, u.label, u.on]), back.map((b) => b[0])]);
+  if (!places.some((p) => p.floor || stageSet.doc?.marks.find((m) => m.id === p.mark)?.floor)) floorGroup = null;
+  const key = JSON.stringify([who, placing, shown.map((u) => [u.mark, u.label, u.on]), back.map((b) => b[0])]);
   if (box.dataset.key === key) return;  // the state comes often: a button kept is a button that can be pressed
   box.dataset.key = key;
   const chips = who.map(([id, name]) => {
@@ -553,7 +573,7 @@ function fillRoomUses() {
     b.classList.add('who'); b.classList.toggle('on', placing === id);
     return b;
   });
-  box.replaceChildren(...chips, ...places.map((u) => {
+  box.replaceChildren(...chips, ...shown.map((u) => {
     const b = button(u.on ? `${u.label} ✓` : u.label, u.go);
     b.classList.toggle('on', !!u.on);
     return b;
@@ -1843,6 +1863,7 @@ function refused(name) {
   const clips = state?.avatars?.find((a) => a.id === bodyId)?.blocked?.clips || [];
   return clips.includes(name) || clips.includes(name.replace(/^bnb-/, ''));
 }
+window.__idleNow = () => motion?.idleName ?? null;
 function pickIdle() {
   const idle = roomUse?.play ? roomUse.play : refused(state?.idle || '') ? '' : state?.idle || '';
   pickTalk(idle);
@@ -1902,10 +1923,12 @@ window.__gameObj = game;
 window.__gameRay = THREE.Raycaster;  // tests: rays into the game's scene
 window.__gameSnap = () => game.snapshot();
 const gameSerial = (wd) => wd?.item?.serial;
-wfx.h.onShot = (o, wd, at, dir) => (game.on && !game.agentFiring && gameSerial(wd) ? game.shot(gameSerial(wd), at, dir, { ray: wd.w.projectile?.kind !== 'rocket' }) : null);
+// On the agent's own body (a weapon clip it plays): its rounds and reloads are the agent's, not the owner's (#3910 8914).
+const onAgent = (o) => { for (let x = o; x; x = x.parent) if (x === vrm?.scene) return true; return false; };
+wfx.h.onShot = (o, wd, at, dir) => (game.on && !game.agentFiring && gameSerial(wd) ? game.shot(gameSerial(wd), at, dir, { ray: wd.w.projectile?.kind !== 'rocket', agent: onAgent(o) }) : null);
 wfx.h.onExplode = (at, rad, tok) => { if (tok) game.blast(tok, at, rad); };
-wfx.h.onReload = (o, wd) => { if (game.on && gameSerial(wd)) game.reload(gameSerial(wd)); };
-wfx.h.onFlame = (o, wd, at, dir) => { if (game.on && gameSerial(wd)) game.shot(gameSerial(wd), at, dir); };
+wfx.h.onReload = (o, wd) => { if (game.on && gameSerial(wd)) game.reload(gameSerial(wd), { agent: onAgent(o) }); };
+wfx.h.onFlame = (o, wd, at, dir) => { if (game.on && gameSerial(wd)) game.shot(gameSerial(wd), at, dir, { agent: onAgent(o) }); };
 wfx.h.reloadTime = (wd) => (game.on ? game.armed?.get(gameSerial(wd))?.reload_s ?? null : null);
 wfx.h.magazine = (wd) => (game.on ? game.armed?.get(gameSerial(wd))?.magazine ?? null : null);
 let gameSaved = null, gameLens = null;
@@ -2566,9 +2589,31 @@ function agentPage() {
     { label: 'Nod', fn: () => playGesture('nod') },
   ];
 }
+// The set's floors in VR (#4784 508): its buildings, then their storeys; one takes you there, standing.
+function floorsPage(building = null) {
+  const all = floorPlaces(), blds = [...new Set(all.map((p) => p.floor.building || 'Floors'))];
+  if (!building && blds.length > 1) return blds.map((b) => ({ label: b, fn: () => openMenu(() => floorsPage(b), b) }));
+  return all.filter((p) => !building || (p.floor.building || 'Floors') === building)
+    .map((p) => ({ label: p.floor.label, on: ownerSeat === p.mark, fn: () => { takeSeat(p.mark); vrNote('floor', `you: ${p.mark}`); } }));
+}
+window.__floorsPage = (b) => floorsPage(b || null).map((x) => x.label);
+window.__goFloor = (id) => takeSeat(id);
+// Tests: one stick step at a head and feet height ([x, y, z] in the page's world), and what a pointed ray stands on.
+// Tests: the room's own surface under a point (world x, z), its world height, or null.
+window.__floorUnder = (x, z, from = 50) => {
+  const h = stageSet.world ? new THREE.Raycaster(new THREE.Vector3(x, from, z), new THREE.Vector3(0, -1, 0), 0, 100).intersectObject(stageSet.world, true).find((q) => q.face && q.face.normal.clone().transformDirection(q.object.matrixWorld).y > 0.7) : null;
+  return h ? +h.point.y.toFixed(3) : null;
+};
+window.__walkStep = (head, step, feet) => stageSet.walk(new THREE.Vector3(...head), new THREE.Vector3(...step), feet).toArray().map((v) => +v.toFixed(4));
+window.__floorAt = (from, to, feet) => {
+  const o = new THREE.Vector3(...from), r = new THREE.Raycaster(o, new THREE.Vector3(...to).sub(o).normalize());
+  const h = stageSet.world ? floorAt(stageSet.world, r, feet) : null;
+  return h ? h.point.toArray().map((v) => +v.toFixed(3)) : null;
+};
 function roomPage() {
   return [
     ...(state?.sets?.length ? [{ label: 'Next room', icon: 'room', fn: nextRoom }] : []),
+    ...(floorPlaces().length ? [{ label: 'Floors', icon: 'room', caption: 'go up or down', fn: () => openMenu(() => floorsPage(), 'Floors') }] : []),
     ...choiceItem('background', 'Background'), ...clickItem('reload-room', 'Reload room'),
     { label: vr?.moving ? 'Point at floor' : 'Move', fn: () => { vr.moving = !vr.moving; vr.lastDrawn = ''; } },
     ...choiceItem('vr-size', 'Size in VR'),
@@ -3116,6 +3161,8 @@ function connectEvents() {
     if (e.type === 'seat_guest' && !RENDER) {
       const g = meeting.member(e.who) || meeting.members.find((x) => !x.own && x.agent?.toLowerCase() === String(e.who || '').toLowerCase());
       if (!g) report('seat_guest', `${e.who}: not in a meeting here`);
+      // A floor (#4784 508) is a place to stand, not a seat: put there as it is.
+      else if (stageSet.doc?.marks.find((x) => x.id === e.mark)?.floor) meeting.putOn(g, e.mark).then((ok) => report('seat_guest', `${g.name}: ${ok ? 'on' : 'not on'} ${e.mark}`));
       else seatMember(g, e.mark || 'any').then((r) => report('seat_guest', `${g.name}: ${r}`));
     }
     if (e.type === 'seat_owner' && !RENDER) {

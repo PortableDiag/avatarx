@@ -25,12 +25,29 @@ export function surfaceOf(hit, surfaces) {
   const have = Object.keys(surfaces || {});
   if (!have.length) return null;
   if (hit?.object?.isBone || hit?.object?.isSkinnedMesh) return have.includes('flesh') ? 'flesh' : have[0];
+  // The material first, then the node names: the courtyard's asphalt is concrete though its node is called "ground"
+  // (#4784 511: it read as dirt).
+  const mats = [].concat(hit?.object?.material || []).map((m) => m?.name || '').join(' ');
   const names = [];
   for (let o = hit?.object; o && names.length < 6; o = o.parent) names.push(o.name || '');
-  for (const m of [].concat(hit?.object?.material || [])) names.push(m?.name || '');
-  const text = names.join(' ');
-  for (const [s, re] of SURFACES) if (have.includes(s) && re.test(text)) return s;
+  for (const text of [mats, names.join(' ')]) for (const [s, re] of SURFACES) if (have.includes(s) && re.test(text)) return s;
   return ['concrete', 'stone', 'wood', 'dirt'].find((s) => have.includes(s)) || have[0];
+}
+
+// A surface's decal. A name in place of one (the store's "impact-dirt", #4784 511) is never a silent no-mark: the
+// weapon's own object decal named so, else a plain hole the size of this weapon's own (its calibre), tinted for the
+// surface, for that decal's lifetime.
+const TINTS = { dirt: [0x2a2117, 0.9], stone: [0x2b2a28, 0.85], water: [0xcfe3ea, 0.35], concrete: [0x1c1b19, 0.85] };
+export function decalOf(surfaces, kind) {
+  const sf = surfaces?.[kind] || {};
+  if (sf.decal && typeof sf.decal === 'object') return sf.decal;
+  if (typeof sf.decal !== 'string' || !sf.decal) return null;
+  const objs = Object.entries(surfaces).map(([k, v]) => [k, v?.decal]).filter(([, v]) => v && typeof v === 'object');
+  const named = objs.find(([, v]) => [v.id, v.name].includes(sf.decal));
+  if (named) return named[1];
+  const like = (objs.find(([k]) => k === 'concrete') || objs.find(([k]) => k === 'stone') || objs[0])?.[1] || {};
+  const [tint, opacity] = TINTS[kind] || TINTS.concrete;
+  return { size_m: like.size_m, lifetime_s: kind === 'water' ? 1.5 : like.lifetime_s, normal_axis: '+Z', depth_bias_m: like.depth_bias_m, tint, opacity, named: sf.decal };
 }
 
 export class WeaponFx {
@@ -283,10 +300,10 @@ export class WeaponFx {
     this.impacts.push(kind); if (this.impacts.length > 50) this.impacts.shift();
     if (sf.sound_action) this.h.items.play(wd.prop, [sf.sound_action]);
     const normal = hit.face?.normal ? hit.face.normal.clone().transformDirection(hit.object.matrixWorld) : dir.clone().negate();
-    const d = typeof sf.decal === 'object' ? sf.decal : null;
+    const d = decalOf(surfaces, kind);
     if (d && !(hit.object?.isBone && d.follow_hit_bone === false && kind === 'flesh' && false)) {
       const size = num(d.size_m, 0.02);
-      const g = this.spawn(wd, d.glb, () => { const m = new THREE.Mesh(new THREE.CircleGeometry(0.5, 12), new THREE.MeshBasicMaterial({ color: 0x1a1612, transparent: true, opacity: 0.85, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4 })); m.scale.setScalar(size); return m; });
+      const g = this.spawn(wd, d.glb, () => { const m = new THREE.Mesh(new THREE.CircleGeometry(0.5, 12), new THREE.MeshBasicMaterial({ color: d.tint ?? 0x1a1612, transparent: true, opacity: d.opacity ?? 0.85, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4 })); m.scale.setScalar(size); return m; });
       g.position.copy(hit.point).addScaledVector(normal, num(d.depth_bias_m, 0.0005) + 0.0005);
       g.quaternion.setFromUnitVectors(axisOf(d.normal_axis), normal);
       g.rotateOnAxis(axisOf(d.normal_axis), Math.random() * Math.PI * 2);

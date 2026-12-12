@@ -7,6 +7,29 @@ const PANEL_W = 0.9, PANEL_H = 0.75, PX = 720, PY = 600, PANEL_REACH = 1.6;
 const WPANEL_W = 0.24, WPX = 560, WPY = 720;  // the watch's HUD: a bar, 4 rows of 2, and a pager
 const PPANEL_W = 0.34, PPX = 900, PPY = 1000;  // what the watch projects over itself: the notifications
 
+// The floor a pointing ray finds within 15 m, or null: a surface facing up (a ramp or a rounded tread up to 60°), or
+// the tread behind a stair's riser where the ray meets the riser. Within 4 m of the height you stand at (`feet`), with
+// room above it for a person when it is not the floor you are on.
+export function floorAt(room, ray, feet = 0) {
+  const first = ray.intersectObject(room, true)[0];
+  if (!first || first.distance >= 15 || !first.face) return null;
+  const up = (h) => h.face.normal.clone().transformDirection(h.object.matrixWorld).y;
+  let hit = up(first) > 0.5 ? first : null;
+  if (!hit && Math.abs(up(first)) < 0.35) {
+    // A riser: the tread is just past it and a little higher.
+    const flat = ray.ray.direction.clone().setY(0);
+    if (flat.lengthSq() > 1e-6) {
+      const over = first.point.clone().addScaledVector(flat.normalize(), 0.06);
+      const t = new THREE.Raycaster(over.clone().setY(first.point.y + 0.6), new THREE.Vector3(0, -1, 0), 0, 0.7).intersectObject(room, true)[0];
+      if (t?.face && up(t) > 0.5) hit = t;
+    }
+  }
+  if (!hit || Math.abs(hit.point.y - feet) > 4) return null;
+  if (Math.abs(hit.point.y - feet) < 0.3) return hit;  // the floor you are on: as before
+  const head = new THREE.Raycaster(hit.point.clone().setY(hit.point.y + 0.05), new THREE.Vector3(0, 1, 0), 0, 1.6).intersectObject(room, true)[0];
+  return head ? null : hit;
+}
+
 export class VR {
   constructor({ renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint, onGrab, onRelease, onUse, onNote, onButton }) {
     Object.assign(this, { renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint, onGrab, onRelease, onUse, onNote, onButton });
@@ -217,15 +240,17 @@ export class VR {
     this.onPoint?.(this.raycaster);
   }
 
-  // Takes you (the headset) to the floor the ray meets, if it meets one within 15 m; false if not.
+  // Takes you (the headset) to the floor the ray meets, if it meets one within 15 m; false if not. You stand at that
+  // floor's height: a stair's tread, a landing, a storey up or down (#4784 508), never more than 4 m from where you
+  // are, and only where a person fits (1.6 m clear above it).
   goTo(ray) {
     const room = this.around?.();
     if (!room) return false;
-    const first = ray.intersectObject(room, true)[0];
-    const hit = first && first.distance < 15 && first.face && first.face.normal.clone().transformDirection(first.object.matrixWorld).y > 0.7 ? first : null;
+    const feet = this.rig.getWorldPosition(new THREE.Vector3()).y;
+    const hit = floorAt(room, ray, feet);
     if (!hit) { this.onNote?.('vr_move', 'no floor where pointed'); return false; }
     const head = new THREE.Vector3().setFromMatrixPosition(this.renderer.xr.getCamera().matrixWorld);
-    const want = new THREE.Vector3(hit.point.x - head.x, 0, hit.point.z - head.z);
+    const want = new THREE.Vector3(hit.point.x - head.x, hit.point.y - feet, hit.point.z - head.z);
     // The first thing the ray meets must be that floor (a wall in the way stops it), so no clamp: the stick's walk
     // limit would stop a jump at the table in between.
     const step = want;
@@ -324,7 +349,8 @@ export class VR {
         const side = new THREE.Vector3(-dir.z, 0, dir.x);
         const step = new THREE.Vector3().addScaledVector(dir, -y * dt * 1.4).addScaledVector(side, x * dt * 1.4);
         const head = new THREE.Vector3().setFromMatrixPosition(this.renderer.xr.getCamera().matrixWorld);
-        const to = this.walk ? this.walk(head, step) : step;
+        const feet = this.rig.getWorldPosition(new THREE.Vector3()).y;
+        const to = this.walk ? this.walk(head, step, feet) : step;
         this.rig.position.add(to.applyAxisAngle(new THREE.Vector3(0, 1, 0), -this.pivot.rotation.y));
       }
       if (src.handedness === 'right') {

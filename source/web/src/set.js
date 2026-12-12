@@ -28,6 +28,22 @@ export function loopAt(l, t) {
 /** A mark more than 5 cm over the floor stands on what is there (a table top, BnB #3910 8153): how far up. */
 export function raised(m, floor) { const up = (m.position?.[1] ?? floor) - floor; return up > 0.05 ? up : 0; }
 
+/** A set's floors (#4784 508: storeys inside its buildings) as marks to stand on, apart from its own marks: each
+ *  with its name (building, label) and a camera framing for indoors unless it brings its own. */
+export function withFloors(doc) {
+  const floors = Array.isArray(doc?.floors) ? doc.floors : [];
+  if (!floors.length) return doc;
+  const marks = [...doc.marks], camera = { ...doc.camera }, labels = { ...(doc.labels || {}) };
+  for (const f of floors) {
+    if (marks.some((m) => m.id === f.id)) continue;
+    const name = f.building ? `${f.building}, ${f.label}` : f.label, y = f.position[1];
+    marks.push({ id: f.id, use: ['stand'], position: f.position, facing_deg: f.facing_deg || 0, clear_radius_m: 0.5, floor: { label: f.label, building: f.building || '', name } });
+    camera[f.id] = f.camera || { arc_deg: [-180, 180], distance_m: [0.6, 2.4], height_m: [y + 0.4, y + 2.1] };
+    labels[f.id] = { ...(labels[f.id] || {}), label: name };
+  }
+  return { ...doc, marks, camera, labels };
+}
+
 /** The mark to stand on: main, or the first. */
 export function mainMark(doc) { return doc.marks.find((m) => m.id === 'main') || doc.marks[0]; }
 
@@ -173,6 +189,7 @@ export class StageSet {
 
   /** Loads a set and puts it on the stage, unless another was asked for meanwhile; the one before it goes. */
   async load(doc, wanted = () => true) {
+    doc = withFloors(doc);
     const url = `/api/sets/${encodeURIComponent(doc.id)}/file?v=${doc.sha256.slice(0, 12)}`;
     const mark = mainMark(doc), group = new THREE.Group(), world = new THREE.Group(), hide = [], loops = [], shaders = [], shaderNotes = [], turnNodes = [];
     if (doc.kind === 'equirect') {
@@ -400,8 +417,8 @@ export class StageSet {
     const main = this.doc && mainMark(this.doc);
     // A place to stand that is not the main mark (the board room's table top): offered too, with no clip of its own.
     const places = (this.doc?.marks || []).filter((m) => m !== main && !m.uses?.clip && (m.use || []).includes('stand')).map((m) => ({
-      mark: m.id, node: '', clip: '', prop: '', seat: null,
-      label: `stand on ${this.doc.labels?.[m.id]?.label || m.id.replace(/[-_]+/g, ' ')}`,
+      mark: m.id, node: '', clip: '', prop: '', seat: null, floor: m.floor || null,
+      label: m.floor ? `go to ${m.floor.name}` : `stand on ${this.doc.labels?.[m.id]?.label || m.id.replace(/[-_]+/g, ' ')}`,
     }));
     const all = (this.doc?.marks || []).filter((m) => m.uses?.clip).map((m) => ({
       mark: m.id, node: m.uses.node || '', clip: m.uses.clip, prop: m.uses.prop || '', seat: typeof m.uses.seat_height_m === 'number' ? m.uses.seat_height_m : null,
@@ -528,8 +545,10 @@ export class StageSet {
     controls.maxPolarAngle = Math.max(controls.minPolarAngle + 0.01, Math.min(Math.PI * 0.62, polar(lo)));
   }
 
-  /** In VR: how far a step from `at` (the head) along `step` may go, kept off the walls and inside the set. */
-  walk(at, step) {
+  /** In VR: how far a step from `at` (the head) along `step` may go, kept off the walls and inside the set; `feet` is
+   *  the height you stand at. The step's y is the climb to the floor there: a stair's next tread, a ramp, the
+   *  storey you walk onto (#4784 508: a stair could not be climbed). */
+  walk(at, step, feet = 0) {
     if (!this.group || step.lengthSq() < 1e-10) return step;
     const out = step.clone();
     if (this.doc.kind === 'equirect') {
@@ -541,7 +560,7 @@ export class StageSet {
     }
     if (!this.solid) { this.solid = []; this.group.traverse((o) => { if (o.isMesh && o !== this.shadow && !o.userData.beam) this.solid.push(o); }); }
     const shown = this.solid.filter((o) => { for (let a = o; a; a = a.parent) if (!a.visible) return false; return true; });
-    let hit = null;
+    let hit = null, ground = null;
     const free = (v) => {
       const len = v.length();
       if (len < 1e-6) return true;
@@ -549,16 +568,27 @@ export class StageSet {
       // A body, not a point: the middle and each shoulder, so the end of a wall is not slipped past.
       const across = new THREE.Vector3(-dir.z, 0, dir.x);
       for (const side of [0, -0.2, 0.2]) for (const y of [1.35, 0.9]) {
-        ray.ray.origin.copy(at).addScaledVector(across, side).setY(y);
+        ray.ray.origin.copy(at).addScaledVector(across, side).setY(feet + y);
         const h = ray.intersectObjects(shown, false)[0];
         if (h) { hit = h; return false; }
       }
       // And a floor to stand on there: never out through an open side.
       // (a little ahead: the head's place is a frame old).
-      const down = new THREE.Raycaster(at.clone().add(v).addScaledVector(v.clone().normalize(), 0.25).setY(1), new THREE.Vector3(0, -1, 0), 0, 1.4);
-      return down.intersectObjects(shown, false).length > 0;
+      // A step up of up to 0.45 m (a stair's tread, a kerb) or down of 0.6 m is walked; more is a ledge.
+      const down = new THREE.Raycaster(at.clone().add(v).addScaledVector(v.clone().normalize(), 0.25).setY(feet + 0.45), new THREE.Vector3(0, -1, 0), 0, 1.05);
+      const g = down.intersectObjects(shown, false)[0];
+      // Under the step itself too (the probe looks a little ahead): the height to stand at now.
+      const here = new THREE.Raycaster(at.clone().add(v).setY(feet + 0.45), new THREE.Vector3(0, -1, 0), 0, 1.05).intersectObjects(shown, false)[0];
+      ground = here ? here.point.y : g ? g.point.y : null;
+      return !!g;
     };
-    if (free(out)) return out;
+    const climb = (v) => {
+      if (ground == null) return v;
+      const dy = ground - feet;
+      v.y = Math.abs(dy) < 0.04 ? dy : dy * 0.5;
+      return v;
+    };
+    if (free(out)) return climb(out);
     // Along the wall, when straight on is barred: along its own face, so a room turned to face you slides the same
     // (sliding along the world's axes crept into a turned wall a little each step, and then through it).
     const slides = [];
@@ -566,7 +596,7 @@ export class StageSet {
       const n = hit.face.normal.clone().transformDirection(hit.object.matrixWorld).setY(0);
       if (n.lengthSq() > 1e-6) { n.normalize(); slides.push(out.clone().addScaledVector(n, -out.dot(n))); }
     }
-    for (const slide of slides) if (slide.lengthSq() > 1e-10 && free(slide)) return slide;
+    for (const slide of slides) if (slide.lengthSq() > 1e-10 && free(slide)) return climb(slide);
     return out.set(0, 0, 0);
   }
 

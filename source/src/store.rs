@@ -777,6 +777,31 @@ fn check_set(v: &serde_json::Value) -> Result<(), String> {
         Some("equirect") if num(&v["front_deg"], -180.0, 180.0) && num(&v["eye_height_m"], 0.1, 5.0) && num(&v["ground_radius_m"], 0.5, 200.0) => true,
         _ => return Err("set.json: a mesh has floor_y; an equirect has front_deg, eye_height_m and ground_radius_m".into()),
     };
+    // Floors (#4784 508): storeys inside a set's buildings, up to 128, each a place a body stands ({id, label,
+    // building?, position, facing_deg, camera?}), apart from the 16 marks. The page lists them by building and the
+    // agent sends a body there by id or label (avatar_use).
+    let floors = v["floors"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if !v["floors"].is_null() && !v["floors"].is_array() || floors.len() > 128 {
+        return Err("set.json: floors is a list of up to 128".into());
+    }
+    let mut ids: std::collections::HashSet<&str> = marks.iter().filter_map(|m| m["id"].as_str()).collect();
+    let text = |x: &serde_json::Value, max: usize| x.as_str().is_some_and(|t| (1..=max).contains(&t.chars().count()) && !t.chars().any(char::is_control));
+    for f in floors {
+        let id = f["id"].as_str().filter(|i| set_id(i).is_some()).ok_or("set.json: a floor has an id")?;
+        if !ids.insert(id) {
+            return Err(format!("set.json: floor {id}: its id is a mark's or another floor's"));
+        }
+        let p = f["position"].as_array().filter(|p| p.len() == 3);
+        let place = p.is_some_and(|p| num(&p[0], -500.0, 500.0) && num(&p[1], -20.0, 300.0) && num(&p[2], -500.0, 500.0));
+        if !text(&f["label"], 60) || !(f["building"].is_null() || text(&f["building"], 60)) || !place || !num(&f["facing_deg"], -360.0, 360.0) {
+            return Err(format!("set.json: floor {id}: label, building?, position, facing_deg"));
+        }
+        let c = &f["camera"];
+        let framed = span(&c["arc_deg"], -180.0, 180.0) && span(&c["distance_m"], 0.3, 50.0) && span(&c["height_m"], -20.0, 320.0);
+        if !(c.is_null() || framed) {
+            return Err(format!("set.json: floor {id}: camera has arc_deg, distance_m, height_m"));
+        }
+    }
     for l in v["lights"].as_array().unwrap_or(&vec![]).iter() {
         let color = l["color"].as_str().is_some_and(|c| c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit()));
         let (place, n) = if equirect { (&l["at_deg"], 2) } else { (&l["from"], 3) };

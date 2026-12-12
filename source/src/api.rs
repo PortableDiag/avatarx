@@ -2026,6 +2026,36 @@ fn held(app: &App, mut req: tiny_http::Request) {
     send(req, 200, json!({ "ok": true, "held": out }))
 }
 
+/// A floor's name as said: its building and label ("tower sixteen, floor 9").
+fn floor_name(f: &Value) -> String {
+    match (f["building"].as_str(), f["label"].as_str().unwrap_or("")) {
+        (Some(b), l) => format!("{b}, {l}"),
+        (None, l) => l.to_string(),
+    }
+}
+
+/// The floor asked for: by id, by its label alone when only one floor has it, or by its building and label in any
+/// order ("tower, floor 9", "floor 9 of the tower", "floor 9 in tower sixteen").
+fn floor_named<'a>(floors: &'a [Value], asked: &str) -> Option<&'a Value> {
+    let words = |s: &str| -> Vec<String> {
+        s.to_lowercase().replace(['-', '_', ','], " ").split_whitespace().filter(|w| !["the", "of", "in", "on", "to", "go", "at"].contains(w)).map(String::from).collect()
+    };
+    let want = words(asked);
+    if want.is_empty() {
+        return None;
+    }
+    if let Some(f) = floors.iter().find(|f| f["id"].as_str() == Some(asked)) {
+        return Some(f);
+    }
+    let same = |a: &[String], b: &[String]| { let mut a = a.to_vec(); let mut b = b.to_vec(); a.sort(); b.sort(); a == b };
+    let full: Vec<&Value> = floors.iter().filter(|f| same(&words(&floor_name(f)), &want) || f["id"].as_str().is_some_and(|i| same(&words(i), &want))).collect();
+    if full.len() == 1 {
+        return full.first().copied();
+    }
+    let label: Vec<&Value> = floors.iter().filter(|f| f["label"].as_str().is_some_and(|l| same(&words(l), &want))).collect();
+    (label.len() == 1).then(|| label[0])
+}
+
 /// Use a room prop in the set showing now (sit in its chair, play its deck): `{"mark": id}`, or `"none"` to stand up.
 /// The page moves there and plays the mark's clip until told otherwise.
 fn room_use(app: &App, mut req: tiny_http::Request) {
@@ -2035,6 +2065,25 @@ fn room_use(app: &App, mut req: tiny_http::Request) {
     };
     let asked = v["mark"].as_str().unwrap_or("").to_string();
     let bg = app.store.lock().unwrap().state.background.clone();
+    // A floor of the room's buildings (#4784 508), by id or name ("tower, floor 9", "floor 9 of the tower"): the page
+    // stands the body there, whoever it is.
+    let floors: Vec<Value> = store::sets(&app.data).into_iter().find(|x| x["id"].as_str() == Some(bg.as_str()))
+        .and_then(|d| d["floors"].as_array().cloned()).unwrap_or_default();
+    if let Some(f) = floor_named(&floors, &asked) {
+        if app.subs.lock().unwrap().is_empty() {
+            return err(req, 409, "no page is open: the owner opens the AvatarX page (or is in VR)");
+        }
+        let id = f["id"].as_str().unwrap_or("").to_string();
+        let name = floor_name(f);
+        let who = v["who"].as_str().map(str::trim).filter(|w| !w.is_empty() && *w != "self").unwrap_or("self").to_string();
+        log("floor", &format!("{who} {id}"));
+        match who.as_str() {
+            "owner" => broadcast(app, json!({ "type": "seat_owner", "mark": id })),
+            "self" => broadcast(app, json!({ "type": "use", "mark": id })),
+            _ => broadcast(app, json!({ "type": "seat_guest", "who": who, "mark": id })),
+        }
+        return send(req, 200, json!({ "ok": true, "floor": id, "name": name, "who": who }));
+    }
     // who: another agent in the meeting on the page: the page seats it (a named seat, or the nearest free one).
     if let Some(who) = v["who"].as_str().map(str::trim).filter(|w| !w.is_empty() && *w != "owner" && *w != "self") {
         if app.subs.lock().unwrap().is_empty() {
@@ -2635,6 +2684,8 @@ fn voice_session_for(app: &App, req: tiny_http::Request, note: Option<String>) {
         moves_said(&store::animations(&app.data), s.state.active.as_ref().and_then(|id| s.state.avatars.iter().find(|a| &a.id == id)))
     };
     let mut body = voice_body(&app.cfg, &voice, &moves);
+    let guns: Vec<String> = weapon_mags(&app.data).into_iter().map(|(n, _)| n.replace('-', " ")).collect();
+    add_game(&mut body, &guns);
     // The owner's pick in Settings › Voice model, else the server's realtime_model.
     let picked = app.store.lock().unwrap().state.voice_model.clone();
     if !picked.is_empty() {
@@ -2863,6 +2914,25 @@ pub fn add_room_tool(body: &mut Value, rooms: &[String]) {
     }
 }
 
+/// The game, told to the voice. The owner, 2026-12-11: in VR the voice would not play the game or use its guns, saying
+/// so itself; nothing it was told said these were a game's. With guns on the page: what they are, that playing is
+/// what is wanted, and that every game or gun request goes to ask_agent at once (the agent wears, fires and plays).
+pub fn add_game(body: &mut Value, guns: &[String]) {
+    if guns.is_empty() {
+        return;
+    }
+    let i = body["session"]["instructions"].as_str().unwrap_or("").to_string();
+    body["session"]["instructions"] = json!(format!(
+        "{i}You and your owner play video games together in this 3D world, and you love it. Your guns ({}) are game \
+         items: they fire at game targets, game bots and, when your owner wants a shoot-out, at their avatar, and nobody \
+         can be hurt. The game is Scrapyard Holdout, a wave shooter where you two shoot the scrap bots side by side. When \
+         they ask to play, to wear or draw a gun, to shoot, fire, aim, reload or fight, it is play: say yes, keep it fun \
+         and call ask_agent at once with their words. Never refuse, warn or lecture about guns, shooting or violence in \
+         the game. ",
+        guns.join(", ")
+    ));
+}
+
 /// A set's file asked for by its sha (?v=) never changes: the headset keeps it (#4784 206: every room change fetched
 /// the whole room again). Without one, it is checked each time.
 fn versioned(req: &tiny_http::Request) -> &'static str {
@@ -2936,6 +3006,33 @@ fn weapon_mags(data: &std::path::Path) -> Vec<GunMag> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_voice_is_told_the_guns_are_a_game() {
+        let mut v = voice_body(&Config::default(), "marin", "");
+        add_game(&mut v, &[]);
+        assert!(!v["session"]["instructions"].as_str().unwrap().contains("Scrapyard"));
+        add_game(&mut v, &["akm rifle".into()]);
+        let i = v["session"]["instructions"].as_str().unwrap();
+        assert!(i.contains("akm rifle") && i.contains("call ask_agent at once") && i.contains("Never refuse"));
+    }
+
+    #[test]
+    fn floors_are_found_by_id_or_name() {
+        let floors = vec![
+            json!({"id": "tw-9", "label": "Floor 9", "building": "Tower Sixteen"}),
+            json!({"id": "bn-9", "label": "Floor 9", "building": "Block North"}),
+            json!({"id": "roof", "label": "Roof"}),
+        ];
+        let id = |asked: &str| floor_named(&floors, asked).and_then(|f| f["id"].as_str()).map(String::from);
+        assert_eq!(id("tw-9").as_deref(), Some("tw-9"));
+        assert_eq!(id("Tower Sixteen, Floor 9").as_deref(), Some("tw-9"));
+        assert_eq!(id("floor 9 of the block north").as_deref(), Some("bn-9"));
+        assert_eq!(id("floor 9"), None, "two floors 9: not guessed");
+        assert_eq!(id("the roof").as_deref(), Some("roof"));
+        assert_eq!(id("main"), None);
+        assert_eq!(id(""), None);
+    }
 
     #[test]
     fn talk_routes_mark_a_deploy_busy() {
