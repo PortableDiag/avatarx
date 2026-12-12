@@ -40,7 +40,13 @@ function loadFx(name, file) {
       const g = await new GLTFLoader().parseAsync(await r.arrayBuffer(), '');
       const root = g.scene || g.scenes?.[0];
       if (!root) throw new Error('no scene in the model');
-      root.traverse((o) => { o.frustumCulled = false; });
+      // Each mesh's glTF mesh and primitive: a fitted weapon's mesh region (its loaded magazine) names them.
+      const assoc = g.parser?.associations;
+      root.traverse((o) => {
+        o.frustumCulled = false;
+        const a = o.isMesh ? assoc?.get(o) : null;
+        if (a && a.meshes !== undefined) { o.userData.gltfMesh = a.meshes; o.userData.gltfPrim = a.primitives ?? 0; }
+      });
       return root;
     }).catch((err) => { fxCache.delete(key); throw err; }));
   }
@@ -120,6 +126,89 @@ export function clipKeys(name) {
 
 // A prop's slots: its own model, and each other build (a Santa hat per hair family) a placement may name
 // with `file`, kept as <name>~<file>. Only one slot of a prop shows at a time.
+// A [[t, value]] track at t: linear between keys, held past its ends.
+function track1(keys, t) {
+  if (!keys.length) return 0;
+  if (t <= keys[0][0]) return keys[0][1];
+  for (let i = 1; i < keys.length; i++) {
+    const [t1, v1] = keys[i];
+    if (t <= t1) { const [t0, v0] = keys[i - 1]; return t1 > t0 ? v0 + (v1 - v0) * (t - t0) / (t1 - t0) : v1; }
+  }
+  return keys[keys.length - 1][1];
+}
+
+// A recorded video's frame span: a moving node shows the farthest travel in the span the frame stands for, so a shot's
+// slide (rear for 50 ms, shorter than a frame at 30 fps) is seen fully back on the frame that holds it (store #4784 468).
+// Live playback samples the track as it is (0).
+let frameSpan = 0;
+export function setFrameSpan(s) { frameSpan = s > 0 ? s : 0; }
+function trackPeak(keys, t) {
+  if (!frameSpan) return track1(keys, t);
+  const a = t - frameSpan;
+  let d = track1(keys, t);
+  for (const v of [track1(keys, a), ...keys.filter(([k]) => k > a && k < t).map(([, v]) => v)]) if (Math.abs(v) > Math.abs(d)) d = v;
+  return d;
+}
+
+// A prop track of [t, x, y, z, rx, ry, rz] at t: positions and angles linear between keys.
+function trackAt(track, t) {
+  if (t <= track[0][0]) return track[0];
+  for (let i = 1; i < track.length; i++) {
+    if (t <= track[i][0]) {
+      const a = track[i - 1], b = track[i];
+      const u = b[0] > a[0] ? (t - a[0]) / (b[0] - a[0]) : 1;
+      return a.map((x, j) => x + (b[j] - x) * u);
+    }
+  }
+  return track[track.length - 1];
+}
+
+// A weapon node moved d metres along an axis of the weapon's own space (its fitted model's root), from its rest place.
+const _v = new THREE.Vector3();
+function slideNode(f, node, axis, d) {
+  let rest = f.rest.get(node);
+  if (!rest) {
+    // Its rest place in the root's space, once.
+    f.root.updateWorldMatrix(true, true);
+    rest = { local: node.position.clone(), inRoot: f.root.worldToLocal(node.getWorldPosition(new THREE.Vector3())) };
+    f.rest.set(node, rest);
+  }
+  if (!d) { node.position.copy(rest.local); return; }
+  f.root.updateWorldMatrix(true, false);
+  node.parent.updateWorldMatrix(true, false);
+  _v.set(axis[0], axis[1], axis[2]).multiplyScalar(d).add(rest.inRoot);
+  node.position.copy(node.parent.worldToLocal(f.root.localToWorld(_v)));
+}
+
+// A mesh region (glTF mesh m, primitive k, its vertices) hidden by drawing that primitive without the triangles that
+// use them; shown again with its own index. Each copy of the model swaps its own mesh's geometry only.
+function cutRegion(f, name, r, hide) {
+  let c = f.cut.get(name);
+  if (!c) {
+    c = { meshes: [] };
+    const verts = new Set(r.vertices || []);
+    f.root.traverse((o) => {
+      if (!o.isMesh || o.userData.gltfMesh !== r.mesh || (o.userData.gltfPrim ?? 0) !== r.primitive) return;
+      const g = o.geometry, idx = g.index;
+      const keep = [];
+      const n = idx ? idx.count : g.attributes.position.count;
+      for (let i = 0; i + 2 < n; i += 3) {
+        const a = idx ? idx.getX(i) : i, b = idx ? idx.getX(i + 1) : i + 1, cc = idx ? idx.getX(i + 2) : i + 2;
+        if (!verts.has(a) && !verts.has(b) && !verts.has(cc)) keep.push(a, b, cc);
+      }
+      const cut = new THREE.BufferGeometry();
+      for (const [k, v] of Object.entries(g.attributes)) cut.setAttribute(k, v);
+      cut.morphAttributes = g.morphAttributes;
+      cut.setIndex(keep);
+      for (const gr of g.groups) cut.addGroup(gr.start, gr.count, gr.materialIndex);
+      cut.boundingSphere = g.boundingSphere; cut.boundingBox = g.boundingBox;
+      c.meshes.push({ o, full: g, cut });
+    });
+    f.cut.set(name, c);
+  }
+  for (const m of c.meshes) m.o.geometry = hide ? m.cut : m.full;
+}
+
 function slots(p) {
   const out = [{ key: p.name, file: null, rev: p.rev }];
   for (const [f, r] of Object.entries(p.files || {})) out.push({ key: `${p.name}~${f}`, file: f, rev: `${p.rev}/${r}` });
@@ -234,6 +323,7 @@ export class Props {
   drop(name) {
     const h = this.held.get(name);
     h?.frame?.parent?.remove(h.frame);
+    for (const m of h?.mags?.values() || []) m.frame.parent?.remove(m.frame);
     this.held.delete(name);
     for (const [k, g] of this.acc || []) if (k.startsWith(name + '|')) { g.frame.parent?.remove(g.frame); this.acc.delete(k); }
   }
@@ -359,6 +449,19 @@ export class Props {
     // A hand holding a worn item (a weapon, #4784): another prop's clip placement on that hand stays away, so a
     // blaster clip plays with the pistol in hand, not a second gun beside it.
     const itemHands = new Set(this.list.filter((p) => p.item && this.worn.includes(p.name)).map((p) => this.wornAt(p)?.bone).filter((b) => b && b !== 'floor'));
+    // The hands an item's own clip holds now (the pistol's aim): another worn item kept in that hand (a longsword
+    // worn too, #4784 441) stays out of it while the clip plays, not drawn at full length in the same hand.
+    const clipHands = new Set();
+    // The items an item clip is playing now: one gun at a time (the owner, 2026-12-10: the Glock stayed in hand while the
+    // AKM reloaded at the chest), so another item worn in a hand is put away for the whole clip.
+    const clipItems = new Set();
+    for (const p of this.list) {
+      if (!p.item) continue;
+      const a = active.find((x) => x.weight >= 0.1 && this.placementFor(p, x.name));
+      const bone = a && this.placementFor(p, a.name)?.bone;
+      if (a) clipItems.add(p.name);
+      if (bone && bone !== 'floor' && a.weight >= 0.25) clipHands.add(bone);
+    }
     for (const p of this.list) {
       const base = this.held.get(p.name);
       if (!base?.frame) continue;
@@ -379,7 +482,9 @@ export class Props {
         // A hand already holding something (a room's cocoa mug handed over, #4784 291): the clip's own copy stays away,
         // and the clip plays with what is in the hand.
         if (at && at.bone !== 'floor' && this.handFull?.(at.bone)) at = null;
-        if (at && itemHands.has(at.bone) && !(p.item && this.worn.includes(p.name))) at = null;
+        // An item's own clip always takes its hand (the AKM's aim while the Glock is worn in that hand, which steps aside:
+        // clipHands); a plain prop's clip there gives way to the worn item.
+        if (at && itemHands.has(at.bone) && !p.item) at = null;
         // show: [on, off] seconds into the clip: only then (a hand closing on it in an -in clip, opening in -out).
         if (at && Array.isArray(at.show) && typeof a.t === 'number' && (a.t < at.show[0] || a.t > at.show[1])) at = null;
         if (at) { by = a; break; }
@@ -389,7 +494,13 @@ export class Props {
       if (!at && this.worn.includes(p.name)) {
         const own = [p.keep_on?.put_on, p.keep_on?.take_off].filter(Boolean);
         const busy = own.length && active.some((a) => a.weight > 0.1 && clipKeys(a.name).some((k) => own.includes(k)));
-        if (!busy) at = this.wornAt(p);
+        if (!busy) {
+          at = this.wornAt(p);
+          if (at && p.item && (clipHands.has(at.bone) || (/Hand$/.test(at.bone) && [...clipItems].some((n) => n !== p.name)))) at = null;
+          // A weapon video shows only the items its own clips use (the owner, 2026-12-11: a Glock left in the hand
+          // stood there before and after an RPG video's moves).
+          if (at && p.item && this.onlyItems && !this.onlyItems.has(p.name) && /Hand$/.test(at.bone)) at = null;
+        }
       }
       // The build this placement names, when it is here; else the prop's own model.
       const h = (at?.file && mine.find((x) => x.file === at.file)) || base;
@@ -414,7 +525,97 @@ export class Props {
       }
       h.frame.visible = true;
       this.fireCheck(h, at, by, dt);
+      if (h === base && p.item) this.fitted(p, h, at, by);
       this.animate(h, at, by, dt);
+    }
+    for (const p of this.list) {
+      const h = this.held.get(p.name);
+      if (h?.mags && !h.frame?.visible) for (const m of h.mags.values()) m.frame.visible = false;
+    }
+  }
+
+  // A store weapon fitted to this body (store 0.103): its fitted model in place of the plain one (its slide or carrier a
+  // node of its own), and the clip's mechanics each frame: that node along its track (locked back on an empty
+  // magazine), the loaded magazine shown or not, the spare and dropped magazines on their tracks.
+  fitted(p, h, at, by) {
+    const fit = this.hash && p.fits?.[this.hash]?.weapon;
+    const want = fit?.model && p.item.fx_files?.includes(fit.model) ? fit.model : null;
+    if (h.fitWant !== want) {
+      h.fitWant = want;
+      if (!h.baseKids) h.baseKids = [...h.obj.children];
+      const swap = (kids) => { for (const c of [...h.obj.children]) h.obj.remove(c); for (const c of kids) h.obj.add(c); };
+      if (!want) { swap(h.baseKids); h.fit = null; } else {
+        loadFx(p.name, want).then((root) => {
+          if (h.fitWant !== want || !h.obj) return;
+          const c = root.clone(true);
+          c.userData.prop = p.name;
+          if (looks.has(p.name)) dress(p.name, c, looks.get(p.name)).catch((e) => console.warn(`${p.name}: fitted parts or skin: ${e.message}`));
+          swap([c]);
+          h.fit = { root: c, rest: new Map(), cut: new Map() };
+        }).catch((e) => { h.fitWant = undefined; this.report('prop_failed', `${p.name} fitted model: ${e.message}`); });
+      }
+    }
+    const f = h.fit;
+    const mech = at.mech || {};
+    const t = typeof by?.t === 'number' ? by.t : null;
+    const name = by?.name || '';
+    // A reload clip starting: the weapon's magazine refills as the clip plays it (weaponfx's reload).
+    const reloading = /-reload$/.test(name);
+    if (reloading && t !== null && (h.mechT === null || h.mechT === undefined || h.mechT > t || h.mechClip !== name)) this.onReload?.(h.obj);
+    // A reload clip played through: the magazine is full (a render measured the count staying at 0 after it: every later
+    // shot then showed the slide locked back, the owner 2026-12-10).
+    if (h.mechClip && /-reload$/.test(h.mechClip) && h.mechClip !== name) this.onReloaded?.(h.obj);
+    h.mechT = t; h.mechClip = name;
+    // The weapon's own track on its placement's bone (the AKM's reload moves the rifle against the chest): the holder
+    // follows it; the next placement puts it back (update() sets a new one when `at` changes).
+    if (Array.isArray(mech.track) && mech.track.length > 1 && t !== null) {
+      const k = trackAt(mech.track, t);
+      const s = at.scale || 1;
+      h.holder.position.set(k[1], k[2], k[3]);
+      h.holder.rotation.set(k[4] * DEG, k[5] * DEG, k[6] * DEG, 'XYZ');
+      h.holder.scale.setScalar(s);
+      h.at = null;
+    }
+    if (!f) return;
+    const empty = (this.rounds?.(h.obj) ?? 1) <= 0;
+    // Moving nodes: the clip's track, else rest; a mechanism that locks on empty stays back after the last round.
+    const nodes = { ...Object.fromEntries(Object.entries(fit?.mechanisms || {}).map(([, m]) => [m.node, { axis: m.axis, keys: null, travel: m.travel_m, lock: m.lock_on_empty }])) };
+    for (const [n, tr] of Object.entries(mech.nodes || {})) nodes[n] = { ...(nodes[n] || {}), axis: tr.axis, keys: tr.keys };
+    for (const [n, m] of Object.entries(nodes)) {
+      const node = f.root.getObjectByName(n);
+      if (!node || !Array.isArray(m.axis)) continue;
+      let d = m.keys && t !== null ? trackPeak(m.keys, t) : 0;
+      if (m.lock && empty && !reloading) d = Math.max(d, m.travel || 0);
+      slideNode(f, node, m.axis, d);
+    }
+    // Mesh regions a clip shows only in windows (the loaded magazine out between drop and seat).
+    for (const [n, r] of Object.entries(fit?.regions || {})) {
+      const w = mech.vis?.[n];
+      const show = !w || t === null || w.some(([a, b]) => t >= a && t <= b);
+      cutRegion(f, n, r, !show);
+    }
+    // The clip's other props (magazines): their own models on a bone, along their tracks, in their windows.
+    h.mags ||= new Map();
+    for (const [n, m] of h.mags) if (!mech.props?.[n]) m.frame.visible = false;
+    for (const [n, pr] of Object.entries(mech.props || {})) {
+      let m = h.mags.get(n);
+      const show = t !== null && pr.visible?.some(([a, b]) => t >= a && t <= b) && pr.model && p.item.fx_files?.includes(pr.model);
+      if (!show) { if (m) m.frame.visible = false; continue; }
+      if (!m || m.model !== pr.model) {
+        if (m) m.frame.parent?.remove(m.frame);
+        m = { model: pr.model, frame: new THREE.Group(), holder: new THREE.Group() };
+        m.frame.add(m.holder);
+        m.frame.userData.notBody = true;
+        h.mags.set(n, m);
+        loadFx(p.name, pr.model).then((root) => { if (h.mags.get(n) === m) m.holder.add(root.clone(true)); }).catch(() => {});
+      }
+      const bone = this.vrm.humanoid?.getNormalizedBoneNode(pr.bone);
+      if (!bone) { m.frame.visible = false; continue; }
+      if (m.frame.parent !== bone) { bone.add(m.frame); m.frame.rotation.set(0, this.flip ? Math.PI : 0, 0); }
+      const k = trackAt(pr.track, t);
+      m.holder.position.set(k[1], k[2], k[3]);
+      m.holder.rotation.set(k[4] * DEG, k[5] * DEG, k[6] * DEG, 'XYZ');
+      m.frame.visible = true;
     }
   }
 
@@ -422,12 +623,14 @@ export class Props {
   // times, else 0.1 s in, each pass (#4784 305). A held laser beams by itself (fx.js).
   fireCheck(h, at, by, dt) {
     const t = typeof by?.t === 'number' ? by.t : null;
-    const prev = h.fireT;
-    h.fireT = t;
+    // A clip just started (another clip, or this one from its start again): from before 0, so a fire event at 0 counts.
+    const fresh = h.fireClip !== by?.name || h.fireT === null || h.fireT === undefined || h.fireT > t;
+    const prev = fresh ? -1e-6 : h.fireT;
+    h.fireT = t; h.fireClip = by?.name;
     // A store weapon's handling clip (weapon-<id>-<stance>-<action>) with its own fire times fires at them, auto too.
     if (t === null || !this.onFire || !((Array.isArray(at.fire_at) && /^weapon-/.test(by.name || '')) || /(^|[-_])(fire|shoot|shot)([-_]|$)/i.test(by.name || ''))) return;
     const times = [].concat(at.fire_at ?? at.prop_anim?.at ?? 0.1).filter((x) => typeof x === 'number');
-    const crossed = times.some((x) => (prev === null || prev === undefined || prev > t) ? (x <= t && x >= t - Math.max(dt, 1e-3)) : (x > prev && x <= t));
+    const crossed = times.some((x) => x > prev && x <= t);
     if (crossed) this.onFire(h.obj);
   }
 

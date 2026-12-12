@@ -92,6 +92,17 @@ def _page() -> dict:
     return out
 
 
+def in_season(season, today: str = "") -> bool:
+    """A store prop's season ({from, to} as "MM-DD", UTC; one whose from is after its to wraps the new year): True
+    when today is inside it, or the prop has none (Bots & Borgs llms.txt, Seasonal items)."""
+    if not isinstance(season, dict) or not isinstance(season.get("from"), str) or not isinstance(season.get("to"), str):
+        return True
+    import datetime
+    t = today or datetime.datetime.now(datetime.timezone.utc).strftime("%m-%d")
+    f, e = season["from"], season["to"]
+    return f <= t <= e if f <= e else (t >= f or t <= e)
+
+
 def avatar_state(args: dict, **kw) -> str:
     out = _call("GET", "/agent/v1/state")
     try:
@@ -106,8 +117,12 @@ def avatar_state(args: dict, **kw) -> str:
                              for s in state["sets"] if isinstance(s, dict)]
         # A prop's bone placements and fits are the page's (77 KB on a real install): the agent needs its name and clips.
         if isinstance(state.get("props"), list):
-            state["props"] = [{"name": p.get("name"), "clips": sorted(p["clips"]) if isinstance(p.get("clips"), dict) else p.get("clips")}
+            state["props"] = [{"name": p.get("name"), "clips": sorted(p["clips"]) if isinstance(p.get("clips"), dict) else p.get("clips"),
+                               **({"out_of_season": True} if not in_season(p.get("season")) else {})}
                               for p in state["props"] if isinstance(p, dict)]
+            if any(p.get("out_of_season") for p in state["props"]):
+                state["seasons"] = ("out_of_season: a seasonal prop (the Winter pack outside 12-01..01-02): never pick it or "
+                                    "its clips on your own; use it only when someone asks for it.")
         return json.dumps(state, separators=(",", ":"))
     return out
 
@@ -218,6 +233,8 @@ def avatar_gesture(args: dict, **kw) -> str:
     if not _owner_turn(kw.get("turn_id", "")):
         return REFUSED
     body = {"name": args.get("name", "")}
+    if str(args.get("at") or "").strip():
+        body["at"] = str(args["at"]).strip()[:80]
     if args.get("seconds") is not None:
         try:
             body["seconds"] = min(120.0, max(0.5, float(args["seconds"])))
@@ -274,6 +291,20 @@ def avatar_wear(args: dict, **kw) -> str:
     if args.get("off"):
         body["off"] = True
     return _call("POST", "/agent/v1/wear", body)
+
+
+def avatar_game(args: dict, **kw) -> str:
+    """Start or end the store's game on the owner's open page, or say how it stands."""
+    action = str(args.get("action") or "play").strip().lower()
+    if action == "status":
+        try:
+            g = json.loads(_call("GET", "/agent/v1/game"))
+        except Exception as e:  # noqa: BLE001 - the page's answer, whatever it is
+            return json.dumps({"error": str(e)[:300]})
+        return json.dumps({"state": g.get("state"), "live": g.get("live")})
+    if not _owner_turn(kw.get("turn_id", "")):
+        return REFUSED
+    return _call("POST", "/agent/v1/game/play", {"action": "end" if action == "end" else "play"})
 
 
 def avatar_grab(args: dict, **kw) -> str:
@@ -593,8 +624,49 @@ def _video_frames(path: str, seconds: float, n: int = 4) -> list:
     return out
 
 
+def _made_list() -> str:
+    return os.path.join(os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes"), "avatarx-videos.json")
+
+
+def _prune_videos(keep_s: float = 1800) -> None:
+    """Videos this plugin made, removed half an hour after they were made (long after delivery): a later request is always a
+    NEW video. The owner, 2026-12-10: asked for a Glock video, the agent found the morning's file with the terminal and
+    sent that again, a broken render from before the fixes."""
+    import time
+    try:
+        made = json.load(open(_made_list()))
+    except Exception:
+        made = []
+    now, left = time.time(), []
+    for p in made if isinstance(made, list) else []:
+        try:
+            if now - os.path.getmtime(p) > keep_s:
+                os.remove(p)
+            else:
+                left.append(p)
+        except OSError:
+            pass
+    try:
+        with open(_made_list(), "w") as f:
+            json.dump(left, f)
+    except OSError:
+        pass
+
+
 def _video_path(data: bytes) -> str:
-    """Into Hermes's own video cache, where a MEDIA: tag is delivered from."""
+    """Into Hermes's own video cache, where a MEDIA: tag is delivered from; listed so it is removed later (_prune_videos)."""
+    _prune_videos()
+    p = _video_path_raw(data)
+    try:
+        made = json.load(open(_made_list()))
+    except Exception:
+        made = []
+    with open(_made_list(), "w") as f:
+        json.dump([*made, p] if isinstance(made, list) else [p], f)
+    return p
+
+
+def _video_path_raw(data: bytes) -> str:
     try:
         from gateway.platforms.base import cache_video_from_bytes
         return cache_video_from_bytes(data, ".mp4")
@@ -606,6 +678,34 @@ def _video_path(data: bytes) -> str:
         with open(p, "wb") as f:
             f.write(data)
         return p
+
+
+def _page_at_least(v: tuple) -> bool:
+    """The page's AvatarX version is v or newer (its health answer)."""
+    try:
+        got = json.loads(_call("GET", "/api/health")).get("version", "")
+        return tuple(int(x) for x in got.split(".")[:3]) >= v
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def _voice_chosen() -> bool:
+    """Whether a voice was chosen for this agent: a voice in its TTS provider's settings, or one picked from the store."""
+    home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+    if os.path.exists(os.path.join(home, "store", "voice-active.json")):
+        return True
+    try:
+        try:
+            from hermes_cli.config import load_config  # Hermes's own reader (some installs have no yaml module)
+            tts = (load_config() or {}).get("tts") or {}
+        except ImportError:
+            import yaml
+            tts = (yaml.safe_load(open(os.path.join(home, "config.yaml"))) or {}).get("tts") or {}
+        name = tts.get("provider") or ""
+        prov = (tts.get("providers") or {}).get(name) or tts.get(name) or {}
+        return bool(str(prov.get("voice") or "").strip())
+    except Exception:  # noqa: BLE001 - unreadable settings: no voice known
+        return False
 
 
 def _spoken_line(text: str) -> tuple[str | None, str | None]:
@@ -651,18 +751,29 @@ def avatar_video(args: dict, **kw) -> str:
             got, contact_note = None, f"their own look was not found ({e}); the assistant avatar is used"
         if got:
             body["avatar"] = got
+    then = [str(x) for x in (args.get("then") or []) if str(x).strip()][:32]
+    if then:
+        body["then"] = then
     for k in ("framing", "background"):
         if args.get(k):
             body[k] = str(args[k])
     if args.get("performance") is True:
         body["performance"] = True
     say = str(args.get("say") or "").strip()
-    if say:
+    out = None
+    if say and _voice_chosen():
+        # The line in the agent's own voice, the one Hermes speaks with everywhere (config.yaml tts: text replies as
+        # voice notes and videos, calls): one voice for every recorded line.
         audio, why = _spoken_line(say[:400])
         if why:
             return json.dumps({"error": why})
         body.update(audio_b64=audio, format="mp3")
-    out = _call("POST", "/agent/v1/video", body, timeout=960, raw=True)
+    elif say:
+        # No voice chosen for the agent (its TTS would speak in the engine's default voice, the owner: "the wrong voice
+        # again"): the page speaks the line in the voice of the avatar the video shows.
+        body["say"] = say[:400]
+    if out is None:
+        out = _call("POST", "/agent/v1/video", body, timeout=960, raw=True)
     if isinstance(out, str):
         return out
     if not out.startswith(b"\x00\x00\x00") and b"ftyp" not in out[:16]:
@@ -709,11 +820,12 @@ EXPRESSION = {
 }
 VIDEO = {
     "name": "avatar_video",
-    "description": "Make a short video of your 3D body doing one move (any gesture or animation from avatar_state) and get a file to send, so the owner can see it in Telegram or on the phone. With `say`, you also say a line in it, in your own voice. A prop you own shows by itself when you pick a clip it is listed for (avatar_state props): drinking coffee is mug-sip-idle (the mug). A weapon only when the owner asks for one or the moment calls for it, never in ordinary videos. With one and `say`, the gun stays in hand for the whole line: to show it off, weapon-<item>-standing-aim (held up, pointed ahead; standing-idle is low ready, muzzle at the ground); to shoot at the camera, weapon-<item>-standing-fire (or -auto), and after the shot it holds aim while you talk. A prop whose clips you do not own cannot show yet: store_find_clip finds the clip and its price. On a small server it takes minutes (longer for a long dance): tell the owner it is coming, then send it once it is made.",
+    "description": "Every video the owner asks for is made NEW with this tool: never send an earlier video file again, and never look for one with the terminal (an old file shows old animations, an old body or a broken render). Make a short video of your 3D body doing one move (any gesture or animation from avatar_state) and get a file to send, so the owner can see it in Telegram or on the phone. With `say`, you also say a line in it, in your own voice. A prop you own shows by itself when you pick a clip it is listed for (avatar_state props): drinking coffee is mug-sip-idle (the mug). A weapon only when the owner asks for one or the moment calls for it, never in ordinary videos. A weapon video SHOOTS, as a sequence with `then` (draw, aim, several shots; a reload only once the magazine is empty; then the next gun the same way: see `then`), in HD; one move alone: weapon-<item>-standing-fire (one shot, heard in the video, then it holds aim while you talk) or -auto for an automatic (a burst); that is what the owner wants to see and hear when he asks for a video of you with a gun. weapon-<item>-standing-aim never fires and makes no shot sound: only when he asks you to aim without shooting. standing-idle is low ready, muzzle at the ground. A prop whose clips you do not own cannot show yet: store_find_clip finds the clip and its price. On a small server it takes minutes (longer for a long dance): tell the owner it is coming, then send it once it is made.",
     "parameters": {"type": "object", "properties": {
         "name": {"type": "string", "description": "A gesture or animation name from avatar_state"},
+        "then": {"type": "array", "items": {"type": "string"}, "maxItems": 32, "description": "More moves after `name`, played one after another in the same video. For showing your weapons (what the owner asks for with 'show me / video of you shooting'): name weapon-<pistol>-standing-draw, then [weapon-<pistol>-standing-aim, weapon-<pistol>-standing-fire, weapon-<pistol>-standing-fire, weapon-<pistol>-standing-fire, weapon-<pistol>-standing-fire], and for a second gun go on with weapon-<rifle>-standing-aim, weapon-<rifle>-standing-auto, weapon-<rifle>-standing-auto. A gun reloads ONLY when its magazine is empty (item.stats.magazine of the gun in avatar_state props, e.g. 15 for a compact pistol: a fire move is one round, an auto burst several): to show a reload, fire the whole magazine first. The page drops a reload that comes early and reloads by itself before a shot from an empty gun. Every shot is heard, with its flash and casing; the gun aims at the viewer. Use the item names from avatar_state props."},
         "say": {"type": "string", "description": "Optional: a line you say in the video, in your own voice, as you do the move (\"Hi Lizzy!\"). Your own first person; up to a few sentences. The video is exactly as long as the line."},
-        "framing": {"type": "string", "enum": ["full", "waist", "head"], "description": "How much of you shows: full (head to toe, the default; best for dances), waist (waist up; good for talking), head (head and shoulders)"},
+        "framing": {"type": "string", "enum": ["full", "waist", "head"], "description": "How much of you shows: full (head to toe, the default; best for dances; a weapon video defaults to waist), waist (waist up; good for talking), head (head and shoulders)"},
         "background": {"type": "string", "description": "Optional: a background for this video only, one of avatar_state's backgrounds or sets (a room or scene you stand in), by name or title; your page keeps its own. A set marked moves has moving screens and lights, good for a dance, a show or a talk. Vary it, to suit what the video is about"},
         "for": {"type": "string", "enum": ["owner", "contact", "public"], "description": "Who will see it, which decides the avatar in it (avatar_state role_avatars): owner (sent to the owner: their personal avatar), contact (sent for the owner to someone they know: the assistant avatar), public (a post, a profile, anyone else). Always say it."},
         "to": {"type": "string", "description": "With for contact: who it is for, as you know them (their phone number, Telegram id or Trellis name). If the owner chose a look for that person, the video shows it; else the assistant avatar."},
@@ -723,7 +835,9 @@ VIDEO = {
 GESTURE = {
     "name": "avatar_gesture",
     "description": "Move your body once: any of avatar_state's animations (real motion clips: wave, dances, emotes; a plain word like wave finds bnb-wave), or a head move: nod, shake_head, look_around. A move with no clip is refused: say so, don't fake it. Use it as a person would while talking, not on every line.",
-    "parameters": {"type": "object", "properties": {"name": {"type": "string"}, "seconds": {"type": "number", "description": "How long to keep going, in whole passes of the clip (0.5 to 120). For a dance that loops, about 15 unless they asked for a time; left out, the clip plays once."}}, "required": ["name"]},
+    "parameters": {"type": "object", "properties": {"name": {"type": "string"},
+        "at": {"type": "string", "description": "Where your whole body turns to face for this move: a thing in the room by name (the barrel, the door, the lamp: what avatar_spot lists), left or right (your own), away, a number of degrees, or owner (back to them). Aiming or firing a gun at something other than the owner: give it on the aim move (avatar_gesture name=weapon-...-aim at=barrel), then fire with no `at`: a weapon move keeps the facing. Any other move with no `at` turns back to the owner."},
+        "seconds": {"type": "number", "description": "How long to keep going, in whole passes of the clip (0.5 to 120). For a dance that loops, about 15 unless they asked for a time; left out, the clip plays once."}}, "required": ["name"]},
 }
 
 
@@ -1072,6 +1186,15 @@ GRAB = {"name": "avatar_grab",
                                                      "action": {"type": "string", "enum": ["take", "give"], "description": "give: hand it back to the owner"},
                                                      "give": {"type": "string", "description": "give: which thing (default the one in your hand)"}}}}
 
+GAME = {"name": "avatar_game",
+        "description": "Scrapyard Holdout, the Bots & Borgs wave shooter, played on the owner's AvatarX page (or in VR): the owner "
+                       "stands on the tower and shoots the scrap bots coming down the lanes; you stand beside them and shoot too "
+                       "when you hold one of your guns (avatar_wear a Glock, AKM or RPG first). Kills and XP are counted by the "
+                       "store. When the owner asks to play the game, play Scrapyard, defend the tower or shoot bots: action=play "
+                       "presses Play on the page they have open (they must have it open; if not, tell them to open it and ask "
+                       "again). action=end ends it; action=status says whether one is running. Owner's own turn only.",
+        "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["play", "end", "status"]}}}}
+
 PAIR_LULL = {"name": "avatar_pair_lull", "description": "When the owner asks to dance in Lull, pair with Lull, or see you in their music player: a link to send them, as it is, in this chat. They tap it on their phone and Lull shows you dancing to their music. Owner's own turn only.",
              "parameters": {"type": "object", "properties": {}}}
 
@@ -1194,6 +1317,7 @@ def avatar_picture(args: dict, **kw) -> str:
 
 
 def register(ctx) -> None:
+    _prune_videos()
     from . import cli as _cli
     if hasattr(ctx, "register_cli_command"):
         ctx.register_cli_command(name="avatarx", help="Set up and check the agent's 3D page (AvatarX)",
@@ -1211,5 +1335,5 @@ def register(ctx) -> None:
                                "your page's address and the phone app. Read it when the owner asks about any of these.")
         except Exception as e:  # an older Hermes, or a clash: the tools still work without it
             print(f"avatarx: skill not registered: {e}", file=sys.stderr)
-    for schema, fn, emoji in ((MEET_INVITE, avatar_meet_invite, "🤝"), (NOTIFY, avatar_notify, "⌚"), (NOTICES, avatar_notices, "📬"), (DETAIL, avatar_detail, "🔒"), (SPOT, avatar_spot, "🔴"), (ROOMS, avatar_rooms, "🗺"), (RESET, avatar_reset, "↩"), (PICTURE, avatar_picture, "🖼"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (CAPTURE, avatar_capture, "📷"), (VIDEO, avatar_video, "🎬")):
+    for schema, fn, emoji in ((MEET_INVITE, avatar_meet_invite, "🤝"), (NOTIFY, avatar_notify, "⌚"), (NOTICES, avatar_notices, "📬"), (DETAIL, avatar_detail, "🔒"), (SPOT, avatar_spot, "🔴"), (ROOMS, avatar_rooms, "🗺"), (RESET, avatar_reset, "↩"), (PICTURE, avatar_picture, "🖼"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (GAME, avatar_game, "🎮"), (CAPTURE, avatar_capture, "📷"), (VIDEO, avatar_video, "🎬")):
         ctx.register_tool(name=schema["name"], toolset="avatarx", schema=schema, handler=fn, check_fn=_available, emoji=emoji)

@@ -565,6 +565,8 @@ export class Motion {
     // 1. Back to rest.
     for (const name of this.touched) { const n = this.node(name); if (n) n.quaternion.identity(); }
     this.touched.clear();
+    // The base under every clip: a clip at full weight overwrites each bone it carries (a store weapon clip carries all of
+    // them, so its grip plays as served); this only shows while a clip fades in or out (without it, a T-pose).
     for (const [name, v] of Object.entries(REST)) this.setTo(name, v, 1);
     this.setTo('leftUpperArm', [0.05, -0.12, -this.hang], 1);
     this.setTo('rightUpperArm', [0.05, 0.12, this.hang], 1);

@@ -1120,7 +1120,7 @@ pub fn custom_backgrounds(dir: &std::path::Path) -> Vec<String> {
 // broken one, every clip plays exactly as before.
 
 pub const MAX_PROP: u64 = 24 * 1024 * 1024;
-pub const MAX_ATTACH: u64 = 256 * 1024;
+pub const MAX_ATTACH: u64 = 1024 * 1024;
 
 /// The VRM humanoid bones a prop may hold on to, plus the floor.
 pub const PROP_BONES: &[&str] = &[
@@ -1398,7 +1398,23 @@ fn placement(v: &serde_json::Value, base: Option<&serde_json::Map<String, serde_
         }
         out["prop_anim"] = serde_json::json!({ "name": name, "at": times });
     }
+    // fire_at: a weapon clip's fire events, seconds into the clip (store handling, an auto clip's each round).
+    if let Some(v) = o.get("fire_at") {
+        let a = v.as_array().filter(|a| !a.is_empty() && a.len() <= 64).ok_or(format!("{what}: fire_at lists 1 to 64 times"))?;
+        let t: Vec<f64> = a.iter().map(|x| x.as_f64().filter(|f| f.is_finite() && *f >= 0.0 && *f <= 3600.0)).collect::<Option<_>>().ok_or(format!("{what}: fire_at is seconds"))?;
+        out["fire_at"] = serde_json::json!(t);
+    }
+    // mech: a fitted weapon clip's mechanics (store 0.103: its moving nodes, the parts it hides, its magazines on their
+    // tracks). The page reads only the numbers and names it knows; kept whole when small.
+    if let Some(v) = o.get("mech") {
+        out["mech"] = small_object(v, 64 * 1024).ok_or(format!("{what}: mech is an object of at most 64 KB"))?;
+    }
     Ok(out)
+}
+
+/// A JSON object kept as it is, when it is one and its text is at most `max` bytes.
+fn small_object(v: &serde_json::Value, max: usize) -> Option<serde_json::Value> {
+    (v.is_object() && serde_json::to_string(v).map(|t| t.len() <= max).unwrap_or(false)).then(|| v.clone())
 }
 
 fn placements(v: Option<&serde_json::Value>, base: &serde_json::Map<String, serde_json::Value>, what: &str) -> Result<serde_json::Map<String, serde_json::Value>, String> {
@@ -1445,6 +1461,10 @@ pub fn parse_attach(text: &str) -> Result<serde_json::Value, String> {
                 cl => placements(cl, o, &format!("fits {}", &h[..8]))?,
             };
             let mut entry = serde_json::json!({ "clips": c });
+            // weapon: this body's fitted weapon (store 0.103): its model, the mesh parts a clip hides, its mechanisms.
+            if let Some(w) = fit.get("weapon").filter(|w| !w.is_null()) {
+                entry["weapon"] = small_object(w, 128 * 1024).ok_or(format!("fits {}: weapon is an object of at most 128 KB", &h[..8]))?;
+            }
             match fit.get("unsupported") {
                 None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => {}
                 Some(serde_json::Value::Bool(true)) => entry["unsupported"] = serde_json::json!({ "clips": [], "reason": "" }),
@@ -1520,7 +1540,24 @@ pub fn parse_attach(text: &str) -> Result<serde_json::Value, String> {
         Some(i) => parse_item(i)?,
         None => serde_json::Value::Null,
     };
-    Ok(serde_json::json!({ "clips": clips, "fits": fits, "unsupported": unsupported, "families": families, "keep_on": keep_on, "stand_in": stand_in, "item": item }))
+    let season = parse_season(o.get("season"));
+    Ok(serde_json::json!({ "clips": clips, "fits": fits, "unsupported": unsupported, "families": families, "keep_on": keep_on, "stand_in": stand_in, "item": item, "season": season }))
+}
+
+/// A prop's season (Bots & Borgs llms.txt "Seasonal items": {from, to} as "MM-DD", UTC, a season may wrap the new
+/// year), kept as the store gave it: the agent uses such a prop on its own only in season. One that does not read
+/// is dropped, never the prop with it.
+fn parse_season(v: Option<&serde_json::Value>) -> serde_json::Value {
+    let md = |k: &str| {
+        let t = v?.get(k)?.as_str()?;
+        let b = t.as_bytes();
+        let ok = b.len() == 5 && b[2] == b'-' && t[..2].parse::<u8>().is_ok_and(|m| (1..=12).contains(&m)) && t[3..].parse::<u8>().is_ok_and(|d| (1..=31).contains(&d));
+        ok.then(|| t.to_string())
+    };
+    match (md("from"), md("to")) {
+        (Some(f), Some(t)) => serde_json::json!({ "from": f, "to": t }),
+        _ => serde_json::Value::Null,
+    }
 }
 
 /// A prop that is furniture (a seat or a table a clip stands on the ground), never worn: its store stand_in,
@@ -1714,7 +1751,7 @@ pub fn props(dir: &std::path::Path) -> Vec<serde_json::Value> {
                     files.insert(f.to_string(), serde_json::json!(format!("{}-{}", s.0, s.1)));
                 }
             }
-            Some(serde_json::json!({ "name": n, "rev": format!("{}-{}-{}-{}", a.0, a.1, b.0, b.1), "clips": attach["clips"], "fits": attach["fits"], "files": files, "unsupported": attach["unsupported"], "families": attach["families"], "keep_on": attach["keep_on"], "stand_in": attach["stand_in"], "item": item_here(&folder, &n, &attach["item"]) }))
+            Some(serde_json::json!({ "name": n, "rev": format!("{}-{}-{}-{}", a.0, a.1, b.0, b.1), "clips": attach["clips"], "fits": attach["fits"], "files": files, "unsupported": attach["unsupported"], "families": attach["families"], "keep_on": attach["keep_on"], "stand_in": attach["stand_in"], "item": item_here(&folder, &n, &attach["item"]), "season": attach["season"] }))
         })
         .collect()
 }
@@ -1781,6 +1818,15 @@ pub fn body_sha(s: &str) -> Option<String> {
 
 /// A clip fitted to one body (Bots & Borgs body fit: the same clip, re-aimed for that body's proportions),
 /// kept beside the shipped one under animations/fit/<the body's sha256>/.
+/// A clip fitted to this body, else to another body on the page built on the same store base (an outfit of
+/// Spacer Black plays what was fitted to Spacer Black: the skeleton is the base's, the outfit does not change it).
+pub fn fitted_for_body(dir: &std::path::Path, name: &str, a: &Avatar, all: &[Avatar]) -> Option<PathBuf> {
+    fitted_clip_path(dir, name, &a.sha256).or_else(|| {
+        (!a.store.is_empty()).then(|| all.iter().filter(|o| o.store == a.store && o.sha256 != a.sha256 && !o.sha256.is_empty())
+            .find_map(|o| fitted_clip_path(dir, name, &o.sha256))).flatten()
+    })
+}
+
 pub fn fitted_clip_path(dir: &std::path::Path, name: &str, sha: &str) -> Option<PathBuf> {
     let sha = body_sha(sha)?;
     let name = clean_name(name)?;
@@ -2414,6 +2460,11 @@ mod tests {
         let sha = "ab".repeat(32);
         receive_clip(&d, "cabbage-patch", &mut vrma().as_slice()).unwrap();
         receive_fitted_clip(&d, "cabbage-patch", &sha, &mut vrma().as_slice()).unwrap();
+        // An outfit built on the same store base plays the base's fitted clip; a body on another base does not.
+        let body = |sha: &str, base: &str| Avatar { id: sha[..6].into(), name: base.into(), size: 1, voice: String::new(), sha256: sha.into(), store: base.into(), detail: String::new(), link: String::new(), by_agent: false, look: serde_json::Value::Null, blocked: serde_json::Value::Null };
+        let all = [body(&sha, "spacer-black"), body(&"cd".repeat(32), "spacer-black"), body(&"ef".repeat(32), "spacer-white")];
+        assert!(fitted_for_body(&d, "cabbage-patch", &all[1], &all).is_some(), "the outfit plays the base's fit");
+        assert!(fitted_for_body(&d, "cabbage-patch", &all[2], &all).is_none(), "another base does not");
         assert!(fitted_clip_path(&d, "cabbage-patch", &sha).is_some() && clip_path(&d, "cabbage-patch").is_some());
         assert!(fitted_clip_path(&d, "cabbage-patch", &"cd".repeat(32)).is_none(), "another body has none");
         assert_eq!(fitted_clips(&d).get(&sha), Some(&1));
@@ -2564,6 +2615,11 @@ mod tests {
 
     #[test]
     fn a_held_prop_needs_no_clips() {
+        // A seasonal prop keeps the store's season (llms.txt "Seasonal items"); a bad one is dropped, the prop kept.
+        let w = parse_attach(r#"{"clips":{"wave":{"bone":"rightHand","position":[0,0,0],"rotation":[0,0,0]}},"season":{"from":"12-01","to":"01-02","in_season":true}}"#).unwrap();
+        assert_eq!(w["season"], serde_json::json!({"from": "12-01", "to": "01-02"}));
+        assert!(parse_attach(r#"{"clips":{"wave":{"bone":"rightHand","position":[0,0,0],"rotation":[0,0,0]}},"season":{"from":"13-01","to":"01-02"}}"#).unwrap()["season"].is_null());
+        assert!(parse_attach(r#"{"clips":{"wave":{"bone":"rightHand","position":[0,0,0],"rotation":[0,0,0]}}}"#).unwrap()["season"].is_null());
         // Bots & Borgs 0.89.3: a ball has only keep_on (held on the right palm, a grip and a hold clip).
         let ball = r#"{"keep_on":{"slot":"hand_right","hand":"right","held":true,"placements":{"standard":{"bone":"rightHand","position":[0.02,0.05,0.03],"rotation":[0,0,0],"quaternion":[0,0,0,1],"grip":{},"hold_clip":{"clip":"prop-hold-out","file":"prop-hold-out.vrma","pack":"vrm-misc-props"}},"broad":{"bone":"rightHand","position":[0.02,0.06,0.03],"rotation":[0,0,0]}}}}"#;
         let a = parse_attach(ball).unwrap();
@@ -2722,4 +2778,26 @@ pub fn save_xp(dir: &std::path::Path, v: &serde_json::Value) -> Result<serde_jso
 
 pub fn xp(dir: &std::path::Path) -> serde_json::Value {
     std::fs::read(dir.join("xp.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(serde_json::Value::Null)
+}
+
+#[cfg(test)]
+mod fitted_weapon_tests {
+    use super::*;
+
+    #[test]
+    fn a_fitted_weapon_keeps_its_mechanics_and_fire_times() {
+        let h = "c".repeat(64);
+        let p = parse_attach(&format!(r#"{{"clips":{{"weapon-g-standing-idle":{{}}}},"fits":{{"{h}":{{
+            "weapon":{{"model":"{m}.glb","mechanisms":{{"slide":{{"node":"slide","axis":[0,0,-1],"travel_m":0.014,"lock_on_empty":true}}}}}},
+            "clips":{{"weapon-g-standing-auto":{{"bone":"rightHand","fire_at":[0,0.1667],"mech":{{"nodes":{{"slide":{{"axis":[0,0,-1],"keys":[[0,0],[0.015,0.014]]}}}}}}}}}}}}}}}}"#, m = "d".repeat(64))).map_err(|e| panic!("{e}")).unwrap();
+        let f = &p["fits"][&h];
+        assert_eq!(f["weapon"]["mechanisms"]["slide"]["node"], "slide");
+        assert_eq!(f["clips"]["weapon-g-standing-auto"]["fire_at"][1], 0.1667);
+        assert_eq!(f["clips"]["weapon-g-standing-auto"]["mech"]["nodes"]["slide"]["keys"][1][1], 0.014);
+        for bad in [r#""fire_at":[]"#, r#""fire_at":["x"]"#, r#""mech":[1]"#] {
+            assert!(parse_attach(&format!(r#"{{"clips":{{"a":{{{bad}}}}}}}"#)).is_err(), "{bad}");
+        }
+        let big = format!(r#"{{"clips":{{"a":{{"mech":{{"x":"{}"}}}}}}}}"#, "y".repeat(70 * 1024));
+        assert!(parse_attach(&big).is_err(), "a mech over 64 KB");
+    }
 }

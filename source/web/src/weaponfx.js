@@ -74,7 +74,7 @@ export class WeaponFx {
       const order = fc.selector?.order || fc.mode_order || [fc.default_mode || 'semi'];
       const fuel = wd.w.fuel;
       s = { mode: fc.selector?.default || fc.default_mode || order.find((m) => m !== 'safe') || 'semi', order,
-        rounds: fuel ? num(fuel.capacity_units, 100) : magOf(wd), reloading: 0, next: 0, n: 0, spin: 0, yaw: 1, held: false, pressed: false };
+        rounds: fuel ? num(fuel.capacity_units, 100) : (this.h.magazine?.(wd) ?? magOf(wd)), reloading: 0, next: 0, n: 0, spin: 0, yaw: 1, held: false, pressed: false };
       this.state.set(obj, s);
     }
     return s;
@@ -171,17 +171,28 @@ export class WeaponFx {
     return s.mode;
   }
 
+  // A reload the clip finished: the magazine full now, whatever is left of the reload time.
+  reloaded(obj) {
+    const wd = this.of(obj);
+    if (!wd) return;
+    const s = this.st(obj, wd);
+    if (s.onReloaded) { s.reloading = 0; s.onReloaded(); s.onReloaded = null; return; }
+    s.rounds = wd.w.fuel ? num(wd.w.fuel.capacity_units, 100) : (this.h.magazine?.(wd) ?? magOf(wd));
+  }
+
   reload(obj) {
     const wd = this.of(obj);
     if (!wd) return false;
     const s = this.st(obj, wd);
     if (s.reloading > 0) return true;
     const fuel = wd.w.fuel;
-    s.reloading = fuel ? num(fuel.reload_s, 4) : wd.w.projectile?.kind === 'rocket' ? 2.6 : 1.8;
+    // In a game the store's reload time and magazine rule (a shot sooner would not count).
+    s.reloading = this.h.reloadTime?.(wd) ?? (fuel ? num(fuel.reload_s, 4) : wd.w.projectile?.kind === 'rocket' ? 2.6 : 1.8);
     if (s.held) { this.release(obj, wd, s); s.held = false; }
     this.h.items.play(wd.prop, ['mag_out', 'reload']);
+    this.h.onReload?.(obj, wd);
     s.onReloaded = () => {
-      s.rounds = fuel ? num(fuel.capacity_units, 100) : magOf(wd);
+      s.rounds = fuel ? num(fuel.capacity_units, 100) : (this.h.magazine?.(wd) ?? magOf(wd));
       this.h.items.play(wd.prop, ['mag_in']);
       setTimeout(() => this.h.items.play(wd.prop, ['rack', 'charge', 'slide_release']), 250);
       const loaded = wd.w.projectile?.loaded_node && findNode(wd.root, new RegExp(wd.w.projectile.loaded_node, 'i'));
@@ -202,8 +213,10 @@ export class WeaponFx {
     const dir = aimOf(muzzle, wd.root);
     s.rounds = Math.max(0, s.rounds - 1); s.n++;
     this.shots++;
+    // A game listening (game.js): the round in its terms; what it hands back rides with a rocket to its blast.
+    const tok = this.h.onShot?.(obj, wd, at, dir) || null;
     const p = w.projectile || {};
-    if (p.kind === 'rocket') this.rocket(wd, s, at, dir);
+    if (p.kind === 'rocket') this.rocket(wd, s, at, dir, tok);
     else {
       const speed = Math.min(num(p.speed_mps, 300), 400);
       const shot = this.h.fx.launch(obj, at, dir, { speed, life: Math.min(3, rangeOf(wd, 200) / speed), gravity: 0.3, onHit: (hit, d) => this.impact(wd, hit, d) });
@@ -291,17 +304,17 @@ export class WeaponFx {
     }
   }
 
-  rocket(wd, s, at, dir) {
+  rocket(wd, s, at, dir, tok = null) {
     const p = wd.w.projectile;
     const g = this.spawn(wd, p.glb, () => new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.5, 8).rotateX(Math.PI / 2), new THREE.MeshStandardMaterial({ color: 0x4b5320 })));
     g.position.copy(at);
     g.quaternion.setFromUnitVectors(axisOf(p.forward_axis), dir);
     const r = { obj: g, t: 0, life: Math.min(6, rangeOf(wd, 500) / num(p.cruise_speed_mps, 200)), dir: dir.clone(), speed: num(p.speed_mps, 115), cruise: num(p.cruise_speed_mps, 295), wd, smoke: 0, rocket: true };
-    r.onEnd = (at2) => this.explode(wd, at2 || g.position.clone());
+    r.onEnd = (at2) => this.explode(wd, at2 || g.position.clone(), tok);
     this.live.push(r);
   }
 
-  explode(wd, at) {
+  explode(wd, at, tok = null) {
     const e = wd.w.explosive || {};
     const fx = e.fx || {};
     this.explosions++;
@@ -316,7 +329,7 @@ export class WeaponFx {
       this.live.push({ obj: sm, t: 0, life: 1.5 + Math.random(), v: new THREE.Vector3(0, 0.6 + Math.random(), 0), grow: 2.5, fade: true });
     }
     this.h.items.play(wd.prop, [e.sound_action || 'explosion', 'impact_stone']);
-    this.h.onExplode?.(at, rad);
+    this.h.onExplode?.(at, rad, tok);
   }
 
   backblast(wd, b) {
@@ -370,6 +383,7 @@ export class WeaponFx {
     s.scorch = (s.scorch || 0) + dt;
     if (s.scorch > num(p.tick_s, 0.1)) {
       s.scorch = 0;
+      this.h.onFlame?.(obj, wd, at, dir);
       const hit = this.h.fx.cast(at, dir, rangeOf(wd, 8), wd.root);
       if (hit) this.h.fx.hits++;
     }
@@ -383,7 +397,11 @@ export class WeaponFx {
   }
 
   update(dt) {
-    const now = performance.now() / 1000;
+    // The page's own clock, moved by each frame's dt: a recorded video runs slower than real time with a fixed dt, and a
+    // held trigger on the wall clock spent a whole magazine in a moment of video (the owner, 2026-12-10: the slide stayed
+    // back as if empty while it fired).
+    this.clock = (this.clock || 0) + Math.max(0, dt || 0);
+    const now = this.clock;
     for (const obj of [...this.firing]) {
       const wd = this.of(obj);
       const s = wd && this.state.get(obj);

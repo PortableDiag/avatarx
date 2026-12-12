@@ -11,6 +11,7 @@ import { fitState, fitUse } from './fit.js';
 import { StageSet, fitDistance } from './set.js';
 import { Sound, Music } from './sound.js';
 import { ItemSounds } from './items.js';
+import { Game } from './game.js';
 import { WeaponFx } from './weaponfx.js';
 import { lighten, capTextures, textureBudget, loadStarted, loadHeld } from './lite.js';
 import { VR } from './vr.js';
@@ -23,7 +24,7 @@ import { Film } from './film.js';
 import { Hands } from './hands.js';
 import { Fx, muzzleOf, emitterOf, aimOf } from './fx.js';
 import { TOYS, makeToy } from './toys.js';
-import { loadModel, Props } from './props.js';
+import { loadModel, Props, setFrameSpan } from './props.js';
 import { Shooter } from './capture.js';
 import { Watch } from './watch.js';
 import { wearLook, closeOpenShells } from './look.js';
@@ -1005,8 +1006,14 @@ function findThing(asked) {
 }
 function agentLaser() {
   for (const [side, a] of hands.agentHolds) { const e = emitterOf(a.x.node); if (e) return { side, node: a.x.node, e }; }
+  // A laser worn in a hand (avatar_wear, #4784 496): the same pointer, held by its placement rather than caught.
+  for (const [, h] of motion?.props?.held || []) {
+    const e = h?.obj && h.obj.visible !== false && /Hand$/.test(h.at?.bone || '') && emitterOf(h.obj);
+    if (e) return { side: /^left/i.test(h.at.bone) ? 'left' : 'right', node: h.obj, e };
+  }
   return null;
 }
+const inAgentHand = (node) => [...hands.agentHolds.values()].some((h) => h.x.node === node) || agentLaser()?.node === node;
 async function pointAnswer(ask, body) { try { await api('POST', '/api/point-answer', { ask, ...body }); } catch (e) { report('point', e.message); } }
 function agentPointAt(asked, ask) {
   const t = findThing(asked);
@@ -1030,7 +1037,7 @@ function agentAimStep() {
   const A = agentAim.on;
   if (!A) return;
   const now = performance.now();
-  if (!A.node.parent || ![...hands.agentHolds.values()].some((h) => h.x.node === A.node) || (A.done && now - A.done > 8000)) {
+  if (!A.node.parent || !inAgentHand(A.node) || (A.done && now - A.done > 8000)) {
     if (A.node.parent) A.node.quaternion.copy(A.q0);
     if (!A.done) pointAnswer(A.ask, { error: 'the laser left your hand before it landed' });
     agentAim.on = null; return;
@@ -1205,6 +1212,7 @@ addEventListener('pointermove', (e) => { lastPointer = performance.now(); pointe
 
 function placeCamera() {
   if (renderer.xr.isPresenting) return;
+  if (game?.on) return gameCamera();
   if (ownerSeat && seatCamera()) return;
   const zoom = state && !RENDER ? state.zoom : 1;
   const narrow = camera.aspect < 0.8 && !RENDER ? 1.25 : 1;
@@ -1216,7 +1224,15 @@ function placeCamera() {
     dist = f.dist;
     if (camera.fov !== f.fov) { camera.fov = f.fov; camera.updateProjectionMatrix(); }
   }
-  camera.position.set(0, y, dist);
+  // A weapon video that aims or shoots (#4784 441, "you're not aiming it straight"): seen from three-quarters on the
+  // shooter's right, so the gun shows along its length pointing past the camera, not end-on into the lens.
+  // A weapon video (#4784 453/454/469): a 3/4 front camera 35° off the barrel line, to the shooting side, at chest
+  // height, so the gun points past the viewer along its length and both hands on it show.
+  const gunShot = RENDER && [renderJob?.name, ...(renderJob?.then || [])].some((n) => /^weapon-/.test(n || ''));
+  const yaw = gunShot ? -35 * Math.PI / 180 : 0;
+  const chest = gunShot ? (vrm?.humanoid?.getNormalizedBoneNode('upperChest') || vrm?.humanoid?.getNormalizedBoneNode('chest'))?.getWorldPosition(new THREE.Vector3()).y : null;
+  const camY = chest ?? y;
+  camera.position.set(Math.sin(yaw) * dist, camY, Math.cos(yaw) * dist);
   camera.lookAt(0, y, 0);
   if (controls) { controls.target.set(0, y, 0); controls.update(); }
   setViewOffset();
@@ -1456,10 +1472,15 @@ function frameModel() {
     const headY = head ? head.getWorldPosition(new THREE.Vector3()).y : top - size.y * 0.1;
     let bottom = box.min.y, pad = 1.22;
     if (how === 'waist') { bottom = (hips ? hips.y : box.min.y + size.y * 0.5) - size.y * 0.06; pad = 1.18; }
+    // A weapon video at the waist (#4784 469: the hands fill a good part of the frame): the top of the hips up, tighter.
+    // A pistol aimed at eye height reaches above the head and out to the side in a 3/4 view: room above and around it.
+    const gunTop = how === 'waist' && /^weapon-/.test(renderJob?.name || '');
+    if (gunTop) { bottom = (hips ? hips.y : box.min.y + size.y * 0.5) + size.y * 0.02; pad = 1.3; }
     if (how === 'head') { bottom = headY - (top - headY) * 1.9; pad = 1.25; }
     // A profile picture: the face and the top of the shoulders, the face a little above the middle.
     if (how === 'portrait') { bottom = headY - (top - headY) * 0.9; pad = 1.12; }
-    const h = top - bottom;
+    const top2 = gunTop ? top + size.y * 0.06 : top;
+    const h = top2 - bottom;
     framing = { y: bottom + h * 0.5, dist: (h * pad) / 2 / tan, top };
   }
   placeCamera();
@@ -1487,6 +1508,10 @@ function animate() {
   if (motion?.props && !motion.props.onFire) {
     motion.props.onFire = (o) => fx.fire(o);
     motion.props.onLoad = (o) => fx.watch(o);
+    // A fitted weapon's slide locks back on an empty magazine; its reload clip refills it (store 0.103).
+    motion.props.rounds = (o) => { const wd = wfx.of(o); return wd ? wfx.st(o, wd).rounds : null; };
+    motion.props.onReload = (o) => { if (wfx.of(o)) wfx.reload(o); };
+    motion.props.onReloaded = (o) => { if (wfx.of(o)) wfx.reloaded(o); };
     for (const h of motion.props.held.values()) if (h.obj) fx.watch(h.obj);
   }
   agentHeldFire(dt);
@@ -1496,6 +1521,7 @@ function animate() {
   stepOwnerWear(dt);
   fx.update(dt);
   wfx.update(dt);
+  game.update(dt);
   itemSounds.step(dt, heldBlades());
   laserWatch(dt);
   agentAimWatch();
@@ -1604,6 +1630,7 @@ function applyState() {
   motion?.props.setBody(state.avatars?.find((a) => a.id === vrmId));
   motion?.props.sync(state.props);
   itemSounds.setProps(state.props);
+  $('game').hidden = !game.on && !game.guns(itemSounds.items).length;
   wearNow();
   pickIdle();
   fillVoices();
@@ -1846,7 +1873,7 @@ function adventurePoint(p) {
 
 // Your hands in VR on the room's things: grab, carry, throw, hand to the agent (hands.js).
 // Shots and beams (#4784 305): out of a pistol's muzzle, a laser's emitter, in your hand or the agent's.
-const fx = new Fx({ scene, targets: () => [stageSet.world, vrm?.scene, vr?.world, hands?.room?.()] });
+const fx = new Fx({ scene, targets: () => [stageSet.world, vrm?.scene, vr?.world, hands?.room?.(), window.__gameObj?.arena] });
 // A weapon's own sounds (Items v1): every shot from anything held goes through fx.fire, so its fire and casing play there.
 const itemSounds = new ItemSounds(sound, report);
 // Weapons v2: a store weapon whose definition has its fire control and effects fires as that says (weaponfx.js): the
@@ -1855,6 +1882,95 @@ const wfx = new WeaponFx({ scene, fx, items: itemSounds, report, buzz: (o) => { 
 window.__wfx = () => wfx.snapshot();
 window.__wfxObj = () => wfx;
 { const fire0 = fx.fire.bind(fx); fx.fire = (o) => { if (wfx.of(o)) return wfx.shot(o); const ok = fire0(o); if (ok) itemSounds.fired(o); return ok; }; }
+
+// Store games (game.js; first, Scrapyard Holdout): the yard and its bots are drawn in the VR pivot's frame, beside you.
+const game = new Game({
+  parent: () => vr?.pivot || scene, api, report, wfx,
+  note: (t) => addMsg('note', t),
+  setWorld: (on) => gameWorld(on),
+  place: () => gamePlace(),
+  unplace: () => gameUnplace(),
+  agentGun: () => {
+    for (const name of state?.worn || []) {
+      const it = itemSounds.itemOf(name), h = motion?.props?.held.get(name);
+      if (it?.serial && it.class !== 'melee') return { serial: it.serial, obj: h?.frame?.visible ? h.obj : null };
+    }
+    return null;
+  },
+});
+window.__gameObj = game;
+window.__gameRay = THREE.Raycaster;  // tests: rays into the game's scene
+window.__gameSnap = () => game.snapshot();
+const gameSerial = (wd) => wd?.item?.serial;
+wfx.h.onShot = (o, wd, at, dir) => (game.on && !game.agentFiring && gameSerial(wd) ? game.shot(gameSerial(wd), at, dir, { ray: wd.w.projectile?.kind !== 'rocket' }) : null);
+wfx.h.onExplode = (at, rad, tok) => { if (tok) game.blast(tok, at, rad); };
+wfx.h.onReload = (o, wd) => { if (game.on && gameSerial(wd)) game.reload(gameSerial(wd)); };
+wfx.h.onFlame = (o, wd, at, dir) => { if (game.on && gameSerial(wd)) game.shot(gameSerial(wd), at, dir); };
+wfx.h.reloadTime = (wd) => (game.on ? game.armed?.get(gameSerial(wd))?.reload_s ?? null : null);
+wfx.h.magazine = (wd) => (game.on ? game.armed?.get(gameSerial(wd))?.magazine ?? null : null);
+let gameSaved = null, gameLens = null;
+// The yard instead of the room: the set and the VR floor hidden, a night sky, fog over the far junk.
+function gameWorld(on) {
+  if (on) {
+    gameSaved = { set: stageSet.world?.visible, room: vr?.room?.visible, bg: scene.background, fog: scene.fog };
+    if (stageSet.world) stageSet.world.visible = false;
+    if (vr?.room) vr.room.visible = false;
+    scene.background = new THREE.Color(0x070a14);
+    scene.fog = new THREE.Fog(0x070a14, 40, 140);
+    $('game').textContent = 'End game';
+  } else if (gameSaved) {
+    if (stageSet.world) stageSet.world.visible = gameSaved.set ?? true;
+    if (vr?.room) vr.room.visible = gameSaved.room ?? !stageSet.doc;
+    scene.background = gameSaved.bg; scene.fog = gameSaved.fog;
+    gameSaved = null;
+    $('game').textContent = 'Play';
+  }
+}
+// You at the stand point beside the agent, facing the yard (+Z): the VR rig, or the camera on a screen.
+function gamePlace() {
+  gameLens = gameLens || { fov: camera.fov, far: camera.far };
+  camera.far = 400; camera.updateProjectionMatrix();  // past the gates, 80 m out (a headset takes it too)
+  if (vr) { vr.pivot.rotation.y = 0; vr.rig.position.set(-1.2, 0, 0); vr.rig.rotation.set(0, Math.PI, 0); vr.bringPanel?.(); }
+  gameCamera();
+}
+// On a screen: behind and above your shoulder, the agent on the deck at your left, the yard and its lanes ahead, with
+// a wider lens. The room's camera limits (8 m at most) would pull it off the tower, so the game has its own.
+function gameCamera() {
+  if (renderer.xr.isPresenting) return;
+  camera.fov = 50; camera.updateProjectionMatrix();
+  camera.position.set(-2.2, 2.3, -4.6);
+  if (controls) {
+    Object.assign(controls, { maxDistance: 40, minDistance: 0.4, minPolarAngle: 0.1, maxPolarAngle: Math.PI * 0.75, minAzimuthAngle: -Infinity, maxAzimuthAngle: Infinity });
+    controls.target.set(0, 0.2, 10); controls.update();
+  } else camera.lookAt(0, 0.2, 10);
+}
+function gameUnplace() {
+  if (gameLens) { camera.fov = gameLens.fov; camera.far = gameLens.far; camera.updateProjectionMatrix(); gameLens = null; }
+  if (controls) { freeControls(); if (stageSet.limits) stageSet.clampControls(controls); }
+  if (renderer.xr.isPresenting) vr?.home(); else placeCamera();
+}
+async function gameToggle() {
+  if (game.on || ['starting', 'live', 'ending'].includes(game.view.state)) return game.end().then(() => { if (game.view.state === 'starting' || !game.on) game.stop(); });
+  const guns = game.guns(itemSounds.items);
+  if (!guns.length) return addMsg('note', 'The agent has no gun on this page yet, so there is nothing to play with.');
+  // A gun in your hand in VR if you hold none; the agent plays too when it holds one of them.
+  const agent = game.h.agentGun();
+  // With the agent holding one gun and the owner others, each plays as their own shooter (store join, as_owner): the
+  // agent starts with its gun, the owner joins with the rest. Else every gun goes under one shooter, as before.
+  const own = agent ? guns.filter((g) => g.serial !== agent.serial).map((g) => g.serial) : [];
+  const split = agent && own.length && guns.some((g) => g.serial === agent.serial);
+  try {
+    if (split) await game.start('scrapyard-holdout', [agent.serial], ['owner', 'agent'], own);
+    else await game.start('scrapyard-holdout', guns.map((g) => g.serial), agent ? ['owner', 'agent'] : ['owner']);
+  }
+  catch (e) { addMsg('note', `The game did not start: ${e.message}`); }
+  if (renderer.xr.isPresenting && !hands?.held?.size) {
+    const p = (state?.props || []).find((x) => x.name === guns[0].prop);
+    const hand = vr?.lastHand === 0 ? 1 : 0;
+    if (p) spawnProp(p, hand, vr.gripOf(hand));
+  }
+}
+window.__gameToggle = gameToggle;
 fx.h.isItem = (o) => !!itemSounds.itemOf(itemSounds.propOf(o));
 window.__itemSounds = () => itemSounds.played.slice();
 window.__itemFire = (n) => { const h = motion?.props?.held.get(n); return h?.obj && h.frame?.visible ? fx.fire(h.obj) : null; };
@@ -2431,6 +2547,7 @@ function loadoutPage() {
     ...items.map((p) => ({ icon: 'sword', label: propLabel(p), caption: worn.includes(p.name) ? 'the agent holds it' : p.item.class || '', fn: () => openMenu(() => weaponMenu(p), p.item.name || p.name) })),
     ...(items.some((p) => worn.includes(p.name)) ? [{ label: 'Agent puts all away', fn: () => api('POST', '/api/wear', { prop: 'none' }).catch((e) => report('wear', e.message)) }] : []),
     ...(hands.loose.length ? [{ label: 'Put away mine', fn: () => hands.putAway() }] : []),
+    ...(items.some((p) => p.item.serial && p.item.class !== 'melee') ? [{ icon: 'level', label: game.on ? 'End the game' : 'Scrapyard Holdout', caption: game.on ? 'the score goes to the store' : 'hold the tower', fn: () => { gameToggle().catch((e) => report('game', e.message)); watchMenuTo(null); } }] : []),
   ];
 }
 function weaponMenu(p) {
@@ -2679,16 +2796,48 @@ function movesWithAnswer() {
   const list = movesForAnswer.splice(0);
   vrNote('move_with_line', list.map((m) => m.name).join(', '));
   let delay = 0;
-  for (const m of list) { setTimeout(() => playGesture(m.name, m.seconds), delay); delay += Math.max(1500, (m.seconds || 2.5) * 1000); }
+  for (const m of list) { setTimeout(() => playGesture(m.name, m.seconds, m.at), delay); delay += Math.max(1500, (m.seconds || 2.5) * 1000); }
 }
 window.__movesForAnswer = () => movesForAnswer.map((m) => m.name);
 // Tests: an ask under way (a stand-in, never sent), and a voice event as if from the call.
 window.__askUnderWay = (on) => { asks.running = on ? { text: 'test', key: 'test' } : null; if (!on) movesForAnswer.ready = true; };
 window.__voiceEvent = (e) => onVoiceEvent(e);
-function playGesture(name, seconds) {
+// Facing a target (#4784 495): the whole body turns, on the ground, toward a thing in the room or to its own left or
+// right, and the move plays from there. The clip keeps the hands and the gun as fitted; only where the body stands
+// facing changes. A weapon move with no target keeps the facing it has (aim at the barrel, then fire); any other move,
+// or at=owner, turns back to the viewer.
+const facing = { yaw: 0, raf: 0 };
+function yawFor(at) {
+  const a = String(at).trim().toLowerCase();
+  const dirs = { left: 90, right: -90, 'half left': 45, 'half right': -45, 'half-left': 45, 'half-right': -45, away: 180, downrange: 180 };
+  if (a in dirs) return { yaw: dirs[a] * Math.PI / 180, label: a };
+  if (/^-?\d+(\.\d+)?$/.test(a)) return { yaw: Math.max(-180, Math.min(180, +a)) * Math.PI / 180, label: `${a} degrees` };
+  const t = findThing(at);
+  if (!t || !vrm?.scene.parent) return null;
+  const c = new THREE.Box3().setFromObject(t.obj).getCenter(new THREE.Vector3());
+  const p = vrm.scene.parent.worldToLocal(c), me = vrm.scene.position;
+  return { yaw: Math.atan2(p.x - me.x, p.z - me.z), label: t.label };
+}
+function faceFor(at, name) {
+  if (!vrm) return;
+  let want = 0;
+  if (at && !/^(owner|me|you|viewer|camera|front)$/i.test(String(at).trim())) {
+    const y = yawFor(at);
+    if (!y) { report('aim', `no ${JSON.stringify(at)} in this room: facing the owner`); vrNote('aim', `no ${at} here`); }
+    else { want = y.yaw; vrNote('aim', `${name} toward ${y.label}`); }
+  } else if (!at && WEAPON_CLIP.test(name)) return;
+  window.__facing = { at: at || null, yaw: +want.toFixed(3) };
+  const v = vrm.scene, from = v.rotation.y, d = Math.atan2(Math.sin(want - from), Math.cos(want - from)), t0 = performance.now();
+  cancelAnimationFrame(facing.raf);
+  if (Math.abs(d) < 0.01) return;
+  const step = () => { const k = Math.min(1, (performance.now() - t0) / 350); v.rotation.y = from + d * (1 - (1 - k) ** 3); if (k < 1) facing.raf = requestAnimationFrame(step); };
+  step();
+}
+function playGesture(name, seconds, at) {
   if (refused(name)) return;
   window.__lastGesture = name;
   if (!motion) return;
+  faceFor(at, name);
   if (motion.play(name)) return;
   // A pole routine in a room with a pole of its own: danced on the room's (its mark, fitted to this body), not on a
   // second pole the clip brings (#4784 424: two poles in the Velvet Club).
@@ -2700,7 +2849,19 @@ function playGesture(name, seconds) {
       motion.roomPole = true;
     }
   }
-  motion.playClip(name, seconds).catch((err) => { report('motion_failed', `${name}: ${err.message}`); addMsg('error', `That motion did not play: ${err.message}`); });
+  const weapon = WEAPON_CLIP.exec(name);
+  const go = weapon && WEAPON_ONCE.test(name) ? playWeaponOnce(name, weapon, 1.5) : motion.playClip(name, seconds);
+  go.catch((err) => { report('motion_failed', `${name}: ${err.message}`); addMsg('error', `That motion did not play: ${err.message}`); });
+}
+// A weapon's one-shot (fire, reload, draw) to its last frame, then its stance's aim from that pose for `then` seconds:
+// the gun stays in the hands (a clip fading out to the standing pose left a rifle on its reload track across the face
+// while the arms had already dropped). No aim clip: it ends in the standing loop.
+async function playWeaponOnce(name, weapon, then) {
+  const aim = `${weapon[1]}-aim`;
+  let has = false;
+  // A holster puts it away: it ends in the standing loop, not drawn again.
+  if (!/-holster$/.test(name)) try { await motion.boneClip(aim); has = true; } catch { /* none */ }
+  return motion.playClip(name, 0, has ? { hold: true, onEnd: () => motion.playClip(aim, then, { cut: true }) } : {});
 }
 function fill(sel, items, value, titles = {}) {
   sel.replaceChildren(...items.map((x) => { const o = document.createElement('option'); o.value = x; o.textContent = titles[x] || x; return o; }));
@@ -2931,6 +3092,12 @@ function connectEvents() {
     if (e.type === 'agent_point') agentPointAt(e.at, e.ask);
     if (e.type === 'notice') onNotice(e);
     if (e.type === 'watch' && e.settings) watch.configure(e.settings);
+    if (e.type === 'game') game.onState(e.game);
+    // The agent pressed Play or End for the owner (avatar_game): only the page the owner is looking at acts on it.
+    if (e.type === 'game_cmd' && document.visibilityState === 'visible') {
+      const running = game.on || ['starting', 'live', 'ending'].includes(game.view.state);
+      if ((e.action === 'play') !== running) gameToggle();
+    }
     // A guest added in any tab (the link opens a new one): this tab's meeting brings it in now.
     if (e.type === 'meet_guest') { loadMeetGuests(); if (meeting.on) meeting.addGuest(e).then((n) => { if (n) fillRoomUses(); }); }
     if (e.type === 'clip') forgetClip(e.name); // replaced or removed: the next play fetches it again
@@ -2941,7 +3108,7 @@ function connectEvents() {
     }
     // A move the agent makes while a spoken ask is still being answered waits for that answer's voice, so the move
     // and the line come together (#4784 337: the wave played, then minutes later the words, "either or").
-    if (e.type === 'gesture') { if (call?.dc?.readyState === 'open' && asks.running) { movesForAnswer.push(e); if (movesForAnswer.length > 3) movesForAnswer.shift(); clearTimeout(movesForAnswer.late); movesForAnswer.late = setTimeout(movesWithAnswer, 90000); } else playGesture(e.name, e.seconds); }
+    if (e.type === 'gesture') { if (call?.dc?.readyState === 'open' && asks.running) { movesForAnswer.push(e); if (movesForAnswer.length > 3) movesForAnswer.shift(); clearTimeout(movesForAnswer.late); movesForAnswer.late = setTimeout(movesWithAnswer, 90000); } else playGesture(e.name, e.seconds, e.at); }
     if (e.type === 'grab') grab(e.thing);
     if (e.type === 'give') { const r = hands.giveToOwner(e.thing || ''); vrNote('give', r ? `${r.gave}: ${r.how}` : `nothing like ${e.thing || 'that'} in hand`); window.__lastGive = r; if (r) postHeld(); }
     if (e.type === 'capture') captureFor(e);
@@ -3522,6 +3689,42 @@ window.__lens = () => ({ wanted: lensWanted, found: !!lensCam() });
 const WEAPON_CLIP = /^(weapon-.+-(?:standing|crouching|prone|walking-aim))-[\w-]+$/;
 const WEAPON_ONCE = /^weapon-.*-(fire|auto|reload|draw|holster|fire_start|fire_end|strike[\w-]*|slash[\w-]*|block)$/;
 
+// A video's whole sound, mixed here: its spoken line from the move's start (0.3 s in) and every item sound at its time,
+// through a limiter so a shot over the voice never clips; sent as a WAV the server lays under the video.
+async function sendSoundtrack(job, seconds, heard) {
+  const rate = 48000;
+  const ctx = new OfflineAudioContext(2, Math.max(1, Math.ceil(seconds * rate)), rate);
+  const limit = ctx.createDynamicsCompressor();
+  limit.threshold.value = -6; limit.knee.value = 0; limit.ratio.value = 20; limit.attack.value = 0.002; limit.release.value = 0.12;
+  limit.connect(ctx.destination);
+  const at = (buf, t, gain) => {
+    const src = ctx.createBufferSource(); src.buffer = buf;
+    const g = ctx.createGain(); g.gain.value = gain;
+    src.connect(g).connect(limit); src.start(Math.max(0, t));
+  };
+  if (job.audio) at(await ctx.decodeAudioData(await (await fetch(`/api/render/${RENDER}/audio`)).arrayBuffer()), 0.3, 1);
+  const bufs = new Map();
+  for (const h of heard) {
+    const key = `${h.prop}/${h.ogg}`;
+    if (!bufs.has(key)) {
+      bufs.set(key, fetch(`/api/props/${encodeURIComponent(h.prop)}/sound?file=${encodeURIComponent(h.ogg)}`)
+        .then((r) => { if (!r.ok) throw new Error(`${h.prop} sound: the server answered ${r.status}`); return r.arrayBuffer(); })
+        .then((b) => ctx.decodeAudioData(b)));
+    }
+    if (h.t < seconds) at(await bufs.get(key), h.t, h.gain);
+  }
+  const out = await ctx.startRendering();
+  const n = out.length, ch = [out.getChannelData(0), out.getChannelData(1)];
+  const wav = new DataView(new ArrayBuffer(44 + n * 4));
+  const str = (o, t) => { for (let i = 0; i < t.length; i++) wav.setUint8(o + i, t.charCodeAt(i)); };
+  str(0, 'RIFF'); wav.setUint32(4, 36 + n * 4, true); str(8, 'WAVE'); str(12, 'fmt ');
+  wav.setUint32(16, 16, true); wav.setUint16(20, 1, true); wav.setUint16(22, 2, true); wav.setUint32(24, rate, true);
+  wav.setUint32(28, rate * 4, true); wav.setUint16(32, 4, true); wav.setUint16(34, 16, true); str(36, 'data'); wav.setUint32(40, n * 4, true);
+  for (let i = 0, o = 44; i < n; i++) for (let c = 0; c < 2; c++, o += 2) wav.setInt16(o, Math.max(-1, Math.min(1, ch[c][i])) * 32767, true);
+  const r = await fetch(`/api/render/${RENDER}/sound`, { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav.buffer });
+  if (!r.ok) throw new Error(`the soundtrack was refused: ${r.status}`);
+}
+
 async function renderMain() {
   document.body.classList.add('render');
   const done = (error) => fetch(`/api/render/${RENDER}/done`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ error: error || '' }) });
@@ -3547,18 +3750,49 @@ async function renderMain() {
     await Promise.race([bg.ready, new Promise((r) => setTimeout(r, 15000))]);
     await motion.props.ready([job.name, motion.idleName, motion.talkName]);
     fixedDt = 1 / job.fps;
+    setFrameSpan(fixedDt);
     motion.propsClipOnly = true;
     motion.props.performance = !!job.performance;
     motion.fidget = null;
     motion.nextFidget = 1e9;
     skipDraw = true;
+    // A set with its own lights turns the page's off (set.js), and a night room leaves the avatar dark in a video (the owner,
+    // 2026-12-10: an office video "kind of dark, like the lighting was bad"): a soft light from the camera's side and
+    // a little sky light, for the video only.
+    // As much as the set lacks: its own lights' brightness (intensity x luminance, summed) against 3.0, full at 1.7 or
+    // less (a night hot spring, 1.3) and none from 3.0 (a lit deck, 2.75, only a touch): a fixed amount washed a
+    // white outfit out in a bright set.
+    if (fill0.intensity === 0 && key.intensity === 0) {
+      const lum = (c) => { const k = new THREE.Color(c ?? '#ffffff'); return 0.2126 * k.r + 0.7152 * k.g + 0.0722 * k.b; };
+      const level = (stageSet?.doc?.lights || []).reduce((t, l) => t + (Number(l.intensity) || 0) * lum(l.color), 0);
+      const f = Math.min(1, Math.max(0, (3.0 - level) / 1.3));
+      if (f > 0) {
+        const camKey = new THREE.DirectionalLight(0xffffff, 2.8 * f);
+        camKey.position.set(0.6, 0.5, 1).normalize();
+        camera.add(camKey); camKey.target.position.set(0, 0, -1); camera.add(camKey.target);
+        if (!camera.parent) scene.add(camera);
+        scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 1.6 * f));
+      }
+    }
     for (let i = 0; i < job.fps * 0.6; i++) animate();  // hair and springs settle, unrecorded
     skipDraw = false;
+    // Every item sound (a shot, its casing, a reload, a draw) at the video time it plays (#4784: "the gunshots need
+    // to be audible"): the page is muted, so it mixes them with the line into the video's soundtrack at the end.
+    let recorded = 0;
+    const heard = [];
+    itemSounds.onPlay = (e) => heard.push({ ...e, t: recorded / job.fps + (e.delay || 0) });
+    // A weapon video pushes in slowly (#4784 454): 18% closer over its first 12 seconds.
+    const gunJob = [job.name, ...(job.then || [])].some((n) => /^weapon-/.test(n));
+        // In a weapon video a gun is in a hand only while its own moves play: none sits in a hand before, between or after.
+    motion.props.onlyItems = gunJob ? new Set() : null;
+    const camFrom = camera.position.clone(), camAt = new THREE.Vector3(0, framing.y, 0);
     const frame = async () => {
       animate();
+      if (gunJob) { camera.position.lerpVectors(camFrom, camAt, 0.18 * Math.min(1, recorded / (job.fps * 12))); camera.lookAt(camAt); }
       const blob = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.88));
       const r = await fetch(`/api/render/${RENDER}/frame`, { method: 'POST', body: blob });
       if (!r.ok) throw new Error(`frame refused: ${r.status}`);
+      recorded++;
     };
     // The agent's spoken line, if any: its loudness per frame moves the mouth, from the move's start
     // (the server lays the sound itself under the video at the same moment).
@@ -3580,6 +3814,35 @@ async function renderMain() {
       lineLevels = rms.map((v) => Math.min(1, (v / peak) * 1.2));
     }
     for (let i = 0; i < Math.round(job.fps * 0.3); i++) await frame();
+    // A sequence (then: draw, aim, fire, fire, reload, ... then the next weapon): each move in turn, cut on its first frame
+    // so a shot at its start is never lost in a blend; a one-shot plays through and holds, a held stance (aim, idle) holds
+    // 1.5 s; after the last, its stance's aim holds while the line goes on.
+    if (job.then?.length) {
+      const seq = [job.name, ...job.then];
+      let li = 0;
+      const step = async () => { if (lineLevels) renderLevel = li < lineLevels.length ? lineLevels[li] : 0; li++; await frame(); };
+      for (let k = 0; k < seq.length; k++) {
+        const nm = seq[k];
+        const once = WEAPON_ONCE.test(nm) || !!GESTURES[nm];
+        if (GESTURES[nm]) motion.play(nm); else await motion.playClip(nm, once ? 0 : 1.5, { hold: true, cut: k > 0 });
+        const secs = GESTURES[nm]?.seconds || (once ? (motion.clip?.duration || 1) : 1.5);
+        for (let i = 0; i < Math.round(secs * job.fps) && recorded < job.max_seconds * job.fps - job.fps; i++) await step();
+      }
+      const w = WEAPON_CLIP.exec(seq[seq.length - 1]);
+      if (lineLevels && li < lineLevels.length) {
+        if (w && !/-holster$/.test(seq[seq.length - 1])) { try { await motion.playClip(`${w[1]}-aim`, lineLevels.length / job.fps, { hold: true, cut: true }); } catch { /* none */ } }
+        while (li < lineLevels.length && recorded < job.max_seconds * job.fps - 1) await step();
+      }
+      for (let i = 0; i < Math.round(job.fps * 0.4); i++) await step();
+      renderLevel = null;
+      itemSounds.onPlay = null;
+      if (heard.length) {
+        try { await sendSoundtrack(job, recorded / job.fps, heard); } catch (e) { report('video_sound', e.message || String(e)); }
+      }
+      window.__renderHeard = heard.map((h) => ({ prop: h.prop, action: h.action, t: +h.t.toFixed(3) }));
+      await done();
+      return;
+    }
     let seconds;
     // A weapon in a spoken video stays in hand for the whole line (2026-12-08: the gun showed for a second of a
     // ten-second line, then the standing loop took it away). Its hold clips (idle, aim) repeat; a one-shot (fire,
@@ -3588,13 +3851,7 @@ async function renderMain() {
     const lineSecs = lineLevels ? lineLevels.length / job.fps : 0;
     if (GESTURES[job.name]) { motion.play(job.name); seconds = GESTURES[job.name].seconds; }
     else if (weapon && lineSecs && !WEAPON_ONCE.test(job.name)) { await motion.playClip(job.name, lineSecs); seconds = motion.clip?.duration || 2; }
-    else if (weapon && lineSecs) {
-      const aim = `${weapon[1]}-aim`;
-      let then = null;
-      try { await motion.boneClip(aim); then = aim; } catch { /* no aim clip: it ends in the standing loop */ }
-      await motion.playClip(job.name, 0, then ? { hold: true, onEnd: () => motion.playClip(then, lineSecs, { cut: true }) } : {});
-      seconds = motion.clip?.duration || 2;
-    } else { await motion.playClip(job.name); seconds = motion.clip?.duration || 2; }
+    else if (weapon && WEAPON_ONCE.test(job.name)) { await playWeaponOnce(job.name, weapon, lineSecs || 1); seconds = motion.clip?.duration || 2; } else { await motion.playClip(job.name); seconds = motion.clip?.duration || 2; }
     // With a spoken line the video lasts as long as the line and no longer (the owner, 2026-11-15: past
     // the words it is only a body moving, mouth shut): a longer move is cut, a shorter one ends in the
     // standing loop. Without one, the move's own length.
@@ -3606,6 +3863,11 @@ async function renderMain() {
       await frame();
     }
     renderLevel = null;
+    itemSounds.onPlay = null;
+    if (heard.length) {
+      try { await sendSoundtrack(job, recorded / job.fps, heard); } catch (e) { report('video_sound', e.message || String(e)); }
+    }
+    window.__renderHeard = heard.map((h) => ({ prop: h.prop, action: h.action, t: +h.t.toFixed(3) }));
     await done();
   } catch (err) {
     await done(err.message || String(err));
@@ -3743,7 +4005,7 @@ vr = new VR({
   doorstep: () => stageSet.doorstep(),
   around: () => stageSet.group,
   // Standing or talking it turns; in a move, on a chair, the floor or the pole it stays as the clip has it.
-  mayTurn: () => !meeting.on && !!motion && !motion.clip && !motion.gesture && !/sit|seat|chair|floor|kneel|lie|lying|pole/.test(`${motion.idleName || ''} ${motion.talking ? motion.talkName || '' : ''}`),
+  mayTurn: () => !meeting.on && !game.on && !!motion && !motion.clip && !motion.gesture && !/sit|seat|chair|floor|kneel|lie|lying|pole/.test(`${motion.idleName || ''} ${motion.talking ? motion.talkName || '' : ''}`),
   body: () => {
     const n = vrm?.humanoid?.getNormalizedBoneNode('head');
     if (!n) return null;
@@ -4030,6 +4292,7 @@ meeting.onStatus = (list) => {
 window.__meetStatus = () => meetStatus;
 window.__meetingObj = meeting;  // for the tests
 window.__camera = camera;
+window.__controls = () => controls;  // tests: aim the camera
 
 window.__meetingObj = meeting;
 
@@ -4134,6 +4397,28 @@ async function meetVoice() {
   b.disabled = false;
 }
 $('meet').addEventListener('click', toggleMeeting);
+$('game').addEventListener('click', () => gameToggle().catch((e) => report('game', e.message)));
+// On a screen: click the yard to shoot with the picked gun (1-4 pick, R reloads). A drag still turns the view.
+{
+  let down = null, pick = 0;
+  canvas.addEventListener('pointerdown', (e) => { down = { x: e.clientX, y: e.clientY }; });
+  canvas.addEventListener('pointerup', (e) => {
+    if (!game.on || renderer.xr.isPresenting || !down || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 6) return;
+    const guns = game.guns(itemSounds.items), g = guns[pick % Math.max(1, guns.length)];
+    if (!g) return;
+    const r = canvas.getBoundingClientRect(), ray = new THREE.Raycaster();
+    ray.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), camera);
+    const at = ray.ray.origin.clone().addScaledVector(ray.ray.direction, 0.3);
+    if (game.shot(g.serial, at, ray.ray.direction.clone())) { fx.launch(null, at, ray.ray.direction.clone(), { speed: 250, life: 0.5, gravity: 0 }); itemSounds.play(g.prop, ['fire', 'fire_single']); }
+    else itemSounds.play(g.prop, ['dry_fire']);
+  });
+  addEventListener('keydown', (e) => {
+    if (!game.on || renderer.xr.isPresenting || /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || '')) return;
+    const guns = game.guns(itemSounds.items);
+    if (/^[1-4]$/.test(e.key)) { pick = +e.key - 1; addMsg('note', `Gun: ${guns[pick % Math.max(1, guns.length)]?.name || 'none'}`); }
+    if (e.key === 'r' || e.key === 'R') { const g = guns[pick % Math.max(1, guns.length)]; if (g) { game.reload(g.serial); itemSounds.play(g.prop, ['mag_out', 'reload']); } }
+  });
+}
 fillVroidLinks();
 renderer.setAnimationLoop(animate);
 start().catch((err) => { document.body.append(err.message); });

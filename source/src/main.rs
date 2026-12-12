@@ -9,6 +9,7 @@ mod api;
 mod auth;
 mod captures;
 mod config;
+mod game;
 mod meet;
 mod notices;
 mod pictures;

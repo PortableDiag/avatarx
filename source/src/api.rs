@@ -223,8 +223,16 @@ pub fn eq_ct(a: &str, b: &str) -> bool {
 }
 
 fn read_json(req: &mut tiny_http::Request) -> Result<Value, String> {
+    read_json_max(req, MAX_JSON)
+}
+
+/// A JSON body up to `max` bytes; past it, refused as too big (not cut and misread as broken JSON).
+fn read_json_max(req: &mut tiny_http::Request, max: u64) -> Result<Value, String> {
     let mut s = String::new();
-    req.as_reader().take(MAX_JSON).read_to_string(&mut s).map_err(|e| e.to_string())?;
+    req.as_reader().take(max + 1).read_to_string(&mut s).map_err(|e| e.to_string())?;
+    if s.len() as u64 > max {
+        return Err(format!("too big: at most {} KB", max / 1024));
+    }
     if s.trim().is_empty() {
         return Ok(json!({}));
     }
@@ -498,6 +506,55 @@ fn handle(app: &App, req: tiny_http::Request) {
         // Laser spots (2026-12-06): where the owner's laser rests; the agent reads them and has them refined.
         ("POST", "/api/spots") => spot_add(app, req),
         ("POST", "/api/point-answer") => point_answer(req),
+        // Store games (Bots & Borgs 0.101.0, Scrapyard Holdout): the page plays, the agent talks to the store (game.rs).
+        ("GET", "/api/game") => send(req, 200, crate::game::games().lock().unwrap().view()),
+        // The agent presses Play (or End) on the owner's open page (the owner asked it in chat: "let's play the game").
+        ("POST", "/agent/v1/game/play") => {
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            let action = match v["action"].as_str().unwrap_or("play") { "end" => "end", _ => "play" };
+            let pages = app.subs.lock().unwrap().len();
+            if pages == 0 {
+                return err(req, 409, "no page is open to play on: the owner opens the AvatarX page (or its VR view) first, then asks again");
+            }
+            broadcast(app, json!({ "type": "game_cmd", "action": action }));
+            log("game", &format!("agent pressed {action}"));
+            send(req, 200, json!({ "ok": true, "action": action, "pages": pages, "game": crate::game::games().lock().unwrap().view()["state"] }))
+        }
+        ("POST", "/api/game/start") | ("POST", "/api/game/join") | ("POST", "/api/game/events") | ("POST", "/api/game/end")
+        | ("POST", "/agent/v1/game") | ("POST", "/agent/v1/game/acks") => {
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            let mut g = crate::game::games().lock().unwrap();
+            let r = match path.as_str() {
+                "/api/game/start" => g.start(&v),
+                "/api/game/join" => g.join(&v),
+                "/api/game/events" => g.add_events(&v).map(|n| json!({ "added": n, "held": g.view()["held"], "acks": g.view()["acks"] })),
+                "/api/game/end" => g.end(),
+                "/agent/v1/game" => g.answer(&v),
+                _ => g.set_acks(&v),
+            };
+            let view = g.view();
+            drop(g);
+            match r {
+                Ok(out) => {
+                    // events are the page's own (no echo); acks come every second (no log line each)
+                    if !path.ends_with("/events") && !path.ends_with("/acks") {
+                        log("game", &format!("{} -> {}", path.rsplit('/').next().unwrap_or(""), view["state"].as_str().unwrap_or("")));
+                    }
+                    if !path.ends_with("/events") {
+                        broadcast(app, json!({ "type": "game", "game": view }));
+                    }
+                    send(req, 200, out)
+                }
+                Err(e) => err(req, 400, &e),
+            }
+        }
+        ("GET", "/agent/v1/game") => send(req, 200, crate::game::games().lock().unwrap().for_agent()),
+        ("GET", "/agent/v1/game/events") => {
+            let after = query_param(&url, "after").and_then(|a| a.parse().ok()).unwrap_or(0);
+            send(req, 200, crate::game::games().lock().unwrap().events_after(after))
+        }
         // The owner's wristwatch (#4784 405): its settings and its notifications.
         ("GET", "/api/watch") => send(req, 200, json!({ "settings": crate::notices::settings(&app.data), "notices": crate::notices::list(&app.data).into_iter().take(20).collect::<Vec<_>>(), "unread": crate::notices::unread(&app.data) })),
         ("PATCH", "/api/watch") => {
@@ -588,6 +645,7 @@ fn handle(app: &App, req: tiny_http::Request) {
         ("GET", p) if p.starts_with("/api/render/") => render_job(app, req, p),
         ("POST", p) if p.starts_with("/api/render/") && p.ends_with("/frame") => render_frame(app, req, p),
         ("POST", p) if p.starts_with("/api/render/") && p.ends_with("/done") => render_done(app, req, p),
+        ("POST", p) if p.starts_with("/api/render/") && p.ends_with("/sound") => render_sound(app, req, p),
         ("POST", "/agent/v1/animations") | ("POST", "/api/animations") => upload_clip(app, req, &url),
         // A body's whole fitted set goes (its owner unlinked it): only by the body's sha256, never a shipped clip.
         ("DELETE", "/agent/v1/animations/fit") => match query_param(&url, "for").map(|sha| store::remove_fitted_clips(&app.data, &sha)) {
@@ -1190,7 +1248,7 @@ fn expression(app: &App, mut req: tiny_http::Request) {
 /// A video of the avatar doing one move, as an mp4 in the reply. Blocks until it is made.
 fn video(app: &App, mut req: tiny_http::Request) {
     use crate::render;
-    let v = match read_json(&mut req) {
+    let v = match read_json_max(&mut req, (render::MAX_AUDIO as u64) * 4 / 3 + 64 * 1024) {
         Ok(v) => v,
         Err(e) => return err(req, 400, &e),
     };
@@ -1198,11 +1256,51 @@ fn video(app: &App, mut req: tiny_http::Request) {
     let Some(name) = store::resolve_move(&asked, &store::animations(&app.data)) else {
         return err(req, 400, &format!("no animation for {asked:?}: use one of the animations in the state (buy one from the store if none fits) or a head move: nod, shake_head, look_around"));
     };
+    // then: more moves after the first, played one after another in the same video (draw, aim, fire, fire, reload...).
+    let mut then = Vec::new();
+    if let Some(list) = v["then"].as_array() {
+        if list.len() > render::MAX_THEN {
+            return err(req, 400, &format!("then: at most {} moves after the first", render::MAX_THEN));
+        }
+        let all = store::animations(&app.data);
+        for x in list {
+            let a = x.as_str().unwrap_or("");
+            match store::resolve_move(a, &all) {
+                Some(n) => then.push(n),
+                None => return err(req, 400, &format!("then: no animation for {a:?}")),
+            }
+        }
+    }
+    // A reload only once the magazine is spent: an early one is dropped, an empty gun reloads before its next shot.
+    let (name, then) = {
+        let guns = weapon_mags(&app.data);
+        let all = store::animations(&app.data);
+        let seq: Vec<String> = std::iter::once(name).chain(then).collect();
+        let n_asked = seq.len();
+        let mut seq = render::magazine_order(
+            &seq,
+            |m| {
+                guns.iter().find(|(g, _)| m.starts_with(&format!("weapon-{g}-"))).map(|(g, (mag, clips))| {
+                    (g.clone(), clips.get(m).copied().unwrap_or(0), *mag)
+                })
+            },
+            |m| all.iter().any(|a| a == m),
+        );
+        seq.truncate(render::MAX_THEN + 1);
+        if seq.len() != n_asked {
+            eprintln!("avatarx: video moves set to the magazines: {} asked, {} played", n_asked, seq.len());
+        }
+        let first = seq.remove(0);
+        (first, seq)
+    };
+    let weapon_video = std::iter::once(&name).chain(then.iter()).any(|n| n.starts_with("weapon-"));
     let performance = v["performance"].as_bool().unwrap_or(false);
     // still: one square PNG frame instead of the video (a profile picture of the role's avatar).
     let still = v["still"].as_bool().unwrap_or(false);
     let still_asked = v["still"].as_bool().unwrap_or(false);
-    let framing = v["framing"].as_str().unwrap_or(if still_asked { "portrait" } else { "full" }).to_string();
+    let framing = v["framing"].as_str().unwrap_or(if still_asked { "portrait" } else if weapon_video { "waist" } else { "full" }).to_string();
+    // HD: a weapon video or a sequence, unless quality says "sd"; a still never.
+    let hd = !still && v["quality"].as_str() != Some("sd") && (weapon_video || !then.is_empty() || v["quality"].as_str() == Some("hd"));
     if !render::FRAMINGS.contains(&framing.as_str()) {
         return err(req, 400, &format!("framing must be one of {:?}", render::FRAMINGS));
     }
@@ -1223,8 +1321,11 @@ fn video(app: &App, mut req: tiny_http::Request) {
     let Ok(_one) = app.render_busy.try_lock() else {
         return err(req, 409, "already making a video: try again in a minute");
     };
-    // `avatar`: the body the owner chose for this one contact (store per-contact avatars). Only a body lent
-    // through a store link: the page's own avatars go out by role alone.
+    // A video being made is work under way too: a deploy waiting for quiet waits for it (2026-12-11: a restart killed
+    // an agent's AKM video two minutes in, the talk having been quiet).
+    let _held = Talking::start("POST", "/api/ask");
+    // `avatar`: the body the owner chose for this one contact (store per-contact avatars), a body lent through a store
+    // link; or, in a video for the owner, any of the page's own avatars. Else the page's avatars go out by role alone.
     let asked_avatar = v["avatar"].as_str().unwrap_or("").trim().to_string();
     let avatar = if asked_avatar.is_empty() {
         let Some(a) = app.store.lock().unwrap().role_avatar(&role) else {
@@ -1232,14 +1333,19 @@ fn video(app: &App, mut req: tiny_http::Request) {
         };
         a
     } else {
-        if !app.store.lock().unwrap().state.avatars.iter().any(|a| a.id == asked_avatar && !a.link.is_empty()) {
-            return err(req, 400, "avatar names a body lent through a store link (a contact's own); otherwise say the role");
+        // For the owner (personal) any of the page's own avatars too: the owner checks each model with each move.
+        let ok = app.store.lock().unwrap().state.avatars.iter().any(|a| a.id == asked_avatar && (!a.link.is_empty() || role == "personal"));
+        if !ok {
+            return err(req, 400, "avatar names a body lent through a store link (a contact's own), or, for the owner (role personal), any of the page's avatars; otherwise say the role");
         }
         asked_avatar
     };
-    let refused = app.store.lock().unwrap().state.avatars.iter().find(|a| a.id == avatar).and_then(|a| a.refuses(&name));
+    let refused = { let st = app.store.lock().unwrap(); let all = &st.state.avatars;
+        all.iter().find(|a| a.id == avatar)
+        .and_then(|a| std::iter::once(&name).chain(then.iter()).find_map(|n| a.refuses(n).map(|w| format!("{n}: {w}"))
+            .or_else(|| unfitted_weapon(&app.data, all, a, n)))) };
     if let Some(why) = refused {
-        return err(req, 409, &format!("{name} is not for the avatar this video would show: {why}"));
+        return err(req, 409, &format!("not for the avatar this video would show: {why}"));
     }
     if let Err(why) = render::gate(&app.cfg) {
         return err(req, 409, &format!("not now: {why}"));
@@ -1255,9 +1361,34 @@ fn video(app: &App, mut req: tiny_http::Request) {
     };
     let out = dir.join(format!("{id}.mp4"));
     let profile = dir.join(format!("profile-{id}"));
-    // The agent's own voice saying a line over the move (its TTS, made by the plugin): optional.
-    let audio = match v["audio_b64"].as_str().filter(|a| !a.is_empty()) {
-        None => None,
+    // A line over the move: in the voice of the avatar this video shows (its own, set with the page's voice, made
+    // here), when it has one and this server speaks; else the agent's own TTS the plugin sent (audio_b64). Optional.
+    let say = v["say"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(|t| t.chars().take(600).collect::<String>());
+    let shown_voice = app.store.lock().unwrap().state.avatars.iter().find(|a| a.id == avatar).map(|a| a.voice.clone()).unwrap_or_default();
+    let own_line = match (&say, shown_voice.is_empty()) {
+        (Some(t), false) => match speak(app, &shown_voice, t) {
+            Ok(bytes) => { log("video voice", &format!("{shown_voice} (the avatar's own)")); Some(bytes) }
+            Err(e) => { log("video voice", &format!("{shown_voice}: {e}; the agent's own TTS instead")); None }
+        },
+        _ => None,
+    };
+    if let Some(bytes) = &own_line {
+        if bytes.len() > render::MAX_AUDIO {
+            return err(req, 400, "the spoken line is too long (about 40 s at most)");
+        }
+    }
+    let audio = match own_line.map(|b| (b, "mp3")) {
+        Some((bytes, ext)) => {
+            let p = dir.join(format!("{id}.line.{ext}"));
+            if let Err(e) = std::fs::write(&p, &bytes) {
+                return err(req, 500, &e.to_string());
+            }
+            Some(p)
+        }
+        None => match v["audio_b64"].as_str().filter(|a| !a.is_empty()) {
+        None => if say.is_some() && v["audio_b64"].is_null() {
+            return err(req, 409, "this avatar has no voice of its own here and no line audio was sent: send audio_b64, or set the avatar's voice");
+        } else { None },
         Some(b) => {
             use base64::Engine;
             let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b.trim()) else {
@@ -1273,8 +1404,9 @@ fn video(app: &App, mut req: tiny_http::Request) {
             }
             Some(p)
         }
+        },
     };
-    let mut ff = match render::ffmpeg(&app.cfg, &out) {
+    let mut ff = match render::ffmpeg_at(&app.cfg, &out, hd) {
         Ok(c) => c,
         Err(e) => return err(req, 500, &e),
     };
@@ -1290,8 +1422,9 @@ fn video(app: &App, mut req: tiny_http::Request) {
     let (tx, rx) = channel();
     *app.render.lock().unwrap() = Some(render::Job {
         id: id.clone(), name: name.clone(), token: Some(token.clone()), session: None, ffmpeg_in: ff.stdin.take(), frames: 0, done: tx,
-        audio: audio.clone(), framing, background, performance, avatar: avatar.clone(), role: role.clone(), lens: lens.clone(), shutter,
-        size: if still { (render::STILL, render::STILL) } else { (render::WIDTH, render::HEIGHT) },
+        audio: audio.clone(), soundtrack: None, framing, background, performance, avatar: avatar.clone(), role: role.clone(), lens: lens.clone(), shutter,
+        size: if still { (render::STILL, render::STILL) } else if hd { ((render::HD_W as f64 * render::HD_SS) as u32, (render::HD_H as f64 * render::HD_SS) as u32) } else { (render::WIDTH, render::HEIGHT) },
+        fps: if hd { render::HD_FPS } else { render::FPS }, hd, then: then.clone(),
     });
     log("video start", &format!("{name} role={role} avatar={avatar}"));
     let started = std::time::Instant::now();
@@ -1319,6 +1452,7 @@ fn video(app: &App, mut req: tiny_http::Request) {
     };
     let job = app.render.lock().unwrap().take();
     let frames = job.as_ref().map(|j| j.frames).unwrap_or(0);
+    let soundtrack = job.as_ref().and_then(|j| j.soundtrack.clone());
     if let Some(mut j) = job {
         j.ffmpeg_in.take();
         if let Some(sid) = j.session {
@@ -1331,11 +1465,14 @@ fn video(app: &App, mut req: tiny_http::Request) {
     let _ = std::fs::remove_dir_all(&profile);
     let result = result.and(encoded).and_then(|_| if frames == 0 { Err("no frames came".into()) } else { Ok(()) });
     let voiced = dir.join(format!("{id}.voiced.mp4"));
-    let result = match (&result, &audio) {
-        (Ok(()), Some(a)) => render::mux(&app.cfg, &out, a, &voiced),
+    // The page's own mix (the line with the shots in it, #4784: "the gunshots need to be audible") when it sent one;
+    // else the line alone.
+    let result = match (&result, &soundtrack, &audio) {
+        (Ok(()), Some(s), _) => render::mux_at(&app.cfg, &out, s, &voiced, 0),
+        (Ok(()), None, Some(a)) => render::mux(&app.cfg, &out, a, &voiced),
         _ => result,
     };
-    let made = if audio.is_some() { &voiced } else { &out };
+    let made = if audio.is_some() || soundtrack.is_some() { &voiced } else { &out };
     let png = dir.join(format!("{id}.still.png"));
     let bytes = if still {
         result.and_then(|_| render::still(&app.cfg, &out, &png, if lens.is_empty() { 0.15 } else { 0.3 + shutter })).and_then(|_| std::fs::read(&png).map_err(|e| e.to_string()))
@@ -1348,6 +1485,9 @@ fn video(app: &App, mut req: tiny_http::Request) {
     if let Some(a) = &audio {
         let _ = std::fs::remove_file(a);
     }
+    if let Some(s) = &soundtrack {
+        let _ = std::fs::remove_file(s);
+    }
     match bytes {
         Ok(b) => {
             log(if still { "still made" } else { "video made" }, &format!("{name} frames={frames} bytes={} secs={}", b.len(), started.elapsed().as_secs()));
@@ -1357,7 +1497,7 @@ fn video(app: &App, mut req: tiny_http::Request) {
                 .with_header(h("X-Frames", &frames.to_string()))
                 .with_header(h("X-Role", &role))
                 .with_header(h("X-Avatar", &avatar))
-                .with_header(h("X-Seconds", &format!("{:.1}", frames as f64 / render::FPS as f64)));
+                .with_header(h("X-Seconds", &format!("{:.1}", frames as f64 / (if hd { render::HD_FPS } else { render::FPS }) as f64)));
             let _ = req.respond(r);
         }
         Err(e) => {
@@ -1438,7 +1578,7 @@ fn render_job(app: &App, req: tiny_http::Request, path: &str) {
     let slot = app.render.lock().unwrap();
     match slot.as_ref().filter(|j| j.id == render_id(path)) {
         Some(j) => {
-            let v = json!({ "name": j.name, "fps": FPS, "width": j.size.0, "height": j.size.1, "max_seconds": MAX_SECONDS,
+            let v = json!({ "name": j.name, "then": j.then, "hd": j.hd, "fps": j.fps, "width": j.size.0, "height": j.size.1, "max_seconds": MAX_SECONDS,
                 "audio": j.audio.is_some(), "audio_delay_ms": AUDIO_DELAY_MS, "framing": j.framing, "background": j.background, "performance": j.performance,
                 "avatar": j.avatar, "role": j.role, "lens": j.lens, "shutter": j.shutter });
             drop(slot);
@@ -1495,6 +1635,28 @@ fn render_frame(app: &App, mut req: tiny_http::Request, path: &str) {
     if ok { send(req, 200, json!({ "ok": true })) } else { err(req, 500, "the encoder stopped") }
 }
 
+/// The video's whole sound, mixed by the page (a WAV from the first frame): the spoken line and the item sounds.
+fn render_sound(app: &App, mut req: tiny_http::Request, path: &str) {
+    let mut buf = Vec::new();
+    if req.as_reader().take(crate::render::MAX_SOUNDTRACK + 1).read_to_end(&mut buf).is_err() || buf.len() as u64 > crate::render::MAX_SOUNDTRACK
+        || buf.len() < 44 || &buf[..4] != b"RIFF" || &buf[8..12] != b"WAVE" {
+        return err(req, 400, "the sound is not a WAV, or too big");
+    }
+    let mut slot = app.render.lock().unwrap();
+    let Some(job) = slot.as_mut().filter(|j| j.id == render_id(path.trim_end_matches("/sound"))) else {
+        drop(slot);
+        return err(req, 404, "no such render");
+    };
+    let p = app.data.join("videos").join(format!("{}.sound.wav", job.id));
+    if let Err(e) = std::fs::write(&p, &buf) {
+        drop(slot);
+        return err(req, 500, &e.to_string());
+    }
+    job.soundtrack = Some(p);
+    drop(slot);
+    send(req, 200, json!({ "ok": true }))
+}
+
 fn render_done(app: &App, mut req: tiny_http::Request, path: &str) {
     let v = read_json(&mut req).unwrap_or_default();
     let slot = app.render.lock().unwrap();
@@ -1512,6 +1674,18 @@ fn render_done(app: &App, mut req: tiny_http::Request, path: &str) {
 }
 
 /// The agent or the page makes the avatar move, on whichever pages are open.
+/// A weapon move plays only from the store's clip fitted to this body (its player contract): the shared clip on a body it
+/// was not fitted to leaves the hands off the grip and the blade or barrel floating. Why not, naming the bodies it fits.
+fn unfitted_weapon(data: &std::path::Path, avatars: &[store::Avatar], a: &store::Avatar, clip: &str) -> Option<String> {
+    let plain = clip.strip_prefix("bnb-").unwrap_or(clip);
+    if !plain.starts_with("weapon-") || a.sha256.is_empty() || store::fitted_for_body(data, plain, a, avatars).is_some() {
+        return None;
+    }
+    let fits: Vec<String> = avatars.iter().filter(|o| !o.sha256.is_empty() && store::fitted_clip_path(data, plain, &o.sha256).is_some()).map(|o| format!("{} ({})", o.name, o.id)).take(8).collect();
+    Some(format!("the store has not fitted {plain} to {} yet, so its hands would miss the grip; {}", a.name,
+        if fits.is_empty() { "no body on this page has it fitted yet".to_string() } else { format!("bodies it is fitted to: {}", fits.join(", ")) }))
+}
+
 fn gesture(app: &App, mut req: tiny_http::Request) {
     let v = match read_json(&mut req) {
         Ok(v) => v,
@@ -1521,7 +1695,7 @@ fn gesture(app: &App, mut req: tiny_http::Request) {
     let Some(name) = store::resolve_move(&asked, &store::animations(&app.data)) else {
         return err(req, 400, &format!("no animation for {asked:?}: use one of the animations in the state (buy one from the store if none fits) or a head move: nod, shake_head, look_around"));
     };
-    let worn = { let s = app.store.lock().unwrap(); s.state.active.as_ref().and_then(|id| s.state.avatars.iter().find(|a| &a.id == id)).and_then(|a| a.refuses(&name)) };
+    let worn = { let s = app.store.lock().unwrap(); s.state.active.as_ref().and_then(|id| s.state.avatars.iter().find(|a| &a.id == id)).and_then(|a| a.refuses(&name).or_else(|| unfitted_weapon(&app.data, &s.state.avatars, a, &name))) };
     if let Some(why) = worn {
         return err(req, 409, &format!("{name} is not for the avatar showing now: {why}"));
     }
@@ -1536,6 +1710,12 @@ fn gesture(app: &App, mut req: tiny_http::Request) {
     log("gesture", &name);
     let mut say = json!({ "type": "gesture", "name": name });
     let mut done = json!({ "ok": true, "name": name });
+    // at: where the body turns to face for the move (a thing in the room, left, right, degrees, owner); the page turns.
+    if let Some(at) = v["at"].as_str().map(str::trim).filter(|a| !a.is_empty()) {
+        let at: String = at.chars().take(80).collect();
+        say["at"] = json!(at);
+        done["at"] = json!(at);
+    }
     if let Some(s) = seconds {
         say["seconds"] = json!(s);
         done["seconds"] = json!(s);
@@ -1952,7 +2132,13 @@ fn clip_file(app: &App, req: tiny_http::Request, path: &str) {
     if let Some(why) = body.as_deref().filter(|b| !b.is_empty()).and_then(|b| app.store.lock().unwrap().state.avatars.iter().filter(|a| a.sha256 == b).find_map(|a| a.refuses(n))) {
         return err(req, 403, &format!("not for this avatar: {why}"));
     }
-    let fitted = body.and_then(|sha| store::fitted_clip_path(&app.data, n, &sha)).filter(|_| known);
+    let fitted = body.and_then(|sha| {
+        let st = app.store.lock().unwrap();
+        match st.state.avatars.iter().find(|a| a.sha256 == sha) {
+            Some(a) => store::fitted_for_body(&app.data, n, a, &st.state.avatars),
+            None => store::fitted_clip_path(&app.data, n, &sha),
+        }
+    }).filter(|_| known);
     let Some(path) = fitted.or_else(|| store::clip_path(&app.data, n).filter(|_| known)) else {
         return err(req, 404, "no such clip");
     };
@@ -1965,6 +2151,22 @@ fn clip_file(app: &App, req: tiny_http::Request, path: &str) {
         }
         Err(e) => err(req, 500, &e.to_string()),
     }
+}
+
+/// Text in one of the voices (OpenAI speech, the page's), as mp3 bytes.
+fn speak(app: &App, voice: &str, text: &str) -> Result<Vec<u8>, String> {
+    if app.cfg.openai_key_file.is_empty() {
+        return Err("voice is off: no openai_key_file in the server's config".into());
+    }
+    let key = read_key(&app.cfg.openai_key_file).map_err(|_| "the server cannot read its OpenAI key".to_string())?;
+    let resp = ureq::post("https://api.openai.com/v1/audio/speech")
+        .timeout(Duration::from_secs(45))
+        .set("Authorization", &format!("Bearer {key}"))
+        .send_json(json!({ "model": app.cfg.tts_model, "voice": voice, "input": text, "response_format": "mp3" }))
+        .map_err(|e| match e { ureq::Error::Status(c, _) => format!("the voice service answered {c}"), e => e.to_string() })?;
+    let mut audio = Vec::new();
+    resp.into_reader().take(32 * 1024 * 1024).read_to_end(&mut audio).map_err(|e| e.to_string())?;
+    Ok(audio)
 }
 
 /// A typed reply, spoken. Audio comes back to the page; the OpenAI key stays here.
@@ -2708,6 +2910,29 @@ pub fn voice_body(cfg: &Config, voice: &str, moves: &str) -> Value {
     }})
 }
 
+/// Each gun on the page (its props/<name>.json): its magazine (item.stats.magazine) and the rounds each of its clips fires
+/// (the clip's fire_at).
+type GunMag = (String, (Option<u32>, std::collections::HashMap<String, u32>));
+
+fn weapon_mags(data: &std::path::Path) -> Vec<GunMag> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(data.join("props")) else { return out };
+    for e in rd.flatten() {
+        let p = e.path();
+        let Some(n) = p.file_name().and_then(|x| x.to_str()).and_then(|x| x.strip_suffix(".json")) else { continue };
+        let Ok(v) = std::fs::read(&p).map_err(|_| ()).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|_| ())) else { continue };
+        let mag = v["item"]["stats"]["magazine"].as_f64().filter(|x| *x >= 1.0).map(|x| x as u32);
+        let Some(clips) = v["clips"].as_object() else { continue };
+        if !clips.keys().any(|k| k.starts_with("weapon-")) {
+            continue;
+        }
+        let rounds = clips.iter().map(|(k, c)| (k.clone(), c["fire_at"].as_array().map_or(0, |a| a.len() as u32))).collect();
+        out.push((n.to_string(), (mag, rounds)));
+    }
+    out.sort_by_key(|g| std::cmp::Reverse(g.0.len()));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2760,7 +2985,7 @@ mod tests {
             ("GET", "/api/state"), ("PATCH", "/api/state"), ("POST", "/api/chat"), ("POST", "/api/ask"), ("GET", "/api/chat"),
             ("GET", "/api/sessions"), ("DELETE", "/api/sessions"), ("POST", "/api/password"), ("POST", "/api/avatars"),
             ("GET", "/api/avatars/x/file"), ("GET", "/api/events"), ("POST", "/api/tts"), ("POST", "/api/client-log"), ("POST", "/api/gesture"), ("POST", "/api/room/reload"), ("GET", "/api/animations/x/file"), ("DELETE", "/api/animations/x"), ("GET", "/api/props/x/file"), ("GET", "/api/props/x/sound"), ("GET", "/api/sets/x/file"), ("DELETE", "/api/sets/x"), ("POST", "/api/sets"), ("POST", "/api/stage-key"), ("DELETE", "/api/stage-key"), ("DELETE", "/api/props/x"), ("POST", "/api/props"), ("POST", "/api/voice/session"), ("GET", "/api/anything-new"),
-            ("GET", "/api/render/x"), ("GET", "/api/render/x/audio"), ("POST", "/api/render/x/frame"), ("POST", "/api/render/x/done"), ("POST", "/render/x"),
+            ("GET", "/api/render/x"), ("GET", "/api/render/x/audio"), ("POST", "/api/render/x/frame"), ("POST", "/api/render/x/done"), ("POST", "/api/render/x/sound"), ("POST", "/render/x"),
             ("POST", "/app.js"),
         ] {
             assert_eq!(access(m, p), Access::Session, "{m} {p}");
@@ -2769,7 +2994,7 @@ mod tests {
 
     #[test]
     fn the_agent_key_reaches_only_its_own_routes() {
-        for p in ["/agent/v1/state", "/agent/v1/expression", "/agent/v1/gesture", "/agent/v1/room/reload", "/agent/v1/reset", "/agent/v1/avatars", "/agent/v1/animations", "/agent/v1/video", "/agent/v1/props", "/agent/v1/sets", "/agent/v1/clip-info", "/agent/v1/stage-key", "/agent/v1/use", "/agent/v1/wear", "/agent/v1/grab", "/agent/v1/point"] {
+        for p in ["/agent/v1/state", "/agent/v1/expression", "/agent/v1/gesture", "/agent/v1/room/reload", "/agent/v1/reset", "/agent/v1/avatars", "/agent/v1/animations", "/agent/v1/video", "/agent/v1/props", "/agent/v1/sets", "/agent/v1/clip-info", "/agent/v1/stage-key", "/agent/v1/use", "/agent/v1/wear", "/agent/v1/grab", "/agent/v1/point", "/agent/v1/game/play"] {
             assert_eq!(access("POST", p), Access::AgentKey);
         }
         for p in ["/api/sessions", "/api/password", "/api/logout"] {

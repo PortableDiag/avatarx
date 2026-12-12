@@ -10,6 +10,54 @@ use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 pub const FPS: u32 = 20;
+/// A weapon video or a sequence (the owner's order, #4784 453): 30 fps, drawn at 1.5 x HD_W x HD_H and scaled down (the
+/// software renderer's antialiasing), encoded at high quality.
+pub const HD_FPS: u32 = 30;
+pub const HD_W: u32 = 1080;
+pub const HD_H: u32 = 1350;
+pub const HD_SS: f64 = 1.5;
+/// The most moves one video plays in a row.
+pub const MAX_THEN: usize = 32;
+
+/// A weapon video's moves, with reloads where a magazine runs out (the owner, 2026-12-10: "it only needs to reload once the
+/// mag has depleted its contained number of rounds"). Each gun starts loaded; a fire move spends its rounds (the clip's
+/// fire_at); a reload before the magazine is spent is dropped, and a fire move with the magazine empty gets the gun's
+/// reload first (same stance) when that clip exists. `gun` answers (gun, rounds this move fires, magazine) for a weapon
+/// move; `has` whether an animation exists.
+pub fn magazine_order(moves: &[String], gun: impl Fn(&str) -> Option<(String, u32, Option<u32>)>, has: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut fired: std::collections::HashMap<String, u32> = Default::default();
+    let mut out = Vec::new();
+    for m in moves {
+        let Some((g, rounds, mag)) = gun(m) else {
+            out.push(m.clone());
+            continue;
+        };
+        let Some(mag) = mag.filter(|&x| x > 0) else {
+            out.push(m.clone());
+            continue;
+        };
+        let f = fired.entry(g).or_insert(0);
+        if m.ends_with("-reload") {
+            if *f >= mag {
+                *f = 0;
+                out.push(m.clone());
+            }
+            continue;
+        }
+        if rounds > 0 && *f >= mag {
+            if let Some(stance) = m.rsplit_once('-').map(|(a, _)| a) {
+                let r = format!("{stance}-reload");
+                if has(&r) {
+                    out.push(r);
+                    *f = 0;
+                }
+            }
+        }
+        *f += rounds;
+        out.push(m.clone());
+    }
+    out
+}
 pub const WIDTH: u32 = 360;
 pub const HEIGHT: u32 = 540;
 /// A still is rendered square at the profile picture's own size, not cut from a small video.
@@ -18,6 +66,8 @@ pub const STILL: u32 = 1024;
 pub const MAX_SECONDS: f64 = 42.0;
 pub const TIMEOUT: Duration = Duration::from_secs(900);
 pub const MAX_FRAME: u64 = 3 * 1024 * 1024;
+/// The most a page-mixed soundtrack may weigh (a WAV: about 60 s of 48 kHz stereo).
+pub const MAX_SOUNDTRACK: u64 = 12 * 1024 * 1024;
 
 pub struct Job {
     pub id: String,
@@ -31,6 +81,9 @@ pub struct Job {
     pub done: Sender<Result<(), String>>,
     /// The agent's spoken line for this video (its own voice), played from the move's start.
     pub audio: Option<PathBuf>,
+    /// The whole sound of the video as the page mixed it (the line and every shot, casing and reload at its frame),
+    /// a WAV from the video's first frame; laid under the video in place of the line alone.
+    pub soundtrack: Option<PathBuf>,
     /// How much of the body shows: "full" (head to toe), "waist" (waist up) or "head" (head and shoulders).
     pub framing: String,
     /// The frame size: the video's own (WIDTH x HEIGHT), or a square for a still (a profile picture).
@@ -49,13 +102,19 @@ pub struct Job {
     /// clips.json shutter_at).
     pub lens: String,
     pub shutter: f64,
+    /// Frames a second: FPS, or HD_FPS for an HD video.
+    pub fps: u32,
+    /// HD: drawn at size (1.5 x HD), encoded down to HD_W x HD_H.
+    pub hd: bool,
+    /// The moves played after `name`, one after another.
+    pub then: Vec<String>,
 }
 
 pub const FRAMINGS: &[&str] = &["full", "waist", "head", "portrait"];
 
 impl Job {
     pub fn max_frames(&self) -> u32 {
-        (MAX_SECONDS * FPS as f64) as u32 + FPS
+        (MAX_SECONDS * self.fps as f64) as u32 + self.fps
     }
 }
 
@@ -94,11 +153,14 @@ pub fn gate(cfg: &Config) -> Result<(), String> {
     }
 }
 
-pub fn ffmpeg(cfg: &Config, out: &Path) -> Result<Child, String> {
+/// The encoder; `hd`: 30 fps frames drawn large, scaled down to HD_W x HD_H with lanczos, at high quality.
+pub fn ffmpeg_at(cfg: &Config, out: &Path, hd: bool) -> Result<Child, String> {
+    let fps = if hd { HD_FPS } else { FPS }.to_string();
+    let vf = if hd { format!("scale={HD_W}:{HD_H}:flags=lanczos") } else { "scale=trunc(iw/2)*2:trunc(ih/2)*2".into() };
     Command::new("nice")
-        .args(["-n", "19", &cfg.ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "image2pipe", "-framerate", &FPS.to_string(),
-            "-c:v", "mjpeg", "-i", "-", "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p",
-            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-movflags", "+faststart", "-y"])
+        .args(["-n", "19", &cfg.ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "image2pipe", "-framerate", &fps,
+            "-c:v", "mjpeg", "-i", "-", "-c:v", "libx264", "-preset", if hd { "medium" } else { "veryfast" }, "-crf", if hd { "17" } else { "24" },
+            "-pix_fmt", "yuv420p", "-vf", &vf, "-movflags", "+faststart", "-y"])
         .arg(out)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -115,12 +177,17 @@ pub const MAX_AUDIO: usize = 2 * 1024 * 1024;
 /// The silent video and the spoken line, as one mp4: the line starts with the move and the video
 /// keeps its own length (the page made it long enough for the line).
 pub fn mux(cfg: &Config, video: &Path, audio: &Path, out: &Path) -> Result<(), String> {
+    mux_at(cfg, video, audio, out, AUDIO_DELAY_MS)
+}
+
+/// The same, the sound starting `delay_ms` into the video (0 for the page's own soundtrack, made in video time).
+pub fn mux_at(cfg: &Config, video: &Path, audio: &Path, out: &Path, delay_ms: u32) -> Result<(), String> {
     let o = Command::new("nice")
         .args(["-n", "19", &cfg.ffmpeg, "-hide_banner", "-loglevel", "error", "-i"])
         .arg(video)
         .arg("-i")
         .arg(audio)
-        .args(["-filter_complex", &format!("[1:a]adelay={AUDIO_DELAY_MS}:all=1,apad[a]"), "-map", "0:v", "-map", "[a]",
+        .args(["-filter_complex", &format!("[1:a]adelay={delay_ms}:all=1,apad[a]"), "-map", "0:v", "-map", "[a]",
             "-c:v", "copy", "-c:a", "aac", "-b:a", "96k", "-shortest", "-movflags", "+faststart", "-y"])
         .arg(out)
         .output()
@@ -162,7 +229,7 @@ pub fn browser(path: &Path, profile: &Path, url: &str, log: &Path) -> Result<Chi
         .env("HOME", profile)
         .env("XDG_CONFIG_HOME", profile)
         .env("XDG_CACHE_HOME", profile)
-        .arg(format!("--window-size={WIDTH},{HEIGHT}"))
+        .arg(format!("--window-size={},{}", (HD_W as f64 * HD_SS) as u32, (HD_H as f64 * HD_SS) as u32))
         .arg(format!("--user-data-dir={}", profile.display()))
         .args(["--enable-logging=stderr", "--v=0"])
         .arg(url)
@@ -183,6 +250,24 @@ pub fn page_url(cfg: &Config, token: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_reload_comes_only_when_the_magazine_is_spent() {
+        let g = |m: &str| {
+            let rounds = if m.ends_with("-fire") { 1 } else if m.ends_with("-auto") { 6 } else { 0 };
+            m.starts_with("weapon-glock-").then(|| ("glock".to_string(), rounds, Some(15)))
+        };
+        let has = |_: &str| true;
+        let v = |x: &[&str]| x.iter().map(|s| format!("weapon-glock-standing-{s}")).collect::<Vec<_>>();
+        // three shots and a reload: the reload is dropped
+        assert_eq!(super::magazine_order(&v(&["aim", "fire", "fire", "fire", "reload", "fire"]), g, has), v(&["aim", "fire", "fire", "fire", "fire"]));
+        // fifteen rounds (two bursts and three shots), then a shot: the reload comes first by itself
+        assert_eq!(super::magazine_order(&v(&["auto", "auto", "fire", "fire", "fire", "fire"]), g, has), v(&["auto", "auto", "fire", "fire", "fire", "reload", "fire"]));
+        // a reload after the magazine is spent stays
+        assert_eq!(super::magazine_order(&v(&["auto", "auto", "fire", "fire", "fire", "reload"]), g, has), v(&["auto", "auto", "fire", "fire", "fire", "reload"]));
+        // other moves pass
+        assert_eq!(super::magazine_order(&["wave".to_string()], g, has), vec!["wave".to_string()]);
+    }
+
     use super::*;
 
     #[test]

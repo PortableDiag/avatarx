@@ -48,15 +48,18 @@ export class ItemSounds {
     const take = takes[Math.floor(Math.random() * takes.length)];
     this.played.push({ prop, action, at: Date.now() });
     if (this.played.length > 50) this.played.shift();
+    // A suppressor (store 0.99 stats.sound_db, the weapon with its parts) quietens its own shots.
+    const db = /^(fire|shot|shoot)/.test(action) ? Number(item.stats?.sound_db) || 0 : 0;
+    const gain = (take.gain ?? 1) * 10 ** (Math.max(-60, Math.min(30, db)) / 20);
+    // A video records every sound at its frame and mixes them into its soundtrack (the render page is muted).
+    this.onPlay?.({ prop, action, ogg: take.ogg, gain, delay });
     if (!this.sound.start()) return true;
     const ctx = this.sound.ctx;
     this.buffer(prop, take.ogg).then((buf) => {
       const src = ctx.createBufferSource();
       src.buffer = buf;
       const g = ctx.createGain();
-      // A suppressor (store 0.99 stats.sound_db, the weapon with its parts) quietens its own shots.
-      const db = /^(fire|shot|shoot)/.test(action) ? Number(item.stats?.sound_db) || 0 : 0;
-      g.gain.value = (take.gain ?? 1) * 10 ** (Math.max(-60, Math.min(30, db)) / 20);
+      g.gain.value = gain;
       src.connect(g).connect(this.sound.sfx());
       src.start(ctx.currentTime + delay);
     }).catch((e) => this.report('item_sound', `${prop} ${action}: ${e.message}`));
