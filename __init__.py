@@ -304,10 +304,29 @@ def avatar_game(args: dict, **kw) -> str:
             g = json.loads(_call("GET", "/agent/v1/game"))
         except Exception as e:  # noqa: BLE001 - the page's answer, whatever it is
             return json.dumps({"error": str(e)[:300]})
-        return json.dumps({"state": g.get("state"), "live": g.get("live")})
+        return json.dumps({k: g.get(k) for k in ("state", "live", "error", "join_error") if g.get(k) is not None})
     if not _owner_turn(kw.get("turn_id", "")):
         return REFUSED
-    return _call("POST", "/agent/v1/game/play", {"action": "end" if action == "end" else "play"})
+    out = _call("POST", "/agent/v1/game/play", {"action": "end" if action == "end" else "play"})
+    if action == "end":
+        return out
+    # The true outcome (#4784 515: play read ok on a game that then failed): wait for the round to be live or refused.
+    import time as _t
+    seen = False  # the old round's state stands until the page has started the new one
+    for _ in range(25):
+        _t.sleep(1.0)
+        try:
+            g = json.loads(_call("GET", "/agent/v1/game"))
+        except Exception:  # noqa: BLE001 - the page may be busy: read again
+            continue
+        seen = seen or g.get("state") == "starting"
+        if not seen:
+            continue
+        if g.get("state") == "live":
+            return json.dumps({"ok": True, "state": "live", **({"join_error": g["join_error"]} if g.get("join_error") else {})})
+        if g.get("state") == "failed":
+            return json.dumps({"ok": False, "state": "failed", "error": g.get("error") or "the store refused the start"})
+    return json.dumps({"ok": True, "state": "starting", "note": "pressed Play; the store has not answered yet: check with action=status"})
 
 
 def avatar_grab(args: dict, **kw) -> str:

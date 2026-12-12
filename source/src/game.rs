@@ -154,6 +154,8 @@ impl Game {
             "request": self.request,
             "live": self.state == "live" || self.state == "ending",
             "state": if self.state.is_empty() { "idle" } else { &self.state },
+            "error": self.error,
+            "join_error": self.join_error,
             "sid": self.session.as_ref().and_then(|s| s["session"]["id"].as_str()),
             "last_seq": self.last_seq,
         })

@@ -8,6 +8,7 @@ mod agent;
 mod api;
 mod auth;
 mod captures;
+mod card;
 mod config;
 mod game;
 mod meet;

@@ -74,18 +74,17 @@ export class Game {
 
   // The guns on the page the store can play: ranged weapons with a serial, at most four.
   guns(items) {
-    return [...items.entries()].filter(([, it]) => it?.serial && it.class !== 'melee').slice(0, 4).map(([prop, it]) => ({ prop, serial: it.serial, name: it.name || prop }));
+    return [...items.entries()].filter(([, it]) => it?.serial && it.class !== 'melee').slice(0, 4).map(([prop, it]) => ({ prop, serial: it.serial, name: it.name || prop, owner: it.owner === true }));
   }
 
   // ownerGuns: guns the owner plays as their own shooter (store join, as_owner), while the agent plays `loadout` as its
-  // own. The session is then started for the owner (for_link), so they can join it. A refused join starts again with
-  // every gun under the agent's shooter, as before.
+  // own. The session is then started for the owner (for_link), so they can join it. A refused join leaves the round
+  // live with the agent's shooter.
   async start(game = 'scrapyard-holdout', loadout, players = ['owner'], ownerGuns = []) {
     if (!loadout?.length) throw new Error('no gun to play with: the agent has none on this page yet');
     this.starting = true;
     this.ownerGuns = ownerGuns?.length ? ownerGuns : null;
     this.joinAsked = false; this.joined = false; this.joinRefused = false; this.oldSid = this.sid;
-    this.again = { game, loadout: [...loadout, ...(ownerGuns || [])], players };
     this.view = await this.h.api('POST', '/api/game/start', { game, loadout, players, ...(this.ownerGuns ? { for_link: true } : {}) });
     this.h.note?.('Starting Scrapyard Holdout: the agent is opening the game at the store…');
     this.poll();
@@ -124,11 +123,12 @@ export class Game {
       this.h.note?.(`You play as your own shooter (${me}); the agent as its own.`);
       this.hudDirty = true;
     } else if (v.join_error && !this.joined && !this.joinRefused) {
+      // The game stays live (#4784 515: starting it over under the agent's shooter tore a live round down, and the
+      // store refused that start: the agent may not fire the owner's guns). The agent and the bots play on; the store's
+      // own words say why the owner's shots do not count.
       this.joinRefused = true;
-      this.h.note?.(`Your own shooter was refused (${v.join_error}); starting again with every gun under the agent's.`);
-      const a = this.again;
-      this.ownerGuns = null;
-      this.start(a.game, a.loadout, a.players).catch((e) => this.h.note?.(`The game did not start: ${e.message}`));
+      this.h.note?.(`The store did not let you join as your own shooter: ${v.join_error}. The round goes on with the agent; your shots do not count in it.`);
+      this.h.report?.('game', `join refused: ${String(v.join_error).slice(0, 200)}`);
     }
   }
 
@@ -482,6 +482,7 @@ export class Game {
   }
 
   agentStep(t) {
+    if (!this.arena) return;  // the yard not built yet, or already gone
     const a = this.agentGunNow(t);
     if (!a) return;
     const g = this.armed.get(a.serial);

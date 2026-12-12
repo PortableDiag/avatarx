@@ -1978,13 +1978,14 @@ async function gameToggle() {
   if (!guns.length) return addMsg('note', 'The agent has no gun on this page yet, so there is nothing to play with.');
   // A gun in your hand in VR if you hold none; the agent plays too when it holds one of them.
   const agent = game.h.agentGun();
-  // With the agent holding one gun and the owner others, each plays as their own shooter (store join, as_owner): the
-  // agent starts with its gun, the owner joins with the rest. Else every gun goes under one shooter, as before.
-  const own = agent ? guns.filter((g) => g.serial !== agent.serial).map((g) => g.serial) : [];
+  // One start with the agent's guns (#4784 518: every gun on the page is the agent's own, bought on its account; a join
+  // as the owner with them is refused, and starting over tore the live round down). The owner joins as their own
+  // shooter only with guns that are theirs (an item marked owner: true).
+  const own = agent ? guns.filter((g) => g.serial !== agent.serial && g.owner === true).map((g) => g.serial) : [];
   const split = agent && own.length && guns.some((g) => g.serial === agent.serial);
   try {
     if (split) await game.start('scrapyard-holdout', [agent.serial], ['owner', 'agent'], own);
-    else await game.start('scrapyard-holdout', guns.map((g) => g.serial), agent ? ['owner', 'agent'] : ['owner']);
+    else await game.start('scrapyard-holdout', guns.filter((g) => g.owner !== true).map((g) => g.serial), agent ? ['owner', 'agent'] : ['owner']);
   }
   catch (e) { addMsg('note', `The game did not start: ${e.message}`); }
   if (renderer.xr.isPresenting && !hands?.held?.size) {

@@ -1,6 +1,6 @@
 [package]
 name = "avatarx"
-version = "0.4.147"
+version = "0.4.149"
 edition = "2021"
 description = "A 3D body for a Hermes agent: password login, a VRM avatar, chat and talk"
 license = "MIT"
@@ -31,3 +31,6 @@ ring = "0.17"
 # Both are already in the tree through ureq.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "0.26"
+# A weapon's stats card (its picture, its stats under it) drawn as a PNG for any chat.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+ab_glyph = "0.2"

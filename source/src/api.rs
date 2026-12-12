@@ -499,6 +499,7 @@ fn handle(app: &App, req: tiny_http::Request) {
             send(req, 200, json!({ "ok": pages > 0, "reset": said, "room": room, "pages": pages }))
         }
         ("POST", "/agent/v1/use") => room_use(app, req),
+        ("POST", "/agent/v1/card") => weapon_card(req),
         ("POST", "/agent/v1/wear") | ("POST", "/api/wear") => wear(app, req),
         ("POST", "/agent/v1/grab") | ("POST", "/api/grab") => grab(app, req),
         ("POST", "/api/held") => held(app, req),
@@ -540,7 +541,12 @@ fn handle(app: &App, req: tiny_http::Request) {
                 Ok(out) => {
                     // events are the page's own (no echo); acks come every second (no log line each)
                     if !path.ends_with("/events") && !path.ends_with("/acks") {
-                        log("game", &format!("{} -> {}", path.rsplit('/').next().unwrap_or(""), view["state"].as_str().unwrap_or("")));
+                        // The store's own refusal, when it refused (#4784 515: neither was in the log). Its text is the
+                        // store's, never anything anyone said.
+                        let why = [("error", "refused"), ("join_error", "join refused")].iter()
+                            .find_map(|(k, l)| view[*k].as_str().filter(|_| path.ends_with("/agent/v1/game")).map(|e| format!(" ({l}: {})", e.chars().take(200).collect::<String>())))
+                            .unwrap_or_default();
+                        log("game", &format!("{} -> {}{why}", path.rsplit('/').next().unwrap_or(""), view["state"].as_str().unwrap_or("")));
                     }
                     if !path.ends_with("/events") {
                         broadcast(app, json!({ "type": "game", "game": view }));
@@ -2026,6 +2032,40 @@ fn held(app: &App, mut req: tiny_http::Request) {
     send(req, 200, json!({ "ok": true, "held": out }))
 }
 
+/// A weapon's stats card as a PNG: {image_url?, title, subtitle?, rows: [{label, value?}]} (a row with no value heads
+/// a section). The picture is fetched from the store only (a public render of the gun); the agent sends the card.
+fn weapon_card(mut req: tiny_http::Request) {
+    let v = match read_json(&mut req) {
+        Ok(v) => v,
+        Err(e) => return err(req, 400, &e),
+    };
+    let s = |k: &str, max: usize| v[k].as_str().unwrap_or("").chars().take(max).collect::<String>();
+    let title = s("title", 80);
+    if title.is_empty() {
+        return err(req, 400, "title: the weapon's name");
+    }
+    let rows: Vec<crate::card::Row> = v["rows"].as_array().into_iter().flatten().take(40)
+        .filter_map(|r| r["label"].as_str().map(|l| crate::card::Row {
+            label: l.chars().take(60).collect(),
+            value: r["value"].as_str().map(|x| x.chars().take(40).collect()).or_else(|| r["value"].as_f64().map(|n| n.to_string())),
+        }))
+        .collect();
+    let url = s("image_url", 400);
+    let photo = if url.starts_with("https://botsandborgs.com/") {
+        ureq::get(&url).timeout(std::time::Duration::from_secs(20)).call().ok().and_then(|r| {
+            let mut b = vec![];
+            use std::io::Read as _;
+            r.into_reader().take(12 * 1024 * 1024).read_to_end(&mut b).ok().map(|_| b)
+        })
+    } else {
+        None
+    };
+    match crate::card::weapon_card(photo.as_deref(), &title, &s("subtitle", 120), &rows) {
+        Ok(png) => send_bytes(req, 200, png, "image/png"),
+        Err(e) => err(req, 500, &format!("the card did not draw: {e}")),
+    }
+}
+
 /// A floor's name as said: its building and label ("tower sixteen, floor 9").
 fn floor_name(f: &Value) -> String {
     match (f["building"].as_str(), f["label"].as_str().unwrap_or("")) {
@@ -3091,7 +3131,7 @@ mod tests {
 
     #[test]
     fn the_agent_key_reaches_only_its_own_routes() {
-        for p in ["/agent/v1/state", "/agent/v1/expression", "/agent/v1/gesture", "/agent/v1/room/reload", "/agent/v1/reset", "/agent/v1/avatars", "/agent/v1/animations", "/agent/v1/video", "/agent/v1/props", "/agent/v1/sets", "/agent/v1/clip-info", "/agent/v1/stage-key", "/agent/v1/use", "/agent/v1/wear", "/agent/v1/grab", "/agent/v1/point", "/agent/v1/game/play"] {
+        for p in ["/agent/v1/state", "/agent/v1/expression", "/agent/v1/gesture", "/agent/v1/room/reload", "/agent/v1/reset", "/agent/v1/avatars", "/agent/v1/animations", "/agent/v1/video", "/agent/v1/props", "/agent/v1/sets", "/agent/v1/clip-info", "/agent/v1/stage-key", "/agent/v1/use", "/agent/v1/card", "/agent/v1/wear", "/agent/v1/grab", "/agent/v1/point", "/agent/v1/game/play"] {
             assert_eq!(access("POST", p), Access::AgentKey);
         }
         for p in ["/api/sessions", "/api/password", "/api/logout"] {
