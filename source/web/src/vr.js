@@ -566,9 +566,12 @@ export class VR {
     // The bar: back, the page's name over the time (home: the time, big), home and the panel switch.
     const BH = 70, BY = 20;
     if (nav.back) key({ x: 20, y: BY, w: 76, h: BH, label: '◀ back', fn: nav.back }, 'back');
-    if (nav.home) key({ x: WPX - 180, y: BY, w: 76, h: BH, label: '⌂ home', fn: nav.home }, 'home');
-    if (nav.panel) key({ x: WPX - 96, y: BY, w: 76, h: BH, label: nav.panelShown ? '▣ hide panel' : '▣ show panel', fn: nav.panel }, nav.panelShown ? 'panel-on' : 'panel-off', { lit: false });
-    const tx0 = nav.back ? 108 : 28, tw = WPX - 196 - tx0;
+    // Right to left: close (top right), the panel switch, home.
+    if (nav.close) key({ x: WPX - 96, y: BY, w: 76, h: BH, label: '✕ close', fn: nav.close }, 'close');
+    const rx = nav.close ? WPX - 180 : WPX - 96;
+    if (nav.panel) key({ x: rx, y: BY, w: 76, h: BH, label: nav.panelShown ? '▣ hide panel' : '▣ show panel', fn: nav.panel }, nav.panelShown ? 'panel-on' : 'panel-off', { lit: false });
+    if (nav.home) key({ x: rx - 84, y: BY, w: 76, h: BH, label: '⌂ home', fn: nav.home }, 'home');
+    const tx0 = nav.back ? 108 : 28, tw = rx - 100 - tx0;
     g.textAlign = 'left'; g.textBaseline = 'middle';
     if (title) {
       g.fillStyle = '#E6F6FF'; fitFont(g, title, tw, 40, 700); g.fillText(title.toUpperCase(), tx0, BY + 24);

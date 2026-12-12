@@ -2518,6 +2518,8 @@ function showWrist() {
     back: wristStack.length > 1 ? () => { wristStack.pop(); vr.wPage = 0; showWrist(); } : null,
     home: () => { wristStack.length = 1; vr.wPage = 0; showWrist(); },
     panel: () => setPanel(!!vr.panelHidden), panelShown: !vr.panelHidden,
+    // The owner, 2026-12-11: an X at its top right closes it.
+    close: () => { watchMenuTo(null); report('watch_hud', 'closed (x)'); },
   };
   vr.wDrawn = '';
 }
