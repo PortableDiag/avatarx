@@ -5,8 +5,17 @@
 // names plays. No props, or one that fails to load, and every clip plays exactly as before.
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
 
 const DEG = Math.PI / 180;
+// A copy of a loaded model for one holder. A skinned one (the backpack flamethrower's hose) is copied with its
+// skeleton, so its mesh follows the copy's joints and not the cached original's.
+function copyOf(root) {
+  let skinned = false;
+  root.traverse((o) => { if (o.isSkinnedMesh) skinned = true; });
+  return skinned ? cloneSkinned(root) : root.clone(true);
+}
+const FLIP_Q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI);
 const cache = new Map();  // "name@rev" -> Promise<{root, animations}>
 // A store gun's installed parts and skin (store 0.99), by prop name: put on the model once, as it loads, so every copy
 // of it (the agent's hand, yours in VR) shows them. A new part or skin changes the prop's rev, so it loads again.
@@ -261,6 +270,16 @@ export class Props {
         return h ? h.y - root.y : null;
       } catch { return null; }
     })();
+    // The widest shoulder at rest, sideways from the hips in the avatar's own space (+x its left): a backpack
+    // weapon's hose is kept outside the body on the right by it (Bots & Borgs llms.txt, Backpack flamethrower).
+    this.armSpan = (() => {
+      try {
+        const inv = this.avatarFrame().invert();
+        const at = (b) => vrm.humanoid?.getNormalizedBoneNode(b)?.getWorldPosition(new THREE.Vector3()).applyMatrix4(inv);
+        const h = at('hips'), l = at('leftUpperArm'), r = at('rightUpperArm');
+        return h ? Math.max(l ? Math.abs(l.x - h.x) : 0, r ? Math.abs(r.x - h.x) : 0) : 0.2;
+      } catch { return 0.2; }
+    })();
     // Floor props stand in the avatar's space as the viewer sees it (+Z forward), whatever the file's.
     this.floor = new THREE.Group();
     this.floor.name = 'avatarx-props-floor';
@@ -271,6 +290,21 @@ export class Props {
     window.__propsBody = () => ({ hash: this.hash, store: this.store, flip: this.flip, meta: vrm.meta?.metaVersion });
     window.__flipProps = (on) => { this.flip = on; for (const h of this.held.values()) if (h.frame?.parent && h.frame.parent !== this.floor) h.frame.rotation.set(0, on ? Math.PI : 0, 0); };
     window.__bone = (b) => vrm.humanoid?.getNormalizedBoneNode(b)?.getWorldPosition(new THREE.Vector3()).toArray().map((v) => +v.toFixed(4)) || null;
+    // Tests: a backpack weapon's tank, wand and hose joints, and the back bone, in the avatar's own space (+x its left).
+    window.__backpack = () => {
+      const inv = this.avatarFrame().invert();
+      const a = (o) => (o ? o.getWorldPosition(new THREE.Vector3()).applyMatrix4(inv).toArray().map((v) => +v.toFixed(4)) : null);
+      return [...this.held].filter(([, h]) => h.bp && !h.bp.none && h.frame?.visible).map(([n, h]) => ({
+        name: n, tank: a(h.bp.tank), back: a(h.bp.tank.getObjectByName('back')), wand: a(h.bp.wand), joints: h.bp.joints.map(a),
+        chest: a(this.vrm.humanoid?.getNormalizedBoneNode('chest')), upperChest: a(this.vrm.humanoid?.getNormalizedBoneNode('upperChest')),
+        hips: a(this.vrm.humanoid?.getNormalizedBoneNode('hips')), armSpan: +this.armSpan.toFixed(4),
+        // The back socket and the tank in the back bone's own frame (+Z its forward): behind it whatever the torso turns.
+        ...(() => {
+          const bone = this.vrm.humanoid?.getNormalizedBoneNode(h.at?.back_bone || 'chest') || this.vrm.humanoid?.getNormalizedBoneNode('chest');
+          const inBone = (o) => { if (!o || !bone) return null; const p = bone.worldToLocal(o.getWorldPosition(new THREE.Vector3())); if (this.flip) p.applyQuaternion(FLIP_Q); return p.toArray().map((v) => +v.toFixed(4)); };
+          return { backInBone: inBone(h.bp.tank.getObjectByName('back')), tankInBone: inBone(h.bp.tank) };
+        })() }));
+    };
     window.__propsWhy = (prop, clip) => { const p = this.list.find((x) => x.name === prop); return p && { arms: this.arms, hash: (this.hash || '').slice(0, 12), store: this.store, unsupported: this.unsupported(p, clip), at: !!this.placementFor(p, clip), roomSeat: !!this.roomSeat, hasClip: !!p.clips?.[clip] }; };
     window.__props = () => [...this.held].map(([n, h]) => {
       const w = (o) => (o ? o.getWorldPosition(new THREE.Vector3()).toArray().map((v) => +v.toFixed(4)) : null);
@@ -300,7 +334,7 @@ export class Props {
     try {
       const model = await loadModel(p.name, p.rev, s.file);
       if (this.held.get(s.key) !== slot) return;
-      const obj = model.root.clone(true);
+      const obj = copyOf(model.root);
       // The prop's own glTF animations (a page that flips, rain from a cloud), played by name from its placement.
       if (model.animations.length) { slot.mixer = new THREE.AnimationMixer(obj); slot.anims = model.animations; }
       // frame: the bone's (or the floor's) space turned to VRM 1.0's; holder: the placement in it.
@@ -527,6 +561,7 @@ export class Props {
       this.fireCheck(h, at, by, dt);
       if (h === base && p.item) this.fitted(p, h, at, by);
       this.animate(h, at, by, dt);
+      if (at.back_bone) this.backpack(h, at);
     }
     for (const p of this.list) {
       const h = this.held.get(p.name);
@@ -547,7 +582,7 @@ export class Props {
       if (!want) { swap(h.baseKids); h.fit = null; } else {
         loadFx(p.name, want).then((root) => {
           if (h.fitWant !== want || !h.obj) return;
-          const c = root.clone(true);
+          const c = copyOf(root);
           c.userData.prop = p.name;
           if (looks.has(p.name)) dress(p.name, c, looks.get(p.name)).catch((e) => console.warn(`${p.name}: fitted parts or skin: ${e.message}`));
           swap([c]);
@@ -617,6 +652,85 @@ export class Props {
       m.holder.rotation.set(k[4] * DEG, k[5] * DEG, k[6] * DEG, 'XYZ');
       m.frame.visible = true;
     }
+  }
+
+  // The avatar's own frame in the world: its root, turned half a circle on a VRM 0.x model (which faces -Z), so +x is
+  // always the avatar's left and +Z its forward.
+  avatarFrame() {
+    const sc = this.vrm.scene;
+    sc.updateWorldMatrix(true, false);
+    const pos = new THREE.Vector3(), q = new THREE.Quaternion(), k = new THREE.Vector3();
+    sc.matrixWorld.decompose(pos, q, k);
+    if (this.flip) q.multiply(FLIP_Q);
+    return new THREE.Matrix4().compose(pos, q, new THREE.Vector3(1, 1, 1));
+  }
+
+  // A backpack weapon (a placement with back_bone, the GLB root's extras.hose_constraint), exactly as Bots & Borgs
+  // films it (llms.txt, Playing a weapon > Backpack flamethrower). After the clip's pose for this frame: the wand stays
+  // in the hand as placed (WAND); the tank goes on the back bone, turned with it from rest (TANK); the nine hose joints
+  // blend between the two and keep outside the body on the right. Only joint transforms are written, never the mesh.
+  backpack(h, at) {
+    const root = h.fit?.root || h.obj;
+    if (!root) return;
+    if (h.bp?.root !== root) {
+      let w = null;
+      root.traverse((o) => { if (!w && o.userData?.hose_constraint) w = o; });
+      const hc = w?.userData.hose_constraint;
+      const wand = w?.getObjectByName('wand'), tank = w?.getObjectByName('tank-backpack');
+      const back = tank?.getObjectByName('back');
+      const joints = Array.isArray(hc?.frames) ? hc.frames.map((f, i) => w.getObjectByName(`hose-${i}`)) : [];
+      h.bp = wand && tank && back && joints.length && joints.every(Boolean)
+        ? { root, hc, wand, tank, joints, S: back.position.clone(), tankQ: w.quaternion.clone().multiply(tank.quaternion) }
+        : { root, none: true };
+    }
+    const bp = h.bp;
+    if (bp.none) return;
+    const hb = this.vrm.humanoid;
+    const bone = hb?.getNormalizedBoneNode(at.back_bone) || hb?.getNormalizedBoneNode('chest');
+    if (!bone) return;
+    h.frame.updateWorldMatrix(true, true);
+    const v = () => new THREE.Vector3(), q4 = () => new THREE.Quaternion();
+    // WAND: as placed under the hand. Its scale (the author mesh's normalisation times the placement's) is the scale
+    // inside both matrices.
+    const WAND = bp.wand.matrixWorld.clone();
+    const wq = q4(), ws = v();
+    WAND.decompose(v(), wq, ws);
+    const s = ws.x;
+    // TANK: the back bone's turn from rest (a normalized bone rests unturned in the avatar's frame) times the tank's rest
+    // turn in the GLB; its "back" socket at the bone + that turn x back_position.
+    const bq = bone.getWorldQuaternion(q4());
+    if (this.flip) bq.multiply(FLIP_Q);
+    const tq = bq.clone().multiply(bp.tankQ);
+    const bp3 = Array.isArray(at.back_position) ? at.back_position : [0, -0.06, -0.18];
+    const point = bone.getWorldPosition(v()).add(new THREE.Vector3(...bp3).applyQuaternion(bq));
+    const tt = point.sub(bp.S.clone().multiplyScalar(s).applyQuaternion(tq));
+    const TANK = new THREE.Matrix4().compose(tt, tq, new THREE.Vector3(s, s, s));
+    const put = (node, world) => {
+      node.parent.updateWorldMatrix(true, false);
+      new THREE.Matrix4().copy(node.parent.matrixWorld).invert().multiply(world).decompose(node.position, node.quaternion, node.scale);
+      node.updateMatrixWorld(true);
+    };
+    put(bp.tank, TANK);
+    // The hose: each joint's centre blended tank to wand, its turn slerped (the shortest arc) with the scale divided out
+    // and put back, and kept outside the body on the right.
+    const frame = this.avatarFrame(), inv = frame.clone().invert();
+    const hips = hb.getNormalizedBoneNode('hips')?.getWorldPosition(v()).applyMatrix4(inv);
+    const flankX = (hips ? hips.x : 0) - this.armSpan - 0.18;
+    bp.hc.frames.forEach((f, i) => {
+      const c = new THREE.Vector3(...(Array.isArray(f.source_center) ? f.source_center : [0, 0, 0]));
+      const mix = Math.min(1, Math.max(0, +f.mix || 0));
+      const d = c.clone().applyMatrix4(TANK).lerp(c.clone().applyMatrix4(WAND), mix);
+      const route = Math.max(0, (i - 1) / 7);
+      const pull = Math.sqrt(Math.max(0, Math.sin(Math.PI * route)));
+      if (pull > 0) {
+        const a = d.clone().applyMatrix4(inv);
+        a.x -= Math.max(0, a.x - flankX) * pull;
+        d.copy(a.applyMatrix4(frame));
+      }
+      const jq = tq.clone().slerp(wq, mix);
+      const jt = d.sub(c.clone().multiplyScalar(s).applyQuaternion(jq));
+      put(bp.joints[i], new THREE.Matrix4().compose(jt, jq, new THREE.Vector3(s, s, s)));
+    });
   }
 
   // A fire clip (fire, shoot) on a prop with a muzzle shoots at the placement's fire_at seconds, else its prop_anim's

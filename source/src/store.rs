@@ -1409,6 +1409,17 @@ fn placement(v: &serde_json::Value, base: Option<&serde_json::Map<String, serde_
     if let Some(v) = o.get("mech") {
         out["mech"] = small_object(v, 64 * 1024).ok_or(format!("{what}: mech is an object of at most 64 KB"))?;
     }
+    // back_bone (+ back_position): a backpack weapon's tank on the back (Bots & Borgs llms.txt, Playing a weapon >
+    // Backpack flamethrower): the tank node goes on that bone (upperChest, else chest), its "back" socket at
+    // back_position metres from it. The wand stays under `bone`.
+    if let Some(v) = o.get("back_bone") {
+        let b = v.as_str().filter(|b| ["upperChest", "chest", "spine"].contains(b)).ok_or(format!("{what}: back_bone is upperChest, chest or spine"))?;
+        out["back_bone"] = serde_json::json!(b);
+        out["back_position"] = match o.get("back_position") {
+            Some(p) => vec3(p, &format!("{what}: back_position"))?,
+            None => serde_json::json!([0.0, -0.06, -0.18]),
+        };
+    }
     Ok(out)
 }
 
@@ -2799,5 +2810,20 @@ mod fitted_weapon_tests {
         }
         let big = format!(r#"{{"clips":{{"a":{{"mech":{{"x":"{}"}}}}}}}}"#, "y".repeat(70 * 1024));
         assert!(parse_attach(&big).is_err(), "a mech over 64 KB");
+    }
+
+    // A backpack weapon (store 0.107.2): the tank's bone and socket offset kept for the page; a bone that is not the back
+    // is refused; no offset gives the store's default.
+    #[test]
+    fn a_backpack_weapon_keeps_its_back_bone() {
+        let p = parse_attach(r#"{"clips":{"w-fire":{"bone":"rightHand","back_bone":"upperChest","back_position":[0.01,0.05,-0.09]},
+            "w-idle":{"bone":"rightHand","back_bone":"chest"},"w-plain":{"bone":"rightHand"}}}"#).map_err(|e| panic!("{e}")).unwrap();
+        assert_eq!(p["clips"]["w-fire"]["back_bone"], "upperChest");
+        assert_eq!(p["clips"]["w-fire"]["back_position"][2], -0.09);
+        assert_eq!(p["clips"]["w-idle"]["back_position"][1], -0.06);
+        assert!(p["clips"]["w-plain"].get("back_bone").is_none());
+        for bad in [r#""back_bone":"head""#, r#""back_bone":3"#, r#""back_bone":"chest","back_position":[1]"#] {
+            assert!(parse_attach(&format!(r#"{{"clips":{{"a":{{"bone":"rightHand",{bad}}}}}}}"#)).is_err(), "{bad}");
+        }
     }
 }
