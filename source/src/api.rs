@@ -1459,6 +1459,10 @@ fn video(app: &App, mut req: tiny_http::Request) {
     };
     let job = app.render.lock().unwrap().take();
     let frames = job.as_ref().map(|j| j.frames).unwrap_or(0);
+    // A still of a weapon move (the agent's picture of a gun firing) is taken mid-move, with the gun in hand and the
+    // shot on; at rest (0.15 s) there is no gun yet (2026-12-11: the flamethrower's fire still showed none).
+    let still_fps = job.as_ref().map(|j| j.fps).unwrap_or(30).max(1);
+    let weapon_still = name.strip_prefix("bnb-").unwrap_or(&name).starts_with("weapon-");
     let soundtrack = job.as_ref().and_then(|j| j.soundtrack.clone());
     if let Some(mut j) = job {
         j.ffmpeg_in.take();
@@ -1482,7 +1486,7 @@ fn video(app: &App, mut req: tiny_http::Request) {
     let made = if audio.is_some() || soundtrack.is_some() { &voiced } else { &out };
     let png = dir.join(format!("{id}.still.png"));
     let bytes = if still {
-        result.and_then(|_| render::still(&app.cfg, &out, &png, if lens.is_empty() { 0.15 } else { 0.3 + shutter })).and_then(|_| std::fs::read(&png).map_err(|e| e.to_string()))
+        result.and_then(|_| render::still(&app.cfg, &out, &png, if !lens.is_empty() { 0.3 + shutter } else if weapon_still { (frames as f64 / still_fps as f64 / 2.0).max(0.15) } else { 0.15 })).and_then(|_| std::fs::read(&png).map_err(|e| e.to_string()))
     } else {
         result.and_then(|_| std::fs::read(made).map_err(|e| e.to_string()))
     };
@@ -1688,9 +1692,14 @@ fn unfitted_weapon(data: &std::path::Path, avatars: &[store::Avatar], a: &store:
     if !plain.starts_with("weapon-") || a.sha256.is_empty() || store::fitted_for_body(data, plain, a, avatars).is_some() {
         return None;
     }
+    // First what this body can do with the same weapon: the move asked for is often only named another way here.
+    let here = store::fitted_moves(data, plain, a, avatars);
+    if !here.is_empty() {
+        return Some(format!("{plain} is not one of this body's fitted moves for that weapon, but the weapon IS fitted to {}: use one of {}", a.name, here.join(", ")));
+    }
     let fits: Vec<String> = avatars.iter().filter(|o| !o.sha256.is_empty() && store::fitted_clip_path(data, plain, &o.sha256).is_some()).map(|o| format!("{} ({})", o.name, o.id)).take(8).collect();
-    Some(format!("the store has not fitted {plain} to {} yet, so its hands would miss the grip; {}", a.name,
-        if fits.is_empty() { "no body on this page has it fitted yet".to_string() } else { format!("bodies it is fitted to: {}", fits.join(", ")) }))
+    Some(format!("the store has not fitted {plain} (or any move of that weapon) to {} yet, so its hands would miss the grip; {}", a.name,
+        if fits.is_empty() { "no body on this page has it fitted yet".to_string() } else { format!("other bodies with this exact move: {}", fits.join(", ")) }))
 }
 
 fn gesture(app: &App, mut req: tiny_http::Request) {

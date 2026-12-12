@@ -1869,6 +1869,31 @@ pub fn fitted_for_body(dir: &std::path::Path, name: &str, a: &Avatar, all: &[Ava
     })
 }
 
+/// The weapon moves of one item fitted to this body (its own file, or an outfit of the same store character), by
+/// name: `weapon-rpg-7-standing-draw` gives every fitted `weapon-rpg-7-*` (2026-12-11: told only "fitted to Elastigirl",
+/// the agent said the RPG did not fit Spacer Black, which has aim, fire, idle, raise and reload).
+pub fn fitted_moves(dir: &std::path::Path, clip: &str, a: &Avatar, all: &[Avatar]) -> Vec<String> {
+    let cut = ["-standing-", "-crouching-", "-walking-", "-prone-", "-kneeling-"].iter().filter_map(|s| clip.find(s)).min();
+    let Some(cut) = cut else { return Vec::new() };
+    let prefix = format!("{}-", &clip[..cut]);
+    let mut out: Vec<String> = Vec::new();
+    for o in all.iter().filter(|o| o.sha256 == a.sha256 || (!a.store.is_empty() && o.store == a.store)) {
+        let Some(sha) = body_sha(&o.sha256) else { continue };
+        if let Ok(rd) = std::fs::read_dir(dir.join("animations").join("fit").join(sha)) {
+            for e in rd.flatten() {
+                let f = e.file_name().to_string_lossy().to_string();
+                if let Some(stem) = f.strip_suffix(".vrma").or_else(|| f.strip_suffix(".fbx")) {
+                    if stem.starts_with(&prefix) && !out.iter().any(|x| x == stem) {
+                        out.push(stem.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 pub fn fitted_clip_path(dir: &std::path::Path, name: &str, sha: &str) -> Option<PathBuf> {
     let sha = body_sha(sha)?;
     let name = clean_name(name)?;
@@ -2045,6 +2070,22 @@ mod tests {
         st.roles.clear();
         st.avatars.push(Avatar { id: "lent".into(), name: "L".into(), link: "lnk".into(), ..Default::default() });
         assert!(may(&st, "lent"), "a lent body, as before");
+    }
+
+    #[test]
+    fn a_weapons_fitted_moves_are_found_across_a_characters_outfits() {
+        let d = std::env::temp_dir().join(format!("avatarx-moves-{}", random_hex(6).unwrap()));
+        let (base, outfit, other) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        for (sha, f) in [(&base, "weapon-rpg-7-standing-aim"), (&base, "weapon-rpg-7-standing-raise"), (&other, "weapon-rpg-7-standing-draw"), (&base, "weapon-akm-rifle-standing-aim")] {
+            std::fs::create_dir_all(d.join("animations/fit").join(sha)).unwrap();
+            std::fs::write(d.join("animations/fit").join(sha).join(format!("{f}.vrma")), b"x").unwrap();
+        }
+        let av = |sha: &str, store: &str| Avatar { sha256: sha.into(), store: store.into(), ..Default::default() };
+        let all = vec![av(&base, "spacer-black"), av(&outfit, "spacer-black"), av(&other, "")];
+        // The outfit has no file of its own: its character's base body's moves are its, and only that weapon's.
+        assert_eq!(fitted_moves(&d, "weapon-rpg-7-standing-draw", &all[1], &all), vec!["weapon-rpg-7-standing-aim", "weapon-rpg-7-standing-raise"]);
+        assert!(fitted_moves(&d, "weapon-blaster-standing-fire", &all[1], &all).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
