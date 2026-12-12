@@ -832,11 +832,17 @@ fn check_set(v: &serde_json::Value) -> Result<(), String> {
                 let place = |k: &str, m: f64| l[k].as_array().is_some_and(|a| a.len() == 3 && a.iter().all(|n| num(n, -m, m)));
                 num(&l["period_s"], 3.0, 60.0) && num(&l["angle_deg"], 0.0, 25.0) && place("pivot", 100.0) && place("axis", 1.0) && (l["phase"].is_null() || num(&l["phase"], -1.0, 1.0))
             }
+            // BnB #4784 524: a node driven round a closed course (a boat round an island).
+            Some("path") => {
+                let pts = l["points"].as_array().filter(|a| (3..=32).contains(&a.len()));
+                pts.is_some_and(|a| a.iter().all(|p| p.as_array().is_some_and(|q| q.len() == 3 && num(&q[0], -500.0, 500.0) && num(&q[1], -20.0, 300.0) && num(&q[2], -500.0, 500.0))))
+                    && num(&l["period_s"], 10.0, 600.0) && (l["phase"].is_null() || num(&l["phase"], 0.0, 1.0))
+            }
             Some(_) => true,
             None => false,
         };
         if !ok {
-            return Err("set.json: a loop is frames (count, fps, cols, du, dv), pulse (min, max, period_s), sway (axis, amount_m, period_s) or swing (pivot, axis, angle_deg, period_s), on a node".into());
+            return Err("set.json: a loop is frames (count, fps, cols, du, dv), pulse (min, max, period_s), sway (axis, amount_m, period_s), swing (pivot, axis, angle_deg, period_s) or path (points: 3 to 32 [x,y,z], period_s 10 to 600, phase 0 to 1), on a node".into());
         }
         if !l["audio"].is_null() && !audio_ok(&l["audio"], false) {
             return Err("set.json: a loop's audio is {level|bass|mid|high: gain 0 to 1}".into());
@@ -2317,6 +2323,8 @@ mod tests {
             ("loops", serde_json::json!([{ "node": "a", "type": "frames", "count": 8, "fps": 8, "cols": 0, "du": 0.1, "dv": 0 }])), ("loops", serde_json::json!([{ "node": "a", "type": "sway", "axis": [0, 1], "amount_m": 0.1, "period_s": 2 }])),
             ("loops", serde_json::json!([{ "node": "a", "type": "swing", "pivot": [0, 1, 0], "axis": [0, 0, 1], "angle_deg": 90, "period_s": 4 }])),
             ("loops", serde_json::json!([{ "node": "a", "type": "swing", "pivot": [0, 1], "axis": [0, 0, 1], "angle_deg": 9, "period_s": 4 }])),
+            ("loops", serde_json::json!([{ "node": "a", "type": "path", "points": [[0, 0, 0], [1, 0, 0]], "period_s": 60 }])),
+            ("loops", serde_json::json!([{ "node": "a", "type": "path", "points": [[0, 0, 0], [9, 0, 0], [9, 0, 9]], "period_s": 5 }])),
             ("loops", serde_json::json!([{ "type": "later" }]))] {
             let mut v = doc.clone();
             v[k] = bad.clone();
@@ -2324,7 +2332,8 @@ mod tests {
         }
         let mut moving = doc.clone();
         moving["loops"] = serde_json::json!([{ "node": "bars", "type": "frames", "count": 8, "fps": 8, "cols": 4, "du": 0.1, "dv": 0.1 },
-            { "node": "ring", "type": "pulse", "min": 0.4, "max": 1.2, "period_s": 3 }, { "node": "x", "type": "a later kind" }]);
+            { "node": "ring", "type": "pulse", "min": 0.4, "max": 1.2, "period_s": 3 }, { "node": "x", "type": "a later kind" },
+            { "node": "boat", "type": "path", "points": [[0, 0, 20], [30, 0, 0], [0, 0, -20], [-30, 0, 0]], "period_s": 60, "phase": 0.25 }]);
         assert!(put(&moving, &jpg).is_ok(), "known loops, and kinds a newer page may know");
         assert!(receive_set(&d, &mut &b"not a zip"[..]).is_err());
         let good = zip(&[("set.json", doc.to_string().as_bytes()), ("beach.jpg", &jpg)]);

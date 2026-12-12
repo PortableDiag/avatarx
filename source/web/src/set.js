@@ -30,6 +30,24 @@ export function raised(m, floor) { const up = (m.position?.[1] ?? floor) - floor
 
 /** A set's floors (#4784 508: storeys inside its buildings) as marks to stand on, apart from its own marks: each
  *  with its name (building, label) and a camera framing for indoors unless it brings its own. */
+// A path loop's course (BnB #4784 524): a closed uniform Catmull-Rom curve through its points, walked by the share of
+// its length; the node is built at points[0] facing along the curve there.
+export function pathCourse(l, toLocal = (p) => new THREE.Vector3(...p)) {
+  const pts = l.points.map(toLocal);
+  const curve = new THREE.CatmullRomCurve3(pts, true, 'catmullrom', 0.5);
+  const yaw = (u) => { const d = curve.getTangentAt(u); return Math.atan2(d.x, d.z); };
+  return { curve, p0: pts[0].clone(), yaw0: yaw(0), yaw, period: Math.min(600, Math.max(10, l.period_s)), phase: l.phase || 0 };
+}
+const UP = new THREE.Vector3(0, 1, 0);
+// Where the node is at time t: turned about the vertical through points[0] by its heading, then carried along.
+export function pathPose(c, at, t, node) {
+  const u = (((t / c.period + c.phase) % 1) + 1) % 1;
+  const turn = c.yaw(u) - c.yaw0;
+  node.quaternion.setFromAxisAngle(UP, turn);
+  node.position.copy(at).sub(c.p0).applyAxisAngle(UP, turn).add(c.curve.getPointAt(u));
+  return u;
+}
+
 export function withFloors(doc) {
   const floors = Array.isArray(doc?.floors) ? doc.floors : [];
   if (!floors.length) return doc;
@@ -210,12 +228,14 @@ export class StageSet {
         hide.push({ nodes, when: h.when_camera_deg });
       }
       for (const l of doc.loops || []) {
-        if (!['frames', 'pulse', 'sway', 'swing'].includes(l.type)) continue;
+        if (!['frames', 'pulse', 'sway', 'swing', 'path'].includes(l.type)) continue;
         room.traverse((o) => {
           if ((o.userData?.name ?? o.name) !== l.node && o.name !== l.node) return;
           const loop = { l, node: o, at: o.position.clone(), axis: l.axis && new THREE.Vector3(...l.axis).normalize(), maps: [], colors: [] };
           if (l.type === 'sway') loop.axis = new THREE.Vector3(...l.axis);
           if (l.type === 'swing') loop.pivot = o.parent.worldToLocal(new THREE.Vector3(...l.pivot));  // the room is not placed yet: world is the set's own
+          // Round a closed course (BnB #4784 524): the curve in the node's parent's frame (no turn or scale above it).
+          if (l.type === 'path') loop.course = pathCourse(l, (p) => o.parent.worldToLocal(new THREE.Vector3(...p)));
           if (l.type === 'frames' || l.type === 'pulse') {
             o.traverse((m) => {
               if (!m.isMesh) return;
@@ -502,6 +522,7 @@ export class StageSet {
       const v = x.l.type === 'frames' ? loopAt(x.l, this.t) : loopAt(x.l, this.t) * g;
       if (x.l.type === 'frames') for (const [map, base] of x.maps) map.offset.set(base.x + v[0], base.y + v[1]);
       else if (x.l.type === 'pulse') for (const [color, base] of x.colors) color.copy(base).multiplyScalar(v);
+      else if (x.l.type === 'path') pathPose(x.course, x.at, this.t, x.node);
       else if (x.l.type === 'swing') {
         // About its pivot; the node itself has no turn of its own.
         x.node.quaternion.setFromAxisAngle(x.axis, v);
