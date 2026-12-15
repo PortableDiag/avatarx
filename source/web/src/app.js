@@ -2,6 +2,7 @@
 // /api/events; a model's own expressions are read at load, since they differ from one to the next.
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { Reflector } from 'three/examples/jsm/objects/Reflector.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
@@ -14,7 +15,8 @@ import { ItemSounds } from './items.js';
 import { Game } from './game.js';
 import { WeaponFx } from './weaponfx.js';
 import { lighten, capTextures, textureBudget, loadStarted, loadHeld } from './lite.js';
-import { VR, floorAt } from './vr.js';
+import { VR, floorAt, standAt } from './vr.js';
+import { drawWatch, hexA, liftCards, clearSockets } from './hud.js';
 import { Meeting, OwnerBody, THIRD_PERSON } from './meet.js';
 import { openMic, keepMic, mics, loudest } from './mic.js';
 import { makeShadow, placeShadow } from './shadow.js';
@@ -24,15 +26,27 @@ import { Film } from './film.js';
 import { Hands } from './hands.js';
 import { Fx, muzzleOf, emitterOf, aimOf } from './fx.js';
 import { TOYS, makeToy } from './toys.js';
+import { torch, torchTick } from './torch.js';
+import { popSound } from './propphys.js';
+import { ChatPad } from './chatpad.js';
+import { stowed as stowedOf, HairGuard } from './backpack.js';
 import { loadModel, Props, setFrameSpan } from './props.js';
 import { Shooter } from './capture.js';
 import { Watch } from './watch.js';
+import { Npcs, OWNER_HEALTH } from './npcs.js';
 import { wearLook, closeOpenShells } from './look.js';
 import { attach as puppetAttach, connect as puppetConnect } from './vendor/bnb-puppet-1.1.0.js';
 
 const $ = (id) => document.getElementById(id);
 // Render mode: the server's own headless browser making a video of one move (render.rs).
 const RENDER = new URLSearchParams(location.search).get('render');
+// Hologram mode (the VR watch app, avatarx-watch, 2026-12-11): this page in a hidden browser on the VR PC, the agent
+// alone on a clear background; each frame goes to the watch app on this machine (127.0.0.1:HOLO), which shows it
+// life-size beside the owner in any SteamVR game. It talks as the page does.
+const HOLO = (() => { const p = Number(new URLSearchParams(location.search).get('holo')); return p > 1023 && p < 65536 ? p : 0; })();
+const HOLO_W = 512, HOLO_H = 1024;
+// Both eyes (?eyes=2): the hologram drawn twice side by side, 64 mm apart, so the watch app shows it in true 3D.
+const HOLO_3D = !!HOLO && new URLSearchParams(location.search).get('eyes') === '2';
 
 // Problems reach the server's log so they can be read later: at most 20 a page load, and never what anyone said.
 let reported = 0;
@@ -47,7 +61,8 @@ function report(kind, note) {
   fetch('/api/client-log', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind, note: String(note || '').slice(0, 200) }) }).catch(() => {});
 }
 window.__report = report;
-addEventListener('error', (e) => report('script_error', `${e.message} @${(e.filename || '').split('/').pop()}:${e.lineno}`));
+// Line and column (the bundle is a few very long lines: a line alone does not find the code) and the stack's top.
+addEventListener('error', (e) => report('script_error', `${e.message} @${(e.filename || '').split('/').pop()}:${e.lineno}:${e.colno} ${String(e.error?.stack || '').split('\n').slice(1, 4).map((l) => l.trim().replace(/https?:\/\/[^/]+\//, '')).join(' < ')}`.slice(0, 600)));
 addEventListener('unhandledrejection', (e) => report('promise_error', e.reason?.message || 'rejected'));
 let state = null;
 let status = null;
@@ -102,7 +117,9 @@ $('gate-form').addEventListener('submit', async (e) => {
 const canvas = $('stage');
 // Render mode draws without antialiasing: a software renderer on a small server pays dearly for it.
 // Alpha so AR can show the room behind the agents; the page always draws a background of its own otherwise.
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: !RENDER, alpha: !RENDER, preserveDrawingBuffer: !!RENDER });
+// Logarithmic depth (BnB #4784 563): rooms reach out 4 km, and the headset's 24-bit depth from a 5 cm near plane
+// cannot keep a far city's layers apart (they flickered, as Big Rock Lake's bridge did). Read once, at the start.
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: !RENDER, alpha: !RENDER, preserveDrawingBuffer: !!RENDER, logarithmicDepthBuffer: true });
 renderer.xr.enabled = true;
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -436,14 +453,589 @@ function roomClip(clip) {
   return n && !refused(n) ? n : '';
 }
 function roomUses() { return stageSet.doc ? stageSet.uses().map((u) => ({ ...u, play: u.clip ? roomClip(u.clip) : '' })).filter((u) => u.play || !u.clip) : []; }
-function useRoom(id) {
-  if (!id || id === 'none') {
-    if (!roomUse) return true;
-    roomUse = null;
-    stageSet.standAt();
+// Walking (#4784 558): the agent's body crosses the room to where it is going, in a walk clip, instead of jumping
+// there. The page keeps the body at its own origin and moves the room (set.js standAt), so a walk glides the room
+// under the body, turned to the way it goes; in VR his rig is carried with the room, so the room stays still round
+// him and the agent is seen to walk. Feet follow the floor and walls are slid along (set.js walk, as his own steps);
+// held up for over a second, or over 15 m, it goes across at once as before.
+const WALKS = ['walk', 'walk-loop', 'walking', 'strut-walk', 'catwalk', 'sultry-walk'];
+const WALK_SPEED = 1.25, WALK_TURN = 4.5, WALK_RAD = Math.PI / 180;
+let walking = null;  // { to: Vector2 (room x, z), face: radians (the room's turn at the end), arrive, clip, stuck, label }
+function walkClip() { const have = new Set(state?.animations || []); return WALKS.find((n) => have.has(n) && !refused(n)) || ''; }
+// A change to the room's place, with his VR rig carried along (so the room does not move round him).
+// When the room last moved (the agent walking turns and slides it): the headset's head pose is a frame behind it
+// until the next render, so a check of where he stands against the room waits it out (#4784 610).
+let roomMovedAt = 0;
+function moveRoom(fn) {
+  roomMovedAt = performance.now();
+  const w = stageSet.world;
+  if (!w) { fn(); return; }
+  w.updateWorldMatrix(true, false);   // from the top: the room's turn is a parent of it
+  const before = w.matrixWorld.clone();
+  fn();
+  w.updateWorldMatrix(true, true);
+  const rig = vr?.rig;
+  if (!renderer.xr.isPresenting || !rig?.parent) return;
+  rig.updateMatrixWorld(true);
+  const m = w.matrixWorld.clone().multiply(before.invert()).multiply(rig.matrixWorld);
+  rig.parent.matrixWorld.clone().invert().multiply(m).decompose(rig.position, rig.quaternion, rig.scale);
+  rig.updateMatrixWorld(true);
+}
+function walkTo(x, z, faceRad, arrive, label) {
+  const w = stageSet.world, clip = walkClip();
+  if (!clip || RENDER || !w || !vrm || stageSet.doc?.kind === 'equirect' || window.__walkOff) return false;  // __walkOff: tests, stood there at once
+  const d = Math.hypot(x + w.position.x, z + w.position.z);
+  if (d > 80) return false;   // further than a walk: stood there at once (#4784 597: across the street it never came)
+  walking = { to: new THREE.Vector2(x, z), face: faceRad, arrive, clip, stuck: 0, label, doc: stageSet.doc };
+  vrNote('walk', `to ${label}, ${d.toFixed(1)} m`);
+  pickIdle();
+  return true;
+}
+// NPC enemies (#4784 566): in the room, coming for him (his head in VR, the camera on a screen).
+const npcHome = new THREE.Group(); scene.add(npcHome);
+const npcHead = () => (renderer.xr.isPresenting ? new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld) : camera.getWorldPosition(new THREE.Vector3()));
+let npcDoc = null, npcHurt = null;
+const npcs = new Npcs({
+  world: () => stageSet.world || npcHome,
+  owner: npcHead,
+  ownerLook: () => (renderer.xr.isPresenting ? renderer.xr.getCamera() : camera).getWorldDirection(new THREE.Vector3()),
+  walk: (at, step, feet) => (stageSet.world ? stageSet.walk(at, step, feet) : step),
+  warm: (o) => warmUp(o),
+  report: (k, t) => vrNote(k, t),
+  kill: (k) => { api('POST', '/api/npcs/kill', { ...k, at: Math.floor(Date.now() / 1000) }).catch(() => {}); fightTally[k.by]?.kills !== undefined && fightTally[k.by].kills++; fightNote('kill', k); if (onWrist()) showWrist(); },
+  hit: (k) => { if (fightTally[k.by]) fightTally[k.by].hits++; fightNote('hit', k); },
+  spawned: (n) => fightNote('spawn', { by: 'npc', npc: n.def.id }),
+  // Hit: a red flash round his eyes, stronger the harder.
+  hurt: (d) => { npcHurt ??= (() => { const m = new THREE.Mesh(new THREE.SphereGeometry(0.25, 16, 12), new THREE.MeshBasicMaterial({ color: 0xff1020, transparent: true, opacity: 0, side: THREE.BackSide, depthTest: false, depthWrite: false })); m.renderOrder = 9999; m.userData.fx = true; scene.add(m); return m; })(); npcHurt.material.opacity = Math.min(0.6, 0.15 + d / 40); if (onWrist()) showWrist(); },
+  // Down: the wave starts again in 5 s, and he is back where he came in.
+  // Down ends the attack (#4784 601: "you can't stop the things from spawning": it came back by itself each time he
+  // went down): the enemies gone, attack mode off and not kept for this room; Start attack begins it again.
+  down: () => { fightNote('down', { by: 'npc' }); if (npcHurt) npcHurt.material.opacity = 0.8; vr?.home?.(); setTimeout(() => { npcAttack(false, true); vrNote('npc', 'you went down: attack over, enemies cleared (Start attack on the watch to go again)'); if (onWrist()) showWrist(); }, 0); },
+  tracer: (from, to) => wfx.h.fx.flash(from, 0.06, 0xffc060),
+  free: (from, dir, far) => npcFree(from, dir, far),
+  // A shield in your hand stops what strikes it (the owner, 2026-12-13): the part of the hit that gets through.
+  block: (n) => ownerBlock(n),
+});
+// The fight, for the agent (#4784 590): each spawn, hit, kill and going down, with the tally on each side (shots,
+// hits, kills) and the enemies alive, to the page's fight log (GET /agent/v1/npcs/fight). Hits go at most 4 a second.
+const fightTally = { owner: { shots: 0, hits: 0, kills: 0 }, agent: { shots: 0, hits: 0, kills: 0 } };
+let fightHitAt = 0;
+// What just happened in the fight, by name and time, for the agent's next turn (the owner, 2026-12-13: "it was
+// unable to tell me what it was shooting at, if it hit it, what it just killed, all that is basic combat info").
+const fightRecent = [];
+function npcTitle(id) { const d = npcs.defs.get(id); return d?.title || id || 'an enemy'; }
+function fightWords() {
+  const now = performance.now(), live = npcs.live.filter((n) => !n.dead);
+  const recent = fightRecent.filter((e) => now - e.t < 120000);
+  if (!live.length && !recent.length) return '';
+  const ago = (t) => `${Math.max(1, Math.round((now - t) / 1000))} s ago`;
+  const head = npcHead(), c = new THREE.Vector3();
+  const near = live.map((n) => ({ n, d: n.holder.getWorldPosition(c).distanceTo(head) })).sort((a, b) => a.d - b.d);
+  const parts = [];
+  if (npcFight?.target && !npcFight.target.dead) {
+    const t = npcFight.target, d = t.holder.getWorldPosition(c).distanceTo(head);
+    parts.push(`you are shooting at ${npcTitle(t.def.id)} (${Math.round(d)} m from the owner, ${Math.round(Math.max(0, t.hp) * 100)}% health left)`);
+  }
+  for (const who of ['agent', 'owner']) {
+    const mine = recent.filter((e) => e.by === who), hits = mine.filter((e) => e.kind === 'hit'), kills = mine.filter((e) => e.kind === 'kill');
+    const name = who === 'agent' ? 'you' : 'the owner';
+    const bits = [];
+    if (hits.length) bits.push(`hit ${[...new Set(hits.map((e) => npcTitle(e.npc)))].join(', ')} ${hits.length}×, last ${ago(hits[hits.length - 1].t)}`);
+    if (kills.length) bits.push(`killed ${kills.map((e) => `${npcTitle(e.npc)}${e.headshot ? ' (headshot)' : ''} ${ago(e.t)}`).join(', ')}`);
+    const tl = fightTally[who];
+    parts.push(`${name}: ${bits.length ? bits.join('; ') : 'no hits in the last 2 minutes'} (all fight: ${tl.shots} shots, ${tl.hits} hits, ${tl.kills} kills)`);
+  }
+  if (near.length) {
+    const byName = new Map(); for (const x of near) byName.set(npcTitle(x.n.def.id), [...(byName.get(npcTitle(x.n.def.id)) || []), Math.round(x.d)]);
+    parts.push(`enemies up: ${[...byName].map(([n, ds]) => `${n}${ds.length > 1 ? ` ×${ds.length}` : ''} (${ds.join(', ')} m)`).join(', ')}`);
+  } else parts.push('no enemies up now');
+  if (npcs.attack) parts.push(`attack mode wave ${npcs.attack.wave}`);
+  if (npcs.health != null && npcs.health < OWNER_HEALTH) parts.push(`the owner's health ${Math.round(npcs.health)} of ${OWNER_HEALTH}`);
+  return `(The fight now: ${parts.join('; ')}.) `;
+}
+window.__fightWords = () => fightWords();
+// The torch's beam put where a test says, as the flashlight would put it (torch.js): on for 2 s.
+window.__torchState = () => ({ on: torch.on.value, lit: torch.lit, ahead: Math.round(torch.seen - performance.now()), pos: torch.pos.value.toArray(), progs: (renderer.info.programs || []).filter((p) => /torch/.test(p.cacheKey || '')).map((p) => { const gl = renderer.getContext(), sh = gl.getAttachedShaders(p.program) || []; return sh.map((x) => { const src = gl.getShaderSource(x) || ''; return [src.includes('torchOn'), src.includes('outgoingLight += alb'), src.includes('vTorchW = ')]; }); }) });
+window.__torchAt = (pos, dir, on = true, cos) => { if (cos != null) torch.cos.value = cos; torch.pos.value.set(...pos); torch.dir.value.set(...dir).normalize(); torch.lit = on; torch.seen = performance.now() + 2000; };
+function fightNote(kind, k = {}) {
+  const now = performance.now();
+  if (['hit', 'kill', 'down'].includes(kind)) { fightRecent.push({ kind, by: k.by, npc: k.npc, headshot: !!k.headshot, t: now }); if (fightRecent.length > 200) fightRecent.splice(0, fightRecent.length - 200); }
+  // A talk going on: the voice hears each kill as it happens (no reply asked), so "what did you just kill?" has an answer.
+  if (kind === 'kill' && call?.dc?.readyState === 'open') voiceSay(call, { type: 'message', role: 'system', content: [{ type: 'input_text', text: `Fight: ${k.by === 'agent' ? 'you' : 'the owner'} just killed ${npcTitle(k.npc)}${k.headshot ? ' with a headshot' : ''}.` }] });
+  if (kind === 'hit') { if (now - fightHitAt < 250) return; fightHitAt = now; }
+  const live = npcs.live.filter((n) => !n.dead).map((n) => ({ id: n.def.id, title: n.def.title || n.def.id, hp: +Math.max(0, n.hp).toFixed(2), at: n.holder.position.toArray().map((x) => +x.toFixed(1)) }));
+  api('POST', '/api/npcs/event', { kind, by: k.by, npc: k.npc, weapon: k.weapon, hp: k.hp, headshot: k.headshot, tally: fightTally, live, health: npcs.health, attack: npcs.attack ? { wave: npcs.attack.wave, made: npcs.attack.made } : null }).catch(() => {});
+}
+window.__fightTally = () => fightTally;
+// How far the room is open from here this way (walls, the tank's glass), at waist height; NPCs and the agent left out.
+function npcFree(from, dir, far) {
+  const at = from.clone(); at.y -= 0.7;
+  const hit = wfx.h.fx.cast(at, dir.clone().normalize(), far, vrm?.scene || null);
+  if (!hit) return far;
+  for (let x = hit.object; x; x = x.parent) if (x.userData?.npc) return far;
+  return hit.distance;
+}
+window.__npcs = () => npcs.view();
+window.__npcClear = () => npcs.clear();
+window.__npcHurtOwner = (d) => npcs.hurt(d, null);
+window.__npcSpawn = (id, ahead = 6) => npcSpawnAhead(id, ahead).then((n) => !!n);
+window.__npcSpawnPoints = () => npcSpawnPoints();
+window.__npcPicking = () => !!vr?.picking;
+// Attack mode on: its spawn points again, as they are now.
+// New spawn points go to the running attack as they are (restarting it reset the waves and his health: a lag and a
+// jump, #4784 2026-12-13).
+function npcAttackReapply() { if (npcs.attack) npcs.attack.spawns = npcSpawnPoints(); }
+window.__npcShoot = (from, dir, weapon = 'pistol') => npcs.shot(new THREE.Vector3(...from), new THREE.Vector3(...dir), 200, weapon);
+window.__npcAttack = (on) => npcAttack(on);
+window.__npcHead = () => npcHead().toArray();
+// The fight's state to the server every 3 s while one is on, and once when it ends (#4784 652): an agent asking
+// mid-fight reads the enemies where they are now, not where the last hit or kill left them.
+let fightNowAt = 0, fightWasOn = false;
+function fightNow() {
+  if (RENDER) return;
+  const on = npcs.live.length > 0 || !!npcs.attack, t = performance.now();
+  if ((on && t - fightNowAt > 3000) || (!on && fightWasOn)) { fightNowAt = t; fightNote('now'); }
+  fightWasOn = on;
+}
+function npcTick(dt) {
+  fightNow();
+  if (npcDoc !== (stageSet.doc?.id || null)) {
+    npcDoc = stageSet.doc?.id || null;
+    npcs.clear();
+    if (npcs.attack) npcAttack(true, true);   // the new room's spawn points
+    else if (npcAttackKept()) npcAttack(true, true);
+  }
+  npcs.update(dt);
+  npcAgentFight(dt);
+  if (npcHurt) { npcHurt.position.copy(npcHead()); npcHurt.material.opacity = Math.max(0, npcHurt.material.opacity - dt * 1.6); npcHurt.visible = npcHurt.material.opacity > 0.01; }
+}
+// The agent fights beside him (the owner: "the agent can help shoot too"): holding one of its guns, with enemies
+// about and no game on, it turns to the one nearest him, in its gun's aim clip, and fires at its pace; its rounds hit
+// as his do, a little less sure. The enemies gone, it turns back to its idle.
+let npcFight = null, npcAgentShooting = false;
+// Putting things away: no sound of them goes on (#4784 672). Held triggers let go, clip-held flames out, every
+// thing's sound still playing stopped.
+function hushThings() {
+  try { wfx.releaseAll?.(); } catch { /* none */ }
+  for (const o of [...clipFlames.keys()]) { try { wfx.trigger(o, false); } catch { /* gone */ } }
+  clipFlames.clear();
+  if (npcFight?.flaming) { try { wfx.trigger(npcFight.flaming, false); } catch { /* gone */ } npcFight.flaming = null; }
+  const n = itemSounds.hush?.() || 0;
+  vrNote('put_away', `sounds stopped: ${n}`);
+}
+window.__hushThings = hushThings;
+window.__liveSounds = () => itemSounds.live?.size || 0;
+window.__itemsPlayed = () => itemSounds.played.map((p) => `${p.prop}:${p.action}`);
+// The agent's gun run dry is reloaded, in a fight or after it (#4784 676: "you often leave your gun in the discharged
+// and empty position"): the slide locks back on the last round as the real one does, and the reload (its sound, its
+// time) brings it forward with a full magazine. BnB #4784 678.
+let topUpAt = 0;
+function agentGunTopUp() {
+  if (performance.now() - topUpAt < 400) return;
+  topUpAt = performance.now();
+  for (const name of state?.worn || []) {
+    const o = motion?.props?.held.get(name)?.obj;
+    const wd = o && wfx.of?.(o);
+    if (!wd || wd.w.projectile?.kind === 'flame_stream') continue;
+    const st = wfx.st(o, wd);
+    if (st.rounds <= 0 && !(st.reloading > 0)) { wfx.reload(o); vrNote('reload', `${name}: empty, reloading`); }
+  }
+}
+window.__agentGunTopUp = () => { topUpAt = 0; agentGunTopUp(); };
+// Tests: the agent's first gun's rounds (null without one), and emptying it.
+const agentGunObj = () => { for (const n of state?.worn || []) { const o = motion?.props?.held.get(n)?.obj, wd = o && wfx.of?.(o); if (wd && wd.w.projectile?.kind !== 'flame_stream') return [o, wd]; } return [null, null]; };
+window.__agentGunRounds = () => { const [o, wd] = agentGunObj(); return o ? wfx.st(o, wd).rounds : null; };
+window.__emptyAgentGun = () => { const [o, wd] = agentGunObj(); if (!o) return false; wfx.st(o, wd).rounds = 0; return true; };
+function npcAgentFight(dt) {
+  agentGunTopUp();
+  const live = npcs.live.filter((n) => !n.dead);
+  const gun = !game.on && live.length ? game.h.agentGun() : null;
+  // The fight over (no enemy up, or the gun put away): every trigger up, and a spun gun's firing body ends too (#4784
+  // 714/716: the fire_loop clip stayed the idle, so the minigun came back in the hand and its clip kept shooting).
+  if (!gun) { if (npcFight) { if (npcFight.flaming) wfx.trigger(npcFight.flaming, false); if (npcFight.holding) wfx.trigger(npcFight.holding, false); npcFight = null; spinBody(null, false); gameAimAt(null, true); } else if (spinWas) spinBody(null, false); return; }
+  npcFight ||= { next: 0 };
+  const head = npcHead(), w = stageSet.world || npcHome, c = new THREE.Vector3();
+  let best = null;
+  for (const n of live) { n.holder.getWorldPosition(c); const d = c.distanceTo(head); if (d < 40 && (!best || d < best.d)) best = { n, d, at: c.clone() }; }
+  if (!best) return;
+  npcFight.target = best.n;
+  const chest = best.at.clone(); chest.y += num0(best.n.def.height_m, 1.8) * 0.6 * (w.getWorldScale(new THREE.Vector3()).x || 1);
+  gameAimAt(chest);
+  if (gun.obj) wfx.aimAt?.(gun.obj, chest);
+  npcFight.next -= dt;
+  // A flamethrower is held on, not fired round by round (the owner, 2026-12-12: no flames, only its sound, and too
+  // loud): the trigger down while the nearest enemy is in the flame's reach, the stream from its nozzle, up when not.
+  const wd = gun.obj ? wfx.of?.(gun.obj) : null;
+  if (wd?.w?.projectile?.kind === 'flame_stream') {
+    const from = vrm ? vrm.scene.getWorldPosition(new THREE.Vector3()).add(new THREE.Vector3(0, 1.4, 0)) : head;
+    const reach = num0(wd.w.range_m ?? wd.w.projectile?.range_m, 8);
+    const want = chest.distanceTo(from) < reach + 0.5;
+    npcFight.from = from; npcFight.chest = chest; npcFight.reach = reach;
+    // Pressed again once it is not firing (its fuel ran out and was topped up: a let-go trigger stayed 'flaming').
+    if (want && (npcFight.flaming !== gun.obj || !wfx.firing?.has(gun.obj))) { if (npcFight.flaming !== gun.obj) vrNote('npc', 'the agent holds its flame on'); wfx.trigger(gun.obj, false); wfx.trigger(gun.obj, true); npcFight.flaming = gun.obj; }
+    else if (!want && npcFight.flaming) { wfx.trigger(npcFight.flaming, false); npcFight.flaming = null; }
+    return;
+  }
+  // A gun that spins up (the minigun, #4784 690: "it's supposed to have the right audio for spooling and then the
+  // rapid-fire"): its trigger held down as he holds his, so it spools up, fires at its own rate and spools down; a
+  // round at a time it never spun and sounded wrong. Down while an enemy is up, up when none is.
+  if (wd?.w?.fire_control?.spin && gun.obj) {
+    if (npcFight.holding === gun.obj && !wfx.firing?.has(gun.obj) && wfx.st(gun.obj, wd).rounds > 0) { wfx.trigger(gun.obj, false); wfx.trigger(gun.obj, true); }
+    if (npcFight.holding !== gun.obj) {
+      if (npcFight.holding) wfx.trigger(npcFight.holding, false);
+      wfx.trigger(gun.obj, true); npcFight.holding = gun.obj;
+      vrNote('npc', 'the agent holds the trigger down: spooling up');
+      spinBody(gun.name, true);
+    }
+    return;
+  }
+  if (npcFight.holding) { wfx.trigger(npcFight.holding, false); npcFight.holding = null; spinBody(null, false); }
+  if (npcFight.next > 0 || !gun.obj) return;   // the gun shows once its aim clip plays (gameAimAt)
+  const it = itemSounds.itemOf((state?.worn || []).find((x) => itemSounds.itemOf(x)?.serial)) || {};
+  npcFight.next = 1 / Math.max(0.5, Math.min(8, +(it.stats?.rate || it.stats?.fire_rate || 2.5)));
+  // Its round: the muzzle flash and the sound from its gun, and the hit along its aim at the enemy's chest.
+  npcAgentShooting = true;
+  try { wfx.shot?.(gun.obj); } finally { npcAgentShooting = false; }
+  const from = vrm ? vrm.scene.getWorldPosition(new THREE.Vector3()).add(new THREE.Vector3(0, 1.4, 0)) : head;
+  const dir = chest.clone().sub(from).normalize().add(new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(0.06)).normalize();
+  fightTally.agent.shots++;
+  npcs.by = 'agent';
+  try { npcs.shot(from, dir, 60, `${(state?.worn || []).join(' ')} ${it.name || ''}`); } finally { npcs.by = 'owner'; }
+  propShot(from, dir, 60);
+}
+const num0 = (v, d) => (Number.isFinite(+v) && +v > 0 ? +v : d);
+window.__npcFight = () => ({ on: !!npcFight, aim: window.__gameAim?.(), holding: !!npcFight?.holding });
+// Spawned 6 m in front of him, facing him.
+// Where enemies come from (the owner, 2026-12-12: "spawning them 5 feet away sucks"): a place he points at with the
+// trigger, his own spawn points kept per room, the map's own spawn points (on unless he turns them off); else far
+// in front of him, short of a wall.
+const npcSpawnKey = () => `avatarx.npcSpawns.${stageSet.doc?.id || 'none'}`, npcMapKey = () => `avatarx.npcMapSpawns.${stageSet.doc?.id || 'none'}`;
+function npcOwnSpawns() { try { return JSON.parse(localStorage.getItem(npcSpawnKey()) || '[]').filter((p) => Array.isArray(p) && p.length === 3); } catch { return []; } }
+function npcSetOwnSpawns(a) { try { localStorage.setItem(npcSpawnKey(), JSON.stringify(a.slice(-8))); } catch { /* private mode */ } }
+function npcMapSpawnsOn() { try { return localStorage.getItem(npcMapKey()) !== '0'; } catch { return true; } }
+function npcMapSpawns() { return (stageSet.doc?.spawns || []).filter((s) => !s.tags || s.tags.includes('enemy')); }
+// Every spawn point in use, as the room's own {position} (his first, then the map's when on).
+function npcSpawnPoints() { return [...npcOwnSpawns().map((p) => ({ position: p, own: true })), ...(npcMapSpawnsOn() ? npcMapSpawns() : [])]; }
+function npcSpawnAtWorld(id, atW) {
+  const w = stageSet.world || npcHome; w.updateMatrixWorld(true);
+  const at = w.worldToLocal(atW.clone()), me = w.worldToLocal(npcHead());
+  return npcs.spawn(id, at, Math.atan2(me.x - at.x, me.z - at.z)).catch((e) => { vrNote('npc', e.message); return null; });
+}
+// Picked with the ray: the trigger on a floor. Off VR (no ray): far in front of him.
+// While pointing: a red ring where the ray meets the floor and a line of text over the watch saying what to do;
+// after, the Enemies page back open with what changed (the owner, 2026-12-12: "you click a location and nothing
+// happened ... confusing").
+function npcPick(why, then) {
+  if (!vr || !renderer.xr.isPresenting) { then(null); return; }
+  vr.pickFar = true;   // anywhere on the map you can point at, any floor of a building
+  vr.picking = (p) => {
+    vr.pickHint = null; vr.pickFar = false;
+    if (!p) { vrNote('npc', 'no floor where pointed'); watchNotice('alert', 'No floor where you pointed: try again'); }
+    then(p);
+    openMenu(npcMenu, 'Enemies');
+  };
+  vr.pickHint = `${why}: point anywhere, pull the trigger`;
+  watchMenuTo(null); vrMenu = null;
+  vrNote('npc', `${why}: pointing`);
+}
+// His spawn points, shown in the room while the Enemies page is open or he is picking: a red ring on the floor and a
+// beam up from it, numbered.
+const npcMarks = new THREE.Group(); scene.add(npcMarks);
+let npcMarksKey = '';
+function npcMarksTick() {
+  const show = !!vr && renderer.xr.isPresenting && (!!vr.picking || vr.sides?.some((sd) => sd.stack?.[0]?.title?.match?.(/^(Enemies|Spawn points)$/) || false) || vr.wristMenu?.title?.match?.(/^(Enemies|Spawn points)$/) || false || wristStack?.[wristStack.length - 1]?.title?.match?.(/^(Enemies|Spawn points)$/) || false);
+  // His own (red, numbered) and, while they are in use, the map's (orange, lettered).
+  const pts = show ? [...npcOwnSpawns().map((p) => ({ p, own: true })), ...(npcMapSpawnsOn() ? npcMapSpawns().map((m) => ({ p: m.position, own: false })) : [])] : [];
+  const key = JSON.stringify([pts, stageSet.doc?.id]);
+  npcMarks.visible = show;
+  if (key !== npcMarksKey) {
+    npcMarksKey = key;
+    for (const m of [...npcMarks.children]) { m.traverse((o) => o.geometry?.dispose()); m.removeFromParent(); }
+    const w = stageSet.world || npcHome; w.updateMatrixWorld(true);
+    let mine = 0, map = 0;
+    pts.forEach(({ p, own }) => {
+      const col = own ? 0xff3b4d : 0xff9a1f, css = own ? '#ff3b4d' : '#ff9a1f', i = own ? mine++ : map++;
+      const g = new THREE.Group();
+      const ring = new THREE.Mesh(new THREE.RingGeometry(0.35, 0.45, 40), new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.85, side: THREE.DoubleSide, depthWrite: false, toneMapped: false }));
+      ring.rotation.x = -Math.PI / 2; ring.position.y = 0.02;
+      const beam = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 2.2, 10, 1, true), new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.35, depthWrite: false, toneMapped: false }));
+      beam.position.y = 1.1;
+      const c = document.createElement('canvas'); c.width = c.height = 128; const x = c.getContext('2d');
+      x.fillStyle = css; x.beginPath(); x.arc(64, 64, 60, 0, Math.PI * 2); x.fill(); x.fillStyle = '#fff'; x.font = 'bold 80px system-ui, sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle'; x.fillText(own ? String(i + 1) : String.fromCharCode(65 + (i % 26)), 64, 68);
+      const tag = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), depthTest: false, toneMapped: false })); tag.scale.setScalar(0.3); tag.position.y = 2.35;
+      g.add(ring, beam, tag);
+      g.position.copy(w.localToWorld(new THREE.Vector3(...p.map((v) => +v || 0))));
+      g.userData.ui = true; g.traverse((o) => { o.userData.ui = true; o.raycast = () => {}; });
+      npcMarks.add(g);
+    });
+  }
+}
+window.__npcMarks = () => ({ shown: npcMarks.visible, n: npcMarks.children.length });
+// The agent's spawn, or one with no place picked: a spawn point at least 4 m off (one at random), else far ahead.
+function npcSpawnSomewhere(id, i = 0) {
+  const w = stageSet.world || npcHome; w.updateMatrixWorld(true);
+  const me = w.worldToLocal(npcHead()); me.y = 0;
+  const pts = npcSpawnPoints().map((s) => new THREE.Vector3(...s.position.map((v) => +v || 0))).filter((p) => p.distanceTo(me) >= 4);
+  if (pts.length) return npcSpawnAtWorld(id, w.localToWorld(pts[(Math.floor(Math.random() * pts.length) + i) % pts.length].clone()));
+  return npcSpawnAhead(id, 12 + i * 1.5);
+}
+function npcSpawnAhead(id, ahead = 12) {
+  const w = stageSet.world || npcHome, head = npcHead(), f = (renderer.xr.isPresenting ? renderer.xr.getCamera() : camera).getWorldDirection(new THREE.Vector3()); f.y = 0;
+  if (f.lengthSq() < 1e-6) f.set(0, 0, -1);
+  ahead = Math.max(1.5, Math.min(ahead, npcFree(head, f.normalize(), ahead + 0.6) - 0.6));   // short of a wall
+  const atW = head.clone().addScaledVector(f, ahead); atW.y = vrm ? vrm.scene.getWorldPosition(new THREE.Vector3()).y : 0;   // on the agent's floor; the walk keeps it on the room's
+  w.updateMatrixWorld(true);
+  const at = w.worldToLocal(atW.clone()), me = w.worldToLocal(head.clone());
+  return npcs.spawn(id, at, Math.atan2(me.x - at.x, me.z - at.z)).catch((e) => { vrNote('npc', e.message); return null; });
+}
+// Attack from NPCs, kept on or off per room (the owner: turned on from the watch, on maps like Pripyat).
+const npcKey = () => `avatarx.npcAttack.${stageSet.doc?.id || 'none'}`;
+function npcAttackKept() { try { return localStorage.getItem(npcKey()) === '1'; } catch { return false; } }
+function npcAttack(on, quiet, by = 'owner') {
+  try { localStorage.setItem(npcKey(), on ? '1' : '0'); } catch { /* private mode */ }
+  if (!on) { npcs.attackOff(); if (!quiet) { vrNote('npc', 'attack stopped: enemies cleared'); fightNote('attack_off', { by }); } return false; }
+  const am = stageSet.doc?.attack_mode || {};
+  npcs.warmUp(am.npcs || []).then((w) => w.length && vrNote('npc', `ready: ${w.join(', ')}`));
+  const ok = npcs.attackOn(am.npcs || [], { max: +am.max_alive || 4, waves: +am.waves || 0, spawns: npcSpawnPoints() });
+  if (!ok) { if (!quiet) vrNote('npc', 'no enemies on this page yet'); return false; }
+  if (!quiet) { vrNote('npc', 'attack mode on'); fightNote('attack_on', { by }); }
+  return true;
+}
+const npcRow = (d) => ({ icon: 'sword', image: npcThumb(d), label: d.title || d.id, caption: d.boss ? 'boss' : d.kind === 'target' ? 'target' : '', fn: () => npcPick(`${d.title || d.id} comes from`, (p) => (p ? npcSpawnAtWorld(d.id, p) : npcSpawnSomewhere(d.id))) });
+function npcMenu() {
+  const list = [...npcs.defs.values()];
+  return [
+    // Actions named for what they do (#4784 601: "Attack: on" read as a state, not a stop).
+    npcs.attack
+      ? { label: 'Stop attack', icon: 'close', on: true, caption: `no more come, all cleared · wave ${npcs.attack.wave}`, fn: () => { npcAttack(false); if (onWrist()) showWrist(); } }
+      : { label: 'Start attack', icon: 'sword', caption: 'waves come for you', fn: () => { npcAttack(true); if (onWrist()) showWrist(); } },
+    ...(!npcs.attack && npcs.live.some((n) => !n.dead) ? [{ label: 'Clear enemies', icon: 'trash', caption: `${npcs.live.filter((n) => !n.dead).length} about`, fn: () => { npcs.clear(); vrNote('npc', 'enemies cleared'); fightNote('clear', { by: 'owner' }); if (onWrist()) showWrist(); } }] : []),
+    // A pack (BnB #3910 9038: 49 monsters) is one key that opens its own page, not 49 on this one.
+    ...[...new Map(list.filter((d) => d.pack?.id).map((d) => [d.pack.id, d.pack])).values()].map((pk) => ({ icon: 'sword', label: pk.title || pk.id, caption: `${list.filter((d) => d.pack?.id === pk.id).length} in the pack`, fn: () => openMenu(() => list.filter((d) => d.pack?.id === pk.id).map(npcRow), pk.title || pk.id) })),
+    ...list.filter((d) => !d.pack?.id).map(npcRow),
+    // Where they come from, on a page of its own (the owner, 2026-12-13: "the map spawns button doesn't do anything
+    // ... idk what its purpose is"): the points show in the room while it is open.
+    { label: 'Spawn points', icon: 'move', caption: `${npcOwnSpawns().length} yours · ${npcMapSpawnsOn() ? npcMapSpawns().length : 0} the map's`, fn: () => openMenu(spawnPage, 'Spawn points') },
+  ];
+}
+// Where attack mode's enemies come from: his own points (red, numbered) and the map's (orange, lettered).
+function spawnPage() {
+  const mine = npcOwnSpawns().length, map = npcMapSpawns().length, on = npcMapSpawnsOn();
+  const again = () => { if (onWrist()) showWrist(); };
+  return [
+    { label: 'Add a spawn point', icon: 'move', caption: 'point anywhere on the map', fn: () => npcPick('A spawn point', (p) => {
+      if (!p) return;
+      const w = stageSet.world || npcHome; w.updateMatrixWorld(true);
+      const l = w.worldToLocal(p.clone());
+      npcSetOwnSpawns([...npcOwnSpawns(), [+l.x.toFixed(2), +l.y.toFixed(2), +l.z.toFixed(2)]]);
+      vrNote('npc', `spawn point set (${npcOwnSpawns().length} in this room)`); npcAttackReapply();
+      vr?.buzz?.(vr.lastHand ?? 1, 0.6, 80);
+      openMenu(spawnPage, 'Spawn points');
+    }) },
+    ...(mine ? [{ label: 'Clear my points', icon: 'trash', caption: `${mine} set (red)`, fn: () => { npcSetOwnSpawns([]); npcAttackReapply(); watchNotice('alert', 'Your spawn points are cleared'); again(); } }] : []),
+    ...(map ? [{ label: on ? "Map's points: on" : "Map's points: off", icon: 'room', on, caption: on ? `${map} on this map (orange) send enemies` : `${map} on this map, not used`,
+      fn: () => {
+        try { localStorage.setItem(npcMapKey(), on ? '0' : '1'); } catch { /* private */ }
+        if (npcs.attack) npcs.attack.spawns = npcSpawnPoints();   // the running attack takes them from now on, no restart
+        watchNotice('alert', on ? `Attack mode no longer uses this map's ${map} spawn points` : `Attack mode now sends enemies from this map's ${map} spawn points (orange)`);
+        again();
+      } }] : [{ label: "Map's points", caption: 'this map has none', fn: () => {} }]),
+    { label: 'Back', fn: () => openMenu(npcMenu, 'Enemies') },
+  ];
+}
+window.__spawnPage = () => spawnPage().map((x) => `${x.label} | ${x.caption || ''}`);
+window.__spawnDo = (label) => { const x = spawnPage().find((y) => y.label.startsWith(label)); if (x) x.fn(); return !!x; };
+// Its picture for the watch: the same drawing as a weapon's, from the front.
+const npcThumbs = new Map();
+let npcThumbQueue = Promise.resolve();
+function npcThumb(d) {
+  if (npcThumbs.has(d.id)) return npcThumbs.get(d.id);
+  const cv = document.createElement('canvas'); cv.width = 0; cv.height = 0; npcThumbs.set(d.id, cv);
+  // One enemy's model loaded and drawn at a time, a beat apart (the owner, 2026-12-12: the menu was "all laggy": it
+  // loaded every enemy at once).
+  npcThumbQueue = npcThumbQueue.then(() => new Promise((r) => setTimeout(r, 120))).then(() => npcs.model(d)).then((g) => {
+    const W = 320, H = 200, obj = g.scene.clone(true), sc = new THREE.Scene();
+    sc.add(obj); obj.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(obj), size = box.getSize(new THREE.Vector3()), mid = box.getCenter(new THREE.Vector3());
+    const span = Math.max(size.x, size.y * W / H) * 1.1;
+    const cam = new THREE.OrthographicCamera(-span / 2, span / 2, span / 2 * H / W, -span / 2 * H / W, 0.01, 100);
+    cam.position.copy(mid).add(new THREE.Vector3(0, 0, 6)); cam.lookAt(mid); cam.updateMatrixWorld(true);
+    sc.add(new THREE.AmbientLight(0xffffff, 2.5)); const key = new THREE.DirectionalLight(0xffffff, 3.5); key.position.copy(cam.position).add(new THREE.Vector3(0, 2, 0)); sc.add(key);
+    const rt = new THREE.WebGLRenderTarget(W, H), was = renderer.getRenderTarget(), bg = renderer.getClearAlpha();
+    const xrOn = renderer.xr.enabled; renderer.xr.enabled = false;   // in VR it would draw through the headset's eyes: a blank picture
+    renderer.setRenderTarget(rt); renderer.setClearColor(0x000000, 0); renderer.clear(); renderer.render(sc, cam); renderer.xr.enabled = xrOn;
+    const px = new Uint8Array(W * H * 4); renderer.readRenderTargetPixels(rt, 0, 0, W, H, px);
+    renderer.setRenderTarget(was); renderer.setClearAlpha(bg); rt.dispose();
+    cv.width = W; cv.height = H; const c2 = cv.getContext('2d'), img = c2.createImageData(W, H);
+    for (let y = 0; y < H; y++) img.data.set(px.subarray((H - 1 - y) * W * 4, (H - y) * W * 4), y * W * 4);
+    c2.putImageData(img, 0, 0);
+    if (onWrist()) showWrist();
+  }).catch(() => {});
+  return cv;
+}
+
+function walkTick(dt) {
+  const k = walking, w = stageSet.world, turn = w?.parent;
+  if (!k) return;
+  if (!w || !turn || !vrm) { walking = null; k.arrive(false); return; }
+  if (stageSet.doc !== k.doc) { walking = null; pickIdle(); return; }   // another room came up meanwhile
+  const dx = k.to.x + w.position.x, dz = k.to.y + w.position.z, dist = Math.hypot(dx, dz), there = dist < 0.06;
+  const want = there ? k.face : -Math.atan2(dx, dz);
+  const dr = Math.atan2(Math.sin(want - turn.rotation.y), Math.cos(want - turn.rotation.y));
+  const rot = Math.sign(dr) * Math.min(Math.abs(dr), WALK_TURN * dt);
+  if (Math.abs(rot) > 1e-5) moveRoom(() => { turn.rotation.y += rot; });
+  if (there) { if (Math.abs(dr) < 0.03) { walking = null; k.arrive(true); } return; }
+  if (Math.abs(dr) > 0.25) return;   // turned to the way first (#4784 589: it set off still turned)
+  const len = Math.min(WALK_SPEED * dt, dist);
+  w.updateMatrixWorld(true);
+  const at = vrm.scene.getWorldPosition(new THREE.Vector3());
+  const step = new THREE.Vector3(dx, 0, dz).normalize().transformDirection(w.matrixWorld).multiplyScalar(len);
+  const out = stageSet.walk(at, step, at.y);
+  k.stuck = Math.hypot(out.x, out.z) < len * 0.3 ? k.stuck + dt : 0;
+  if (k.stuck > 1.2) { walking = null; vrNote('walk', `${k.label}: the way is blocked, went across`); k.arrive(false); return; }
+  const local = out.clone().applyMatrix3(new THREE.Matrix3().setFromMatrix4(turn.matrixWorld.clone().invert()));
+  moveRoom(() => { w.position.sub(local); });
+}
+// "Come here": to a metre in front of him, facing him (VR: where his head is).
+// Beside him (side: left, right, or the nearer one): 0.8 m to his side, facing the way he faces (#4784 588).
+// Returns what happened, for the agent's answer: { ok, note }.
+function walkToOwner(side) {
+  const w = stageSet.world;
+  if (!renderer.xr.isPresenting || !w) return { ok: false, note: 'he is not in VR on this page, so it does not know where he stands' };
+  w.updateMatrixWorld(true);
+  const cam = renderer.xr.getCamera(), head = w.worldToLocal(new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld));
+  const p = new THREE.Vector2(-w.position.x, -w.position.z), h = new THREE.Vector2(head.x, head.z);
+  let to, face;
+  if (side) {
+    const look = cam.getWorldDirection(new THREE.Vector3()).transformDirection(new THREE.Matrix4().copy(w.matrixWorld).invert());
+    const f = new THREE.Vector2(look.x, look.z); if (f.lengthSq() < 1e-6) f.set(0, -1); f.normalize();
+    const right = new THREE.Vector2(-f.y, f.x);   // his right, on the floor
+    const k = side === 'right' ? 1 : side === 'left' ? -1 : (p.clone().sub(h).dot(right) >= 0 ? 1 : -1);
+    to = h.clone().add(right.multiplyScalar(0.8 * k));
+    face = -Math.atan2(f.x, f.y);
   } else {
-    const u = roomUses().find((x) => x.mark === id || x.node === id);
-    if (!u) return false;
+    const away = p.clone().sub(h); if (away.lengthSq() < 1e-6) away.set(0, 1);
+    to = h.clone().add(away.normalize().multiplyScalar(1.0));
+    face = -Math.atan2(h.x - to.x, h.y - to.y);
+  }
+  if (roomUse) { roomUse = null; fillRoomUses(); window.__roomUse = null; }
+  const label = side ? `his ${side === 'side' ? 'side' : side}` : 'him', far = to.distanceTo(p);
+  if (walkTo(to.x, to.y, face, () => { pickIdle(); }, label)) return { ok: true, note: `walking to ${label}, ${far.toFixed(1)} m` };
+  // No walk (no walk clip, or very far): stood there at once, his place in the room kept.
+  const doc = stageSet.doc, id = '@by-owner';
+  doc.marks = doc.marks.filter((m) => m.id !== id);
+  doc.marks.push({ id, position: [to.x, stageSet.mark?.position?.[1] || 0, to.y], facing_deg: -face / WALK_RAD, use: ['stand'], uses: { label } });
+  moveRoom(() => stageSet.standAt(id)); pickIdle();
+  return { ok: true, note: `stood at ${label} (${far.toFixed(1)} m, no walk)` };
+}
+window.__walking = () => walking && { to: [walking.to.x, walking.to.y], clip: walking.clip, label: walking.label };
+window.__walkTo = (x, z, deg = 0) => walkTo(x, z, -deg * WALK_RAD, () => pickIdle(), 'a test spot');
+window.__agentAt = () => { const w = stageSet.world; return w ? [-w.position.x, -w.position.y, -w.position.z, w.parent.rotation.y] : null; };
+// A place the room names but has no mark for (#4784 596): a mark made for it, in front of it on the floor and facing
+// it, 1.2 m off the side of it nearest the room's middle; a flat area (a yard, a field) is stood in, at its middle
+// when that is floor. Null when there is no floor there, or it is out of reach (the clouds, far hills).
+function placeMark(node) {
+  const doc = stageSet.doc, w = stageSet.world;
+  if (!doc || !w) return null;
+  const id = `@place:${node}`;
+  // The set names the mark for it (BnB #3910 9027: labels[node].mark): that mark, its floor and facing.
+  const named = doc.marks.find((m) => m.id === doc.labels?.[node]?.mark);
+  if (named) return named;
+  const had = doc.marks.find((m) => m.id === id);
+  if (had) return had;
+  const obj = stageSet.nodeObject(node);
+  if (!obj) return null;
+  w.updateMatrixWorld(true);
+  const inv = new THREE.Matrix4().copy(w.matrixWorld).invert();
+  const box = new THREE.Box3().setFromObject(obj).applyMatrix4(inv);
+  if (box.isEmpty()) return null;
+  // A mark of the room's own at it (within 2 m of its bounds) is where a person stands there (#4784 609: the
+  // made-up point fell under the porch, the room's porch mark right beside it).
+  const near = box.clone().expandByScalar(2);
+  // One named for it first (#4784 631: "the complex" stood him at the silos, inside its bounds; complex-entry is the
+  // complex's own way in), then the nearest.
+  const words = (t) => String(t || '').toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 2 && !['the', 'and', 'room', 'area'].includes(w));
+  const mine = words(node).concat(words(doc.labels?.[node]?.label));
+  const named2 = (m) => words(m.id).concat(words(m.uses?.label)).some((w) => mine.includes(w));
+  const own = doc.marks.filter((m) => !m.place && !String(m.id).startsWith('@') && near.containsPoint(new THREE.Vector3(...m.position)))
+    .sort((a, b) => (named2(b) - named2(a)) || (box.distanceToPoint(new THREE.Vector3(...a.position)) - box.distanceToPoint(new THREE.Vector3(...b.position))))[0];
+  if (own) return own;
+  const size = box.getSize(new THREE.Vector3()), c = box.getCenter(new THREE.Vector3());
+  const main = mainMarkOf(doc), M = new THREE.Vector3(main.position[0], main.position[1] || 0, main.position[2]);
+  if (Math.max(size.x, size.z) > 400 || new THREE.Vector2(c.x - M.x, c.z - M.z).length() > 150) return null;
+  let P;
+  const flat = size.y < 0.6;
+  if (flat) P = new THREE.Vector3(c.x, M.y, c.z);
+  else {
+    P = new THREE.Vector3(THREE.MathUtils.clamp(M.x, box.min.x, box.max.x), M.y, THREE.MathUtils.clamp(M.z, box.min.z, box.max.z));
+    const out = new THREE.Vector3(M.x - P.x, 0, M.z - P.z);
+    if (out.lengthSq() < 1e-4) out.set(M.x - c.x, 0, M.z - c.z);
+    if (out.lengthSq() < 1e-4) out.set(0, 0, 1);
+    P.addScaledVector(out.normalize(), 1.2);
+  }
+  // The floor there: straight down from a little above the main mark's height (not onto a roof).
+  const from = w.localToWorld(new THREE.Vector3(P.x, Math.max(M.y, box.min.y) + 2.5, P.z));
+  const hit = new THREE.Raycaster(from, new THREE.Vector3(0, -1, 0), 0, 40).intersectObject(w, true)
+    .find((q) => q.face && q.face.normal.clone().transformDirection(q.object.matrixWorld).y > 0.7 && !q.object.userData?.fx);
+  if (!hit) return null;
+  const at = hit.point.clone().applyMatrix4(inv);
+  const label = doc.labels?.[node]?.label || node.replace(/[-_]+/g, ' ');
+  const m = { id, position: [+at.x.toFixed(3), +at.y.toFixed(3), +at.z.toFixed(3)], facing_deg: +(Math.atan2(c.x - at.x, c.z - at.z) / WALK_RAD).toFixed(1), use: ['stand'], uses: { label }, place: true };
+  doc.marks.push(m);
+  return m;
+}
+const mainMarkOf = (doc) => doc.marks.find((m) => m.id === 'main') || doc.marks[0];
+// The room's named places with no mark of their own, as far as a body can stand by them: told to the server, so the
+// agent's list has them and "take me to the silos" finds them.
+function sendPlaces() {
+  const doc = stageSet.doc;
+  if (!doc?.labels || RENDER) return;
+  const marked = new Set(doc.marks.map((m) => m.id));
+  const places = [];
+  for (const node of Object.keys(doc.labels)) {
+    if (marked.has(node)) continue;
+    const m = placeMark(node);
+    if (m) places.push({ node, label: doc.labels[node]?.label || m.uses?.label || node, ...(m.place ? {} : { mark: m.id }) });
+  }
+  api('POST', '/api/places', { set: doc.id, places }).catch(() => {});
+  vrNote('places', `${places.length} named places to go: ${places.map((p) => p.label).join(', ')}`);
+  // A room with a fight in it: its enemies made ready once the room is up, before any attack (#4784 684).
+  const fightIn = stageSet.doc?.attack_mode?.npcs;
+  if (fightIn?.length) setTimeout(() => npcs.warmUp(fightIn).then((w) => w.length && vrNote('npc', `ready: ${w.join(', ')}`)), 4000);
+}
+window.__placeMark = (n) => { const m = placeMark(n); return m && { id: m.id, place: !!m.place, at: m.position }; };
+window.__places = () => (stageSet.doc?.marks || []).filter((m) => m.place).map((m) => ({ id: m.id, label: m.uses.label, at: m.position }));
+function useRoom(id) {
+  if (id === '@owner') return walkToOwner().ok;
+  // A named place: its mark made, then walked to and stood at as any mark.
+  if (String(id).startsWith('@place:')) {
+    const m = placeMark(id.slice(7));
+    if (!m) { report('room_use', `${id.slice(7)}: no floor to stand on by it`); return false; }
+    if (!m.place) return useRoom(m.id);   // the room's own mark at it
+    if (roomUse) { roomUse = null; pickIdle(); }
+    if (!walkTo(m.position[0], m.position[2], -(m.facing_deg || 0) * WALK_RAD, (walked) => { moveRoom(() => stageSet.standAt(m.id)); afterUse(walked); }, m.uses.label)) { moveRoom(() => stageSet.standAt(m.id)); afterUse(false); }
+    return true;
+  }
+  if (/^@owner-(left|right|side)$/.test(id)) return walkToOwner(id.slice(7)).ok;
+  // Walked there when it can (#4784 558): the move below runs on arrival.
+  const go = (m, done) => {
+    if (!m) { done(false); return; }
+    if (!walkTo(m.position[0], m.position[2], -(m.facing_deg || 0) * WALK_RAD, done, m.uses?.label || m.id)) done(false);
+  };
+  if (!id || id === 'none') {
+    if (!roomUse && !walking) return true;
+    roomUse = null;
+    go(stageSet.doc?.marks?.find((x) => x.id === 'main') || stageSet.doc?.marks?.[0], (walked) => { moveRoom(() => stageSet.standAt()); afterUse(walked); });
+    return true;
+  }
+  const u = roomUses().find((x) => x.mark === id || x.node === id);
+  if (!u) return false;
+  if (roomUse) { roomUse = null; pickIdle(); }  // up from the seat it is in first
+  go(stageSet.doc?.marks?.find((x) => x.id === u.mark), (walked) => { useArrive(u, walked); afterUse(walked); });
+  return true;
+}
+function useArrive(u, walked) {
+  {
     roomUse = u;
     for (const m of meeting.members) if (m.spot?.mark === u.mark) meeting.putOn(m, null);  // one body to a mark
     // Sat down in a meeting: the guests still standing take the free seats nearest (#4784: they stood behind it).
@@ -451,18 +1043,38 @@ function useRoom(id) {
     // A move under way (a dance the agent was asked for) fades out: the prop's own loop is what plays there now.
     if (u.play && motion?.clip && !motion.clip.hold) motion.clip.total = Math.min(motion.clip.total, motion.clip.t + 0.6);
     seatFit.sign = 0; seatFit.t = 0; reachFit.t = 0;
-    stageSet.standAt(u.mark);
+    // Walked or stood there at once, the room moves round him and he stays where he is (#4784 628: a burst of the
+    // agent's moves threw him between the house and the street, facing the wrong way).
+    moveRoom(() => stageSet.standAt(u.mark));
     fitPole(u);
     vrNote('room_use', `${u.mark}: ${u.play}`);
     adventure.atMark(u.mark);  // in an escape room, the step waiting at that mark
   }
+}
+// The agent and he on one spot (#4784 608: sent to the same place, it arrived "right on top of me"): it steps to his
+// side, 0.8 m off, facing his way. In VR only (where the page knows where he stands).
+function besideIfOnHim() {
+  const w = stageSet.world;
+  if (!renderer.xr.isPresenting || !w || walking) return false;
+  w.updateMatrixWorld(true);
+  const head = w.worldToLocal(new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld));
+  if (Math.hypot(head.x + w.position.x, head.z + w.position.z) > 0.6) return false;
+  if (roomUse) { roomUse = null; window.__roomUse = null; }
+  const r = walkToOwner('side');
+  vrNote('walk', `on his spot: ${r.note}`);
+  return r.ok;
+}
+window.__besideIfOnHim = besideIfOnHim;
+function afterUse(walked) {
   if (motion) motion.roomPole = !!roomUse && POLE_CLIP.test(roomUse.play || '');
   pickIdle();
   fillRoomUses();
   orbited = false;
-  if (renderer.xr.isPresenting) vr?.home(); else placeCamera();
+  // In VR he stays where he is, walked or not (#4784 628: its moves at once brought him round to it each time, and a
+  // burst of them threw him between the house and the street, facing the wrong way). "Come here" brings it to him.
+  if (!renderer.xr.isPresenting) placeCamera();
   window.__roomUse = roomUse && { mark: roomUse.mark, clip: roomUse.play, label: roomUse.label };
-  return true;
+  if (walked && ownerSeat) setTimeout(besideIfOnHim, 300);
 }
 // A room's pole (BnB #3910 8211): the routine was keyed on one body, so on this one its hands meet somewhere else. The
 // hands' median over the routine, on this body (Motion.polePoint), is where its pole must be: the room is moved along
@@ -549,6 +1161,15 @@ function groupFloors(places, key) {
   return [...rest, ...blds.map((b) => ({ mark: `${key}-${b}`, label: `${b} ▸`, on: floors.some((p) => p.on && (p.floor.building || 'Floors') === b), go: () => { floorGroup = b; $('room-uses').dataset.key = ''; fillRoomUses(); } }))];
 }
 window.__floorMenu = () => [...$('room-uses').querySelectorAll('button')].map((b) => b.textContent);
+// The places panel folds to its button; kept folded or open across visits.
+if (localStorage.getItem('places-closed') === '1') $('places').classList.add('closed');
+$('places-toggle').addEventListener('click', () => {
+  const closed = $('places').classList.toggle('closed');
+  localStorage.setItem('places-closed', closed ? '1' : '0');
+  $('places-toggle').setAttribute('aria-expanded', String(!closed));
+  $('room-uses').dataset.key = ''; fillRoomUses();
+});
+window.__placesPanel = () => { const r = (id) => { const e = $(id); if (!e || e.offsetParent === null) return null; const b = e.getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom].map(Math.round); }; return { places: r('places'), list: r('room-uses'), chat: r('chat'), input: r('text'), send: r('send'), buttons: $('room-uses').querySelectorAll('button').length, closed: $('places').classList.contains('closed') }; };
 function fillRoomUses() {
   const us = roomUses(), box = $('room-uses');
   const guests = meeting.on && stageSet.doc ? meeting.members.filter((m) => !m.own && m.vrm) : [];
@@ -566,6 +1187,8 @@ function fillRoomUses() {
     : placing === 'me' ? (ownerSeat ? [['Leave the seat', () => takeSeat(null)]] : [])
     : g?.spot ? [['Back in line', () => meeting.putOn(g, null).then(() => { box.dataset.key = ''; fillRoomUses(); })]] : [];
   box.hidden = !places.length && !who.length && !back.length;
+  $('places').hidden = box.hidden;
+  $('places-toggle').textContent = `Places${places.length ? ` (${places.length})` : ''} ${$('places').classList.contains('closed') ? '▸' : '▾'}`;
   if (!places.some((p) => p.floor || stageSet.doc?.marks.find((m) => m.id === p.mark)?.floor)) floorGroup = null;
   const key = JSON.stringify([who, placing, shown.map((u) => [u.mark, u.label, u.on]), back.map((b) => b[0])]);
   if (box.dataset.key === key) return;  // the state comes often: a button kept is a button that can be pressed
@@ -587,12 +1210,37 @@ let ownerSeat = null;
 // Seated in VR: where your eyes stay, whether you stand or sit down in the room you are really in (#4784 232: he sat
 // down after taking the seat, and his eyes went into the cushion). Followed slowly, so a nod is still a nod.
 let seatEyes = null;
+window.__seatDebug = () => { if (!ownerSeat) return null; const at = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld), s = stageSet.spotOf(ownerSeat); return s ? { head: at.toArray().map((v) => +v.toFixed(2)), seat: s.pos.toArray().map((v) => +v.toFixed(2)), rig: vr.rig.position.toArray().map((v) => +v.toFixed(2)), turn: +(stageSet.world.parent.rotation.y).toFixed(2) } : null; };
+// Standing in VR, he stays on the floor under him (#4784 "I'm still floating above the map", The Towers: put on a mark
+// or a deck and left there when the room moved under him; and sunk into the floor after leaving a seat, where the
+// agent looked much taller than him). A floor up to 0.5 m above his feet (sunk; a stair) or any way below them
+// (floating), never a seat he is on, never while the room is moving.
+let groundAt = 0;
+const groundRay = new THREE.Raycaster();
+function groundOwner(dt) {
+  if (!renderer.xr.isPresenting || !vr?.rig || !stageSet.world || !stageSet.doc || (ownerSeat && seatEyes != null)) return;
+  if (performance.now() - roomMovedAt < 600 || performance.now() - groundAt < 200) return;
+  groundAt = performance.now();
+  const head = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
+  const feet = vr.rig.getWorldPosition(new THREE.Vector3()).y;
+  groundRay.set(new THREE.Vector3(head.x, Math.max(head.y, feet + 1.2), head.z), new THREE.Vector3(0, -1, 0)); groundRay.far = 1200;
+  const hit = groundRay.intersectObject(stageSet.world, true).find((q) => q.face && !q.object.isSkinnedMesh && q.object.visible
+    && q.face.normal.clone().transformDirection(q.object.matrixWorld).y > 0.7 && q.point.y <= feet + 0.5);
+  if (!hit) return;
+  const off = hit.point.y - feet;
+  if (Math.abs(off) < 0.08) return;
+  vr.rig.position.y += off;
+  if (Math.abs(off) > 0.5) vrNote('ground', `${off > 0 ? 'up' : 'down'} ${Math.abs(off).toFixed(2)} m onto the floor under you`);
+}
+window.__groundOwner = () => { groundAt = 0; groundOwner(1); };
 function holdSeatEyes(dt) {
   if (!ownerSeat || !renderer.xr.isPresenting || !vr?.rig) return;
   // Walked or slid off the seat (stick or feet): you are up, and your body comes with you. It stayed on the seat,
   // and the mirror showed it there, not where you stood (#4784 368, and #359's walk forward off the log).
   const at = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld), s = stageSet.spotOf(ownerSeat);
-  if (s && performance.now() - seatSince > 1500 && Math.hypot(at.x - s.pos.x, at.z - s.pos.z) > 0.75) {
+  // (Not while the room moves: the agent turning 60 m off swung his spot metres a frame against a stale head, and
+  // let him go 2 s after he was put there, #4784 610.)
+  if (s && performance.now() - seatSince > 1500 && performance.now() - roomMovedAt > 250 && Math.hypot(at.x - s.pos.x, at.z - s.pos.z) > 0.75) {
     ownerSeat = null; window.__ownerSeat = null; seatEyes = null; ownerBody.sit(null);
     $('room-uses').dataset.key = ''; fillRoomUses();
     vrNote('seat', 'you walked off the seat: standing');
@@ -820,7 +1468,7 @@ function takePointing() {
   // One point, one account: a laser spot as new as the pick (or newer) is the point; the older or coarser caption
   // goes (#4784 345: "the floor" from one pick, "wall pieces" from the other, for one dot).
   const both = p && l && l.t >= p.t - 1500;
-  return (p && !both ? pointingWords(p) + ' ' : '') + (l ? `(The owner is pointing at: ${l.words} Spot ${l.id}.) ` : '');
+  return (p && !both ? pointingWords(p) + ' ' : '') + (l ? `(The owner is pointing at: ${l.words} Spot ${l.id}.) ` : '') + fightWords();
 }
 
 // A thing handed to the agent fires on its fire clip too (#4784 330: the blaster worked in the owner's hand, never in
@@ -955,6 +1603,8 @@ function thingsAt(point, first) {
   return [...out.values()].sort((a, b) => a.d - b.d).slice(0, 4);
 }
 window.__setWorld = () => stageSet.world;
+window.__setDoc = () => stageSet.doc;
+window.__setFloor = () => stageSet.floor;
 window.__Box3 = THREE.Box3;
 window.__Mat4 = THREE.Matrix4; window.__Quat = THREE.Quaternion;
 window.__thingsAt = (x, y, z, first = []) => thingsAt(stageSet.world.localToWorld(new THREE.Vector3(x, y, z)), first);
@@ -1149,6 +1799,7 @@ function showSet(doc) {
     picMat.clear(); showPictures();  // the owner's pictures in this room's frames
     setupMirrors(); mirrorKey = `${stageSet.doc?.id}|${mirrorPictured().join(',')}`;
     $('room-uses').dataset.key = ''; fillRoomUses();
+    setTimeout(() => sendPlaces(), 1500);   // the room's named places a body can stand by (#4784 596)
     scene.background = new THREE.Color(0x000000);
     settle();
   }, (e) => {
@@ -1189,6 +1840,7 @@ function warmNextRoom() {
 }
 window.__warmed = () => [...warmed];
 function setBackground(name) {
+  if (HOLO) { showSet(null); scene.background = null; scene.fog = null; return; }  // the game behind is the room
   // A video can ask for its own background; the page's setting stays as it is.
   if (RENDER && renderJob?.background) name = renderJob.background;
   const set = (state.sets || []).find((x) => x.id === name);
@@ -1223,7 +1875,7 @@ function resize() {
   if (RENDER) return;
   renderer.setSize(innerWidth, innerHeight, false);
   coverBackground();
-  camera.aspect = innerWidth / innerHeight;
+  camera.aspect = (HOLO_3D ? innerWidth / 2 : innerWidth) / innerHeight;
   camera.updateProjectionMatrix();
   // A keyboard opening resizes the page: keep a view the owner chose.
   if (orbited) setViewOffset(); else placeCamera();
@@ -1393,7 +2045,9 @@ async function loadAvatar(id) {
   const loader = new GLTFLoader();
   loader.register((p) => new VRMLoaderPlugin(p));
   // A device that did not survive this body last time (its app was killed) gets a lighter one.
-  const failed = RENDER ? 0 : loadStarted(id);
+  // The hologram's page (the SteamVR watch's, headless) is stopped mid-load whenever the watch app restarts: that is not
+  // a crash, and counting it lightened the body (#4784 551: "lightened 2x after a crash" at each restart).
+  const failed = RENDER || HOLO ? 0 : loadStarted(id);
   try {
     const file = new THREE.FileLoader().setResponseType('arraybuffer');
     const progress = (ev) => { if (ticket === loading && ev.total) $('load-note').textContent = `Loading the avatar… ${Math.round(ev.loaded / ev.total * 100)}%`; };
@@ -1441,6 +2095,7 @@ async function loadAvatar(id) {
     };
     motion.props.sync(state?.props);
     motion.props.worn = [...(state?.worn || [])];
+    packNow();
     pickIdle();
     // At a room's pole, a new body has its own hands: the room is put back on the mark and fitted to them.
     if (roomUse && POLE_CLIP.test(roomUse.play || '')) { stageSet.standAt(roomUse.mark); motion.roomPole = true; setTimeout(() => fitPole(roomUse), 0); }
@@ -1489,10 +2144,10 @@ function frameModel() {
     framing = { y: box.min.y + size.y * 0.55, dist: Math.max(size.y, size.x) * 3.0 };
   }
   framing.top = top;
-  if (RENDER) {
+  if (RENDER || HOLO) {
     // A video: the whole body, with room for arms up and steps aside; or waist up, or head and shoulders.
     const tan = Math.tan(THREE.MathUtils.degToRad(FOV / 2));
-    const how = renderJob?.framing || 'full';
+    const how = (HOLO ? 'full' : renderJob?.framing) || 'full';
     const hips = vrm.humanoid?.getNormalizedBoneNode('hips')?.getWorldPosition(new THREE.Vector3());
     const headY = head ? head.getWorldPosition(new THREE.Vector3()).y : top - size.y * 0.1;
     let bottom = box.min.y, pad = 1.22;
@@ -1518,20 +2173,49 @@ function applyMood() {
   if (m !== 'neutral' && presets.has(m)) vrm.expressionManager.setValue(m, 0.8);
 }
 
+// Frame times all through a VR session (#4784 591: only its first 10 s were logged): each minute, the rate, the
+// longest frame, how many ran long, and what was in the room, so a slow fight leaves numbers.
+const perf = { n: 0, worst: 0, slow: 0, at: 0 };
+function perfTick(ms) {
+  if (!renderer.xr.isPresenting) { perf.at = 0; return; }
+  const now = performance.now();
+  if (!perf.at) { Object.assign(perf, { n: 0, worst: 0, slow: 0, at: now }); return; }
+  perf.n++; perf.worst = Math.max(perf.worst, ms); if (ms > 50) perf.slow++;
+  if (now - perf.at < 60000) return;
+  const secs = (now - perf.at) / 1000, live = npcs.live.filter((n) => !n.dead).length;
+  vrNote('vr_frames', `${(perf.n / secs).toFixed(0)} fps over ${secs.toFixed(0)} s, longest ${perf.worst.toFixed(0)} ms, ${perf.slow} over 50 ms; enemies ${live}, room ${stageSet.doc?.id || stageSet.id || 'none'}${game.on ? ', game on' : ''}`);
+  Object.assign(perf, { n: 0, worst: 0, slow: 0, at: now });
+}
 function animate() {
   const now = performance.now();
+  perfTick(now - lastFrame);
   const dt = fixedDt || Math.min((now - lastFrame) / 1000, 0.1);
   lastFrame = now;
   elapsed += dt;
   const t = elapsed;
   frames++;
+  torchTick(now);
   // The music's bands and beat, every frame: the room reacts to them and every body dances in time with them.
   sound.step(dt);
   music_.beat = sound.beat;
   const head = vr?.update(dt) || null;
   hands.step(dt);
   if (motion?.props && !motion.props.onFire) {
-    motion.props.onFire = (o) => fx.fire(o);
+    // A flamethrower's fire clip holds its stream on (the owner, 2026-12-12: its sound only, never the flames), kept
+    // lit while the clip's fire events keep coming; any other weapon a round each event.
+    motion.props.onFire = (o, clip = '') => {
+      lastClipFire = clip;
+      const wd = wfx.of?.(o);
+      // A spun gun (the minigun) is never fired a round an event: that sounded its single-shot report once a loop,
+      // "shooting like the handgun every second" (#4784 714/716). Its clip holds the trigger like a flamethrower's, so
+      // it spools, fires at its rate with its looping sound and spools down; in a fight the agent's own hold has it.
+      const held = wd?.w?.projectile?.kind === 'flame_stream' || !!wd?.w?.fire_control?.spin;
+      if (!held) return fx.fire(o);
+      if (wd?.w?.fire_control?.spin && (npcFight || spinWas)) return true;   // the fight's own hold fires it
+      if (!clipFlames.has(o)) wfx.trigger(o, true);
+      clipFlames.set(o, performance.now() + 1600);
+      return true;
+    };
     motion.props.onLoad = (o) => fx.watch(o);
     // A fitted weapon's slide locks back on an empty magazine; its reload clip refills it (store 0.103).
     motion.props.rounds = (o) => { const wd = wfx.of(o); return wd ? wfx.st(o, wd).rounds : null; };
@@ -1556,7 +2240,9 @@ function animate() {
   placeShadow(ownShadow, vrm, !vr?.ar && !stageSet.shadow);  // a set draws its own under this body
   if (meeting.on) meeting.update(dt, head || camera.position);
   holdSeatEyes(dt);
+  groundOwner(dt);
   ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, xrHands());
+  npcTick(dt);  // the enemies, with or without the agent's body
   if (mirrors.length) stepMirrors(head || camera.position);  // a mirror sees the twin: it goes where the body is, every frame (#4784 373: it stood where the last photo was taken)
   if (vrm) {
     // Looking: at the headset in VR, else at the pointer, or idly about.
@@ -1592,12 +2278,13 @@ function animate() {
     let level = voiceLevel();
     // Talking (the agent's voice heard, or a typed reply being spoken): the talk loop plays.
     if (level > 0.03 || (speech.playing && !$('speech').paused)) lastSpoke = now;
-    motion.talking = now - lastSpoke < 1200;
+    motion.talking = !walking && now - lastSpoke < 1200;
     if (level === 0 && performance.now() < textMouthUntil) level = 0.25 + 0.2 * Math.abs(Math.sin(t * 11));
     mouthLevel += (level - mouthLevel) * Math.min(1, dt * 18);
     motion.thinkingOn = thinking;
     // Before the props are placed this frame (#4784 168: the clip's chair flickered in as the loop turned over).
     if (motion.props) motion.props.roomSeat = onRoomSeat();
+    walkTick(dt);
     motion.update(dt, mouthLevel, look);
     fitSeat(dt);
     if (em) {
@@ -1627,6 +2314,7 @@ function animate() {
       }
     }
     puppet?.update(dt);  // the agent's live pose: after the clip and the page's own face, before the VRM update
+    hairGuard.step();  // the backpack's hair collider where the chest is now, before the springs move
     vrm.update(dt);
     wornLook?.apply(vrm);  // the look's shape keys, again after the expressions
   }
@@ -1637,12 +2325,15 @@ function animate() {
     if (controls && !renderer.xr.isPresenting && !ownerSeat) stageSet.clampControls(controls);  // a viewer seat is outside the set's camera arc
   }
   if (controls && !renderer.xr.isPresenting) controls.update();
-  if (!skipDraw) renderer.render(scene, lensCam() || camera);
+  if (HOLO_3D) holoEyes();
+  else if (!skipDraw) renderer.render(scene, lensCam() || camera);
+  if (HOLO) { holoFrame(); holoWatch(); }
 }
 
 // --- state and settings --------------------------------------------------
 function applyState() {
   music_.tempo = state.tempo || {};
+  npcs.setDefs(state.npcs);
   setBackground(state.background);
   showPictures();
   { const k = `${stageSet.doc?.id}|${mirrorPictured().join(',')}`; if (k !== mirrorKey && stageSet.world) { mirrorKey = k; setupMirrors(); } }  // a picture into a mirror, or out
@@ -1856,11 +2547,41 @@ function pickTalk(idle = motion?.idleName) {
   if (!motion) return;
   const names = (state?.animations || []).filter((n) => !refused(n));
   const want = postureOf(idle), has = (n) => (names.includes(n) ? n : names.includes(`bnb-${n}`) ? `bnb-${n}` : '');
-  const name = want === 'standing' ? (names.find((n) => n === 'talk-loop') || names.find((n) => n.endsWith('-talk-loop') && postureOf(n) === 'standing') || '')
-    : has(TALK_FOR[want] || '');
+  // A gun worn and held at the carry: its own talk loop (#4784 602, 603), one of its variants, kept while it is worn.
+  const gun = idle && idle === carryIdle() ? weaponTalk(idle) : '';
+  // Aiming or firing in a fight: the fight clip stays on the body and the face talks (#4784 675: "when you start
+  // talking while you're shooting, there's no animation for that"; the plain talk loop took the gun's pose away).
+  // BnB #4784 677.
+  // Also while any firing or aiming clip is on the body (a spun gun's fire_start/fire_loop/fire_end, a fire move asked
+  // for, a fight under way): the store's talk loops are carry clips and always lowered the gun (#4784 719/720).
+  const FIRING = /^(bnb-)?weapon-.+-(aim|fire|auto|fire_start|fire_loop|fire_end)$/;
+  let aiming = false;
+  try { aiming = !!gameAim || !!spinWas || !!npcFight || FIRING.test(idle || '') || FIRING.test(motion.clip?.name || ''); } catch { /* before the fight code loads */ }
+  const name = aiming ? '' : gun || (want === 'standing' ? (names.find((n) => n === 'talk-loop') || names.find((n) => n.endsWith('-talk-loop') && !n.startsWith('weapon-') && postureOf(n) === 'standing') || '')
+    : has(TALK_FOR[want] || ''));
   window.__talkPick = { idle: idle || '', posture: want, talk: name };
   if (motion.talkName === name) return;
+  vrNote('talk_loop', name || 'none (face and hands only)');
   motion.useTalk(name).catch((err) => report('motion_failed', `talk loop ${name}: ${err.message}`));
+}
+window.__pickTalkFor = (idle) => { pickTalk(idle); return window.__talkPick; };
+// The ground under a spent casing, in the world: the room's first surface below it within 30 m (the floor under the
+// owner when there is no room), or null.
+const casingRay = new THREE.Raycaster();
+function casingGround(p) {
+  const room = stageSet.world;
+  if (!room) return 0;
+  casingRay.set(p.clone().setY(p.y + 0.05), new THREE.Vector3(0, -1, 0)); casingRay.far = 30;
+  const h = casingRay.intersectObject(room, true).find((x) => !x.object.userData?.ui);
+  return h ? h.point.y : null;
+}
+const weaponTalkPick = new Map();
+function weaponTalk(carry) {
+  const base = carry.replace(/-standing-(carry|idle)$/, '-standing-talk-loop');
+  const all = (state?.weapon_talk_clips || []).filter((n) => (n === base || n.startsWith(`${base}-`)) && !refused(n));
+  if (!all.length) return '';
+  if (!all.includes(weaponTalkPick.get(base))) weaponTalkPick.set(base, all[Math.floor(Math.random() * all.length)]);
+  return weaponTalkPick.get(base);
 }
 // Clips the store says this body must not play (an animal that is not made to dance).
 let bodyId = '';
@@ -1869,8 +2590,23 @@ function refused(name) {
   return clips.includes(name) || clips.includes(name.replace(/^bnb-/, ''));
 }
 window.__idleNow = () => motion?.idleName ?? null;
+// A gun worn and not in use: its one-handed carry (the store's weapon-<item>-standing-carry, BnB #3910 8945: the gun
+// hangs in the right hand at the side, a backpack tank stays on the back) is the standing idle, fitted to this body.
+// A weapon worn with a shield: the pair's own carry first (weapon-<item>-with-<shield>-standing-carry, BnB #3910
+// 9088: the sword or pistol in the right hand, the shield on the left), else the weapon's alone.
+function carryIdle() {
+  const worn = state?.worn || [], ok = (c) => (state?.carry_clips || []).includes(c) && !refused(c);
+  const shields = worn.filter((n) => /shield/.test(n) || state?.props?.find((p) => p.name === n)?.item?.class === 'shield');
+  // With a shield: the pair's idle (shield relaxed at the side, #4784 661), else the pair's carry.
+  for (const name of worn) for (const s of shields) for (const k of ['idle', 'carry']) { const c = `weapon-${name}-with-${s}-standing-${k}`; if (s !== name && ok(c)) return c; }
+  for (const name of worn) { const c = `weapon-${name}-standing-carry`; if (ok(c)) return c; }
+  return '';
+}
+window.__carryIdle = carryIdle;
 function pickIdle() {
-  const idle = roomUse?.play ? roomUse.play : refused(state?.idle || '') ? '' : state?.idle || '';
+  // A spun gun's trigger down: its firing loop holds over the carry (spinBody).
+  // In a fight, its gun's aim (or firing) clip stays over the carry: a worn shield's pair carry had taken it back.
+  const idle = spinWas?.looping ? `${spinWas.base}fire_loop` : gameAim?.clip ? gameAim.clip : walking ? walking.clip : roomUse?.play ? roomUse.play : carryIdle() || (refused(state?.idle || '') ? '' : state?.idle || '');
   pickTalk(idle);
   if (!motion || motion.idleName === idle) return;
   motion.useIdle(idle).catch((err) => addMsg('error', `That idle did not play: ${err.message}`));
@@ -1904,7 +2640,7 @@ const fx = new Fx({ scene, targets: () => [stageSet.world, vrm?.scene, vr?.world
 const itemSounds = new ItemSounds(sound, report);
 // Weapons v2: a store weapon whose definition has its fire control and effects fires as that says (weaponfx.js): the
 // owner's trigger in VR, and the agent's clip's fire events, both come here.
-const wfx = new WeaponFx({ scene, fx, items: itemSounds, report, buzz: (o) => { const i = [0, 1].find((k) => hands.held.get(vr?.gripOf(k))?.node === o); if (i !== undefined) vr?.buzz?.(i, 0.5, 25); } });
+const wfx = new WeaponFx({ scene, fx, items: itemSounds, report, groundBelow: casingGround, buzz: (o) => { const i = [0, 1].find((k) => hands.held.get(vr?.gripOf(k))?.node === o); if (i !== undefined) vr?.buzz?.(i, 0.5, 25); } });
 window.__wfx = () => wfx.snapshot();
 window.__wfxObj = () => wfx;
 { const fire0 = fx.fire.bind(fx); fx.fire = (o) => { if (wfx.of(o)) return wfx.shot(o); const ok = fire0(o); if (ok) itemSounds.fired(o); return ok; }; }
@@ -1922,13 +2658,345 @@ const game = new Game({
   agentGun: () => {
     for (const name of state?.worn || []) {
       const it = itemSounds.itemOf(name), h = motion?.props?.held.get(name);
-      if (it?.serial && it.class !== 'melee') return { serial: it.serial, obj: h?.frame?.visible ? h.obj : null };
+      if (it?.serial && it.class !== 'melee' && it.class !== 'shield') return { serial: it.serial, name, obj: h?.frame?.visible ? h.obj : null };
     }
     return null;
   },
 });
 window.__gameObj = game;
+// Hologram mode: the frame just drawn, read back and handed to the watch app (one in flight at a time, about 30 a
+// second). GL rows come bottom first: the watch app shows the texture flipped, so nothing is turned here.
+const holo = { busy: false, last: 0, px: null, sent: 0, dropped: 0, gone: false };
+// The two eyes, parallel, for the agent shown about 25 cm tall a forearm away: eyes 64 mm apart looking at a body
+// a seventh of its size see what cameras 0.45 m apart see of the full-size body.
+let HOLO_EYES_APART = 0.45;
+// His eyes' real distance from the figure on the watch (the app says): the cameras' spacing to the camera's distance as
+// 64 mm to that, so the figure's depth reads true, a small solid body, not a flat picture.
+let holoView = 0;
+function holoSeeFrom(d) {
+  if (!(d > 0.1 && d < 3)) return;
+  holoView = d;
+  const at = vrm?.scene?.getWorldPosition(new THREE.Vector3()) || new THREE.Vector3();
+  HOLO_EYES_APART = THREE.MathUtils.clamp(0.064 * camera.position.distanceTo(at) / d, 0.05, 1.5);
+}
+window.__holoEyesApart = () => ({ apart: HOLO_EYES_APART, view: holoView });
+function holoEyes() {
+  const w = renderer.domElement.width / renderer.getPixelRatio(), h = renderer.domElement.height / renderer.getPixelRatio();
+  const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0), home = camera.position.clone();
+  renderer.setScissorTest(true);
+  // Both eyes meet on the agent's middle (the owner, 2026-12-12: "a weird effect on the eyes"): parallel cameras put
+  // the whole figure off the watch's plane, so the eyes had to cross for it and focus on the plane. Each eye's view is
+  // shifted (off-axis) so the agent's middle sits on the plane and only its depth round that shows.
+  const mid = vrm?.scene ? new THREE.Box3().setFromObject(vrm.scene).getCenter(new THREE.Vector3()) : null;
+  for (const [i, side] of [[0, -1], [1, 1]]) {
+    camera.position.copy(home).addScaledVector(right, side * HOLO_EYES_APART / 2); camera.updateMatrixWorld(true);
+    if (mid) {
+      camera.clearViewOffset(); camera.updateMatrixWorld(true);
+      const nx = mid.clone().project(camera).x;
+      camera.setViewOffset(w / 2, h, nx * w / 4, 0, w / 2, h);
+    }
+    renderer.setViewport(i * w / 2, 0, w / 2, h); renderer.setScissor(i * w / 2, 0, w / 2, h);
+    renderer.render(scene, camera);
+  }
+  camera.clearViewOffset();
+  camera.position.copy(home); camera.updateMatrixWorld(true);
+  renderer.setScissorTest(false); renderer.setViewport(0, 0, w, h);
+}
+function holoFrame() {
+  const now = performance.now();
+  if (!holoShown || holo.gone || holo.busy || now - holo.last < 33) return;
+  const gl = renderer.getContext(), w = gl.drawingBufferWidth, h = gl.drawingBufferHeight;
+  if (!holo.px || holo.px.length !== w * h * 4) holo.px = new Uint8Array(w * h * 4);
+  gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, holo.px);
+  holo.busy = true; holo.last = now;
+  // Life size in the game: metres per pixel where the agent stands (the camera's view height at its distance), and
+  // the floor's row from the bottom, so the watch app sizes the hologram and stands it on the floor.
+  const at = vrm?.scene?.getWorldPosition(new THREE.Vector3()) || new THREE.Vector3();
+  const depth = camera.position.distanceTo(at);
+  const mpp = 2 * depth * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / h;
+  const floor = (at.clone().project(camera).y + 1) / 2 * h;
+  fetch(`http://127.0.0.1:${HOLO}/frame?w=${w}&h=${h}&mpp=${mpp.toFixed(6)}&floor=${floor.toFixed(1)}${HOLO_3D ? '&eyes=2' : ''}`, { method: 'POST', body: holo.px, targetAddressSpace: 'loopback' })
+    .then((r) => { holo.sent++; if (r.status === 410) holo.gone = true; })
+    .catch(() => { holo.dropped++; })
+    .finally(() => { holo.busy = false; });
+}
+// The agent on the watch's card: its name and what it is doing.
+function wristAgent() { return { name: state?.agent_name || 'Agent', status: talkStarting ? 'connecting' : call ? (call.muted ? 'muted' : 'listening') : 'tap to talk' }; }
+// The SteamVR watch: its face (closed) or its menu (open), drawn here in the owner's style and sent to the watch app
+// when it changes (and each second for the clock); the app sends back where the finger is (hover) and taps.
+const HWX = 560, HWY = 720, HFX = 256, HOLO_MENU_W = 0.24, HOLO_SIDE_W = 0.27;
+const holoW = { cv: null, g: null, stamp: '', at: 0, busy: false, sent: 0, buttons: [], open: false };
+let holoShown = false;  // hologram mode: off until turned on from the watch
+let holoGame = { key: '', name: '' };  // the SteamVR game running (the watch app says)
+// The watch's style: the one kept for this game, else the owner's own.
+function watchStyle() { const st = watch.settings; return (HOLO && holoGame.key && st.games?.[holoGame.key]) || st.style; }
+function nextStyle() {
+  const st = watch.settings, k = Object.keys(WATCH_STYLES), next = k[(k.indexOf(watchStyle()) + 1) % k.length];
+  return api('PATCH', '/api/watch', HOLO && holoGame.key ? { games: { ...(st.games || {}), [holoGame.key]: next } } : { style: next })
+    .then((v) => { watch.configure(v); if (onWrist()) showWrist(); }).catch((e) => report('watch', e.message));
+}
+function holoDo(what) { fetch(`http://127.0.0.1:${HOLO}/do?what=${what}`, { method: 'POST', targetAddressSpace: 'loopback' }).catch(() => {}); report('holo', what); }
+// The pages popped out of the menu: each the page's own side panel, drawn here and sent to the app as panel 1-4.
+// The menu's size (and its panels'), both watches: dragged by its corner, kept in the watch's settings.
+const uiScale = () => Math.min(1.7, Math.max(0.5, +watch.settings.ui || 1));
+function setUiScale(s) {
+  s = Math.min(1.7, Math.max(0.5, s));
+  watch.settings.ui = s; if (vr) vr.uiScale = s;
+  api('PATCH', '/api/watch', { ui: +s.toFixed(3) }).then((v) => watch.configure(v)).catch((e) => report('watch', e.message));
+  report('watch_hud', `menu resized to ${Math.round(s * 100)}%`);
+}
+window.__uiScale = () => uiScale();
+function holoSides() {
+  holoW.sides ||= new Map();
+  const live = new Set();
+  vr.wristColor = watch.settings.color; vr.wristStyle = watchStyle();
+  for (const sd of vr.sides) {
+    const id = Math.min(sd.slot, 3) + 1;
+    if (live.has(id)) continue;
+    live.add(id); sd.holoId = id;
+    vr.drawSide(sd);
+    const cur = holoW.sCursor?.id === id ? holoW.sCursor : null, stamp = `${uiScale()}|${sd.drawn}|${cur ? `${cur.u.toFixed(3)},${cur.v.toFixed(3)}` : ''}`;
+    const was = holoW.sides.get(id);
+    if (was && was.stamp === stamp && performance.now() - was.at < 5000) continue;
+    if (was?.busy) continue;
+    const src = sd.ctx.canvas, cv = (was?.cv) || document.createElement('canvas'), g = cv.getContext('2d', { willReadFrequently: true });
+    cv.width = src.width; cv.height = src.height; g.clearRect(0, 0, cv.width, cv.height); g.drawImage(src, 0, 0);
+    if (cur) { g.save(); g.shadowColor = watch.settings.color || '#7fe3ff'; g.shadowBlur = 12; g.fillStyle = '#ffffff'; g.beginPath(); g.arc(cur.u * cv.width, cur.v * cv.height, 10, 0, Math.PI * 2); g.fill(); g.restore(); }
+    const ent = { stamp, at: performance.now(), busy: true, cv };
+    holoW.sides.set(id, ent);
+    fetch(`http://127.0.0.1:${HOLO}/panel?id=${id}&w=${cv.width}&h=${cv.height}&wm=${(HOLO_SIDE_W * uiScale()).toFixed(4)}`, { method: 'POST', body: g.getImageData(0, 0, cv.width, cv.height).data, targetAddressSpace: 'loopback' })
+      .then(() => { holoW.sSent = (holoW.sSent || 0) + 1; }).catch(() => {}).finally(() => { ent.busy = false; });
+  }
+  for (const id of [...holoW.sides.keys()]) {
+    if (live.has(id)) continue;
+    holoW.sides.delete(id);
+    fetch(`http://127.0.0.1:${HOLO}/panel?id=${id}&close=1`, { method: 'POST', targetAddressSpace: 'loopback' }).catch(() => {});
+  }
+}
+function holoPanel() {
+  const pj = vr?.projection;
+  if (!pj) {
+    if (holoW.panel) { holoW.panel = false; holoW.pStamp = ''; fetch(`http://127.0.0.1:${HOLO}/panel?close=1`, { method: 'POST', targetAddressSpace: 'loopback' }).catch(() => {}); }
+    return;
+  }
+  vr.wristColor = watch.settings.color; vr.drawProjection();
+  const stamp = JSON.stringify([vr.pDrawn, holoW.pCursor, uiScale()]), now = performance.now();
+  if (holoW.panel && stamp === holoW.pStamp && now - (holoW.pAt || 0) < 5000) return;
+  if (holoW.pBusy) return;
+  holoW.pStamp = stamp; holoW.pAt = now; holoW.panel = true;
+  holoW.pcv ||= document.createElement('canvas');
+  const src = vr.pctx.canvas, cv = holoW.pcv, g = cv.getContext('2d', { willReadFrequently: true }), color = watch.settings.color || '#7fe3ff';
+  cv.width = src.width; cv.height = src.height; g.clearRect(0, 0, cv.width, cv.height); g.drawImage(src, 0, 0);
+  const c = holoW.pCursor;
+  if (c) { g.save(); g.shadowColor = color; g.shadowBlur = 12; g.fillStyle = '#ffffff'; g.beginPath(); g.arc(c.u * cv.width, c.v * cv.height, 12, 0, Math.PI * 2); g.fill(); g.restore(); }
+  holoW.pBusy = true;
+  fetch(`http://127.0.0.1:${HOLO}/panel?w=${cv.width}&h=${cv.height}&wm=${(0.3 * uiScale()).toFixed(4)}`, { method: 'POST', body: g.getImageData(0, 0, cv.width, cv.height).data, targetAddressSpace: 'loopback' })
+    .then(() => { holoW.pSent = (holoW.pSent || 0) + 1; }).catch(() => {}).finally(() => { holoW.pBusy = false; });
+}
+// The armband for the SteamVR watch: the page's own watch model in a little scene of its own, drawn straight down
+// on it (orthographic) into a picture whose x runs along the forearm toward the hand and whose top is the far side
+// of the wrist, as the app lays its overlay on the wrist. HOLO_BAND_W metres across, the band's middle in the middle.
+const HOLO_BAND_W = 0.078, HOLO_BAND_H = 0.084, HOLO_BAND_PX = 520;
+// The wrist device the same way: 13 cm along the arm, 8.5 cm across its cuff.
+const HOLO_DEV_W = 0.135, HOLO_DEV_H = 0.088, HOLO_DEV_PX = 760;
+const holoBandSize = () => (holoBand.dev ? [HOLO_DEV_W, HOLO_DEV_H, HOLO_DEV_PX] : [HOLO_BAND_W, HOLO_BAND_H, HOLO_BAND_PX]);
+const holoBand = { ok: false, watch: null, scene: null, cam: null, rt: null, px: null };
+function holoBandPic(cv) {
+  const b = holoBand;
+  if (!b.watch) {
+    b.watch = new Watch(); b.watch.configure(watch.settings);
+    b.watch.load().then((root) => {
+      b.scene = new THREE.Scene();
+      b.scene.add(new THREE.HemisphereLight(0xdfe8ff, 0x20242c, 1.4));
+      const key = new THREE.DirectionalLight(0xffffff, 2.2); key.position.set(-0.3, 1, -0.4); b.scene.add(key);
+      const env = b.env = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+      root.traverse((o) => { if (o.isMesh && o.material?.isMeshStandardMaterial) { o.material.envMap = env; o.material.envMapIntensity = 1; } });
+      if (b.watch.target) b.watch.target.visible = false;
+      root.updateMatrixWorld(true);
+      b.scene.add(root);
+      b.cam = new THREE.OrthographicCamera(-HOLO_BAND_W / 2, HOLO_BAND_W / 2, HOLO_BAND_H / 2, -HOLO_BAND_H / 2, 0.01, 1);
+      b.cam.position.set(0, 0.3, 0); b.cam.up.set(0, 0, -1); b.cam.lookAt(0, 0, 0); b.cam.updateMatrixWorld(true);
+      const H = Math.round(HOLO_BAND_PX * HOLO_BAND_H / HOLO_BAND_W);
+      b.rt = new THREE.WebGLRenderTarget(HOLO_BAND_PX, H, { samples: 4 }); b.rt.texture.colorSpace = THREE.SRGBColorSpace;
+      b.px = new Uint8Array(HOLO_BAND_PX * H * 4);
+      b.ok = true; holoW.stamp = '';
+    }).catch(() => { b.ok = false; });
+    return false;
+  }
+  if (!b.ok) return false;
+  const w = b.watch; w.settings = { ...watch.settings, wake: 'always', size: 1 }; if (w.gauntlet) w.gauntlet.visible = false;
+  // The device when it is his watch (and loaded), else the band: shown as step() would show it on the wrist.
+  const dev = w.settings.body !== 'band' && !!w.device;
+  for (const x of w.band || []) x.visible = !dev;
+  w.face.visible = !dev; if (w.device) { w.device.visible = dev; w.device.scale.setScalar(1); }
+  if (dev && !w.device.userData.env) { w.device.traverse((o) => { if (o.isMesh && o.material?.isMeshStandardMaterial) { o.material.envMap = b.env; o.material.envMapIntensity = 1; } }); w.device.userData.env = true; }
+  w.tintAccents(1); if (w.screen) w.screen.material.color.setScalar(1);
+  if (dev !== b.dev || !b.rt) {
+    b.dev = dev; const [mw, mh, px] = holoBandSize(), H = Math.round(px * mh / mw);
+    b.cam.left = -mw / 2; b.cam.right = mw / 2; b.cam.top = mh / 2; b.cam.bottom = -mh / 2; b.cam.updateProjectionMatrix();
+    b.rt?.dispose(); b.rt = new THREE.WebGLRenderTarget(px, H, { samples: 4 }); b.rt.texture.colorSpace = THREE.SRGBColorSpace; b.px = new Uint8Array(px * H * 4);
+  } w.unread = watch.unread; w.draw(true);
+  w.level = 1; w.face.material.color.setScalar(1); w.face.material.opacity = 1;
+  if (w.edgeMat) w.edgeMat.color.set(call ? '#3ddc97' : watch.settings.color || '#7fe3ff');
+  const W = b.rt.width, H = b.rt.height, keepRt = renderer.getRenderTarget(), keepXr = renderer.xr.enabled, keepClear = renderer.getClearAlpha(), keepColor = renderer.getClearColor(new THREE.Color());
+  renderer.xr.enabled = false; renderer.setRenderTarget(b.rt); renderer.setClearColor(0x000000, 0); renderer.clear();
+  renderer.render(b.scene, b.cam);
+  renderer.readRenderTargetPixels(b.rt, 0, 0, W, H, b.px);
+  renderer.setRenderTarget(keepRt); renderer.xr.enabled = keepXr; renderer.setClearColor(keepColor, keepClear);
+  cv.width = W; cv.height = H;
+  const g = cv.getContext('2d', { willReadFrequently: true }), img = g.createImageData(W, H);
+  for (let y = 0; y < H; y++) img.data.set(b.px.subarray((H - 1 - y) * W * 4, (H - y) * W * 4), y * W * 4);   // GL rows run bottom up
+  g.putImageData(img, 0, 0);
+  return true;
+}
+window.__holoBand = () => ({ ok: holoBand.ok, dev: !!holoBand.dev, w: holoBandSize()[0], sent: holoW.sent, size: holoW.cv ? [holoW.cv.width, holoW.cv.height] : null });
+function holoWatch() {
+  if (holo.gone || holoW.busy) return;
+  const h = holoWrist, menu = h.wristMenu, time = watch.timeText?.() || new Date().toTimeString().slice(0, 5), st = watch.settings;
+  // An alert, or Alerts opened: the notifications panel, a picture of its own over the watch (#4784 562/581: "it
+  // takes over the whole screen ... it should just open another panel above this watch, so I can keep it open"); the
+  // watch goes on showing its face or menu under it.
+  holoPanel();
+  holoSides();
+  const stamp = JSON.stringify([uiScale(), menu ? [menu.title, menu.items.map((a) => [a.label, a.caption, a.on, a.badge, a.image?.width || 0])] : null, time, h.wPage, h.hover, h.cursor, watchStyle(), st.color, !!call, talkStarting, watch.unread]);
+  const now = performance.now();
+  if (stamp === holoW.stamp && now - holoW.at < 5000) return;
+  holoW.stamp = stamp; holoW.at = now;
+  if (!holoW.cv) { holoW.cv = document.createElement('canvas'); holoW.g = holoW.cv.getContext('2d', { willReadFrequently: true }); }
+  const cv = holoW.cv, g = holoW.g, color = st.color || '#7fe3ff';
+  holoW.open = !!menu;
+  if (menu) {
+    cv.width = HWX; cv.height = HWY;
+    const out = drawWatch(g, HWX, HWY, { style: watchStyle(), items: menu.items, nav: h.wristNav, title: menu.title, time, page: h.wPage, color, hover: h.hover, agent: wristAgent(), turn: (p) => { h.wPage = p; } });
+    holoW.buttons = out.buttons; h.wPage = out.page;
+    // Where the controller points: a dot, so the ray's end is seen.
+    if (h.cursor) { g.save(); g.shadowColor = color; g.shadowBlur = 12; g.fillStyle = '#ffffff'; g.beginPath(); g.arc(h.cursor.u * HWX, h.cursor.v * HWY, 9, 0, Math.PI * 2); g.fill(); g.strokeStyle = color; g.lineWidth = 3; g.stroke(); g.restore(); }
+  } else if (holoBandPic(cv)) {
+    // The face: the armband itself (the owner, 2026-12-12: the new look "is not on both watches"), drawn from above
+    // as the page's watch is built, its rims green while talking; a tap opens the menu.
+    holoW.buttons = [];
+  } else {
+    // The face: the time, a ring lit while talking, a dot for anything new; a tap opens the menu.
+    cv.width = HFX; cv.height = HFX; const c = HFX / 2;
+    g.clearRect(0, 0, HFX, HFX);
+    g.beginPath(); g.arc(c, c, c - 4, 0, Math.PI * 2); g.fillStyle = 'rgba(6,12,22,0.94)'; g.fill();
+    g.lineWidth = 12; g.strokeStyle = call ? '#3ddc97' : hexA(color, 0.8); g.stroke();
+    g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillStyle = color; g.font = '700 58px ui-monospace, Menlo, monospace'; g.fillText(time, c, c - 14);
+    g.font = '600 22px system-ui, sans-serif'; g.fillStyle = '#E6F6FF'; g.fillText(call ? 'listening' : 'tap for menu', c, c + 40);
+    if (watch.unread) { g.fillStyle = '#ff3b4d'; g.beginPath(); g.arc(c + 70, c - 70, 14, 0, Math.PI * 2); g.fill(); }
+    holoW.buttons = [];
+  }
+  // The menu in depth (#4784 576): for the fan, ring and tiles, the plate (the items' places cleared) over the whole
+  // menu, and where each card stands off the plate; the app shows each card as an overlay of its own.
+  const cards = menu ? liftCards(watchStyle(), holoW.buttons, menu.items, HWX, HWY, HOLO_MENU_W * uiScale()) : [];
+  let send = cv, extra = '';
+  if (cards.length) {
+    holoW.two ||= document.createElement('canvas');
+    const two = holoW.two, g2 = two.getContext('2d', { willReadFrequently: true });
+    two.width = HWX; two.height = HWY * 2; g2.clearRect(0, 0, HWX, HWY * 2);
+    g2.drawImage(cv, 0, 0); clearSockets(g2, cards, color); g2.drawImage(cv, 0, HWY);
+    send = two;
+    const f = (x) => (+x).toFixed(4);
+    extra = `&split=1&cards=${cards.map((c) => [...c.uv, ...c.pos, ...c.rot, c.size[0]].map(f).join(',')).join(';')}`;
+  }
+  holoW.cards = cards.length;
+  const px = send.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, send.width, send.height).data;
+  holoW.busy = true;
+  // Its width on the wrist: the face 6 cm, the open menu as wide as the page's watch menu (its height follows).
+  fetch(`http://127.0.0.1:${HOLO}/watch?w=${send.width}&h=${send.height}&wm=${menu ? (HOLO_MENU_W * uiScale()).toFixed(4) : holoBand.ok ? holoBandSize()[0].toFixed(4) : 0.06}${extra}`, { method: 'POST', body: px, targetAddressSpace: 'loopback' })
+    .then(() => { holoW.sent++; }).catch(() => {}).finally(() => { holoW.busy = false; });
+}
+// A finger on the SteamVR watch: u, v across and down its picture. Closed, a tap opens the menu.
+function holoTouch(kind, u, v, on, id = 0) {
+  if (!Number.isFinite(u) || !Number.isFinite(v)) return;
+  const h = holoWrist;
+  // The alerts panel: its own keys (✕ close, ◀ list, a row, the actions along its foot).
+  if (on === 'panel' && id === 5) {
+    const pv = holoW.viewer, x = u * (pv?.W || 0), y = v * (pv?.H || 0), b = pv?.buttons.find((k) => x >= k.x && x <= k.x + k.w && y >= k.y && y <= k.y + k.h);
+    if (kind === 'tap' && b) b.fn();
+    return;
+  }
+  // A page popped out beside the menu: its keys, as the page's side panels take them.
+  if (on === 'panel' && id > 0) {
+    const sd = vr.sides.find((x) => x.holoId === id);
+    if (!sd) return;
+    const x = u * sd.ctx.canvas.width, y = v * sd.ctx.canvas.height, b = sd.buttons.find((k) => x >= k.x && x <= k.x + k.w && y >= k.y && y <= k.y + k.h);
+    if (kind === 'hover') { vr.hover = b ? { label: b.label } : null; holoW.sCursor = { id, u, v }; return; }
+    if (!b) return;
+    report('watch_hud', `panel ${sd.menu?.title || id}: ${b.label} (SteamVR watch)`);
+    try { b.fn?.(); } catch (e) { report('watch', `${b.label}: ${e.message}`); }
+    vr.hover = null;
+    return;
+  }
+  if (on === 'panel' && vr?.projection) {
+    const c = vr.pctx.canvas, x = u * c.width, y = v * c.height, b = vr.pbuttons.find((k) => x >= k.x && x <= k.x + k.w && y >= k.y && y <= k.y + k.h);
+    if (kind === 'hover') { vr.hover = !b ? null : { label: b.label }; holoW.pCursor = { u, v }; return; }
+    if (!b) return;
+    report('watch_hud', `alerts: ${b.label} (SteamVR watch)`);
+    try { b.fn?.(); } catch (e) { report('watch', `${b.label}: ${e.message}`); }
+    vr.hover = null;
+    return;
+  }
+  if (on !== 'panel') { holoW.pCursor = null; holoW.sCursor = null; }
+  if (!holoW.open) { if (kind === 'tap') { openWatchMenu(); report('watch_hud', 'opened (SteamVR watch)'); } return; }
+  const x = u * HWX, y = v * HWY, b = holoW.buttons.find((k) => x >= k.x && x <= k.x + k.w && y >= k.y && y <= k.y + k.h);
+  if (kind === 'hover') { h.hover = u < 0 ? null : b?.label || null; h.cursor = u < 0 ? null : { u, v }; return; }
+  if (!b) return;
+  report('watch_hud', `tap ${b.label} (SteamVR watch)`);
+  try { b.fn(); } catch (e) { report('watch', `${b.label}: ${e.message}`); }
+  if (h.wristMenu) setTimeout(showWrist, 150);
+}
+window.__holoWatch = () => ({ open: holoW.open, sent: holoW.sent, items: (holoWrist?.wristMenu?.items || []).map((x) => x.label), buttons: holoW.buttons.map((b) => ({ label: b.label, x: b.x, y: b.y, w: b.w, h: b.h })), style: watchStyle(), game: holoGame, W: HWX, H: HWY, cards: holoW.cards || 0 });
+window.__holoTouch = holoTouch;
+window.__holoSides = () => ({ open: vr.sides.map((sd) => ({ id: sd.holoId, title: sd.menu?.title, keys: sd.buttons.map((b) => ({ label: b.label, x: b.x, y: b.y, w: b.w, h: b.h })) })), sent: holoW.sSent || 0 });
+window.__holoPanel = () => ({ panel: !!holoW.panel, sent: holoW.pSent || 0, watchOpen: holoW.open, open: vr?.projection ? (vr.projection.open ? 'one' : 'list') : null, keys: (vr?.pbuttons || []).map((b) => ({ label: b.label, x: b.x, y: b.y, w: b.w, h: b.h })), W: vr?.pctx?.canvas.width, H: vr?.pctx?.canvas.height, unread: watch.unread });
+window.__headsetShot = () => headsetShot({ by: 'owner' }).then((v) => v.id);
+window.__weaponThumb = (name) => { const p = (state?.props || []).find((x) => x.name === name); if (!p) return 'no prop'; const c = weaponThumb(p); return c.width ? c.toDataURL() : null; };
+window.__loadoutLabels = () => loadoutPage().map((x) => x.label);
+window.__holoMode = (on) => { holoShown = !!on; holoDo(on ? 'show' : 'hide'); return holoShown; };
+window.__holoWatchPng = () => holoW.cv?.toDataURL() || null;
+window.__holo = () => ({ on: !!HOLO, sent: holo.sent, dropped: holo.dropped, gone: holo.gone, eyes: HOLO_3D ? 2 : 1 });
+if (HOLO) {
+  document.body.classList.add('render', 'holo');
+  // The watch app's buttons (talk, come here): it answers this long poll with the next one.
+  (async () => {
+    for (;;) {
+      try {
+        const r = await fetch(`http://127.0.0.1:${HOLO}/next`, { targetAddressSpace: 'loopback' });
+        if (r.status === 410) return;
+        const c = await r.json().catch(() => null);
+        if (c?.do === 'talk') { if (call) stopTalk(); else startTalk(); report('holo', `talk ${call ? 'off' : 'on'}`); }
+        else if (c?.do === 'tap' || c?.do === 'hover') holoTouch(c.do, +c.u, +c.v, c.on, +c.id || 0);
+        else if (c?.do === 'size' && +c.w > 0) setUiScale(+c.w / HOLO_MENU_W);
+        else if (c?.do === 'view') holoSeeFrom(+c.d);
+        else if (c?.do === 'game') { holoGame = { key: String(c.key || ''), name: String(c.name || '') }; report('holo', `game: ${holoGame.name || 'none'}`); if (onWrist()) showWrist(); }
+      } catch { await new Promise((res) => setTimeout(res, 2000)); }
+    }
+  })();
+}
 let gameAim = null;  // {yaw, clip}: what the agent's body is doing in the round
+// The body through a spun gun's cycle, from its own fitted clips (#3910 9184: spin-up, fire-loop, spin-down): fire_start
+// once, then fire_loop as the idle while the trigger is down; on release fire_end once, then back to its aim.
+let spinWas = null;
+function spinBody(prop, on) {
+  if (!motion) return;
+  const have = (c) => (state?.animations || []).includes(c) && !refused(c);
+  if (on) {
+    const base = `weapon-${prop}-standing-`;
+    if (!have(`${base}fire_loop`)) return;
+    spinWas = { base, idle: motion.idleName };
+    const loop = () => { if (spinWas?.base !== base) return; spinWas.looping = true; motion.useIdle(`${base}fire_loop`).catch((e) => report('game_aim', e.message)); pickTalk(`${base}fire_loop`); };
+    if (have(`${base}fire_start`)) motion.playClip(`${base}fire_start`, 0, { cut: true, onEnd: loop }).catch(loop); else loop();
+    return;
+  }
+  const w = spinWas; spinWas = null;
+  if (!w) return;
+  // Back to what fits now (pickIdle: the round's aim while it lasts, else the carry), never the idle kept at spin-up:
+  // for a gun with no aim clip that was its standing-fire, which then looped on, firing, after the fight (#4784 714).
+  const back = () => pickIdle();
+  if (have(`${w.base}fire_end`)) motion.playClip(`${w.base}fire_end`, 0, { cut: true, onEnd: back }).catch(back); else back();
+}
+window.__spinBody = () => (spinWas ? { base: spinWas.base, idle: motion?.idleName || '' } : null);
 function gameAimAt(at, done) {
   if (!vrm || !motion) return;
   if (!at) {
@@ -1943,8 +3011,12 @@ function gameAimAt(at, done) {
     // The worn gun's aim clip, fitted to this body, as the idle for the round.
     const worn = (state?.worn || []).find((n) => itemSounds.itemOf(n)?.serial);
     const p = (state?.props || []).find((x) => x.name === worn);
-    const c = p?.item?.handling?.['standing-aim']?.clip;
-    if (c && (state?.animations || []).includes(c) && !refused(c)) motion.useIdle(c).catch((e) => report('game_aim', e.message));
+    // Its own stance: aim, else (a flamethrower has none) its firing loop (the owner: "make sure it's using the right
+    // attack animation for that weapon").
+    const h = p?.item?.handling || {}, flame = p?.item?.weapon?.projectile?.kind === 'flame_stream';
+    const c = (flame ? h['standing-fire'] || h['standing-sweep'] : h['standing-aim'] || h['standing-fire'])?.clip;
+    if (c && (state?.animations || []).includes(c) && !refused(c)) { gameAim.clip = c; motion.useIdle(c).catch((e) => report('game_aim', e.message)); }
+    pickTalk(c || motion.idleName);   // talking as the round starts: the face only, the gun stays up
   }
   gameAim.yaw = yaw;
   faceTo(yaw);
@@ -1962,10 +3034,60 @@ window.__gameSnap = () => game.snapshot();
 const gameSerial = (wd) => wd?.item?.serial;
 // On the agent's own body (a weapon clip it plays): its rounds and reloads are the agent's, not the owner's (#3910 8914).
 const onAgent = (o) => { for (let x = o; x; x = x.parent) if (x === vrm?.scene) return true; return false; };
-wfx.h.onShot = (o, wd, at, dir) => (game.on && !game.agentFiring && gameSerial(wd) ? game.shot(gameSerial(wd), at, dir, { ray: wd.w.projectile?.kind !== 'rocket', agent: onAgent(o) }) : null);
-wfx.h.onExplode = (at, rad, tok) => { if (tok) game.blast(tok, at, rad); };
+// NPCs take the same rounds (#4784 566): a ray at once (the round is fast), stopped by the room in between.
+const npcWeapon = (wd) => [wd?.prop, wd?.item?.id, wd?.item?.name, wd?.w?.class].filter(Boolean).join(' ').toLowerCase();
+// A round meets a prop that breaks (a balloon, BnB #4784 659: "balloon doesn't pop when shot"): it pops.
+const propRay = new THREE.Raycaster();
+function propShot(at, dir, far = 200) {
+  if (!motion?.props) return null;
+  propRay.set(at, dir.clone().normalize()); propRay.far = far;
+  const r = motion.props.shotAt(propRay, 1, scene);
+  if (r?.broke) {
+    wfx.h.fx.flash(r.point, 0.12, 0xffffff);
+    if (r.effect === 'pop') popSound();
+    vrNote('prop_break', `${r.name} at ${r.distance.toFixed(1)} m`);
+  }
+  return r;
+}
+window.__propSpring = (n) => motion?.props?.springView(n) || null;
+window.__propShot = (from, dir) => propShot(new THREE.Vector3(...from), new THREE.Vector3(...dir));
+function npcShot(o, wd, at, dir) {
+  // The agent's held trigger (a minigun's spun-up stream): its rounds are the agent's, along its aim at the enemy.
+  if (npcFight?.holding && npcFight.holding === o) {
+    propShot(at, dir, 60);
+    if (!npcs.live.some((n) => !n.dead)) return;
+    fightTally.agent.shots++;
+    npcs.by = 'agent';
+    try { npcs.shot(at, dir, 60, `${(state?.worn || []).join(' ')} ${itemSounds.itemOf(wd.prop)?.name || ''}`); } finally { npcs.by = 'owner'; }
+    return;
+  }
+  if (!npcAgentShooting) propShot(at, dir);
+  if (!npcs.live.length || npcAgentShooting) return;   // the agent's own round hits along its aim (npcAgentFight)
+  if (npcs.live.some((n) => !n.dead)) fightTally.owner.shots++;
+  const hit = wfx.h.fx.cast(at, dir.clone().normalize(), 200, o);
+  let far = 200;
+  if (hit) { let x = hit.object, isNpc = false; for (; x; x = x.parent) if (x.userData?.npc) { isNpc = true; break; } if (!isNpc) far = hit.distance; }
+  npcs.shot(at, dir, far, npcWeapon(wd));
+}
+let flameAt = 0;
+// The flame streams a clip turned on: off once its fire events stop (the clip ended or changed).
+const clipFlames = new Map();
+let lastClipFire = '';
+window.__lastClipFire = () => lastClipFire;
+setInterval(() => { const now = performance.now(); for (const [o, until] of clipFlames) if (now > until || !o.parent) { clipFlames.delete(o); if (npcFight?.holding !== o) wfx.trigger(o, false); } }, 100);
+window.__clipFlames = () => clipFlames.size;
+wfx.h.onShot = (o, wd, at, dir) => (wd.w.projectile?.kind !== 'rocket' && npcShot(o, wd, at, dir), game.on && !game.agentFiring && gameSerial(wd) ? game.shot(gameSerial(wd), at, dir, { ray: wd.w.projectile?.kind !== 'rocket', agent: onAgent(o) }) : null);
+wfx.h.onExplode = (at, rad, tok) => { npcs.blast(at, rad, 'rpg grenade'); if (tok) game.blast(tok, at, rad); };
 wfx.h.onReload = (o, wd) => { if (game.on && gameSerial(wd)) game.reload(gameSerial(wd), { agent: onAgent(o) }); };
-wfx.h.onFlame = (o, wd, at, dir) => { if (game.on && gameSerial(wd)) game.shot(gameSerial(wd), at, dir, { agent: onAgent(o) }); };
+wfx.h.onFlame = (o, wd, at, dir) => {
+  if (npcFight?.flaming === o) {   // the agent's: along its aim at the enemy, as far as the flame reaches
+    if (performance.now() - (npcFight.burnAt || 0) > 350) {
+      npcFight.burnAt = performance.now(); fightTally.agent.shots++; npcs.by = 'agent';
+      try { npcs.shot(npcFight.from, npcFight.chest.clone().sub(npcFight.from).normalize(), npcFight.reach, `${npcWeapon(wd)}`); } finally { npcs.by = 'owner'; }
+    }
+    return;
+  }
+  if (performance.now() - flameAt > 350) { flameAt = performance.now(); npcShot(o, wd, at, dir); } if (game.on && gameSerial(wd)) game.shot(gameSerial(wd), at, dir, { agent: onAgent(o) }); };
 wfx.h.reloadTime = (wd) => (game.on ? game.armed?.get(gameSerial(wd))?.reload_s ?? null : null);
 wfx.h.magazine = (wd) => (game.on ? game.armed?.get(gameSerial(wd))?.magazine ?? null : null);
 let gameSaved = null, gameLens = null;
@@ -2185,13 +3307,40 @@ window.__shooter = shooter;
 let captures = [];
 const capWhen = (c) => new Date((c.taken_at || 0) * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 const capName = (c) => `${c.kind === 'clip' ? `Video ${c.seconds ? `${Math.round(c.seconds)}s ` : ''}` : 'Photo '}${capWhen(c)}`;
+// What was asked for each capture and how far it got (#4784 605: a press said nothing until the picture landed):
+// id -> { to: 'telegram'|'agent', at, got }. Shown on the watch at the press, and logged.
+const capSent = new Map();
+const SENT_TO = { telegram: 'Telegram', agent: 'the agent' };
+function capAsked(c, to) {
+  const was = capSent.get(c.id);
+  if (was && was.to === to && Date.now() - was.at < 20000) { vrNote('capture_send', `${capName(c)} -> ${to}: pressed again, already asked`); return false; }
+  capSent.set(c.id, { to, at: Date.now(), got: false });
+  vrNote('capture_send', `${capName(c)} (${c.id}) -> ${to}: asked the agent`);
+  vr?.buzz?.(vr.lastHand ?? 1, 0.5, 60);
+  return true;
+}
+function capSentLine(c) {
+  const x = capSent.get(c.id);
+  if (!x) return '';
+  return x.got ? `✓ ${x.to === 'telegram' ? 'sending to Telegram' : 'the agent has it'}` : `✓ asked: to ${SENT_TO[x.to]}`;
+}
+window.__capSent = (id) => capSent.get(id) || null;
+window.__capAsk = (id, to) => { const c = captures.find((y) => y.id === id); if (!c) return null; const first = capAsked(c, to), again = capAsked(c, to); return { first, again, line: capSentLine(c) }; };
+window.__capKeys = (id) => { const k = captures.findIndex((y) => y.id === id), i = k >= 0 && k < 6 ? capturesMenu()[k] : null; if (!i) return null; i.fn(); return capItems().map((x) => `${x.label}|${x.caption || ''}`); };
 function askSend(c) {
+  if (!capAsked(c, 'telegram')) return;
   $('text').value = `Please send me this ${c.kind === 'clip' ? 'video' : 'photo'} from the camera on Telegram: capture ${c.id} (${capName(c)}).`;
   $('say').requestSubmit();
 }
 // The agent looks at it (avatar_capture action=look: the photo, or frames of the video) and talks about it.
 function askLook(c) {
   $('text').value = `Have a look at this ${c.kind === 'clip' ? 'video' : 'photo'} from the camera and tell me what you see: capture ${c.id} (${capName(c)}).`;
+  $('say').requestSubmit();
+}
+// Handed to the agent for a bug report (#4784 538): it fetches the picture (avatar_capture look) and attaches it.
+function askReport(c) {
+  if (!capAsked(c, 'agent')) return;
+  $('text').value = `Here is a ${c.kind === 'clip' ? 'video' : 'screenshot'} for my bug report: capture ${c.id} (${capName(c)}). Look at it and attach it to the report.`;
   $('say').requestSubmit();
 }
 async function deleteCapture(c) { await api('DELETE', `/api/captures/${c.id}`).catch((e) => report('capture_failed', e.message)); }
@@ -2220,14 +3369,19 @@ window.__captures = () => captures.map((c) => ({ id: c.id, kind: c.kind, by: c.b
 // In VR: the newest few, each to send or delete.
 // Photos in VR (its own button on the panel, #4784 202): each one to view (a print in your hand, a video playing on
 // it), send to the owner or delete, as Settings › Captures does on the page.
+let capItems = () => [];
 function capturesMenu(from = 'panel', page = 0) {
   const back = { label: 'Back', fn: () => { vrMenu = from === 'things' ? { items: thingsMenu(0) } : null; vr.lastDrawn = ''; } };
   if (!captures.length) return [{ label: 'No photos yet', fn: () => {} }, back];
   const per = 6, pages = Math.ceil(captures.length / per);
   const again = (items) => openMenu(items);
-  return [...captures.slice(page * per, page * per + per).map((c) => ({ label: capName(c), image: thumbOf(c), badge: c.kind === 'clip' ? `▶ ${Math.round(c.seconds || 0)}s` : '', caption: capWhen(c), fn: () => again([
-    { label: 'View', image: thumbOf(c), caption: 'View in your hand', fn: () => viewCapture(c) }, { label: 'Send to me', fn: () => askSend(c) }, { label: 'Show agent', fn: () => askLook(c) }, { label: 'Delete', fn: () => deleteCapture(c) },
-    { label: 'Back', fn: () => again(capturesMenu(from, page)) }]) })),
+  return [...captures.slice(page * per, page * per + per).map((c) => ({ label: capName(c), image: thumbOf(c), badge: c.kind === 'clip' ? `▶ ${Math.round(c.seconds || 0)}s` : '', caption: capSentLine(c) || capWhen(c), fn: () => again((capItems = () => [
+    { label: 'View', image: thumbOf(c), caption: 'View in your hand', fn: () => viewCapture(c) },
+    // The key itself says it went, at the press (#4784 605), and again when the agent has picked the picture up.
+    capSent.get(c.id)?.to === 'telegram' ? { label: 'Sent to Telegram', on: true, caption: capSentLine(c), fn: () => askSend(c) } : { label: 'Telegram', fn: () => { askSend(c); again(capItems()); } },
+    capSent.get(c.id)?.to === 'agent' ? { label: 'Sent to agent', on: true, caption: capSentLine(c), fn: () => askReport(c) } : { label: 'To agent', fn: () => { askReport(c); again(capItems()); } },
+    { label: 'Delete', fn: () => deleteCapture(c) },
+    { label: 'Back', fn: () => again(capturesMenu(from, page)) }])()) })),
     ...(pages > 1 ? [{ label: `More ${page + 1}/${pages}`, fn: () => again(capturesMenu(from, (page + 1) % pages)) }] : []), back];
 }
 // A capture's picture for the VR panel: the photo, or a video's first frame; the panel is drawn again once it is in.
@@ -2251,7 +3405,33 @@ let viewing = 0;
 window.__viewing = () => viewing;
 window.__viewCapture = (n = 0) => captures[n] && viewCapture(captures[n]);
 // A kept photo or video as a print in your free hand (else the hand that chose it).
+// On the SteamVR watch there is no hand to hold the print (the owner, 2026-12-12: View did nothing): the photo opens
+// big on a panel of its own over the watch, ✕ to close it.
+function holoViewPhoto(c) {
+  const img = new Image();
+  img.onload = () => {
+    const W = 900, ih = Math.round(W * img.naturalHeight / img.naturalWidth), H = ih + 100, color = watch.settings.color || '#7fe3ff';
+    const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+    const g = cv.getContext('2d', { willReadFrequently: true });
+    g.fillStyle = 'rgba(6,12,22,0.96)'; g.fillRect(0, 0, W, H); g.strokeStyle = color; g.lineWidth = 3; g.strokeRect(2, 2, W - 4, H - 4);
+    g.fillStyle = '#E6F6FF'; g.font = '700 40px system-ui, sans-serif'; g.textBaseline = 'middle'; g.fillText('PHOTO', 28, 50);
+    const close = { x: W - 110, y: 12, w: 90, h: 76, label: '✕ close', fn: () => holoViewClose() };
+    g.strokeRect(close.x, close.y, close.w, close.h); g.textAlign = 'center'; g.font = '700 44px system-ui, sans-serif'; g.fillStyle = color; g.fillText('✕', close.x + close.w / 2, close.y + close.h / 2 + 2);
+    g.drawImage(img, 0, 100, W, ih);
+    holoW.viewer = { buttons: [close], W, H };
+    fetch(`http://127.0.0.1:${HOLO}/panel?id=5&w=${W}&h=${H}&wm=${(0.4 * uiScale()).toFixed(4)}`, { method: 'POST', body: g.getImageData(0, 0, W, H).data, targetAddressSpace: 'loopback' }).catch(() => {});
+    report('watch_hud', 'photo viewed (SteamVR watch)');
+  };
+  img.onerror = () => report('capture_failed', 'the photo did not load');
+  img.src = `/api/captures/${c.id}`;
+}
+function holoViewClose() {
+  holoW.viewer = null;
+  fetch(`http://127.0.0.1:${HOLO}/panel?id=5&close=1`, { method: 'POST', targetAddressSpace: 'loopback' }).catch(() => {});
+}
+window.__holoViewer = () => !!holoW.viewer;
 function viewCapture(c) {
+  if (HOLO) return holoViewPhoto(c);
   const i = [vr.lastHand ?? 1, 1 - (vr.lastHand ?? 1)].find((k) => vr.gripOf(k) && !hands.held.get(vr.gripOf(k))) ?? (vr.lastHand ?? 1);
   const grip = vr.gripOf(i);
   if (!grip) return;
@@ -2386,8 +3566,29 @@ function usPose() {
 window.__usPose = () => { const p = usPose(); if (!p) return null; p.restore(); return p.cam.userData.why; };
 window.__usCamera = () => { const c = usCamera(); const r = (v) => v.toArray().map((x) => +x.toFixed(3)); return c && { at: r(c.position), ...c.userData.why }; };
 // The agent's ask for a photo or a video (avatar_capture take): from the view shown now, kept with its ask's id.
+// In a game (the SteamVR watch), "what he sees" is the game in his headset, not this page (#4784 535): the watch app
+// reads SteamVR's view of his eye; the shot lands in Photos like any capture.
+async function headsetShot(meta) {
+  const r = await fetch(`http://127.0.0.1:${HOLO}/shot`, { method: 'POST', targetAddressSpace: 'loopback' });
+  if (!r.ok) throw new Error(`the watch app: ${(await r.text().catch(() => '')) || r.status}`);
+  const buf = new Uint8Array(await r.arrayBuffer()), dv = new DataView(buf.buffer);
+  const w = dv.getUint32(0, true), h = dv.getUint32(4, true);
+  const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+  cv.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(buf.buffer, 8, w * h * 4), w, h), 0, 0);
+  const blob = await new Promise((ok) => cv.toBlob(ok, 'image/jpeg', 0.92));
+  const q = new URLSearchParams({ by: meta.by || 'owner', set: '', request: meta.request || '', seconds: '', private: '' });
+  const u = await fetch(`/api/captures?${q}`, { method: 'POST', body: blob, headers: { 'Content-Type': 'image/jpeg' } });
+  const v = await u.json().catch(() => ({}));
+  if (!u.ok) throw new Error(v.error || `${u.status}`);
+  report('capture', `headset view ${w}x${h} for ${meta.by || 'owner'}`);
+  return v;
+}
 async function captureFor(e) {
   const meta = { by: 'agent', request: e.request, ...(e.plain ? { plain: true } : {}) };
+  if (HOLO && e.kind !== 'clip' && e.kind !== 'spot' && e.kind !== 'ink' && e.frame !== 'us') {
+    try { await headsetShot(meta); } catch (err) { report('capture_failed', err.message); }
+    return;
+  }
   if (e.kind === 'ink') { const ink = inkShot(); await shooter.photo(ink?.cam || viewCamera(), meta, ink?.scene); return; }
   vrNote('capture', `${e.kind}${e.frame === 'us' ? ' of you both' : ''} for the agent`);
   if (e.kind === 'clip') {
@@ -2492,7 +3693,7 @@ let watchNotices = [], watchLoaded = false;
 async function watchRefresh() {
   try {
     const w = await api('GET', '/api/watch');
-    watch.configure(w.settings); watchNotices = w.notices || []; watch.unread = w.unread || 0; watch.draw(true); watchLoaded = true;
+    watch.configure(w.settings); if (vr) vr.uiScale = uiScale(); watchNotices = w.notices || []; watch.unread = w.unread || 0; watch.draw(true); watchLoaded = true;
   } catch (e) { report('watch', e.message); }
 }
 function handIndex(side) {
@@ -2502,18 +3703,27 @@ function handIndex(side) {
   return side === 'left' ? 0 : 1;
 }
 let watchTouch = false;
+let watchEnv = null;
 function stepWatch(dt) {
+  npcMarksTick();
   if (!renderer.xr.isPresenting) { watch.hide(); if (vr?.wpanel) vr.wpanel.visible = false; return; }
+  // The gauntlet's metal shows a studio's light (the rooms have no reflections of their own: bare metal reads black).
+  for (const part of [watch.root, watch.gauntlet, watch.device, watch.partner]) {
+    if (!part || part.userData.env) continue;
+    watchEnv ||= new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;
+    part.traverse((o) => { if (o.isMesh && o.material?.isMeshStandardMaterial) { o.material.envMap = watchEnv; o.material.envMapIntensity = 0.8; o.material.needsUpdate = true; } });
+    part.userData.env = true;
+  }
   if (!watch.root) { watch.load().catch((e) => report('watch', e.message)); if (!watchLoaded) { watchLoaded = true; watchRefresh(); } return; }
   const side = watch.settings.wrist === 'right' ? 'right' : 'left', xc = renderer.xr.getCamera();
   const eye = new THREE.Vector3().setFromMatrixPosition(xc.matrixWorld);
-  watch.step(ownerBody?.vrm || null, vr?.gripOf(handIndex(side)) || null, eye, xc, dt);
+  watch.step(ownerBody?.vrm || null, vr?.gripOf(handIndex(side)) || null, eye, xc, dt, vr?.gripOf(handIndex(side === 'left' ? 'right' : 'left')) || null);
   // Its HUD rides the watch while the menu shows the watch's own functions.
   if (vr && !vr.wristTitle) vr.wristTitle = () => watch.timeText?.() || '';
   if (vr && !vr.watchButton) vr.watchButton = { label: '\u231a watch', fn: () => clickWatch('ray') };
-  if (vr) { vr.watchTarget = watch.target; vr.onWristPress ||= (l) => report('watch_hud', `pressed ${l}`); vr.onSurface ||= (w) => { menuSurface = w; }; }
+  if (vr) { vr.watchTarget = watch.target; vr.onWristPress ||= (l) => report('watch_hud', `pressed ${l}`); vr.onSurface ||= (w) => { menuSurface = w; }; vr.onUiScale ||= (s) => setUiScale(s); vr.uiScale = uiScale(); }
   watch.aimed = vr?.hover === vr?.watchButton;
-  if (vr) { vr.wristColor = watch.settings.color; vr.wristAnchor = watch.root.visible ? watch.root : null; vr.stepWrist(); }  // its HUD, after the watch moved this frame
+  if (vr) { vr.wristColor = watch.settings.color; vr.wristStyle = watchStyle(); vr.wristAgent = wristAgent(); vr.wristAnchor = watch.root.visible ? watch.root : null; vr.stepWrist(); }  // its HUD, after the watch moved this frame
   // Your other hand on it: its menu, once a touch.
   const other = vr?.gripOf(handIndex(side === 'left' ? 'right' : 'left'));
   if (other && watch.root.visible) {
@@ -2527,17 +3737,78 @@ function stepWatch(dt) {
 // plain data ({label, caption, on, fn}), so another screen can draw them too.
 let menuSurface = 'panel';
 const wristStack = [];  // the watch's pages, home first: {title, build}
-const onWrist = () => menuSurface === 'wrist' && !!vr?.wristMenu;
+// Hologram mode has no VR session: the SteamVR watch shows the watch's pages, drawn here (holoWatch) and pointed at there.
+const holoWrist = HOLO ? { wristMenu: null, wristNav: null, wPage: 0, wDrawn: '', hover: null, projection: null } : null;
+const wr = () => (HOLO ? holoWrist : vr);
+const onWrist = () => menuSurface === 'wrist' && !!wr()?.wristMenu;
 const asBuild = (x) => (typeof x === 'function' ? x : () => x);
 const firstLabel = (items) => items.find((x) => x.label !== 'Back' && x.label !== 'Cancel')?.label?.replace(/^✓ /, '') || '';
+// Panels the watch opens (#4784 575): in the page's VR, a page opened from the watch's home is a panel of its own
+// round him, beside the ones already open; a page opened from inside one goes on in that one (◀ back steps out).
+let sideCtx = null, lastSide = null, lastSideAt = 0;
+function sideFor() { const sd = sideCtx || (performance.now() - lastSideAt < 1500 ? lastSide : null); return sd && vr?.sides.includes(sd) ? sd : null; }
+// The chat on a panel of its own: the last messages, and a keyboard (#4784 687). One at a time.
+const chatPad = new ChatPad({
+  log: () => [...($('log')?.children || [])].filter((d) => /\b(user|agent)\b/.test(d.className)).map((d) => ({ role: d.classList.contains('user') ? 'user' : 'agent', text: d.textContent || '' })),
+  send: (t) => { $('text').value = t; $('say').requestSubmit(); vrNote('watch_chat', `sent ${t.length} chars`); },
+  agent: () => status?.agent || 'Agent',
+});
+function openChatPad() {
+  if (!vr) return null;
+  const was = vr.sides.find((x) => x.custom === chatPad);
+  if (was) { was.drawn = ''; return was; }
+  const sd = vr.addSide();
+  sd.custom = chatPad; sd.stack.push({ title: 'Chat', build: () => [] });
+  report('watch_hud', `panel opened: Chat (${vr.sides.length} open)`);
+  return sd;
+}
+window.__chatPad = () => ({ open: !!vr?.sides.some((x) => x.custom === chatPad), text: chatPad.text, sent: chatPad.sent, log: chatPad.log().length });
+window.__chatPress = (keys) => { for (const k of keys) chatPad.press(k); return chatPad.text; };
+window.__openChatPad = () => !!openChatPad();
+function openSide(title, build) {
+  // One of each (the owner, 2026-12-12: Enemies "opens duplicates"): a page already out comes back to its first view.
+  const was = title && vr.sides.find((x) => x.stack[0]?.title === title);
+  if (was) { was.stack.length = 1; was.stack[0].build = build; was.page = 0; was.offset = null; showSide(was); return was; }
+  const sd = vr.addSide();
+  sd.stack.push({ title, build });
+  report('watch_hud', `panel opened: ${title || 'page'} (${vr.sides.length} open)`);
+  showSide(sd);
+  return sd;
+}
+function showSide(sd) {
+  if (!vr?.sides.includes(sd)) return;
+  const top = sd.stack[sd.stack.length - 1];
+  const items = top.build().filter((x) => x.label !== 'Back' && x.label !== 'Cancel').map((it) => ({ ...it, icon: it.icon || (it.image ? null : iconFor(it.label)), fn: () => {
+    sideCtx = sd; lastSide = sd; lastSideAt = performance.now();
+    try { it.fn(); } finally { sideCtx = null; }
+    setTimeout(() => showSide(sd), 150);   // a switch flipped: its new state
+  } }));
+  sd.menu = { items, title: top.title };
+  sd.nav = {
+    back: sd.stack.length > 1 ? () => { sd.stack.pop(); sd.page = 0; showSide(sd); } : null,
+    close: () => { vr.removeSide(sd); report('watch_hud', `panel closed: ${top.title || 'page'}`); },
+  };
+  sd.drawn = '';
+}
+function showSides() { for (const sd of vr?.sides || []) showSide(sd); }
 function openMenu(items, title = '') {
+  const sd = vr ? sideFor() : null;
+  if (sd) {
+    const build = asBuild(items), head = firstLabel(build());
+    const at = sd.stack.findIndex((pg) => firstLabel(pg.build()) === head);
+    if (at >= 0) sd.stack.length = at;
+    sd.stack.push({ title: title || sd.stack[sd.stack.length - 1]?.title || '', build }); sd.page = 0;
+    return showSide(sd);
+  }
+  // One watch: pages pop out of the menu on the SteamVR watch too (up to four, beside it), as on the page's.
+  if (onWrist() && vr && wristStack.length === 1 && (!HOLO || vr.sides.length < 4)) return openSide(title, asBuild(items));
   if (onWrist()) {
     const build = asBuild(items), head = firstLabel(build());
     // The same page again (a switch flipped, a list re-made): back to it in place, not one more page to step back from.
     const at = wristStack.findIndex((pg) => firstLabel(pg.build()) === head);
     if (at > 0) wristStack.length = at;
     wristStack.push({ title: title || wristStack[wristStack.length]?.title || '', build });
-    if (vr) vr.wPage = 0;
+    if (wr()) wr().wPage = 0;
     return showWrist();
   }
   vrMenu = { items: asBuild(items)() }; if (vr) { vr.lastDrawn = ''; if (vr.panelHidden) vr.setPanelShown(true); }
@@ -2549,7 +3820,9 @@ const ICON_WORDS = [[/sound|music|film/i, 'sound'], [/move|floor/i, 'move'], [/r
   [/watch|clock|seconds|wrist|always|bright|dim|bigger|smaller|color/i, 'gear'], [/put away|delete|clear/i, 'trash'], [/read/i, 'check'], [/sword|pistol|rifle|weapon|hand/i, 'hand']];
 function iconFor(label) { if (/^\u2713/.test(label)) return 'check'; return (ICON_WORDS.find(([re]) => re.test(label)) || [null, 'list'])[1]; }
 function showWrist() {
+  const vr = wr();
   if (!vr) return;
+  showSides();
   const top = wristStack[wristStack.length - 1];
   if (!top) { vr.wristMenu = null; vr.wDrawn = ''; return; }
   menuSurface = 'wrist';
@@ -2562,20 +3835,30 @@ function showWrist() {
   vr.wristNav = {
     back: wristStack.length > 1 ? () => { wristStack.pop(); vr.wPage = 0; showWrist(); } : null,
     home: () => { wristStack.length = 1; vr.wPage = 0; showWrist(); },
-    panel: () => setPanel(!!vr.panelHidden), panelShown: !vr.panelHidden,
+    panel: HOLO ? null : () => setPanel(!!vr.panelHidden), panelShown: !vr.panelHidden,
     // The owner, 2026-12-11: an X at its top right closes it.
     close: () => { watchMenuTo(null); report('watch_hud', 'closed (x)'); },
   };
   vr.wDrawn = '';
 }
-function watchMenuTo(items) { if (!items) { wristStack.length = 0; if (vr) { vr.wristMenu = null; vr.wDrawn = ''; vr.projection = null; } return; } wristStack.length = 0; wristStack.push({ title: '', build: asBuild(items) }); if (vr) vr.wPage = 0; showWrist(); }
+function watchMenuTo(items) { const vr = wr(); if (!items) { wristStack.length = 0; if (vr) { vr.wristMenu = null; vr.wDrawn = ''; vr.projection = null; } return; } wristStack.length = 0; wristStack.push({ title: '', build: asBuild(items) }); if (vr) vr.wPage = 0; showWrist(); }
 function setPanel(on) { if (!vr) return; vr.setPanelShown(on); if (on) vrMenu = null; if (vr.wristMenu) showWrist(); report('vr_panel', on ? 'shown' : 'hidden'); }
-function quickPhoto() { photos++; shooter.photo(viewCamera(), { by: 'owner' }).then(() => watchNotice('alert', 'Photo saved to your captures')).catch((e) => report('capture_failed', e.message)); watchMenuTo(null); }
+// The menu stays open (the owner, 2026-12-12: a photo collapsed it; he photographs the menu to go over it).
+function quickPhoto() { photos++; shooter.photo(viewCamera(), { by: 'owner' }).then(() => watchNotice('alert', 'Photo saved to your captures')).catch((e) => report('capture_failed', e.message)); }
 // The settings panel's own controls, driven from the menu: the same thing happens as when the page's control is used.
 const fire = (el, ...kinds) => { for (const k of kinds) el.dispatchEvent(new Event(k, { bubbles: true })); };
 function choicePage(id) {
   return () => { const el = $(id); if (!el) return []; return [...el.options].filter((o) => !o.disabled && o.value !== '').slice(0, 40).map((o) => ({ label: `${o.value === el.value ? '✓ ' : ''}${o.textContent}`, fn: () => { el.value = o.value; fire(el, 'input', 'change'); } })); };
 }
+// The agent's size in VR, always there (#4784 612, 613: it hung on a page select that some loads lacked, one level
+// down, and the watch's own Bigger/Smaller were the watch's size): its sizes on a page, the current one lit.
+const sizeName = (x) => (x === 1 ? 'Your height' : `${x} × your height`);
+function agentSizeItem() {
+  return { label: 'Agent size', caption: sizeName(vrSize), fn: () => openMenu(() => VR_SIZES.map((x) => ({ label: sizeName(x), on: x === vrSize, fn: () => { setVrSize(x); vrNote('vr_size', `${x}x`); openMenu(() => VR_SIZES.map((y) => ({ label: sizeName(y), on: y === vrSize, fn: () => setVrSize(y) })), 'Agent size'); } })), 'Agent size') };
+}
+window.__homeLabels = () => homeItems('wrist').map((x) => x.label);
+window.__state = () => state;
+window.__agentSizeItem = () => agentSizeItem().caption;
 function choiceItem(id, label, title) {
   const el = $(id); if (!el || el.disabled || !el.options.length) return [];
   return [{ label, caption: el.selectedOptions[0]?.textContent || '', fn: () => openMenu(choicePage(id), title || label) }];
@@ -2589,41 +3872,120 @@ function levelItems(id, label) {
 }
 function clickItem(id, label) { const el = $(id); return el && !el.disabled ? [{ label: label || el.textContent, fn: () => el.click() }] : []; }
 // Home: the same on the watch and the panel.
+// A thing of the AvatarX room on the SteamVR watch (in a game there is no room: no things to take, no body to dress,
+// no floor to jump to): shown, greyed by its caption, and a tap says where it works.
+function roomOnly(it) {
+  if (!HOLO) return it;
+  return { ...it, caption: 'in the AvatarX room', fn: () => watchNotice('alert', `${it.label} works in the AvatarX room: open the AvatarX page in VR`) };
+}
 function homeItems(where) {
   const weapons = (state?.props || []).filter((p) => p.item).length;
   return [
     ...(meeting.on ? [{ label: meetStarting ? 'Connecting' : meeting.voice ? 'Stop' : 'Talk', fn: meetVoice }, { label: 'Leave', fn: toggleMeeting }]
       : [{ label: talkStarting ? 'Connecting' : call ? 'Stop' : 'Talk', icon: 'talk', caption: call ? 'talking now' : 'to the agent', fn: () => (talkStarting ? null : call ? stopTalk() : startTalk()) }, ...(meetGuests.length ? [{ label: 'Meet', icon: 'agent', fn: toggleMeeting }] : [])]),
     ...(call ? [{ label: call.muted ? 'Unmute' : 'Mute', icon: 'mute', fn: () => setMute(!call.muted) }] : []),
-    ...(where === 'wrist' ? [{ label: 'Notifications', icon: 'bell', caption: watch.unread ? `${watch.unread} new` : 'all read', badge: watch.unread ? 'new' : '', fn: toggleNotices }] : []),
-    { label: 'Things', icon: 'hand', caption: 'into your hand', fn: () => openMenu(() => thingsMenu(0), 'Things') },
+    // The SteamVR watch: hologram mode, the agent small and in 3D over the watch (the owner, 2026-12-12).
+    // One watch (the owner, 2026-12-12): the same home on the page's VR watch and the SteamVR watch. What only works
+    // in the AvatarX room says so on the SteamVR watch instead of going missing (roomOnly).
+    ...(HOLO ? [{ label: 'Holo', icon: 'holo', caption: holoShown ? 'on the watch' : 'off', on: holoShown, fn: () => { holoShown = !holoShown; holoDo(holoShown ? 'show' : 'hide'); if (holoShown) watchMenuTo(null); } }] : []),
+    ...(where === 'wrist' ? [{ label: 'Style', icon: 'gear', caption: styleCaption(), fn: nextStyle }] : []),
+    ...(where === 'wrist' ? [{ label: 'Alerts', icon: 'bell', caption: watch.unread ? `${watch.unread} new` : 'all read', badge: watch.unread ? 'new' : '', fn: HOLO ? () => { noticeOpen = null; noticePage = 0; showNotices(); } : toggleNotices }] : []),
+    roomOnly({ label: 'Things', icon: 'hand', caption: 'into your hand', fn: () => openMenu(() => thingsMenu(0), 'Things') }),
     ...(weapons || state?.xp ? [{ label: 'Loadout', icon: 'sword', caption: `${weapons} weapon${weapons === 1 ? '' : 's'}${state?.xp ? ` · level ${state.xp.level}` : ''}`, fn: () => openMenu(loadoutPage, 'Loadout') }] : []),
-    { label: 'Me', icon: 'me', caption: 'outfit, hats', fn: () => openMenu(youMenu, 'Me') },
-    { label: 'Agent', icon: 'agent', caption: 'mood, voice', fn: () => openMenu(agentPage, 'Agent') },
+    // Put away, as on the panel (#4784 616): the room's loose things and what the agent wears; shown when there is any.
+    ...(hands.loose.length || state?.worn?.length ? [{ label: 'Put away', icon: 'trash', caption: 'loose things, its gear', fn: () => { hands.putAway(); clearInk(); hushThings(); if (state?.worn?.length) api('POST', '/api/wear', { prop: 'none' }).catch(() => {}); vrNote('watch', 'put away'); if (onWrist()) showWrist(); } }] : []),
+    // While an attack runs its stop is on the main menu too, one press (#4784 601).
+    ...(npcs.attack ? [{ label: 'Stop attack', icon: 'close', on: true, caption: `wave ${npcs.attack.wave} · health ${npcs.health}`, fn: () => { npcAttack(false); if (onWrist()) showWrist(); } }] : []),
+    ...(npcs.defs.size ? [roomOnly({ label: 'Enemies', icon: 'sword', caption: npcs.attack ? `attack on · ${npcs.health}` : `${npcs.defs.size} to spawn`, badge: npcs.attack ? 'on' : '', fn: () => openMenu(npcMenu, 'Enemies') })] : []),
+    roomOnly({ label: 'Me', icon: 'me', caption: 'outfit, hats', fn: () => openMenu(youMenu, 'Me') }),
+    { label: 'Agent', icon: 'agent', caption: 'size, mood, voice', fn: () => openMenu(agentPage, 'Agent') },
     { label: 'Room', icon: 'room', caption: 'sound, move', fn: () => openMenu(roomPage, 'Room') },
     { label: 'Settings', icon: 'gear', caption: 'mic, panel', fn: () => openMenu(settingsPage, 'Settings') },
     // On the watch these come on its second page: the first holds the eight most used.
     { label: 'Photos', icon: 'photo', caption: `${captures.length} kept`, fn: () => openMenu(() => capturesMenu(), 'Photos') },
-    ...(where === 'wrist' ? [{ label: 'Quick photo', icon: 'shutter', caption: 'what you see', fn: quickPhoto }] : []),
-    { label: vr?.moving ? 'Point at floor' : 'Move', icon: 'move', caption: vr?.moving ? 'then pull the trigger' : 'jump to a spot', fn: () => { vr.moving = !vr.moving; vr.lastDrawn = ''; } },
+    // On the SteamVR watch: the headset's own view (the app's screenshot), into Photos.
+    ...(vr ? [{ label: 'Chat', icon: 'talk', caption: 'messages; type to the agent', fn: () => openChatPad() }] : []),
+    ...(where === 'wrist' ? [{ label: 'Quick photo', icon: 'shutter', caption: 'what you see', fn: HOLO ? () => { headsetShot({ by: 'owner' }).then(() => watchNotice('alert', 'Photo saved to your captures')).catch((e) => report('capture_failed', e.message)); } : quickPhoto }] : []),
+    ...(HOLO ? [roomOnly({ label: 'Move', icon: 'move', caption: 'jump to a spot', fn: () => {} })] : [moveItem(),
     ...(where === 'panel' ? [{ label: 'Hide panel', fn: () => setPanel(false) }] : []),
-    { label: 'Exit VR', icon: 'exit', caption: 'back to the page', fn: () => vr.exit() },
+    { label: 'Exit VR', icon: 'exit', caption: 'back to the page', fn: () => vr.exit() }]),
   ];
 }
 function loadoutPage() {
   const x = state?.xp, items = (state?.props || []).filter((p) => p.item), worn = state?.worn || [];
   return [
     ...(x && x.enabled !== false ? [{ icon: 'level', label: `Level ${x.level}${x.rank ? ` ${x.rank}` : ''}`, caption: `${x.total} XP${x.xp_to_next_level != null ? ` · ${x.xp_to_next_level} to go` : ''}`, fn: () => {} }] : []),
-    ...items.map((p) => ({ icon: 'sword', label: propLabel(p), caption: worn.includes(p.name) ? 'the agent holds it' : p.item.class || '', fn: () => openMenu(() => weaponMenu(p), p.item.name || p.name) })),
+    ...items.map((p) => ({ icon: 'sword', image: weaponThumb(p), label: propLabel(p), caption: worn.includes(p.name) ? 'held' : '', fn: () => openMenu(() => weaponMenu(p), p.item.name || p.name) })),
     ...(items.some((p) => worn.includes(p.name)) ? [{ label: 'Agent puts all away', fn: () => api('POST', '/api/wear', { prop: 'none' }).catch((e) => report('wear', e.message)) }] : []),
     ...(hands.loose.length ? [{ label: 'Put away mine', fn: () => hands.putAway() }] : []),
-    ...(items.some((p) => p.item.serial && p.item.class !== 'melee') ? [{ icon: 'level', label: game.on ? 'End the game' : 'Scrapyard Holdout', caption: game.on ? 'the score goes to the store' : 'hold the tower', fn: () => { gameToggle().catch((e) => report('game', e.message)); watchMenuTo(null); } }] : []),
+    ...(items.some((p) => p.item.serial && p.item.class !== 'melee' && p.item.class !== 'shield') ? [{ icon: 'level', label: game.on ? 'End the game' : 'Scrapyard Holdout', caption: game.on ? 'the score goes to the store' : 'hold the tower', fn: () => { gameToggle().catch((e) => report('game', e.message)); watchMenuTo(null); } }] : []),
   ];
 }
+// What a shield lets through of a hit, by kind (1 = all of it): the store's block data when it has it (#3910 9067
+// proposal: class shield, block {retain: {melee, ballistic, blunt}}); else a riot shield stops a blow and 60% of a
+// bullet, a ballistic one both.
+function shieldBlock(p) {
+  const r = p?.item?.block?.retain || {}, num = (x, d) => (Number.isFinite(+x) && x !== null && x !== '' ? Math.max(0, Math.min(1, +x)) : d);
+  const ballistic = /ballistic/i.test(p?.item?.def || p?.name || '');
+  return { melee: num(r.melee, 0), ranged: num(r.ballistic, ballistic ? 0 : 0.4), blunt: num(r.blunt, 0) };
+}
+// A hit on you blocked by a shield you hold: the line from the enemy's chest to yours crosses the shield.
+const blockRay = new THREE.Raycaster();
+let shieldBlocks = 0;
+function ownerBlock(n) {
+  if (!renderer.xr.isPresenting || !vr) return 1;
+  const head = npcHead(), chest = head.clone().setY(head.y - 0.35);
+  const from = n.holder.localToWorld(new THREE.Vector3(0, Math.max(0.5, Number(n.def.height_m) || 1.8) * 0.6 + (n.body?.position.y || 0), 0));
+  for (const i of [0, 1]) {
+    const x = hands.held.get(vr.gripOf(i)), b = x?.node?.userData.block;
+    if (!b) continue;
+    for (const to of [chest, head]) {
+      const dir = to.clone().sub(from), far = dir.length();
+      blockRay.set(from, dir.normalize()); blockRay.far = far;
+      if (!blockRay.intersectObject(x.node, true).length) continue;
+      const keep = n.def.attack?.kind === 'ranged' ? b.ranged : b.melee;
+      shieldBlocks++;
+      vr.buzz?.(i, 0.8, 60);
+      itemSounds.play(x.prop, ['block', 'impact_metal', 'hit']);
+      vrNote('shield', `blocked ${n.def.id}: ${Math.round((1 - keep) * 100)}% stopped`);
+      return keep;
+    }
+  }
+  return 1;
+}
+window.__shieldBlocks = () => shieldBlocks;
+// A shield (store: keep_on hand left, slot hand_left; class shield once the store says so, #3910 9067).
+const isShield = (p) => p?.item?.class === 'shield' || p?.keep_on?.slot === 'hand_left' || /shield/i.test(p?.item?.def || p?.name || '');
+// Which of your hands takes a weapon from the Loadout (the owner, 2026-12-13: sword and shield, pistol and shield,
+// or a shield alone): a shield the left, a weapon the right; a hand already holding the other kind keeps it, so a
+// sword then a shield are one in each hand, never one put back for the other.
+function loadoutHand(p) {
+  const L = handIndex('left'), R = handIndex('right');
+  const holds = (i) => hands.held.get(vr.gripOf(i));
+  const shieldIn = (i) => { const x = holds(i); return !!x && isShield((state?.props || []).find((q) => q.name === x.prop)); };
+  if (isShield(p)) return holds(L) && !shieldIn(L) && (!holds(R) || shieldIn(R)) ? R : L;
+  return shieldIn(R) && !shieldIn(L) ? L : R;
+}
+window.__loadoutHand = (name) => { const p = (state?.props || []).find((q) => q.name === name); return p ? (loadoutHand(p) === handIndex('left') ? 'left' : 'right') : null; };
+window.__inMyHand = (name) => { const p = (state?.props || []).find((q) => q.name === name); if (!p) return false; const i = loadoutHand(p); spawnProp(p, i, vr.gripOf(i)); return true; };
+window.__putAwayMine = () => hands.putAway();
+// Tests: a held shield's world box (its upright and face), and its face's way against your hand's pointing.
+window.__shieldPose = () => {
+  for (const i of [0, 1]) {
+    const x = hands.held.get(vr.gripOf(i)); if (x?.node?.userData.item !== 'shield') continue;
+    const g = vr.gripOf(i), fwd = new THREE.Vector3(0, 0, -1).transformDirection(g.matrixWorld);
+    const n = new THREE.Vector3(...x.node.userData.shield.front).transformDirection(x.node.matrixWorld);
+    const head = npcHead(), toHead = head.clone().sub(new THREE.Box3().setFromObject(x.node).getCenter(new THREE.Vector3())).normalize();
+    const box = new THREE.Box3().setFromObject(x.node), size = box.getSize(new THREE.Vector3());
+    return { hand: i === handIndex('left') ? 'left' : 'right', alongArm: +Math.abs(n.dot(fwd)).toFixed(3), frontAwayFromYou: +(-n.dot(toHead)).toFixed(3), front: n.toArray().map((v) => +v.toFixed(2)), q: x.node.quaternion.toArray().map((v) => +v.toFixed(2)), parentIsGrip: x.node.parent === g, gq: g.getWorldQuaternion(new THREE.Quaternion()).toArray().map((v) => +v.toFixed(2)), hand: g.userData.hand, size: size.toArray().map((v) => +v.toFixed(2)), mid: box.getCenter(new THREE.Vector3()).toArray().map((v) => +v.toFixed(2)), grip: new THREE.Vector3().setFromMatrixPosition(g.matrixWorld).toArray().map((v) => +v.toFixed(2)) };
+  }
+  return null;
+};
+window.__heldNow = () => ['left', 'right'].map((k) => { const x = hands.held.get(vr.gripOf(handIndex(k))); return x ? x.prop || x.g.label : null; });
 function weaponMenu(p) {
-  const on = (state?.worn || []).includes(p.name), hand = vr?.lastHand === 0 ? 1 : 0;
+  const on = (state?.worn || []).includes(p.name), hand = loadoutHand(p);
   return [
-    { label: 'In my hand', fn: () => { spawnProp(p, hand, vr.gripOf(hand)); watchMenuTo(null); } },
+    { label: 'In my hand', caption: hand === handIndex('left') ? 'left hand' : 'right hand', fn: () => { spawnProp(p, hand, vr.gripOf(hand)); watchMenuTo(null); } },
     { label: on ? 'Agent puts it away' : 'Agent holds it', fn: () => api('POST', '/api/wear', { prop: p.name, off: on }).then(() => { if (onWrist()) showWrist(); }).catch((e) => report('wear', e.message)) },
     { label: 'Back', fn: () => openMenu(loadoutPage, 'Loadout') },
   ];
@@ -2631,6 +3993,7 @@ function weaponMenu(p) {
 function agentPage() {
   return [
     { label: 'Body', icon: 'agent', caption: state?.avatars?.find((a) => a.id === state.active)?.name?.replace(/ — VRM Avatar$/, '') || '', fn: () => openMenu(bodiesMenu, 'Bodies') },
+    agentSizeItem(),   // the agent's settings, not the room's (#4784 615)
     ...choiceItem('mood', 'Mood'), ...choiceItem('idle-pick', 'Standing'), ...switchItem('look', 'Look at me'),
     ...choiceItem('voice-pick', 'Voice'), ...choiceItem('voice-model', 'Talking model'),
     { label: 'Nod', fn: () => playGesture('nod') },
@@ -2652,18 +4015,61 @@ window.__floorUnder = (x, z, from = 50) => {
   return h ? +h.point.y.toFixed(3) : null;
 };
 window.__walkStep = (head, step, feet) => stageSet.walk(new THREE.Vector3(...head), new THREE.Vector3(...step), feet).toArray().map((v) => +v.toFixed(4));
+window.__standAt = (from, to) => { const r = new THREE.Raycaster(new THREE.Vector3(...from), new THREE.Vector3(...to).sub(new THREE.Vector3(...from)).normalize()); const h = stageSet.world ? standAt(stageSet.world, r) : null; return h ? h.point.toArray().map((v) => +v.toFixed(2)) : null; };
 window.__floorAt = (from, to, feet) => {
   const o = new THREE.Vector3(...from), r = new THREE.Raycaster(o, new THREE.Vector3(...to).sub(o).normalize());
   const h = stageSet.world ? floorAt(stageSet.world, r, feet) : null;
   return h ? h.point.toArray().map((v) => +v.toFixed(3)) : null;
 };
+// Move is a switch (#4784: "a toggle so that I can turn it on and then click a few times"): on, each pull of the
+// trigger at a floor takes him there, until he turns it off here.
+function moveItem() {
+  return { label: vr?.moving ? 'Move: on' : 'Move', icon: 'move', on: !!vr?.moving, caption: vr?.moving ? 'point at a floor and pull the trigger; tap to stop' : 'jump to spots you point at',
+    fn: () => { vr.moving = !vr.moving; vr.lastDrawn = ''; vrNote('vr_move', vr.moving ? 'move on' : 'move off'); } };
+}
+function roomTitle(id = state?.background) {
+  return id === 'nebula' ? 'Nebula' : (state?.sets || []).find((x) => x.id === id)?.title || stageSet.doc?.title || id || 'none';
+}
+// Every room, the one he is in first.
+function roomsPage() {
+  const ids = [...(state?.sets || []).map((x) => x.id), 'nebula'], here = state?.background;
+  return [here, ...ids.filter((x) => x !== here)].filter(Boolean).map((id) => ({ label: roomTitle(id), icon: 'room', on: id === here,
+    caption: id === here ? 'you are here' : '', fn: () => { if (id !== state.background) { vrNote('room_by_watch', `${roomTitle(id)} -> ${id}`); patch({ background: id }).catch((e) => addMsg('error', e.message)); } } }));
+}
+// The places in this room to go to: every mark with a name (a seat, a deck, a lobby, a floor), by its label.
+function ownerPlaces() {
+  const doc = stageSet.doc; if (!doc) return [];
+  const name = (m) => doc.labels?.[m.id]?.label || m.uses?.label || m.floor?.label || m.id.replace(/[-_]+/g, ' ');
+  const seen = new Set();
+  return doc.marks.filter((m) => !String(m.id).startsWith('@') && !m.place).map((m) => ({ mark: m.id, label: name(m) }))
+    .filter((p) => !seen.has(p.label) && seen.add(p.label));
+}
+// He goes there, and the agent comes to his side (a seat he takes is his; it stands by him).
+function goPlace(mark) {
+  if (roomUse?.mark === mark && roomUse.seat != null) useRoom('none');
+  takeSeat(mark); vrNote('seat', `you: ${mark} (watch)`);
+  setTimeout(() => { if (renderer.xr.isPresenting) { const r = walkToOwner(); vrNote('walk', r.note); } }, 700);
+}
+function placesPage() {
+  return ownerPlaces().map((p) => ({ label: p.label, on: ownerSeat === p.mark, fn: () => goPlace(p.mark) }));
+}
+window.__roomsPage = () => roomsPage().map((x) => ({ label: x.label, on: x.on }));
+window.__roomPage = () => roomPage().map((x) => x.label);
+window.__placesPage = () => placesPage().map((x) => ({ label: x.label, on: x.on }));
+window.__goPlace = (label) => { const p = ownerPlaces().find((x) => x.label === label || x.mark === label); if (!p) return false; goPlace(p.mark); return true; };
+window.__ground = () => ({ rig: vr?.rig?.getWorldPosition(new THREE.Vector3()).y ?? null, seat: ownerSeat, eyes: seatEyes });
 function roomPage() {
   return [
+    // The room he is in, on top (#4784: "the room menu should also list the current room at the top"), then every
+    // room to pick from and the places in this one to go to, both of you (#4784: "a set of in-map locations that I
+    // can click and go to"; "move around using the room list on the watch, but all there is is next room").
+    { label: `Here: ${roomTitle()}`, icon: 'room', caption: 'the room you are in', on: true, fn: () => openMenu(() => roomsPage(), 'Rooms') },
+    ...(state?.sets?.length ? [{ label: 'All rooms', icon: 'room', caption: `${state.sets.length + 1} to pick from`, fn: () => openMenu(() => roomsPage(), 'Rooms') }] : []),
+    ...(ownerPlaces().length ? [{ label: 'Places', icon: 'move', caption: `${ownerPlaces().length} here: both of you go`, fn: () => openMenu(() => placesPage(), 'Places') }] : []),
     ...(state?.sets?.length ? [{ label: 'Next room', icon: 'room', fn: nextRoom }] : []),
     ...(floorPlaces().length ? [{ label: 'Floors', icon: 'room', caption: 'go up or down', fn: () => openMenu(() => floorsPage(), 'Floors') }] : []),
     ...choiceItem('background', 'Background'), ...clickItem('reload-room', 'Reload room'),
-    { label: vr?.moving ? 'Point at floor' : 'Move', fn: () => { vr.moving = !vr.moving; vr.lastDrawn = ''; } },
-    ...choiceItem('vr-size', 'Size in VR'),
+    moveItem(),
     ...levelItems('amb-vol', 'Room sound'), ...switchItem('amb-mute', 'Mute room sound'),
     ...clickItem('music-toggle', 'Music: pause/play'), ...levelItems('music-vol', 'Music'),
     ...clickItem('film-toggle', 'Film: pause/play'), ...levelItems('film-vol', 'Film'),
@@ -2713,7 +4119,7 @@ window.__notices = () => vr?.projection && { title: vr.projection.title, open: v
 window.__projButtonAt = (label) => { const p = vr?.ppanel, b = vr?.pbuttons.find((x) => x.label.startsWith(label)); if (!p || !b || !p.visible) return null; const W = p.geometry.parameters.width, H = p.geometry.parameters.height, c = p.material.map.image; p.updateMatrixWorld(true); return p.localToWorld(new THREE.Vector3(((b.x + b.w / 2) / c.width - 0.5) * W, (0.5 - (b.y + b.h / 2) / c.height) * H, 0)).toArray(); };
 window.__projImage = () => vr?.pctx && vr.pctx.canvas.toDataURL('image/png');
 // A click on the watch: its HUD, or, open, closed. Each step is in the page's log, so a report of a fault has them.
-function clickWatch(how) { const open = !!vr?.wristMenu; if (open) watchMenuTo(null); else openWatchMenu(); report('watch_hud', `${open ? 'closed' : 'opened'} (${how})`); }
+function clickWatch(how) { const open = !!wr()?.wristMenu; if (open) watchMenuTo(null); else openWatchMenu(); report('watch_hud', `${open ? 'closed' : 'opened'} (${how})`); }
 function openWatchMenu() { menuSurface = 'wrist'; watchMenuTo(() => homeItems('wrist')); }
 // The agent's XP and its weapons (Bots & Borgs Items and XP v1), on the watch.
 function itemTiles() { return loadoutPage(); }
@@ -2730,6 +4136,8 @@ function noticeMenu() {
   return [...shown.map((n) => ({ label: n.text.length > 60 ? n.text.slice(0, 58) + '…' : n.text, caption: `${n.from || n.kind} · ${when(n.at)}`, badge: n.read ? '' : 'new', fn: () => {} })),
     { label: 'Mark all read', fn: () => api('POST', '/api/notices/read', {}).then(() => { for (const n of watchNotices) n.read = true; watch.unread = 0; watch.draw(true); if (onWrist()) showWrist(); }) }, back];
 }
+const WATCH_STYLES = { card: 'agent card', fan: 'holo fan', ring: 'ring', tiles: 'tiles' };
+const styleCaption = () => `${WATCH_STYLES[watchStyle()] || watchStyle()}${HOLO && holoGame.key ? ` in ${holoGame.name || 'this game'}` : ''}`;
 const WATCH_COLORS = ['#7fe3ff', '#ffffff', '#9dff8a', '#ffd166', '#ff8fb1', '#c3a6ff'];
 function watchSettingsMenu() {
   const st = watch.settings, set = (p) => api('PATCH', '/api/watch', p).then((v) => { watch.configure(v); if (onWrist()) showWrist(); }).catch((e) => report('watch', e.message));
@@ -2740,16 +4148,28 @@ function watchSettingsMenu() {
     { label: 'Always on', caption: st.wake === 'look' ? 'lights when you look' : '', on: st.wake !== 'look', fn: () => set({ wake: st.wake === 'look' ? 'always' : 'look' }) },
     { label: `Brighter (${Math.round(st.brightness * 100)}%)`, fn: () => set({ brightness: Math.min(1, st.brightness + 0.2) }) },
     { label: 'Dimmer', fn: () => set({ brightness: Math.max(0.2, st.brightness - 0.2) }) },
-    { label: `Bigger (${st.size.toFixed(1)}x)`, fn: () => set({ size: Math.min(1.6, st.size + 0.15) }) },
-    { label: 'Smaller', fn: () => set({ size: Math.max(0.7, st.size - 0.15) }) },
+    agentSizeItem(),
+    { label: `Watch bigger (${st.size.toFixed(1)}x)`, fn: () => set({ size: Math.min(1.6, st.size + 0.15) }) },
+    { label: 'Watch smaller', fn: () => set({ size: Math.max(0.7, st.size - 0.15) }) },
+    // The menu and its panels (also by dragging the menu's bottom-right corner).
+    { label: `Menu bigger (${Math.round(uiScale() * 100)}%)`, fn: () => setUiScale(uiScale() + 0.1) },
+    { label: 'Menu smaller', fn: () => setUiScale(uiScale() - 0.1) },
+    { label: 'Trim', caption: { chrome: 'chrome', black: 'black', lime: 'lime green', color: 'your colour' }[st.trim || 'chrome'], fn: () => { const k = ['chrome', 'black', 'lime', 'color']; set({ trim: k[(k.indexOf(st.trim || 'chrome') + 1) % k.length] }); } },
     { label: 'Color', caption: st.color, fn: () => set({ color: WATCH_COLORS[(WATCH_COLORS.indexOf(st.color) + 1) % WATCH_COLORS.length] }) },
+    { label: 'Style', caption: styleCaption(), fn: nextStyle },
     { label: 'Back', fn: () => openMenu(() => homeItems('wrist')) },
   ];
 }
 // An alert of the page's own (a photo saved): kept with the others.
 function watchNotice(kind, text) { api('POST', '/api/notices', { kind, text }).catch(() => {}); }
 function onNotice(e) {
-  if (e.notice) { watchNotices = [e.notice, ...watchNotices.filter((n) => n.id !== e.notice.id)].slice(0, 20); watch.unread = e.unread ?? watch.unread + 1; watch.draw(true); if (vr?.projection && !noticeOpen) showNotices(); if (onWrist()) showWrist(); }
+  if (e.notice) {
+    watchNotices = [e.notice, ...watchNotices.filter((n) => n.id !== e.notice.id)].slice(0, 20); watch.unread = e.unread ?? watch.unread + 1; watch.draw(true);
+    // Never opened by itself (the owner, 2026-12-12: "the notification panel opened on its own ... only should open
+    // when I click on it"): the count and the badge show it; a list already open takes the new one in.
+    if (vr?.projection && !noticeOpen) showNotices();
+    if (onWrist()) showWrist();
+  }
 }
 window.__watchMenu = () => openWatchMenu();
 window.__watchHud = () => { if (!vr) return null; const w = watch.root?.getWorldPosition(new THREE.Vector3()), d = (o) => w ? +o.getWorldPosition(new THREE.Vector3()).distanceTo(w).toFixed(3) : null; return { hud: vr.wpanel.visible, hudFromWatch: d(vr.wpanel), panelFromWatch: d(vr.panel), panelScale: vr.panel.scale.x, main: vrMenu ? vrMenu.items.map((x) => x.label).slice(0, 3) : null }; };
@@ -2757,10 +4177,13 @@ window.__watchWake = (look) => { const w = watch.root; if (!w) return null; w.up
   const c = new THREE.PerspectiveCamera(70, 1, 0.01, 50); c.position.copy(at).addScaledVector(n, 0.35); if (look) c.lookAt(at); else c.lookAt(at.clone().addScaledVector(n, 2)); c.updateMatrixWorld(true);
   const side = watch.settings.wrist === 'right' ? 'right' : 'left'; for (let i = 0; i < 40; i++) watch.step(ownerBody?.vrm || null, vr?.gripOf(handIndex(side)) || null, c.position.clone(), c, 0.05); return { awake: watch.awake, level: +watch.level.toFixed(2) }; };
 window.__watchObj = () => watch;
-window.__watchOpen = (label) => { const w = (vr?.wristMenu?.items || []).find((x) => x.label.startsWith(label)); if (w) menuSurface = 'wrist'; const it = w || vrMenu?.items?.find((x) => x.label.startsWith(label)); if (!it) return false; it.fn(); return true; };
-window.__wristNav = (k) => { const f = vr?.wristNav?.[k]; if (typeof f !== 'function') return false; menuSurface = 'wrist'; f(); return true; };
-window.__wristPage = () => vr && { page: vr.wPage, title: vr.wristMenu?.title || '', items: (vr.wristMenu?.items || []).map((x) => x.label), depth: wristStack.length, panelHidden: !!vr.panelHidden };
-window.__wristButtonAt = (label) => { const p = vr?.wpanel, b = vr?.wbuttons.find((x) => x.label.startsWith(label)); if (!p || !b) return null; const W = p.geometry.parameters.width, H = p.geometry.parameters.height, c = p.material.map.image; p.updateMatrixWorld(true); return p.localToWorld(new THREE.Vector3(((b.x + b.w / 2) / c.width - 0.5) * W, (0.5 - (b.y + b.h / 2) / c.height) * H, 0)).toArray(); };
+window.__watchOpen = (label) => { const sdt = vr?.sides[vr.sides.length - 1], si = (sdt?.menu?.items || []).find((x) => x.label.startsWith(label)); if (si) { si.fn(); return true; } const w = (vr?.wristMenu?.items || []).find((x) => x.label.startsWith(label)); if (w) menuSurface = 'wrist'; const it = w || vrMenu?.items?.find((x) => x.label.startsWith(label)); if (!it) return false; it.fn(); return true; };
+window.__wristNav = (k) => { if (vr?.sides.length) { const sd = vr.sides[vr.sides.length - 1]; if (k === 'home') { while (vr.sides.length) vr.removeSide(vr.sides[0]); } else if (k === 'back') { if (sd.nav?.back) sd.nav.back(); else sd.nav.close(); return true; } else if (sd.nav?.[k]) { sd.nav[k](); return true; } } const f = vr?.wristNav?.[k]; if (typeof f !== 'function') return false; menuSurface = 'wrist'; f(); return true; };
+window.__wristCards = () => vr && vr.wcardList.map((c) => ({ label: c.b.label, z: c.pos[2], ry: +c.rot[1].toFixed(2) }));
+window.__sides = () => vr && vr.sides.map((sd) => ({ title: sd.menu?.title || '', items: (sd.menu?.items || []).map((x) => x.label), at: sd.mesh.getWorldPosition(new THREE.Vector3()).toArray().map((x) => +x.toFixed(3)), held: !!sd.held }));
+window.__sideTop = () => vr?.sides[vr.sides.length - 1] || null;
+window.__wristPage = () => vr && vr.sides.length ? (() => { const sd = vr.sides[vr.sides.length - 1]; return { page: sd.page, title: sd.menu?.title || '', items: (sd.menu?.items || []).map((x) => x.label), depth: sd.stack.length + 1, panelHidden: !!vr.panelHidden, side: vr.sides.length }; })() : vr && { page: vr.wPage, title: vr.wristMenu?.title || '', items: (vr.wristMenu?.items || []).map((x) => x.label), depth: wristStack.length, panelHidden: !!vr.panelHidden };
+window.__wristButtonAt = (label, own) => { const sdt = own ? null : vr?.sides[vr.sides.length - 1], sb = sdt?.buttons.find((x) => x.label.startsWith(label)); if (sb) { const p = sdt.mesh, W = p.geometry.parameters.width, H = p.geometry.parameters.height; p.updateMatrixWorld(true); return p.localToWorld(new THREE.Vector3(((sb.x + sb.w / 2) / 560 - 0.5) * W, (0.5 - (sb.y + sb.h / 2) / 720) * H, 0)).toArray(); } const p = vr?.wpanel, b = vr?.wbuttons.find((x) => x.label.startsWith(label)); if (!p || !b) return null; const card = vr.wcards?.children.find((m) => m.userData.label === b.label); if (card) { card.updateMatrixWorld(true); return card.getWorldPosition(new THREE.Vector3()).toArray(); } const W = p.geometry.parameters.width, H = p.geometry.parameters.height, c = p.material.map.image; p.updateMatrixWorld(true); return p.localToWorld(new THREE.Vector3(((b.x + b.w / 2) / c.width - 0.5) * W, (0.5 - (b.y + b.h / 2) / c.height) * H, 0)).toArray(); };
 window.__panelButtonAt = (label) => { const p = vr?.panel, b = vr?.buttons.find((x) => x.label.startsWith(label)); if (!p || !b || !p.visible) return null; const W = p.geometry.parameters.width, H = p.geometry.parameters.height, c = p.material.map.image; p.updateMatrixWorld(true); return p.localToWorld(new THREE.Vector3(((b.x + b.w / 2) / c.width - 0.5) * W, (0.5 - (b.y + b.h / 2) / c.height) * H, 0)).toArray(); };
 window.__panelItems = () => vr && !vr.panelHidden ? vr.buttons.map((b) => b.label) : null;
 window.__wristMenu = () => vr?.wristMenu && vr.wristMenu.items.map((c) => c.label);
@@ -2770,6 +4193,9 @@ window.__dropOwnerBody = () => ownerBody?.drop();
 window.__watchShot = async () => { if (!watch.root) return null; const at = watch.root.getWorldPosition(new THREE.Vector3()), up = new THREE.Vector3(0, 1, 0).transformDirection(watch.root.matrixWorld);
   const c = new THREE.PerspectiveCamera(30, 4 / 3, 0.01, 50); c.position.copy(at).addScaledVector(up, 0.2); c.up.set(1, 0, 0).transformDirection(watch.root.matrixWorld); c.lookAt(at.clone().addScaledVector(up, 0.03)); c.updateMatrixWorld(true);
   return (await shooter.photo(c, { by: 'owner' })).meta; };
+window.__watchShot = ((shot) => async (far = 0) => { if (!far) return shot(); const at = watch.root.getWorldPosition(new THREE.Vector3()), up = new THREE.Vector3(0, 1, 0).transformDirection(watch.root.matrixWorld), along = new THREE.Vector3(1, 0, 0).transformDirection(watch.root.matrixWorld);
+  const c = new THREE.PerspectiveCamera(40, 4 / 3, 0.01, 50); c.position.copy(at).addScaledVector(up, far * 0.7).addScaledVector(new THREE.Vector3().crossVectors(along, up), far * 0.7); c.lookAt(at.clone().addScaledVector(along, 0.06)); c.updateMatrixWorld(true);
+  return (await shooter.photo(c, { by: 'owner' })).meta; })(window.__watchShot);
 window.__watchFace = () => watch.ctx && watch.ctx.canvas.toDataURL('image/png');
 window.__BoxGeo = THREE.BoxGeometry;
 window.__finderPixels = () => { const f = [...finders.values()][0]; if (!f) return null; const w = f.rt.width, h = f.rt.height, px = new Uint8Array(w * h * 4); renderer.readRenderTargetPixels(f.rt, 0, 0, w, h, px); let sum = 0, sq = 0, n = 0; for (let i = 0; i < px.length; i += 4 * 37) { const v = (px[i] + px[i + 1] + px[i + 2]) / 3; sum += v; sq += v * v; n++; } const m = sum / n; return { mean: +m.toFixed(1), spread: +Math.sqrt(sq / n - m * m).toFixed(1) }; };
@@ -2817,16 +4243,48 @@ function thingsMenu(page = 0) {
     ...(page === 0 ? [{ label: 'Photos', fn: () => openMenu(() => capturesMenu('things'), 'Photos') }, { label: 'Bodies', fn: () => openMenu(bodiesMenu, 'Bodies') }] : []),
     ...(pages > 1 && !onWrist() ? [{ label: 'More', fn: () => openMenu(() => thingsMenu((page + 1) % pages), 'Things') }] : []),
     // Put away: everything brought out, in any room and either of you holding it, and what the agent wears (#4784 175).
-    ...(hands.loose.length || state?.worn?.length ? [{ label: 'Put away', fn: () => { hands.putAway(); clearInk(); if (state?.worn?.length) api('POST', '/api/wear', { prop: 'none' }).catch(() => {}); } }] : []),
+    ...(hands.loose.length || state?.worn?.length ? [{ label: 'Put away', fn: () => { hands.putAway(); clearInk(); hushThings(); if (state?.worn?.length) api('POST', '/api/wear', { prop: 'none' }).catch(() => {}); } }] : []),
   ];
   return items;
 }
 // An item by its own name and edition ("Wayfarer Longsword #7 of ∞"); any other prop by its name.
-function propLabel(p) { return p.item ? `${p.item.name || p.name}${p.item.edition ? ` ${p.item.edition}` : ''}` : p.name.replace(/[_-]+/g, ' '); }
+// Just the thing's name (#4784 537: "AKM Rifle", not "AKM Rifle #4 of ∞").
+function propLabel(p) { return p.item?.name || p.name.replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()); }
+// A weapon's own picture for the watch (#4784 537: a sword was drawn for every gun): its model, drawn once from the
+// side on a clear background, kept per name. Blank until drawn; the watch draws again when it is.
+const weaponThumbs = new Map();
+function weaponThumb(p) {
+  if (weaponThumbs.has(p.name)) return weaponThumbs.get(p.name);
+  const cv = document.createElement('canvas'); cv.width = 0; cv.height = 0; weaponThumbs.set(p.name, cv);
+  loadModel(p.name, p.rev).then((m) => {
+    const W = 320, H = 200, obj = m.root.clone(true), sc = new THREE.Scene();
+    sc.add(new THREE.HemisphereLight(0xffffff, 0x445566, 2.2)); const d = new THREE.DirectionalLight(0xffffff, 2); d.position.set(1, 2, 3); sc.add(d);
+    sc.add(obj); obj.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(obj), size = box.getSize(new THREE.Vector3()), mid = box.getCenter(new THREE.Vector3());
+    // The longest side across the picture, seen side on.
+    const side = size.x >= size.z ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(1, 0, 0);
+    const span = Math.max(size.x, size.z, size.y * W / H) * 1.15;
+    const cam = new THREE.OrthographicCamera(-span / 2, span / 2, span / 2 * H / W, -span / 2 * H / W, 0.01, 100);
+    cam.position.copy(mid).addScaledVector(side, 5); cam.lookAt(mid); cam.updateMatrixWorld(true);
+    // Lit from where it is seen, and all round: the watch is dark, so a dark gun would vanish on it.
+    sc.add(new THREE.AmbientLight(0xffffff, 2.5)); const key = new THREE.DirectionalLight(0xffffff, 3.5); key.position.copy(cam.position).add(new THREE.Vector3(0, 2, 0)); sc.add(key);
+    const rt = new THREE.WebGLRenderTarget(W, H), was = renderer.getRenderTarget(), bg = renderer.getClearAlpha();
+    const xrOn = renderer.xr.enabled; renderer.xr.enabled = false;   // in VR it would draw through the headset's eyes: a blank picture
+    renderer.setRenderTarget(rt); renderer.setClearColor(0x000000, 0); renderer.clear(); renderer.render(sc, cam); renderer.xr.enabled = xrOn;
+    const px = new Uint8Array(W * H * 4); renderer.readRenderTargetPixels(rt, 0, 0, W, H, px);
+    renderer.setRenderTarget(was); renderer.setClearAlpha(bg); rt.dispose();
+    cv.width = W; cv.height = H; const g = cv.getContext('2d'), img = g.createImageData(W, H);
+    for (let y = 0; y < H; y++) img.data.set(px.subarray((H - 1 - y) * W * 4, (H - y) * W * 4), y * W * 4);
+    g.putImageData(img, 0, 0);
+    if (onWrist()) showWrist();
+  }).catch((e) => report('thumb', `${p.name}: ${e.message}`));
+  return cv;
+}
 function spawnProp(p, i, grip) {
   loadModel(p.name, p.rev).then((m) => {
     const obj = m.root.clone(true);
-    if (p.item) obj.userData.item = p.item.class || 'item';
+    if (p.item) obj.userData.item = isShield(p) ? 'shield' : p.item.class || 'item';
+    if (isShield(p)) obj.userData.block = shieldBlock(p);
     if (hands.spawn(i, grip, obj, propLabel(p), null, p.name) && p.item) itemSounds.play(p.name, ['draw', 'equip']);
   }).catch((e) => report('prop_failed', `${p.name}: ${e.message}`));
 }
@@ -2862,6 +4320,62 @@ window.__grabs = () => [...grabs].map(([n, h]) => ({ node: n, bone: h.frame.pare
 
 // Worn props (state.worn): a prop put on plays its put_on clip first when this agent has it, one taken off its
 // take_off clip (the clip's own placement shows the hand bringing it there or away); on a page just opened, none.
+// The backpack (#4784 695): what is in it shows on the pack (or is out of sight inside), and long hair is kept off it.
+const hairGuard = new HairGuard();
+let packSeen = null;
+// Putting a thing in the pack or taking it out (#4784 705): the pack's own move for the thing's grip class and hand
+// plays as delivered (fingers baked); the thing stays in the hand until the move's release, or in the pack until its
+// grab. No move for it here (a class the base lacks, a clip not fitted to this body): it goes at once.
+const packMoves = new Map();  // item -> { kind, from: its place on the pack while it waits to be taken }
+let packHad = null;           // the server's contents last seen: item -> place
+function packMove(kind, n, pack, base, from) {
+  const item = (state?.props || []).find((p) => p.name === n);
+  const cls = item?.stow?.clip_class, moves = pack?.pack_moves;
+  if (!cls || !moves || (moves.unsupported?.[base] || []).includes(cls)) return;
+  const side = /^left/.test(motion.props.wornAt?.(item)?.bone || '') ? 'left' : 'right';
+  const low = /crouch/.test(`${motion.clip?.name || ''} ${motion.idleName || ''}`);
+  const m = moves[kind]?.[cls]?.[low ? `crouch_${side}` : side] || moves[kind]?.[cls]?.[side];
+  const names = state?.animations || [];
+  const clip = m && (names.includes(m.clip) ? m.clip : names.includes(`bnb-${m.clip}`) ? `bnb-${m.clip}` : null);
+  if (!clip) { vrNote('backpack', `${kind} ${n}: no ${m?.clip || `${kind} move for ${cls}`} for this body, at once`); return; }
+  const at = kind === 'stow' ? m.release : m.grab;
+  const mv = { kind, from, clip };
+  packMoves.set(n, mv);
+  playGesture(clip);
+  vrNote('backpack', `${kind} ${n}: ${clip}, ${kind === 'stow' ? 'release' : 'grab'} at ${at}s`);
+  setTimeout(() => { if (packMoves.get(n) === mv) { packMoves.delete(n); packNow(); } }, Math.max(0, at) * 1000);
+}
+function packNow() {
+  if (!motion?.props) return;
+  const { pack, base, map } = stowedOf(state, state?.props, motion.props.hash, motion.props.store);
+  const worn = [...(state?.worn || [])];
+  if (pack && packHad) {
+    for (const n of map.keys()) if (!packHad.has(n) && !packMoves.has(n)) packMove('stow', n, pack, base);
+    for (const [n, at] of packHad) if (!map.has(n) && worn.includes(n) && !packMoves.has(n)) packMove('retrieve', n, pack, base, at);
+  }
+  packHad = pack ? new Map(map) : null;
+  if (!pack) packMoves.clear();
+  // While a move plays: the thing still in the hand (stow, before release) or still on the pack (retrieve, before grab).
+  const shown = new Map(map);
+  for (const [n, mv] of packMoves) {
+    if (mv.kind === 'stow') { shown.delete(n); if (!worn.includes(n)) worn.push(n); } else { shown.set(n, mv.from); const i = worn.indexOf(n); if (i >= 0) worn.splice(i, 1); }
+  }
+  motion.props.worn = worn;
+  motion.props.stowed = shown;
+  try { hairGuard.set(vrm, pack, base, motion.props.flip); } catch (e) { report('backpack', `hair collider: ${e.message}`); }
+  const seen = JSON.stringify([pack?.name || null, base || null, [...map.keys()]]);
+  if (seen !== packSeen) { packSeen = seen; if (pack) vrNote('backpack', `pack ${pack.name} (${base}): ${[...map.entries()].map(([n, at]) => `${n}@${at ? at.stowed : 'inside'}`).join(', ') || 'empty'}`); }
+}
+// Tests: where a shown prop is, and how far behind the chest along the body's facing (+: behind).
+window.__propWorld = (n) => {
+  const h = motion?.props?.held.get(n), chest = vrm?.humanoid?.getNormalizedBoneNode('chest');
+  if (!h?.frame?.visible || !chest) return null;
+  const at = (h.holder || h.frame).getWorldPosition(new THREE.Vector3()), c = chest.getWorldPosition(new THREE.Vector3());
+  const fwd = new THREE.Vector3(0, 0, motion.props.flip ? -1 : 1).applyQuaternion(chest.getWorldQuaternion(new THREE.Quaternion()));
+  return { at: at.toArray(), behind: +(-at.clone().sub(c).dot(fwd)).toFixed(3) };
+};
+window.__pack = () => ({ moving: [...packMoves].map(([n, m]) => ({ name: n, kind: m.kind, clip: m.clip })), springs: vrm?.springBoneManager?.joints?.size ?? null, stowed: [...(motion?.props?.stowed || new Map()).entries()].map(([n, at]) => ({ name: n, at })), hair: hairGuard.active,
+  shown: [...(motion?.props?.stowed || new Map()).keys()].map((n) => ({ name: n, visible: !!motion.props.held.get(n)?.frame?.visible, bone: motion.props.held.get(n)?.frame?.parent?.name || null })) });
 let wornSeen = null;
 let capturesLoaded = false;
 function wearNow() {
@@ -2869,9 +4383,12 @@ function wearNow() {
   if (!capturesLoaded) { capturesLoaded = true; capturesChanged(); }  // the page just (re)opened or the state changed: the server hears what the agent holds now
   const now = [...(state?.worn || [])];
   if (motion?.props) motion.props.worn = now;
+  packNow();
   const before = wornSeen;
   wornSeen = now;
   if (!before || !motion) return;
+  // All put away (his button, or the agent's own wear none): nothing of them keeps sounding (#4784 672).
+  if (before.length && !now.length) hushThings();
   itemSounds.wornChanged(before, now);
   const has = (c) => c && (state.animations || []).find((a) => a === c || a === `bnb-${c}`);
   const keep = (n) => (state.props || []).find((p) => p.name === n)?.keep_on || {};
@@ -2904,8 +4421,17 @@ function yawFor(at) {
   const dirs = { left: 90, right: -90, 'half left': 45, 'half right': -45, 'half-left': 45, 'half-right': -45, away: 180, downrange: 180 };
   if (a in dirs) return { yaw: dirs[a] * Math.PI / 180, label: a };
   if (/^-?\d+(\.\d+)?$/.test(a)) return { yaw: Math.max(-180, Math.min(180, +a)) * Math.PI / 180, label: `${a} degrees` };
+  if (!vrm?.scene.parent) return null;
+  // What he pointed at, by its spot id, label or node, newest first (#4784 595: "the sky" was his point, yet not a
+  // thing in the room the agent could aim at): the very point he picked.
+  const bare = (x) => String(x || '').trim().toLowerCase().replace(/^(the|a|an)\s+/, '');
+  const sp = [...laser.spots.values()].reverse().find((x) => x.id === String(at).trim() || [x.label, x.node, x.words?.split('|')[0]].some((v) => v && bare(v) === bare(a)));
+  if (sp?.point) {
+    const p = vrm.scene.parent.worldToLocal(sp.point.clone()), me = vrm.scene.position;
+    return { yaw: Math.atan2(p.x - me.x, p.z - me.z), label: sp.label || sp.node || `spot ${sp.id}` };
+  }
   const t = findThing(at);
-  if (!t || !vrm?.scene.parent) return null;
+  if (!t) return null;
   const c = new THREE.Box3().setFromObject(t.obj).getCenter(new THREE.Vector3());
   const p = vrm.scene.parent.worldToLocal(c), me = vrm.scene.position;
   return { yaw: Math.atan2(p.x - me.x, p.z - me.z), label: t.label };
@@ -2915,8 +4441,9 @@ function faceFor(at, name) {
   let want = 0;
   if (at && !/^(owner|me|you|viewer|camera|front)$/i.test(String(at).trim())) {
     const y = yawFor(at);
-    if (!y) { report('aim', `no ${JSON.stringify(at)} in this room: facing the owner`); vrNote('aim', `no ${at} here`); }
-    else { want = y.yaw; vrNote('aim', `${name} toward ${y.label}`); }
+    // Not found: the facing stays as it was (#4784 595: turning to him put the held weapon on him); the miss is told.
+    if (!y) { report('aim', `no ${JSON.stringify(at)} in this room or among his points: facing kept`); vrNote('aim', `no ${at} here`); return; }
+    want = y.yaw; vrNote('aim', `${name} toward ${y.label}`);
   } else if (!at && WEAPON_CLIP.test(name)) return;
   window.__facing = { at: at || null, yaw: +want.toFixed(3) };
   const v = vrm.scene, from = v.rotation.y, d = Math.atan2(Math.sin(want - from), Math.cos(want - from)), t0 = performance.now();
@@ -2989,7 +4516,7 @@ async function resetFor(what) {
     vrNote('reset', 'you: back where you come in');
   }
   if (what === 'room' || what === 'both') {
-    hands.putAway(); clearInk();
+    hands.putAway(); clearInk(); hushThings();
     await reloadRoom();
     vrNote('reset', 'room: put away and rebuilt');
   }
@@ -3183,6 +4710,7 @@ function connectEvents() {
     if (e.type === 'reset') resetFor(e.what);
     if (e.type === 'agent_point') agentPointAt(e.at, e.ask);
     if (e.type === 'notice') onNotice(e);
+    if (e.type === 'npc' && document.visibilityState === 'visible') { if (e.do === 'spawn') for (let i = 0; i < (e.n || 1); i++) npcSpawnSomewhere(e.id, i); else if (e.do === 'attack') npcAttack(!!e.on, false, 'agent'); }
     if (e.type === 'watch' && e.settings) watch.configure(e.settings);
     if (e.type === 'game') game.onState(e.game);
     // The agent pressed Play or End for the owner (avatar_game): only the page the owner is looking at acts on it.
@@ -3205,6 +4733,13 @@ function connectEvents() {
     if (e.type === 'give') { const r = hands.giveToOwner(e.thing || ''); vrNote('give', r ? `${r.gave}: ${r.how}` : `nothing like ${e.thing || 'that'} in hand`); window.__lastGive = r; if (r) postHeld(); }
     if (e.type === 'capture') captureFor(e);
     if (e.type === 'captures') { capturesChanged(); }
+    // The agent sets its size in VR on his ask ("make your size 1x", #4784 613).
+    if (e.type === 'vr_size' && VR_SIZES.includes(+e.size)) { setVrSize(+e.size); vrNote('vr_size', `${e.size}x (the agent)`); }
+    // The agent picked up a picture it was asked to send (#4784 605): the watch says it is on its way.
+    if (e.type === 'capture_fetched') {
+      const x = capSent.get(e.id), c = captures.find((y) => y.id === e.id);
+      if (x && !x.got) { x.got = true; vrNote('capture_send', `${c ? capName(c) : e.id} -> ${x.to}: the agent has it`); if (vrMenu) vr.lastDrawn = ''; }
+    }
     if (e.type === 'seat_guest' && !RENDER) {
       const g = meeting.member(e.who) || meeting.members.find((x) => !x.own && x.agent?.toLowerCase() === String(e.who || '').toLowerCase());
       if (!g) report('seat_guest', `${e.who}: not in a meeting here`);
@@ -3212,14 +4747,28 @@ function connectEvents() {
       else if (stageSet.doc?.marks.find((x) => x.id === e.mark)?.floor) meeting.putOn(g, e.mark).then((ok) => report('seat_guest', `${g.name}: ${ok ? 'on' : 'not on'} ${e.mark}`));
       else seatMember(g, e.mark || 'any').then((r) => report('seat_guest', `${g.name}: ${r}`));
     }
-    if (e.type === 'seat_owner' && !RENDER) {
+    if (e.type === 'seat_owner' && !RENDER && !HOLO) {
       // The agent seats the owner (#4784 299): his own sit-at; never the seat the agent's body is on.
-      const m = e.mark === 'none' ? null : e.mark;
-      if (m && roomUse?.mark === m) report('seat_owner', `${m}: the agent is sitting there`);
+      let m = e.mark === 'none' ? null : e.mark;
+      // A named place: its mark first (a room mark at it, when there is one).
+      if (m && String(m).startsWith('@place:')) { const pm = placeMark(m.slice(7)); if (pm && !pm.place) m = pm.id; }
+      // A seat the agent is in stays its own; a place to stand is shared: he goes there and it steps to his side
+      // (#4784 631: "the office building" was refused while the agent stood in its lobby).
+      if (m && roomUse?.mark === m && roomUse.seat != null) report('seat_owner', `${m}: the agent is sitting there`);
       else if (m && !stageSet.spotOf(m)) report('seat_owner', `${m}: not in this room`);
-      else { takeSeat(m); vrNote('seat', m ? `you: ${m}` : 'you: standing'); }
+      else { takeSeat(m); vrNote('seat', m ? `you: ${m}` : 'you: standing'); if (m) setTimeout(besideIfOnHim, 400); }
     }
-    if (e.type === 'use' && !RENDER) { if (!useRoom(e.mark)) report('room_use', `${e.mark}: not here, or its clip is missing`); }
+    // To him (#4784 597): only the page he is in VR on answers (the SteamVR watch's page, or one left open on a screen,
+    // knows nothing of where he stands and stays quiet), and says what happened, for the agent's answer.
+    if (e.type === 'use' && !RENDER && !HOLO && /^@owner/.test(e.mark || '')) {
+      if (renderer.xr.isPresenting) {
+        const side = e.mark === '@owner' ? undefined : e.mark.slice(7), r = walkToOwner(side);
+        vrNote('walk', r.note);
+        if (e.ask) api('POST', '/api/use-ack', { ask: e.ask, ok: r.ok, note: r.note }).catch(() => {});
+      }
+      return;
+    }
+    if (e.type === 'use' && !RENDER && !HOLO) { if (!useRoom(e.mark)) report('room_use', `${e.mark}: not here, or its clip is missing`); }
   };
 }
 
@@ -3806,7 +5355,8 @@ function lensCam() {
 window.__lens = () => ({ wanted: lensWanted, found: !!lensCam() });
 
 const WEAPON_CLIP = /^(weapon-.+-(?:standing|crouching|prone|walking-aim))-[\w-]+$/;
-const WEAPON_ONCE = /^weapon-.*-(fire|auto|reload|draw|holster|fire_start|fire_end|strike[\w-]*|slash[\w-]*|block)$/;
+// Blunt and shield moves too (#4784 703: light_swing, heavy_swing, jab, attack, block-in/out/attack).
+const WEAPON_ONCE = /^weapon-.*-(fire|auto|reload|draw|holster|fire_start|fire_end|strike[\w-]*|slash[\w-]*|block|(?:light|heavy)_(?:swing|slash|strike)|jab|thrust|attack|block-attack|block-in|block-out)$/;
 
 // A video's whole sound, mixed here: its spoken line from the move's start (0.3 s in) and every item sound at its time,
 // through a limiter so a shot over the voice never clips; sent as a WAV the server lays under the video.
@@ -4009,12 +5559,35 @@ async function start() {
     if (added && await otherTab()) { park(added); return; }
   }
   if (!status.voice) { $('talk').disabled = true; $('talk').title = 'Voice is off on this server'; }
+  if (!HOLO) offerWatch();
   await refresh();
   const { lines } = await api('GET', '/api/chat');
   $('log').replaceChildren();
   lines.forEach((l) => addMsg(l.role, l.text));
   connectEvents();
   loadMeetGuests();
+}
+
+// The VR watch app asking to pair (it opened ?watchpair=<its port> in this browser): one press of Add, and it gets
+// its own sign-in by a link back to it on this PC. Kept across the login in this tab.
+const WATCH = 'avatarx.watchPair';
+{
+  const q = new URLSearchParams(location.search), w = Number(q.get('watchpair'));
+  if (w > 1023 && w < 65536) {
+    sessionStorage.setItem(WATCH, String(w));
+    q.delete('watchpair');
+    history.replaceState(null, '', location.pathname + (q.toString() ? `?${q}` : '') + location.hash);
+  }
+}
+async function offerWatch() {
+  const port = Number(sessionStorage.getItem(WATCH));
+  if (!port) return;
+  sessionStorage.removeItem(WATCH);
+  if (!confirm(`Add the VR watch on this PC?\n\nIt takes ${status.agent} into your SteamVR games: on your wrist, and beside you as a hologram.`)) return;
+  try {
+    const v = await api('POST', '/api/watch/pair', { port, page: location.origin });
+    location.href = v.link;
+  } catch (e) { alert(`The watch could not be added: ${e.message}`); }
 }
 
 // A meeting invite opened as a link (#meet=…): taken out of the address at once (history, bookmarks), kept for this
@@ -4097,9 +5670,11 @@ vr = new VR({
   onGrab: (i, grip, ray) => hands.grab(i, grip, ray),
   onRelease: (i, grip) => hands.release(grip),
   onUse: (i, grip, on) => hands.use(grip, on),
-  // A store weapon in that hand: A/X reloads it, B/Y turns its fire selector (safe, auto, semi), told on the wrist.
+  // A store weapon in that hand: A/X reloads it, B/Y turns its fire selector (safe, auto, semi), told on the wrist;
+  // anything else, A/X leaves it hanging in the air where it is.
   onButton: (i, b) => {
     const o = hands.held.get(vr.gripOf(i))?.node;
+    if (o && !wfx.of(o) && b === 'a') { if (hands.park(vr.gripOf(i))) { vrNote('hands', 'parked in the air'); vr.buzz?.(i, 0.3, 20); postHeld?.(); } return; }
     if (!o || !wfx.of(o)) return;
     if (b === 'a') { wfx.reload(o); vrNote('weapon', 'reload'); }
     else { const m = wfx.cycleMode(o); if (m) { vrNote('weapon', `mode ${m}`); vr.buzz?.(i, 0.3, 20); } }
@@ -4124,7 +5699,7 @@ vr = new VR({
   doorstep: () => stageSet.doorstep(),
   around: () => stageSet.group,
   // Standing or talking it turns; in a move, on a chair, the floor or the pole it stays as the clip has it.
-  mayTurn: () => !meeting.on && !game.on && !!motion && !motion.clip && !motion.gesture && !/sit|seat|chair|floor|kneel|lie|lying|pole/.test(`${motion.idleName || ''} ${motion.talking ? motion.talkName || '' : ''}`),
+  mayTurn: () => !walking && !meeting.on && !game.on && !!motion && !motion.clip && !motion.gesture && !/sit|seat|chair|floor|kneel|lie|lying|pole/.test(`${motion.idleName || ''} ${motion.talking ? motion.talkName || '' : ''}`),
   body: () => {
     const n = vrm?.humanoid?.getNormalizedBoneNode('head');
     if (!n) return null;
@@ -4296,7 +5871,11 @@ function fitToViewer(head) {
   if (!vrm) return;
   let s = 1;
   if (renderer.xr.isPresenting && head) {
-    viewerEyes = Math.max(viewerEyes, Math.min(2.2, head.y));
+    // His height above his own floor (the headset's tracked floor, the rig), not above the agent's: put on an upper
+    // floor or a roof, the room's height under him made him "taller" for the rest of the visit and the agent with him
+    // (#4784 633: "it seems like you're a little bigger than 1x").
+    const rig = vr?.rig, own = rig ? rig.worldToLocal(head.clone()).y * (rig.getWorldScale(new THREE.Vector3()).y || 1) : head.y;
+    viewerEyes = Math.max(viewerEyes, Math.min(2.2, own));
     const eyes = viewerEyes >= 1.3 ? viewerEyes : 1.6;
     if (sizedRest?.v !== vrm) sizedRest = { v: vrm, h: meeting.restHeight(vrm) || 1.45 };
     // The head bone sits a little below the eyes: put the avatar's eyes at yours.
@@ -4331,6 +5910,7 @@ async function loadOwnerBody() {
   try { await ownerBody.load(a ? id : '', `/api/avatars/${id}/file`, a?.look); await warmUp(ownerBody.vrm?.scene); } catch (err) { addMsg('error', `Your body did not load: ${err.message}`); }
 }
 window.__warmUp = warmUp;
+stageSet.warm = warmUp;
 let meetGuests = [];
 const meeting = new Meeting({
   scene, renderer, camera, api, addMsg, report,
@@ -4541,3 +6121,17 @@ $('game').addEventListener('click', () => gameToggle().catch((e) => report('game
 fillVroidLinks();
 renderer.setAnimationLoop(animate);
 start().catch((err) => { document.body.append(err.message); });
+window.__vrUi = () => ({ ui: vr?.uiScale, wrist: vr?.wpanel.scale.x, sides: (vr?.sides || []).map((sd) => sd.mesh.scale.x) });
+window.__setUi = (s) => setUiScale(s);
+// The way the body as drawn faces (from its shoulders, after the clip has posed it), in the room (#4784 608).
+window.__agentBodyFacing = () => { const w = stageSet.world, h = vrm?.humanoid; if (!w || !h) return null; vrm.scene.updateMatrixWorld(true); w.updateMatrixWorld(true);
+  const L = h.getRawBoneNode('leftUpperArm')?.getWorldPosition(new THREE.Vector3()), R = h.getRawBoneNode('rightUpperArm')?.getWorldPosition(new THREE.Vector3()); if (!L || !R) return null;
+  const inv = new THREE.Matrix4().copy(w.matrixWorld).invert(); L.applyMatrix4(inv); R.applyMatrix4(inv);
+  const f = new THREE.Vector3(0, 1, 0).cross(R.sub(L)); f.y = 0; f.normalize(); return [+f.x.toFixed(3), +f.z.toFixed(3)]; };
+window.__agentFacingRoom = () => { const w = stageSet.world; if (!w || !vrm) return null; w.updateMatrixWorld(true); const d = vrm.scene.getWorldDirection(new THREE.Vector3()).transformDirection(new THREE.Matrix4().copy(w.matrixWorld).invert()); return [d.x, d.z]; };
+window.__npcMenuDo = (label) => { const it = npcMenu().find((x) => x.label === label); if (!it) return false; it.fn(); return true; }; window.__npcMenuLabels = () => npcMenu().map((x) => x.label + (x.caption ? ' | ' + x.caption : ''));
+window.__gauntlet = () => { const g = watch.gauntlet; if (!g || !watch.face) return { loaded: false }; g.updateMatrixWorld(true); const d = g.getObjectByName('display'), f = watch.face.getWorldPosition(new THREE.Vector3()); const b = new THREE.Box3().setFromObject(g), sz = b.getSize(new THREE.Vector3()); return { loaded: true, shown: g.visible && watch.root.visible, band: watch.band.some((x) => x.visible), gap: d ? +d.getWorldPosition(new THREE.Vector3()).distanceTo(f).toFixed(4) : null, long: +Math.max(sz.x, sz.y, sz.z).toFixed(3) }; };
+window.__watchSet = (p) => api('PATCH', '/api/watch', p).then((v) => { watch.configure(v); return true; });
+window.__device = () => { const v = watch.device; if (!v) return { loaded: false }; const a = watch.accents?.[0]; return { loaded: true, shown: v.visible && watch.root.visible, screen: !!watch.screen?.visible, partner: !!watch.partner?.visible && !!watch.partner.parent, band: watch.band.some((x) => x.visible), trim: watch.settings.trim, accent: a ? [a.color.r, a.color.g, a.color.b].map((x) => +x.toFixed(2)) : null }; };
+window.__openAlert = () => { noticeOpen = watchNotices[0]?.id ?? null; showNotices(); return noticeOpen; };
+window.__aimTest = (label, x, y, z) => { laser.spots.set('t1', { id: 't1', label, node: 'sky', point: new THREE.Vector3(x, y, z) }); const before = vrm.scene.rotation.y; faceFor('nothing-here', 'weapon-x-standing-fire'); const kept = Math.abs(vrm.scene.rotation.y - before) < 1e-6; faceFor('sky', 'weapon-x-standing-fire'); return { kept, facing: window.__facing }; };

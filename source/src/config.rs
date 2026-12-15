@@ -107,13 +107,16 @@ impl Default for Config {
 
 /// The page's Content-Security-Policy: everything from this server, plus OpenAI (the voice) and the puppet store
 /// (https for its rig, wss for its pose stream). An origin that is not a plain scheme://host[:port] is left out.
+/// The VR watch app's own port on the owner's PC (avatarx-watch): its hidden hologram page sends it frames there.
+pub const WATCH_PORT: u16 = 8799;
+
 pub fn csp(puppet_origin: &str) -> String {
     let o = puppet_origin.trim().trim_end_matches('/');
     let ok = (o.starts_with("https://") || o.starts_with("http://"))
         && o.split('/').nth(2).is_some_and(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_alphanumeric() || ".-:".contains(c)))
         && o.matches('/').count() == 2;
     let extra = if ok { format!(" {o} {}", o.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1)) } else { String::new() };
-    format!("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: https:; connect-src 'self' blob: data: https://api.openai.com{extra}; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+    format!("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob: https:; connect-src 'self' blob: data: https://api.openai.com http://127.0.0.1:{WATCH_PORT}{extra}; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 }
 
 pub fn config_path() -> Result<PathBuf, String> {
@@ -199,11 +202,11 @@ mod tests {
     #[test]
     fn the_page_may_reach_only_its_own_server_the_voice_and_the_puppet_store() {
         let c = csp("https://botsandborgs.com");
-        assert!(c.contains("connect-src 'self' blob: data: https://api.openai.com https://botsandborgs.com wss://botsandborgs.com;"), "{c}");
+        assert!(c.contains("connect-src 'self' blob: data: https://api.openai.com http://127.0.0.1:8799 https://botsandborgs.com wss://botsandborgs.com;"), "{c}");
         assert!(c.contains("script-src 'self';"), "{c}");
         assert!(csp("http://127.0.0.1:9").contains(" http://127.0.0.1:9 ws://127.0.0.1:9;"));
         for bad in ["", "botsandborgs.com", "https://x.com/path", "https://a.com; script-src *", "javascript:alert(1)"] {
-            assert!(csp(bad).contains("https://api.openai.com; worker-src"), "{bad}: {}", csp(bad));
+            assert!(csp(bad).contains("https://api.openai.com http://127.0.0.1:8799; worker-src"), "{bad}: {}", csp(bad));
         }
     }
 }

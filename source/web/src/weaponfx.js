@@ -171,9 +171,24 @@ export class WeaponFx {
 
   release(obj, wd, s) {
     this.firing.delete(obj);
+    if (s.loopH) { s.loopH.stop(); s.loopH = null; }
     const fc = wd.w.fire_control || {};
     if (fc.spin) this.h.items.play(wd.prop, [fc.sound_cycle?.end || 'spin_down']);
     if (wd.w.projectile?.kind === 'flame_stream') this.flameOff(obj);
+  }
+
+  // The point a held thing is aimed at now (world), kept for its rounds for a moment; null to stop.
+  aimAt(obj, point) {
+    const wd = this.of(obj);
+    if (!wd) return;
+    const s = this.st(obj, wd);
+    s.aimAt = point ? point.clone() : null; s.aimAtT = performance.now();
+  }
+
+  // Every held trigger let go and every stream put out (putting things away, #4784 672).
+  releaseAll() {
+    for (const obj of [...this.firing]) { const wd = this.of(obj), s = wd && this.state.get(obj); if (s) { if (s.held) this.release(obj, wd, s); if (s.loopH) { s.loopH.stop(); s.loopH = null; } s.held = false; s.pressed = false; } if (s?.lit) this.flameOff(obj); }
+    this.firing.clear();
   }
 
   // The selector: the next mode in its order (safe, auto, semi...), with its click.
@@ -202,6 +217,9 @@ export class WeaponFx {
     if (!wd) return false;
     const s = this.st(obj, wd);
     if (s.reloading > 0) return true;
+    // Watched, so its reload time runs out and the magazine fills: a gun fired a round a press (the agent's pistol)
+    // was never in the held-trigger list, and its reload never ended (#4784 676: left slide back and empty).
+    (this.watched ||= new Set()).add(obj);
     const fuel = wd.w.fuel;
     // In a game the store's reload time and magazine rule (a shot sooner would not count).
     s.reloading = this.h.reloadTime?.(wd) ?? (fuel ? num(fuel.reload_s, 4) : wd.w.projectile?.kind === 'rocket' ? 2.6 : 1.8);
@@ -227,9 +245,15 @@ export class WeaponFx {
     const muzzle = this.socket(wd, 'muzzle') || muzzleOf(wd.root);
     if (!muzzle) return false;
     const at = muzzle.getWorldPosition(new THREE.Vector3());
-    const dir = aimOf(muzzle, wd.root);
+    // Aimed at something (the agent at an enemy): the round goes from the muzzle to it, where its hit is scored. Along
+    // the barrel it went into the ground when a clip held the gun low (#4784 673: "you're shooting into the ground ...
+    // but the NPC in front of you still died").
+    const aim = s.aimAt && performance.now() - s.aimAtT < 600 ? s.aimAt : null;
+    const dir = aim && aim.distanceTo(at) > 0.3 ? aim.clone().sub(at).normalize() : aimOf(muzzle, wd.root);
     s.rounds = Math.max(0, s.rounds - 1); s.n++;
     this.shots++;
+    const barrel = aimOf(muzzle, wd.root);
+    this.lastShot = { at: at.toArray().map((v) => +v.toFixed(3)), dir: dir.toArray().map((v) => +v.toFixed(3)), aimed: !!aim, off_deg: +(barrel.angleTo(dir) * 180 / Math.PI).toFixed(1), yaw_off_deg: +((Math.atan2(dir.x, dir.z) - Math.atan2(barrel.x, barrel.z) + 9 * Math.PI) % (2 * Math.PI) * 180 / Math.PI - 180).toFixed(1), pitch_off_deg: +((Math.asin(dir.y) - Math.asin(Math.max(-1, Math.min(1, barrel.y)))) * 180 / Math.PI).toFixed(1) };
     // A game listening (game.js): the round in its terms; what it hands back rides with a rocket to its blast.
     const tok = this.h.onShot?.(obj, wd, at, dir) || null;
     const p = w.projectile || {};
@@ -243,7 +267,7 @@ export class WeaponFx {
     this.flash(wd, muzzle, w.muzzle_flash);
     if (w.casing) this.casing(wd, w.casing);
     this.kick(obj, wd, s);
-    this.h.items.fired(obj);
+    this.h.items.fired(obj, !!s.loopH);
     this.h.fx.fired++;
     if (p.kind === 'rocket' && p.hide_loaded_on_fire) { const l = findNode(wd.root, new RegExp(p.loaded_node || 'loaded', 'i')); if (l) l.visible = false; }
     if (w.backblast) this.backblast(wd, w.backblast);
@@ -277,9 +301,16 @@ export class WeaponFx {
     const g = this.spawn(wd, c.glb, () => new THREE.Mesh(new THREE.CylinderGeometry(0.005, 0.005, 0.03, 6), new THREE.MeshStandardMaterial({ color: 0xc9a14a, metalness: 0.8, roughness: 0.3 })));
     from.getWorldPosition(g.position);
     const q = (c.space === 'weapon-local' ? wd.root : from).getWorldQuaternion(new THREE.Quaternion());
-    const d = new THREE.Vector3(...(Array.isArray(c.direction) ? c.direction : [1, 0.6, 0])).normalize().applyQuaternion(q);
-    const v = d.multiplyScalar(num(c.velocity_mps, 3) * (0.85 + Math.random() * 0.3));
-    this.casings.push({ obj: g, v, spin: new THREE.Vector3(Math.random() * 20, Math.random() * 20, 0), t: 0, life: 6, rest: g.position.y - 3 });
+    // The store's own throw (initial_velocity_mps, in the weapon's space), else a direction and a speed.
+    const iv = Array.isArray(c.initial_velocity_mps) && c.initial_velocity_mps.length === 3 ? new THREE.Vector3(...c.initial_velocity_mps.map((x) => num(x, 0))) : null;
+    const d = iv ? iv.applyQuaternion(q) : new THREE.Vector3(...(Array.isArray(c.direction) ? c.direction : [1, 0.6, 0])).normalize().applyQuaternion(q).multiplyScalar(num(c.velocity_mps, 3));
+    const v = d.multiplyScalar(0.85 + Math.random() * 0.3);
+    const gv = Array.isArray(c.gravity_mps2) && c.gravity_mps2.length === 3 ? new THREE.Vector3(...c.gravity_mps2.map((x) => num(x, 0))) : new THREE.Vector3(0, -GRAVITY, 0);
+    // Where it lands: the room's ground under it, found once (#4784 725: they all stopped at the page's zero height,
+    // which in a room on a slope or with the floor below it is mid-air, and hung there); none found, it falls on and
+    // is gone at the end of its life.
+    const floor = this.h.groundBelow?.(g.position) ?? null;
+    this.casings.push({ obj: g, v, g: gv, floor, spin: new THREE.Vector3(Math.random() * 20, Math.random() * 20, 0), t: 0, life: Math.min(num(c.lifetime_s, 6), 10) });
     while (this.casings.length > MAX_CASINGS) { const o = this.casings.shift(); this.layer.remove(o.obj); }
   }
 
@@ -288,7 +319,19 @@ export class WeaponFx {
     if (!r) return;
     s.yaw = r.yaw_policy === 'alternating-per-shot' ? -s.yaw : (Math.random() < 0.5 ? -1 : 1);
     const m = num(wd.item.stats?.recoil_mult, 1);
-    s.kick = { pitch: THREE.MathUtils.degToRad(num(r.pitch_deg, 1)) * m, yaw: THREE.MathUtils.degToRad(num(r.yaw_deg, 0)) * s.yaw * m, rec: Math.max(0.02, num(r.recovery_s, 0.1)), t: 0 };
+    // With the muzzle's climb, a short push back along the barrel (#4784 681: "recoil on the weapons on the model
+    // during shots. Just a little bit, not too much, so it looks real"): about 6 mm a degree of the store's pitch
+    // (a pistol's 2.5 deg: 1.5 cm), the gun alone, never the arm; back where it was by the end of the recovery.
+    const muzzle = this.socket(wd, 'muzzle') || muzzleOf(wd.root);
+    let back = null;
+    if (muzzle && obj.parent) {
+      const fw = aimOf(muzzle, wd.root).clone().negate();
+      const inv = obj.parent.getWorldQuaternion(new THREE.Quaternion()).invert();
+      back = fw.applyQuaternion(inv).normalize().multiplyScalar(Math.min(0.03, 0.006 * num(r.pitch_deg, 1) * m) / (obj.parent.getWorldScale(new THREE.Vector3()).x || 1));
+    }
+    if (s.kick?.back) obj.position.sub(s.kick.back.clone().multiplyScalar(s.kick.at || 0));   // a shot before the last settled
+    s.kick = { pitch: THREE.MathUtils.degToRad(num(r.pitch_deg, 1)) * m, yaw: THREE.MathUtils.degToRad(num(r.yaw_deg, 0)) * s.yaw * m, rec: Math.max(0.02, num(r.recovery_s, 0.1)), t: 0, back, at: 0 };
+    this.kicks = (this.kicks || 0) + 1;
     this.recoils.add(obj);
     this.h.buzz?.(obj);
   }
@@ -422,11 +465,13 @@ export class WeaponFx {
     for (const obj of [...this.firing]) {
       const wd = this.of(obj);
       const s = wd && this.state.get(obj);
-      if (!wd || !s?.held || !obj.parent) { this.firing.delete(obj); if (s?.lit) this.flameOff(obj); continue; }
+      if (!wd || !s?.held || !obj.parent) { this.firing.delete(obj); if (s?.loopH) { s.loopH.stop(); s.loopH = null; } if (s?.lit) this.flameOff(obj); continue; }
       if (wd.w.projectile?.kind === 'flame_stream') { this.flameTick(obj, wd, s, dt); continue; }
       const fc = wd.w.fire_control || {};
       if (fc.spin) {
         s.spin = Math.min(1, s.spin + dt / Math.max(0.05, num(fc.spin.up_s, 0.6)));
+        // At speed: its rapid fire, one sound looping, not a report a round (#4784 690, the store's sound_cycle.loop).
+        if (s.spin >= 1 && !s.loopH && s.rounds > 0) s.loopH = this.h.items.loop?.(wd.prop, [fc.sound_cycle?.loop || 'fire_loop', 'fire_loop', 'spin_loop']) || null;
         if (fc.spin.fire_only_at_full_speed && s.spin < 1) continue;
       }
       const rps = num(fc.modes?.[s.mode]?.rounds_per_second, num(wd.w.rate, 8));
@@ -446,7 +491,8 @@ export class WeaponFx {
       const f = (x) => (x < 0.15 ? x / 0.15 : Math.max(0, 1 - (x - 0.15) / 0.85));
       const d = f(Math.min(1, k.t / k.rec)) - f(Math.min(1, was));
       obj.rotateX(-k.pitch * d); obj.rotateY(k.yaw * d);
-      if (k.t >= k.rec) { s.kick = null; this.recoils.delete(obj); }
+      if (k.back) { obj.position.addScaledVector(k.back, d); k.at += d; this.kickPeak = Math.max(this.kickPeak || 0, k.at * k.back.length()); }
+      if (k.t >= k.rec) { if (k.back && Math.abs(k.at) > 1e-6) obj.position.addScaledVector(k.back, -k.at); s.kick = null; this.recoils.delete(obj); }
     }
     this.tickSpin(dt);
     for (const obj of this.reloadingList()) {
@@ -500,11 +546,10 @@ export class WeaponFx {
     for (const c of this.casings) {
       c.t += dt;
       if (!c.resting) {
-        c.v.y -= GRAVITY * dt;
+        c.v.addScaledVector(c.g, dt);
         c.obj.position.addScaledVector(c.v, dt);
         c.obj.rotation.x += c.spin.x * dt; c.obj.rotation.y += c.spin.y * dt;
-        const floor = this.h.floorAt?.(c.obj.position) ?? 0;
-        if (c.obj.position.y <= floor + 0.005) { c.obj.position.y = floor + 0.005; c.resting = true; }
+        if (c.floor !== null && c.obj.position.y <= c.floor + 0.005) { c.obj.position.y = c.floor + 0.005; c.resting = true; }
       }
     }
     for (const c of this.casings) if (c.t > c.life) this.layer.remove(c.obj);
@@ -550,6 +595,6 @@ export class WeaponFx {
 
   snapshot() {
     return { shots: this.shots, tracers: this.tracers, impacts: this.impacts.slice(-10), decals: this.decals.length, casings: this.casings.length,
-      live: this.live.length, explosions: this.explosions, flames: this.flames, firing: this.firing.size };
+      live: this.live.length, explosions: this.explosions, flames: this.flames, firing: this.firing.size, lastShot: this.lastShot || null, kicks: this.kicks || 0, kickPeak: +(this.kickPeak || 0).toFixed(4) };
   }
 }

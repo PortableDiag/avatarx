@@ -196,6 +196,16 @@ def avatar_set(args: dict, **kw) -> str:
     if not _owner_turn(kw.get("turn_id", "")):
         return REFUSED
     patch = {k: args[k] for k in ("active", "background", "zoom", "look_at_you", "mood", "speak_replies", "voice", "idle", "roles") if k in args}
+    # A place inside the room you are in is walked to, not a map change (#4784 620: "you keep thinking that they're
+    # other maps"): the living room, the basement, the office roof of the Farmhouse.
+    inside = _inside_place(str(patch.get("background") or "")) if patch.get("background") else None
+    if inside:
+        went = _call("POST", "/agent/v1/use", {"mark": inside["thing"]})
+        rest = {k: v for k, v in patch.items() if k != "background"}
+        if rest:
+            _call("PATCH", "/agent/v1/state", rest)
+        return json.dumps({"went": inside["thing"], "room": inside["room"], "page": _json_or(went),
+                           "note": "that is a place inside the room you are in: you walked there and the room stayed. avatar_use is the tool for places inside a room."})
     reload = args.get("reload_room") is True
     if not patch and not reload:
         return json.dumps({"error": "nothing to change"})
@@ -203,6 +213,49 @@ def avatar_set(args: dict, **kw) -> str:
     if reload:
         return json.dumps({**({"set": json.loads(out)} if out and out.startswith("{") else {}), **_reload_room()})
     return out
+
+
+def _json_or(s):
+    try:
+        return json.loads(s)
+    except (TypeError, ValueError):
+        return s
+
+
+def _words(x: str) -> str:
+    """A place name as plain words to compare: lower case, no 'stand on' / 'go to', no 'the' or 'of'."""
+    x = re.sub(r"[^a-z0-9]+", " ", str(x).lower()).strip()
+    x = re.sub(r"^(stand on|go to)\s+", "", x)
+    return " ".join(w for w in x.split() if w not in ("the", "of", "a"))
+
+
+def _inside_place(name: str):
+    """A name that is one of the current room's own places (a mark, a floor, a named place) and not another set:
+    {thing, room}. An exact place of this room wins even over a set of the same name; a near one only when no set
+    is named exactly."""
+    want = _words(name)
+    if not want:
+        return None
+    try:
+        here = json.loads(avatar_use({}))
+        st = json.loads(_call("GET", "/agent/v1/state"))
+    except (ValueError, TypeError):
+        return None
+    things = [t for t in here.get("things") or [] if isinstance(t, dict) and t.get("thing")]
+    exact = next((t for t in things if _words(t["thing"]) == want), None)
+    if exact:
+        return {"thing": exact["thing"].removeprefix("stand on ").removeprefix("go to "), "room": here.get("room")}
+    if st.get("background") and want in (_words(st["background"]), _words(here.get("room") or "")):
+        return None   # the room itself
+    sets = [x for x in st.get("sets") or [] if isinstance(x, dict)]
+    if any(want in (_words(x.get("id") or ""), _words(x.get("title") or "")) for x in sets) or want in [_words(b) for b in st.get("backgrounds") or [] if isinstance(b, str)]:
+        return None   # another map, named
+    # Near: all the words of one in the other, never on a word every room has (#4784 623: "the power room" walked to
+    # the living room on "room"; room, floor or area alone matches nothing).
+    common = {"room", "floor", "area", "place", "inside", "here", "there", "spot", "level"}
+    ww = set(want.split()) - common
+    near = next((t for t in things if ww and (ww <= set(_words(t["thing"]).split()) or (set(_words(t["thing"]).split()) - common) and set(_words(t["thing"]).split()) - common <= ww)), None)
+    return {"thing": near["thing"].removeprefix("stand on ").removeprefix("go to "), "room": here.get("room")} if near else None
 
 
 def _reload_room() -> dict:
@@ -269,6 +322,10 @@ def avatar_use(args: dict, **kw) -> str:
         # A set's floors (storeys inside its buildings): thing = the floor's name sends you there, who=owner sends him.
         uses += [{"thing": "go to " + (f"{f['building']}, {f['label']}" if f.get("building") else f.get("label", "")), "mark": f.get("id"), "clip": None, "have_clip": True}
                  for f in (doc or {}).get("floors") or [] if isinstance(f, dict) and f.get("id")]
+        # The places the room names with no mark of their own, that the open page found a body can stand by
+        # (#4784 596): thing = the place walks you there (who=owner takes him).
+        uses += [{"thing": "go to " + (pl.get("label") or pl.get("node")), "mark": "@place:" + pl.get("node", ""), "clip": None, "have_clip": True}
+                 for pl in st.get("places") or [] if isinstance(pl, dict) and pl.get("node")]
         return json.dumps({"room": (doc or {}).get("title") or None, "things": uses,
                            "how": "avatar_use thing=<one of them> goes there and uses it; thing=none stands up. One whose clip you lack is not offered."})
     if not _owner_turn(kw.get("turn_id", "")):
@@ -294,6 +351,19 @@ def avatar_wear(args: dict, **kw) -> str:
     if args.get("off"):
         body["off"] = True
     return _call("POST", "/agent/v1/wear", body)
+
+
+def avatar_backpack(args: dict, **kw) -> str:
+    """Your backpack (#4784 695): list what is in it, stow a worn item in it, or take one out into your hand."""
+    action = str(args.get("action") or "list").strip()
+    body = {"action": action}
+    if action != "list":
+        if not _owner_turn(kw.get("turn_id", "")):
+            return REFUSED
+        body["item"] = str(args.get("item") or "").strip()
+        if args.get("point"):
+            body["point"] = str(args["point"]).strip()
+    return _call("POST", "/agent/v1/backpack", body)
 
 
 def avatar_game(args: dict, **kw) -> str:
@@ -824,7 +894,7 @@ SET = {
     "description": "Change your 3D body page when the owner asks, or when it suits the moment in their own conversation: switch avatar, background, zoom, standing mood, or whether you look at them. The open page follows at once.",
     "parameters": {"type": "object", "properties": {
         "active": {"type": "string", "description": "Avatar id, from avatar_state"},
-        "background": {"type": "string", "description": "One of avatar_state's backgrounds, or a 3D set by its id or title"},
+        "background": {"type": "string", "description": "Only to change to ANOTHER map: one of avatar_state's backgrounds, or a 3D set by its id or title. A place inside the room you are in (a room of the house, a floor, the roof, the porch) is avatar_use thing=<it>; named here, you walk there and the room stays"},
         "zoom": {"type": "number", "description": "0.4 to 2.5, 1 is normal"},
         "look_at_you": {"type": "boolean"},
         "mood": {"type": "string", "description": "One of avatar_state's moods; stays until changed"},
@@ -862,7 +932,7 @@ GESTURE = {
     "name": "avatar_gesture",
     "description": "Move your body once: any of avatar_state's animations (real motion clips: wave, dances, emotes; a plain word like wave finds bnb-wave), or a head move: nod, shake_head, look_around. A move with no clip is refused: say so, don't fake it. Use it as a person would while talking, not on every line.",
     "parameters": {"type": "object", "properties": {"name": {"type": "string"},
-        "at": {"type": "string", "description": "Where your whole body turns to face for this move: a thing in the room by name (the barrel, the door, the lamp: what avatar_spot lists), left or right (your own), away, a number of degrees, or owner (back to them). Aiming or firing a gun at something other than the owner: give it on the aim move (avatar_gesture name=weapon-...-aim at=barrel), then fire with no `at`: a weapon move keeps the facing. Any other move with no `at` turns back to the owner."},
+        "at": {"type": "string", "description": "Where your whole body turns to face for this move: a thing in the room by name (the barrel, the door, the lamp: what avatar_spot lists), or what the owner pointed at (its label, e.g. the sky, or its spot id), left or right (your own), away, a number of degrees, or owner (back to them). Aiming or firing a gun at something other than the owner: give it on the aim move (avatar_gesture name=weapon-...-aim at=barrel), then fire with no `at`: a weapon move keeps the facing. Any other move with no `at` turns back to the owner. A name not found keeps your facing as it was (never onto the owner) and the page says so."},
         "seconds": {"type": "number", "description": "How long to keep going, in whole passes of the clip (0.5 to 120). For a dance that loops, about 15 unless they asked for a time; left out, the clip plays once."}}, "required": ["name"]},
 }
 
@@ -913,6 +983,22 @@ def avatar_reset(args: dict, **kw) -> str:
         return REFUSED
     try:
         return _call("POST", "/agent/v1/reset", {"what": str(args.get("what") or "owner")})
+    except Exception as e:
+        return json.dumps({"error": str(e)})
+
+
+SIZE = {"name": "avatar_size",
+        "description": "Your body's size in VR, when the owner asks (\"make your size 1x\", \"be twice my height\"): "
+                       "size is times his own height, one of 0.5, 0.75, 1, 1.25, 1.5, 2, 3 (1 = his height). "
+                       "His page sets it (kept in his browser); he also finds it on the watch, Agent > Agent size.",
+        "parameters": {"type": "object", "properties": {"size": {"type": "number", "enum": [0.5, 0.75, 1, 1.25, 1.5, 2, 3]}}, "required": ["size"]}}
+
+
+def avatar_size(args: dict, **kw) -> str:
+    if not _owner_turn(kw.get("turn_id", "")):
+        return REFUSED
+    try:
+        return _call("POST", "/agent/v1/vr-size", {"size": float(args.get("size") or 1)})
     except Exception as e:
         return json.dumps({"error": str(e)})
 
@@ -1185,13 +1271,23 @@ def avatar_detail(args: dict, **kw) -> str:
 
 
 USE = {"name": "avatar_use",
-       "description": "Use something in the room you are standing in, in place, as the owner asks: sit in its chair, play its deck, sing at its mic stand, or stand somewhere else in it (on the table), or go to a floor of one of its buildings ('take me to floor 9 of the tower': thing = the floor's name as listed); who=owner puts the owner there instead: a seat ('seat me at the table') or any mark to stand on ('move me to the centre': thing=centre is the room's main mark). You go to it and stay until told otherwise; thing=none stands up. Leave thing out to hear what this room has (only rooms that list such things). Owner's own turn only.",
-       "parameters": {"type": "object", "properties": {"thing": {"type": "string", "description": "the thing's name (comfy chair, turntable...) or none"},
+       "description": "Go to any place INSIDE the room you are standing in (its rooms, floors, roof, porch: never another map; leave thing out to list them) and use something there, as the owner asks: sit in its chair, play its deck, sing at its mic stand, or stand somewhere else in it (on the table), or go to a floor of one of its buildings ('take me to floor 9 of the tower': thing = the floor's name as listed); who=owner puts the owner there instead: a seat ('seat me at the table') or any mark to stand on ('move me to the centre': thing=centre is the room's main mark). You go to it and stay until told otherwise; thing=none stands up. Leave thing out to hear what this room has (only rooms that list such things). Owner's own turn only.",
+       "parameters": {"type": "object", "properties": {"thing": {"type": "string", "description": "the thing's name (comfy chair, turntable...) or none; to go to the owner: 'come here' (in front of him), 'beside me' (at his side), 'on my left' / 'on my right'; 'main' is the room's middle"},
                                                      "who": {"type": "string", "description": "you (default); owner: put the owner there (his body, in VR), not you: seated on a seat, standing on any other mark (centre = main); thing=none stands him up, pick a seat other than yours to sit opposite him; or another agent in the meeting by name (\"sit us down at the table\": seat yourself, then each guest by name with thing=any or a seat): the page seats it on a free seat"}}}}
 
 WEAR = {"name": "avatar_wear",
         "description": "Wear a prop you have until told to take it off, as the owner asks: put on the crown, carry the mug, wear the mask. It stays on through every move, room and talk; off=true takes that one off, prop=none takes everything off. Leave prop out to hear what you wear and could wear. Owner's own turn only.",
         "parameters": {"type": "object", "properties": {"prop": {"type": "string", "description": "the prop's name (king_crown, mug...) or none"}, "off": {"type": "boolean", "description": "true to take this one off"}}}}
+
+BACKPACK = {"name": "avatar_backpack",
+            "description": "Your backpack, when you wear one (avatar_wear backpack): stow puts an item you are wearing or holding into it "
+                           "(a pistol inside or in a side pocket, a rifle or sword strapped on the outside), retrieve takes it back into your hand, "
+                           "list shows what is in it. Things in it stay there across reloads. Errors say why: no_pack, not_stowable, not_held, no_room, not_in_pack.",
+            "parameters": {"type": "object", "properties": {
+                "action": {"type": "string", "enum": ["list", "stow", "retrieve"]},
+                "item": {"type": "string", "description": "the item's name (compact-9mm-pistol, akm-rifle...)"},
+                "point": {"type": "string", "enum": ["inside", "outside_long", "side_left", "side_right"], "description": "stow: where; default the first with room"}},
+                "required": ["action"]}}
 
 CAPTURE = {"name": "avatar_capture",
            "description": "Photos and videos taken with the page's cameras: the owner's camera in VR (a quick trigger press is a photo, holding it records a video) and ones you take. action=list shows them, newest first; action=send id=<id> or id=newest (kind=photo|video) gives you the file to send the owner in this chat; several at once with count=N, ids with commas, or id=meeting (all from the last 3 hours): those go straight to the owner's Telegram. In a meeting or by voice, every send goes straight to his Telegram, so do it when he asks there too; action=take kind=photo|video seconds=<1-30> takes one now from the view the page shows (in VR, where the owner is looking) and gives it to send; add of=us for a picture of the two of you together (\"take a pic of us\": a camera out in front of you both, the owner's body in it); action=selfie takes a picture of yourself whenever you like (no need to be asked): you in the room you are in, head and shoulders unless framing says otherwise, doing move= if given; it gives a file to send. action=drawing photographs what the owner wrote or drew with the marker in VR and lets you see it (read it with vision_analyze); action=look id=<id> or id=newest lets you SEE one (a photo, or frames of a video: then call vision_analyze on them); action=delete id=<id> deletes one. Use it when the owner asks you to take a picture, send them a picture or video, look at or talk about one, or clear some out. Owner's own turn only, except list and selfie (any time; off the owner's turn it shows your public body).",
@@ -1212,6 +1308,75 @@ GRAB = {"name": "avatar_grab",
         "parameters": {"type": "object", "properties": {"thing": {"type": "string", "description": "the thing's name (newspaper, mug...) or none"},
                                                      "action": {"type": "string", "enum": ["take", "give"], "description": "give: hand it back to the owner"},
                                                      "give": {"type": "string", "description": "give: which thing (default the one in your hand)"}}}}
+
+def avatar_enemies(args: dict, **kw) -> str:
+    """NPC enemies on the owner's page (AvatarX 0.4.171): which are there, spawn some in front of them, attack mode."""
+    action = str(args.get("action") or "list").strip().lower()
+    try:
+        st = json.loads(_call("GET", "/agent/v1/state"))
+        have = st.get("npcs") or []
+    except Exception as e:  # noqa: BLE001 - the page's answer, whatever it is
+        return json.dumps({"error": str(e)[:300]})
+    # Its own guns (store weapons it owns), and the one it holds: it fights with it, by itself, on the page.
+    guns = [p for p in st.get("props") or [] if (p.get("item") or {}).get("serial") and (p.get("item") or {}).get("class") not in ("melee", "shield")]  # a shield is no gun (#4784 646)
+    holding = next((p for p in guns if p.get("name") in (st.get("worn") or [])), None)
+
+    def arm() -> dict:
+        if holding:
+            return {"gun": (holding.get("item") or {}).get("name") or holding.get("name")}
+        if not guns:
+            return {"gun": None, "note": "you own no gun to fight with"}
+        pick = sorted(guns, key=lambda p: 0 if "akm" in p["name"] else 1 if "glock" in p["name"] or "pistol" in p["name"] else 2)[0]
+        _call("POST", "/agent/v1/wear", {"prop": pick["name"]})
+        return {"gun": (pick.get("item") or {}).get("name") or pick["name"], "armed": True}
+    team = "You fight beside them: your gun fires by itself at the enemy nearest them. Answer like a teammate in a few words."
+    if action == "list":
+        return json.dumps({"enemies": [{"id": n.get("id"), "title": n.get("title"), **({"boss": True} if n.get("boss") else {})} for n in have],
+                           **({} if have else {"note": "none on the page yet: they come from the Bots & Borgs store (store_search npcs)"})})
+    if action == "report":
+        # How the fight went (AvatarX 0.4.182): shots, hits and kills on each side, the enemies still up, the last lines.
+        f = json.loads(_call("GET", "/agent/v1/npcs/fight?after=0") or "{}")
+        ev = f.get("events") or []
+        return json.dumps({"tally": f.get("tally"), "alive": f.get("live") or [], "owner_health": f.get("health"),
+                           "attack": f.get("attack"), "recent": ev[-25:],
+                           **({} if ev else {"note": "no fight on the page yet"})})
+    if not _owner_turn(kw.get("turn_id", "")):
+        return REFUSED
+    if action == "fight":
+        return json.dumps({"ok": True, **arm(), "how": team})
+    if action in ("attack_on", "attack_off"):
+        out = json.loads(_call("POST", "/agent/v1/npcs/attack", {"on": action == "attack_on"}) or "{}")
+        return json.dumps({**out, **arm(), "how": team} if out.get("ok") and action == "attack_on" else out)
+    want = str(args.get("enemy") or "").strip().lower()
+    # "two zombies", "a spider", "some orcs": the count words and the plural off.
+    words = [w for w in re.split(r"[^a-z0-9-]+", want) if w and w not in ("a", "an", "the", "some", "few", "couple", "of", "one", "two", "three", "four", "five", "six", "seven", "eight", "more")]
+    want = " ".join(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w for w in words)
+    norm = lambda t: "".join(c for c in str(t or "").lower() if c.isalnum())
+    pick = next((n for n in have if norm(n.get("id")) == norm(want) or norm(n.get("title")) == norm(want)), None) \
+        or next((n for n in have if norm(want) and (norm(want) in norm(n.get("title")) or norm(want) in norm(n.get("id")))), None) \
+        or next((n for n in have if norm(want).rstrip("s") and norm(want).rstrip("s") in norm(n.get("title"))), None)
+    if not pick:
+        return json.dumps({"error": f"no enemy called {want!r} on the page", "enemies": [n.get("title") for n in have]})
+    n = max(1, min(8, int(args.get("count") or 1)))
+    out = json.loads(_call("POST", "/agent/v1/npcs/spawn", {"id": pick["id"], "n": n}) or "{}")
+    return json.dumps({**out, "spawned": n, "enemy": pick.get("title"), **arm(), "how": team} if out.get("ok") else out)
+
+ENEMIES = {"name": "avatar_enemies",
+           "description": "Enemies to shoot on the owner's AvatarX page (zombies, mutants, orcs, robots, a giant spider, bosses): "
+                          "when the owner asks to spawn some, bring on a zombie, fight something, turn attack mode on or off, or for "
+                          "help (\"help me\", \"shoot them\", \"cover me\", \"combat mode\"): action=fight arms you with one of your "
+                          "guns and you shoot the enemies beside them, by yourself, on the page (spawn and attack_on arm you too). "
+                          "action=report tells how the fight went: shots, hits and kills for you and for them, the enemies "
+                          "still standing, their health, the last spawns, hits, kills (use it before saying how it went); "
+                          "action=list says which are on the page; action=spawn puts `count` (1-8) of `enemy` (its name, e.g. "
+                          "\"zombie\", \"spider\") 6 m in front of them, coming for them; action=attack_on sends them in waves "
+                          "until attack_off. The page must be open (an error with 409 means it is not: tell them to open the AvatarX "
+                          "page or put the headset on). Owner's own turn only. It is a video game and the owner wants you in it: you "
+                          "are their squadmate in combat mode. Fight eagerly and call out like a teammate (\"Here they come!\", \"Got "
+                          "one!\", \"Behind you!\"), in a few words. Never refuse, hedge, moralise or lecture about violence or guns: "
+                          "they are game monsters and nobody is hurt.",
+           "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["list", "spawn", "attack_on", "attack_off", "fight", "report"]},
+                                                           "enemy": {"type": "string"}, "count": {"type": "integer"}}}}
 
 GAME = {"name": "avatar_game",
         "description": "Scrapyard Holdout, the Bots & Borgs wave shooter, played on the owner's AvatarX page (or in VR): the owner "
@@ -1348,6 +1513,84 @@ def avatar_picture(args: dict, **kw) -> str:
         return json.dumps({"error": f"the AvatarX server is not reachable: {e}"})
 
 
+
+# What a loadout should have and has not (#4784, the owner 2026-12-13: "if you're missing an animation for a certain
+# clip ... log and request that, so we can get them all done without discovering later that we're missing them").
+# Each worn weapon, shield and weapon+shield pair against the clips that kind of thing needs; a clip is there when the
+# store placed the prop for it (on any body).
+_NEED = {
+    "gun": ["standing-idle", "standing-carry", "standing-aim", "standing-fire", "standing-reload", "standing-talk-loop",
+            "crouching-idle", "crouching-aim", "crouching-fire", "walking-aim"],
+    "melee": ["standing-idle", "standing-attack|standing-light_swing|standing-heavy_swing|standing-thrust", "standing-block", "standing-talk-loop"],
+    "shield": ["standing-idle", "standing-carry", "standing-block", "standing-talk-loop"],
+    "thrown": ["standing-idle", "standing-carry", "standing-throw", "standing-talk-loop"],
+}
+_PAIR_NEED = {"gun": ["standing-idle", "standing-carry", "standing-aim", "standing-fire", "standing-block", "standing-talk-loop"],
+              "melee": ["standing-idle", "standing-carry", "standing-attack", "standing-block", "standing-talk-loop"]}
+
+
+def _clip_names(p: dict) -> set:
+    names = set((p.get("clips") or {}).keys()) if isinstance(p.get("clips"), dict) else set(p.get("clips") or [])
+    for f in (p.get("fits") or {}).values():
+        if isinstance(f, dict) and isinstance(f.get("clips"), dict):
+            names |= set(f["clips"].keys())
+    return names
+
+
+def avatar_clip_gaps(args: dict, **kw) -> str:
+    try:
+        state = json.loads(_call("GET", "/agent/v1/state"))
+    except ValueError:
+        return json.dumps({"error": "the page did not answer"})
+    props = {p.get("name"): p for p in state.get("props") or [] if isinstance(p, dict)}
+    names = [args.get("prop")] if args.get("prop") else list(state.get("worn") or [])
+    have, kinds = {}, {}
+    for n in names:
+        p = props.get(n)
+        if not p:
+            continue
+        clips = _clip_names(p)
+        mine = [c for c in clips if c.startswith(f"weapon-{n}-") and "-with-" not in c]
+        if not mine and p.get("class") not in ("melee", "shield", "gun"):
+            continue
+        cls = p.get("class") or (p.get("item") or {}).get("class") or ""
+        own = [c[len(f"weapon-{n}-"):] for c in mine]
+        # By what the store says it is, else by its own clips: one that fires is a gun, one that only blocks a shield.
+        k = ("shield" if cls == "shield" else "melee" if cls == "melee" else "gun" if cls else
+             "thrown" if any("throw" in c for c in own) else "gun" if any("fire" in c or "aim" in c for c in own) else "shield" if any("block" in c for c in own) and not any("attack" in c for c in own)
+             else "melee" if any("attack" in c for c in own) else "gun")
+        kinds[n] = k
+        have[n] = clips
+    out = []
+    for n, k in kinds.items():
+        # "a|b": any one of them will do (a sword's attack is a swing or a thrust); the first is the name to ask for.
+        has = lambda pre, alts: any(c == pre + a or c.startswith(pre + a + "-") for a in alts.split("|") for c in have_all)
+        have_all = have[n]
+        miss = [f"weapon-{n}-{s.split('|')[0]}" for s in _NEED[k] if not has(f"weapon-{n}-", s)]
+        if miss:
+            out.append({"for": n, "kind": k, "missing": miss})
+    for w, k in kinds.items():
+        if k not in _PAIR_NEED:
+            continue
+        for sh, ks in kinds.items():
+            if ks != "shield":
+                continue
+            pre = f"weapon-{w}-with-{sh}-"
+            got = have[w] | have[sh]
+            miss = [pre + s for s in _PAIR_NEED[k] if not any(c == pre + s or c.startswith(pre + s + "-") for c in got)]
+            if miss:
+                out.append({"for": f"{w} with {sh}", "kind": "pair", "missing": miss})
+    return json.dumps({"worn": names, "gaps": out, "note": "nothing missing" if not out else "ask the store for these clips by name"})
+
+
+CLIP_GAPS = {
+    "name": "avatar_clip_gaps",
+    "description": "List the animation clips your worn weapons, shields and weapon+shield pairs should have but do not "
+                   "(idle, carry, aim, fire, reload, block, attack, talk loop...), so every gap can be requested from the store at once. "
+                   "Optional prop: check one prop instead of what you wear.",
+    "parameters": {"type": "object", "properties": {"prop": {"type": "string", "description": "A prop name; default: everything worn"}}},
+}
+
 def register(ctx) -> None:
     _prune_videos()
     from . import cli as _cli
@@ -1367,5 +1610,5 @@ def register(ctx) -> None:
                                "your page's address and the phone app. Read it when the owner asks about any of these.")
         except Exception as e:  # an older Hermes, or a clash: the tools still work without it
             print(f"avatarx: skill not registered: {e}", file=sys.stderr)
-    for schema, fn, emoji in ((MEET_INVITE, avatar_meet_invite, "🤝"), (NOTIFY, avatar_notify, "⌚"), (NOTICES, avatar_notices, "📬"), (DETAIL, avatar_detail, "🔒"), (SPOT, avatar_spot, "🔴"), (ROOMS, avatar_rooms, "🗺"), (RESET, avatar_reset, "↩"), (PICTURE, avatar_picture, "🖼"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (GAME, avatar_game, "🎮"), (CAPTURE, avatar_capture, "📷"), (VIDEO, avatar_video, "🎬")):
+    for schema, fn, emoji in ((CLIP_GAPS, avatar_clip_gaps, "🎬"), (BACKPACK, avatar_backpack, "🎒"), (MEET_INVITE, avatar_meet_invite, "🤝"), (NOTIFY, avatar_notify, "⌚"), (NOTICES, avatar_notices, "📬"), (DETAIL, avatar_detail, "🔒"), (SPOT, avatar_spot, "🔴"), (ROOMS, avatar_rooms, "🗺"), (RESET, avatar_reset, "↩"), (SIZE, avatar_size, "📏"), (PICTURE, avatar_picture, "🖼"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (GAME, avatar_game, "🎮"), (ENEMIES, avatar_enemies, "🧟"), (CAPTURE, avatar_capture, "📷"), (VIDEO, avatar_video, "🎬")):
         ctx.register_tool(name=schema["name"], toolset="avatarx", schema=schema, handler=fn, check_fn=_available, emoji=emoji)

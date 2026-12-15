@@ -47,13 +47,18 @@
     <ul id="meet-status" hidden aria-live="polite" aria-label="Who is joining the meeting"></ul>
     <div id="log" role="log" aria-live="polite"></div>
     <div id="busy" hidden></div>
-    <div id="room-uses" hidden></div>
     <div id="pointing" hidden><span id="pointing-what"></span> <button id="pointing-use" type="button" hidden></button> <span id="pointing-who" hidden></span> <button id="pointing-x" type="button" aria-label="Stop pointing">✕</button></div>
     <form id="say">
       <button type="button" id="chat-hide" title="Hide the chat (or swipe it right)" aria-label="Hide the chat">Hide</button>
       <textarea id="text" rows="1" placeholder="Say something" aria-label="Message"></textarea>
       <button type="submit" id="send">Send</button>
     </form>
+  </section>
+  <!-- The room's places to go (the owner, 2026-12-13: in the chat they pushed its input off the screen): their own
+       panel on the left, scrolled, folded to one button when closed. -->
+  <section id="places" hidden aria-label="Places to go">
+    <button id="places-toggle" type="button" aria-expanded="true">Places</button>
+    <div id="room-uses" hidden></div>
   </section>
   <button id="chat-show" type="button" hidden title="Show the chat" aria-label="Show the chat">Chat</button>
   <aside id="settings" hidden aria-label="Settings">

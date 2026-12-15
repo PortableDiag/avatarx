@@ -50,7 +50,9 @@ export class ItemSounds {
     if (this.played.length > 50) this.played.shift();
     // A suppressor (store 0.99 stats.sound_db, the weapon with its parts) quietens its own shots.
     const db = /^(fire|shot|shoot)/.test(action) ? Number(item.stats?.sound_db) || 0 : 0;
-    const gain = (take.gain ?? 1) * 10 ** (Math.max(-60, Math.min(30, db)) / 20);
+    // A flamethrower's roar at under half (the owner, 2026-12-12: "its audio is too loud").
+    const roar = item.weapon?.projectile?.kind === 'flame_stream' && /^(fire|ignite|flame)/.test(action) ? 0.4 : 1;
+    const gain = roar * (take.gain ?? 1) * 10 ** (Math.max(-60, Math.min(30, db)) / 20);
     // A video records every sound at its frame and mixes them into its soundtrack (the render page is muted).
     this.onPlay?.({ prop, action, ogg: take.ogg, gain, delay });
     if (!this.sound.start()) return true;
@@ -62,8 +64,19 @@ export class ItemSounds {
       g.gain.value = gain;
       src.connect(g).connect(this.sound.sfx());
       src.start(ctx.currentTime + delay);
+      // Kept while it sounds, so putting things away can stop it (#4784 672).
+      (this.live ||= new Set()).add(src); src.onended = () => this.live.delete(src);
     }).catch((e) => this.report('item_sound', `${prop} ${action}: ${e.message}`));
     return true;
+  }
+
+  // Every sound of a thing still playing, stopped (#4784 672: "even though I pushed the put things away button, it
+  // still kept looping the audio and I couldn't stop it until I reloaded the page"). Their count.
+  hush() {
+    let n = 0;
+    for (const src of this.live || []) { try { src.stop(); n++; } catch { /* already ended */ } }
+    this.live?.clear();
+    return n;
   }
 
   // Worn by the agent now (state.worn): one put on is drawn, one taken off is put away.
@@ -73,10 +86,30 @@ export class ItemSounds {
   }
 
   // A shot out of a held thing (fx.fire): its fire sound, then its casing hitting the floor.
-  fired(obj) {
+  // A sound held on, looping, until stopped (a minigun's rapid fire while its trigger is down, #4784 690): { stop() },
+  // or null when the thing has no such sound.
+  loop(prop, actions) {
+    const item = this.itemOf(prop);
+    const action = [].concat(actions).find((a) => item?.sounds?.[a]?.length);
+    if (!action || !this.sound.start()) return null;
+    const take = item.sounds[action][0], ctx = this.sound.ctx;
+    const h = { src: null, stopped: false, stop() { this.stopped = true; try { this.src?.stop(); } catch { /* ended */ } } };
+    this.played.push({ prop, action, at: Date.now() });
+    this.buffer(prop, take.ogg).then((buf) => {
+      if (h.stopped) return;
+      const src = ctx.createBufferSource(); src.buffer = buf; src.loop = true;
+      const g = ctx.createGain(); g.gain.value = take.gain ?? 1;
+      src.connect(g).connect(this.sound.sfx()); src.start();
+      h.src = src; (this.live ||= new Set()).add(src); src.onended = () => this.live.delete(src);
+    }).catch((e) => this.report('item_sound', `${prop} ${action}: ${e.message}`));
+    return h;
+  }
+
+  // quiet: its round's own report is left out (a held loop is sounding it).
+  fired(obj, quiet = false) {
     const prop = this.propOf(obj);
     if (!prop) return false;
-    this.play(prop, ['fire', 'shot']);
+    if (!quiet) this.play(prop, ['fire', 'shot']);
     if (this.itemOf(prop)?.class === 'ranged') this.play(prop, ['casing_drop'], 0.35);
     return true;
   }

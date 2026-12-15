@@ -34,7 +34,20 @@ fn clean(v: &Value) -> Value {
         "wake": pick("wake", &["look", "always"], "look"),
         "brightness": num("brightness", 0.2, 1.0, 1.0),
         "size": num("size", 0.7, 1.6, 1.0),
+        // The menu and its panels, both watches: dragged by the menu's bottom-right corner, kept (the owner, 2026-12-12).
+        "ui": num("ui", 0.5, 1.7, 1.0),
         "color": color,
+        // What it is worn as: the armband, or the knight's gauntlet (parked by the owner 2026-12-12: "the square on
+        // the gauntlet looks very janky"; kept as a setting, not offered).
+        // The wrist devices he picked (2026-12-12): the screen cuff on the watch's wrist, its partner on the other.
+        "body": pick("body", &["device", "band", "gauntlet"], "device"),
+        // The devices' strips (the owner: not the yellow; "lime green or black or something ... or chrome").
+        "trim": pick("trim", &["chrome", "black", "lime", "color"], "chrome"),
+        // The watch menu's look (the owner picks one of the four, 2026-12-11): a dial, tiles, the agent's card, a fan.
+        "style": pick("style", &["tiles", "ring", "card", "fan"], "card"),
+        // A style kept per game (the SteamVR watch knows which is running): its SteamVR key to the style.
+        "games": v["games"].as_object().map(|m| m.iter().filter(|(k, s)| !k.is_empty() && k.len() <= 120 && matches!(s.as_str(), Some("tiles" | "ring" | "card" | "fan")))
+            .take(60).map(|(k, s)| (k.clone(), s.clone())).collect::<serde_json::Map<_, _>>()).unwrap_or_default(),
     })
 }
 

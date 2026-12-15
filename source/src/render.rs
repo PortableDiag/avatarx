@@ -16,6 +16,11 @@ pub const HD_FPS: u32 = 30;
 pub const HD_W: u32 = 1080;
 pub const HD_H: u32 = 1350;
 pub const HD_SS: f64 = 1.5;
+
+/// Can this machine draw HD videos (software rendering) in time? Two cores or more; a one-core server makes SD.
+pub fn hd_ok() -> bool {
+    std::thread::available_parallelism().map(|n| n.get() >= 2).unwrap_or(true)
+}
 /// The most moves one video plays in a row.
 pub const MAX_THEN: usize = 32;
 

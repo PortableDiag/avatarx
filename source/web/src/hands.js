@@ -90,6 +90,31 @@ function lensFrame(obj) {
   return new THREE.Quaternion().setFromRotationMatrix(src).invert();                      // phone frame -> (side, up, back) = (X, Y, Z)
 }
 
+// A shield in the controller's grip, held as a riot shield is (the store's own placement: its width along the
+// forearm, upright, its face out from the back of the hand): the grip's -Z runs along the forearm, +Y up, and the
+// back of the hand is -X on the left hand, +X on the right. Its own box: thinnest axis its face's way, longest its
+// height, the third its width. Raise the forearm across your face and its front faces what comes at you.
+function shieldInHand(obj, side) {
+  obj.position.set(0, 0, 0); obj.quaternion.identity(); obj.updateMatrixWorld(true);
+  const inv = new THREE.Matrix4().copy(obj.matrixWorld).invert(), box = new THREE.Box3();
+  obj.traverse((o) => { if (o.isMesh && o.geometry) { if (!o.geometry.boundingBox) o.geometry.computeBoundingBox(); box.union(o.geometry.boundingBox.clone().applyMatrix4(new THREE.Matrix4().multiplyMatrices(inv, o.matrixWorld))); } });
+  if (box.isEmpty()) return;
+  const s = box.getSize(new THREE.Vector3()), ax = ['x', 'y', 'z'].sort((a, b) => s[a] - s[b]);   // thin, wide, tall
+  const v = (k) => new THREE.Vector3(k === 'x' ? 1 : 0, k === 'y' ? 1 : 0, k === 'z' ? 1 : 0);
+  // Its front: the side away from its handles, which stand off its back (the box's thin axis is lopsided to them).
+  const mid = box.getCenter(new THREE.Vector3()), thin = v(ax[0]);
+  const front = mid.dot(thin) > 0 ? thin.clone().negate() : thin.clone();
+  const tall = v(ax[2]), wide = new THREE.Vector3().crossVectors(front, tall);   // right-handed: front × tall
+  const out = side === 'right' ? 1 : -1;
+  // Its (front, tall, wide) onto the grip's (out*X, Y, Z).
+  const from = new THREE.Matrix4().makeBasis(front, tall, wide), to = new THREE.Matrix4().makeBasis(new THREE.Vector3(out, 0, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, out));
+  obj.quaternion.setFromRotationMatrix(to.multiply(from.invert()));
+  // Its middle at the fist, set out past the back of the hand by its handles' depth.
+  const m = mid.clone().applyQuaternion(obj.quaternion);
+  obj.position.set(-m.x + out * 0.06, -m.y, -m.z - 0.05);
+  obj.userData.shield = { size: s.toArray(), front: front.toArray() };
+}
+
 // A thing's mesh moved so its middle is at its own origin (its children shifted; the thing itself is not moved).
 function centreOn(obj) {
   obj.updateMatrixWorld(true);
@@ -148,6 +173,9 @@ export class Hands {
     if (prop && !obj.userData.item) centreOn(obj);
     grip.add(obj);
     obj.position.set(0, 0, -0.04);
+    // A shield (the owner, 2026-12-13) is held by its handle as one holds a riot shield: upright, its face ahead
+    // along your forearm, its middle just past your fist. Its thinnest side is its face's way, its longest its up.
+    if (obj.userData.item === 'shield') shieldInHand(obj, grip.userData.hand || (i === 0 ? 'left' : 'right'));
     this.h.watch?.(obj);
     // A pistol or laser points where your controller's ray points, not along the grip (it pointed at the ceiling).
     const aimer = muzzleOf(obj) || emitterOf(obj);
@@ -159,7 +187,12 @@ export class Hands {
     // A phone with a lens is held as a person holds one to take a picture (#4784 408: it lay flat in the palm, its
     // lens at the ceiling and its screen at the floor): upright, its rear lens along your pointing ray, its screen
     // to you. lensR turns the phone's own frame to that one: the lens's look to -Z, the phone's long side to +Y.
-    const lensR = lensFrame(obj);
+    // The Camera (a toy) the same way: upright and level, its lens along your pointing ray (#4784 541: set by the grip,
+    // whose axes are rolled on an Index, it came in a quarter turn to the left).
+    if (toy?.label === 'camera') { obj.userData.rayR = new THREE.Quaternion(); obj.userData.aimRay = this.h.rayOf?.(i) || null; }
+    // Only a store prop's lens (a phone: its long side up); the Camera's long side runs across (#4784 541: taken as
+    // its up, it came in a quarter turn to the left).
+    const lensR = toy ? null : lensFrame(obj);
     if (lensR) { obj.userData.lensR = lensR; obj.userData.aimRay = this.h.rayOf?.(i) || null; obj.position.set(0, 0.02, -0.06); }
     this.held.set(grip, { g: x.g, node: obj, samples: [], snap: null, toy, prop });
     this.h.buzz?.(i);
@@ -278,6 +311,20 @@ export class Hands {
   }
 
   // Let go: thrown, or handed to the agent when let go gently beside it.
+  // A on the controller holding it (#4784 724: "push A while holding an object and have it hover in place like the
+  // photos do"): let go where it is, still; it hangs there, as a print does, to be taken again.
+  park(grip) {
+    const x = this.held.get(grip);
+    if (!x) return false;
+    this.held.delete(grip);
+    grip.userData.letGo = performance.now() / 1000;
+    const { node, g } = x;
+    this.room().attach(node);
+    const s = new THREE.Box3().setFromObject(node).getSize(new THREE.Vector3());
+    this.flying.push({ g, node, v: new THREE.Vector3(), spin: new THREE.Vector3(), r: Math.max(0.01, Math.min(s.x, s.y, s.z) / 2), rest: 0, t: 0, k: kindOf('photo'), parked: true });
+    return true;
+  }
+
   release(grip) {
     const x = this.held.get(grip);
     if (!x) return false;

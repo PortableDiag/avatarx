@@ -2,10 +2,16 @@
 // at you. Talk is the way in, since a headset has no keyboard; a panel beside it shows the chat
 // and has the buttons. Left stick walks, right stick turns, trigger presses.
 import * as THREE from 'three';
+import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
+import { wrap, hexA, chamfer, hudFrame, rule, clip, hudKey, icon, drawWatch, liftCards, clearSockets } from './hud.js';
 
 const PANEL_W = 0.9, PANEL_H = 0.75, PX = 720, PY = 600, PANEL_REACH = 1.6;
 const WPANEL_W = 0.24, WPX = 560, WPY = 720;  // the watch's HUD: a bar, 4 rows of 2, and a pager
-const PPANEL_W = 0.34, PPX = 900, PPY = 1000;  // what the watch projects over itself: the notifications
+const PPANEL_W = 0.34, PPX = 900, PPY = 1000;
+// Panels the watch opens (#4784 575: "additional panels that open up as needed ... We do have three dimensions"):
+// each page from the watch's home is a panel of its own, placed round him at arm's length, beside the others.
+const SIDE_FOLLOW = [[1, 0], [-1, 0], [0, 1], [2, 0], [-2, 0], [1, 1], [-1, 1]];  // beside the watch's menu: across, up
+const SIDE_W = 0.27, SIDE_SLOTS = [[0.3, -0.08], [-0.3, -0.08], [0, 0.26], [0.58, 0.04], [-0.58, 0.04], [0.3, 0.3], [-0.3, 0.3]];  // what the watch projects over itself: the notifications
 
 // The floor a pointing ray finds within 15 m, or null: a surface facing up (a ramp or a rounded tread up to 60°), or
 // the tread behind a stair's riser where the ray meets the riser. Within 4 m of the height you stand at (`feet`), with
@@ -28,6 +34,16 @@ export function floorAt(room, ray, feet = 0) {
   if (Math.abs(hit.point.y - feet) < 0.3) return hit;  // the floor you are on: as before
   const head = new THREE.Raycaster(hit.point.clone().setY(hit.point.y + 0.05), new THREE.Vector3(0, 1, 0), 0, 1.6).intersectObject(room, true)[0];
   return head ? null : hit;
+}
+
+// A place an enemy can stand, anywhere the ray reaches (the owner, 2026-12-13: "point across the map and spawn one,
+// or spawn one in a building from down below"): the first up-facing surface along the ray, at any distance or
+// height; a wall or a ceiling it meets first is looked past, up to 12 surfaces.
+export function standAt(room, ray) {
+  ray.far = 3000;
+  const up = (h) => h.face.normal.clone().transformDirection(h.object.matrixWorld).y;
+  const hits = ray.intersectObject(room, true).filter((h) => h.face && !h.object.userData.ui).slice(0, 12);
+  return hits.find((h) => up(h) > 0.5) || null;
 }
 
 export class VR {
@@ -125,6 +141,12 @@ export class VR {
     this.wpanel.renderOrder = 5;
     this.world.add(this.wpanel);
     this.wristMenu = null; this.wristAnchor = null; this.wbuttons = []; this.wDrawn = ''; this.wPage = 0; this.wristNav = null;
+    // The menu in depth (#4784 576): the plate shows the picture with the items' places cleared; each item is a card
+    // of its own, a part of the full picture (wctx), standing off the plate.
+    const bc = document.createElement('canvas'); bc.width = WPX; bc.height = WPY;
+    this.wbase = bc.getContext('2d');
+    this.wbaseTex = new THREE.CanvasTexture(bc); this.wbaseTex.colorSpace = THREE.SRGBColorSpace;
+    this.wcards = new THREE.Group(); this.wpanel.add(this.wcards); this.wcardList = [];
     // The projection (the owner, 2026-12-07): a bigger screen the watch throws up over itself, a table to read and
     // press (the notifications); text sized to read at arm's length.
     const pc = document.createElement('canvas');
@@ -136,6 +158,7 @@ export class VR {
     this.ppanel.userData.ui = true; this.ppanel.visible = false; this.ppanel.renderOrder = 6;
     this.world.add(this.ppanel);
     this.projection = null; this.pbuttons = []; this.pDrawn = '';
+    this.sides = [];
     // The floating panel can be put away (the owner, 2026-12-07): the watch has the same menu and brings it back.
     this.panelHidden = localStorage.getItem('avatarx.panelHidden') === '1';
   }
@@ -157,18 +180,18 @@ export class VR {
       con.add(ray);
       con.userData.ray = ray;
       // The trigger: a toy held in that hand uses it (unless the ray is on the panel); else press or point.
-      con.addEventListener('selectstart', () => { this.lastHand = i; if (!this.hit(con) && this.onUse?.(i, this.gripOf(i), true)) { con.userData.using = true; return; } this.press(con); });
-      con.addEventListener('selectend', () => { if (con.userData.using) { con.userData.using = false; this.onUse?.(i, this.gripOf(i), false); } });
+      con.addEventListener('selectstart', () => { this.lastHand = i; if (!this.picking && !this.hit(con) && this.onUse?.(i, this.gripOf(i), true)) { con.userData.using = true; return; } this.press(con); });
+      con.addEventListener('selectend', () => { if (this.resizing?.con === con) { this.resizing = null; this.onUiScale?.(this.uiScale); return; } if (con.userData.using) { con.userData.using = false; this.onUse?.(i, this.gripOf(i), false); } });
       // The grip button: take a thing (onGrab), let go of it (onRelease).
       // On the menu, the grip takes the menu itself: it moves with your hand until you let go (#4784 313).
       con.addEventListener('squeezestart', () => {
+        // A panel the watch opened: the grip takes it, where the ray or the hand is on it.
+        const side = this.sideAt(con, i);
+        if (side && !side.held) { side.held = con; con.attach(side.mesh); this.buzz(i, 0.3, 30); return; }
         if (!this.panelHeld && this.onPanel(con, i)) { this.panelHeld = { con, home: this.panel.parent }; this.panelGo = null; con.attach(this.panel); this.buzz(i, 0.3, 30); return; }
         this.onGrab?.(i, this.gripOf(i), this.rayFrom(con));
       });
-      con.addEventListener('squeezeend', () => {
-        if (this.panelHeld?.con === con) { this.panelHeld.home.attach(this.panel); this.panelHeld = null; this.panelMoved = true; this.keepPanelDist(); return; }
-        this.onRelease?.(i, this.gripOf(i));
-      });
+      con.addEventListener('squeezeend', () => this.letGo(con, i));
       this.rig.add(con);
       const grip = this.renderer.xr.getControllerGrip(i);
       // A plain marker: the browser's own controller models come from a CDN the page's policy refuses.
@@ -232,10 +255,30 @@ export class VR {
     const now = performance.now();
     if (now - (this.lastPress || 0) < 350) return;
     this.lastPress = now;
+    // The menu's bottom-right corner: held, the trigger resizes the menu and its panels (the ratio kept).
+    if (this.wpanel.visible && !this.resizing) {
+      const m = new THREE.Matrix4().extractRotation(con.matrixWorld);
+      this.raycaster.ray.origin.setFromMatrixPosition(con.matrixWorld);
+      this.raycaster.ray.direction.set(0, 0, -1).applyMatrix4(m);
+      const h = this.raycaster.intersectObject(this.wpanel, false)[0];
+      if (h?.uv && h.uv.x > 0.92 && h.uv.y < 0.125) {
+        const mid = this.wpanel.getWorldPosition(new THREE.Vector3());
+        this.resizing = { con, d0: Math.max(0.02, h.point.distanceTo(mid)), s0: this.uiScale || 1 };
+        return;
+      }
+    }
     const b = this.hit(con);
-    if (b) { const wrist = this.wbuttons.includes(b) || this.pbuttons.includes(b); if (wrist) this.onWristPress?.(b.label); this.onSurface?.(wrist ? 'wrist' : 'panel'); b.fn(); this.lastDrawn = ''; return; }
+    if (b) { const wrist = this.wbuttons.includes(b) || this.pbuttons.includes(b) || this.sides.some((sd) => sd.buttons.includes(b)); if (wrist) this.onWristPress?.(b.label); this.onSurface?.(wrist ? 'wrist' : 'panel'); b.fn(); this.lastDrawn = ''; return; }
     // Move armed (the panel's Move): the trigger on a floor takes you there (#4784 233).
-    if (this.moving) { this.moving = false; this.lastDrawn = ''; if (this.goTo(this.raycaster)) return; }
+    // A place being picked (where enemies come from): the floor the ray meets, to whoever asked.
+    if (this.picking) {
+      const cb = this.picking, room = this.around?.(), hit = room && (this.pickFar ? standAt(room, this.raycaster) : floorAt(room, this.raycaster, this.rig.getWorldPosition(new THREE.Vector3()).y));
+      this.picking = null; this.lastDrawn = '';
+      cb(hit ? hit.point.clone() : null);
+      return;
+    }
+    // Move stays on until he turns it off on the watch: point and go, as often as he likes.
+    if (this.moving) { if (this.goTo(this.raycaster)) return; }
     // Not on the panel: the trigger points at whatever the ray meets in the room.
     this.onPoint?.(this.raycaster);
   }
@@ -287,6 +330,17 @@ export class VR {
     return near;
   }
 
+  // The list a controller points at: one of the watch's panels, or the watch's own menu ('wrist'); else null.
+  listUnder(con) {
+    const m = new THREE.Matrix4().extractRotation(con.matrixWorld);
+    const r = new THREE.Raycaster();
+    r.ray.origin.setFromMatrixPosition(con.matrixWorld);
+    r.ray.direction.set(0, 0, -1).applyMatrix4(m);
+    for (const sd of this.sides) if (sd.mesh?.visible !== false && r.intersectObject(sd.mesh, false).length) return sd;
+    if (this.wpanel?.visible && r.intersectObject(this.wpanel).length) return 'wrist';
+    return null;
+  }
+
   hit(con) {
     const m = new THREE.Matrix4().extractRotation(con.matrixWorld);
     this.raycaster.ray.origin.setFromMatrixPosition(con.matrixWorld);
@@ -295,7 +349,14 @@ export class VR {
       const pj = this.raycaster.intersectObject(this.ppanel)[0];
       if (pj?.uv) { const x = pj.uv.x * PPX, y = (1 - pj.uv.y) * PPY; return this.pbuttons.find((b) => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) || { label: '', fn: () => {} }; }
     }
+    for (const sd of this.sides) {
+      const h = this.raycaster.intersectObject(sd.mesh, false)[0];
+      if (h?.uv) { const x = h.uv.x * WPX, y = (1 - h.uv.y) * WPY; return sd.buttons.find((b) => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) || { label: '', fn: () => {} }; }
+    }
     if (this.wpanel.visible) {
+      // A card standing off the plate first: it is nearer.
+      const c = this.raycaster.intersectObjects(this.wcards.children, true)[0];
+      if (c) { const b = this.wbuttons.find((x) => x.label === c.object.userData.label); if (b) return b; }
       const w = this.raycaster.intersectObject(this.wpanel)[0];
       if (w?.uv) { const x = w.uv.x * WPX, y = (1 - w.uv.y) * WPY; return this.wbuttons.find((b) => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) || { label: '', fn: () => {} }; }
     }
@@ -312,9 +373,33 @@ export class VR {
     return this.buttons.find((b) => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) || null;
   }
 
+  // The grip let go: a panel or the menu held in that hand is put down; else a thing held is let go (onRelease).
+  letGo(con, i) {
+    const held = this.sides.find((x) => x.held === con);
+    // Put down where he moved it, as a place beside the menu (the owner, 2026-12-12: Room and Me "detach ... I can
+    // walk away and they float in place"): it goes with the watch from there.
+    if (held) {
+      this.world.attach(held.mesh); held.held = null;
+      const f = this.sideFrame(), at = held.mesh.getWorldPosition(new THREE.Vector3());
+      if (f) { const d = at.sub(f.base); held.offset = [d.dot(f.right), d.y, d.dot(f.flat)]; }
+      return;
+    }
+    if (this.panelHeld?.con === con) { this.panelHeld.home.attach(this.panel); this.panelHeld = null; this.panelMoved = true; this.keepPanelDist(); return; }
+    this.onRelease?.(i, this.gripOf(i));
+  }
+
   move(dt) {
     const session = this.renderer.xr.getSession();
     if (!session) return;
+    // A hold whose grip is no longer down is put down (#4784 611: the menu "keeps moving with my hand": the grip's
+    // release event did not come, and it stayed in his hand).
+    const holders = [this.panelHeld?.con, ...this.sides.map((x) => x.held)].filter(Boolean);
+    for (const con of holders) {
+      const i = this.controllers.indexOf(con), src = [...session.inputSources].find((x) => x.handedness === con.userData.hand);
+      const down = src?.gamepad?.buttons?.[1]?.pressed;
+      if (down === false) { con.userData.gripUp = (con.userData.gripUp || 0) + dt; if (con.userData.gripUp > 0.15) { con.userData.gripUp = 0; this.letGo(con, i); } }
+      else con.userData.gripUp = 0;
+    }
     for (const src of session.inputSources) {
       // The face buttons (xr-standard 4: A/X, 5: B/Y), on press: a weapon's reload and fire selector (onButton).
       const bs = src.gamepad?.buttons;
@@ -331,7 +416,27 @@ export class VR {
       if (!axes || axes.length < 2) continue;
       // The thumbstick (2, 3), else a touchpad (0, 1): PC controllers report theirs on either (#4784 233).
       const stick = axes.length >= 4 && Math.hypot(axes[2], axes[3]) > 0.05;
-      const x = stick ? axes[2] : axes[0], y = stick ? axes[3] : axes[1];
+      // A touchpad beside a thumbstick (the Index's pressure pad, #4784 607: a thumb resting on it walked him off)
+      // moves him only while it is pressed down; a controller with a touchpad alone, as before.
+      const padOnly = axes.length < 4, padPressed = !!src.gamepad?.buttons?.[2]?.pressed;
+      const pad = !stick && (padOnly || padPressed);
+      const x = stick ? axes[2] : pad ? axes[0] : 0, y = stick ? axes[3] : pad ? axes[1] : 0;
+      // Pointing at a list on the watch or one of its panels: the stick turns its pages, one a push, down for the next
+      // (#4784 686: "I should be able to use the joystick to scroll up and down on a scrollable list"); it does not
+      // walk or turn you meanwhile.
+      const con = this.controllers.find((c) => c.userData.hand === src.handedness);
+      const list = con && !this.panelHeld ? this.listUnder(con) : null;
+      if (list) {
+        if (Math.abs(y) > 0.6 && !con.userData.stickPaged) {
+          con.userData.stickPaged = true;
+          const d = y > 0 ? 1 : -1;
+          if (list === 'wrist') { this.wPage = Math.max(0, (this.wPage || 0) + d); this.wDrawn = ''; }
+          else { list.page = Math.max(0, (list.page || 0) + d); list.drawn = ''; }
+          this.pagedByStick = (this.pagedByStick || 0) + 1;
+        } else if (Math.abs(y) < 0.3) con.userData.stickPaged = false;
+        continue;
+      }
+      if (con) con.userData.stickPaged = false;
       // Holding the menu: a stick pushes it out or pulls it in along your hand (#4784 411: it went only as far
       // as an arm reaches), 0.25 to 3 m; it does not walk or turn you meanwhile.
       if (this.panelHeld) {
@@ -517,15 +622,155 @@ export class VR {
     if (Number.isFinite(d)) try { localStorage.setItem('avatarx.panelDist', THREE.MathUtils.clamp(d, 0.3, 3.5).toFixed(2)); } catch { /* private mode */ }
   }
 
+  // A panel the watch opens: its own canvas and plane, put in the first free place round him (beside the watch's
+  // menu, to the right, the left, above, further out), turned to his eyes; where he moves it, it stays.
+  addSide() {
+    const c = document.createElement('canvas'); c.width = WPX; c.height = WPY;
+    const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(SIDE_W, SIDE_W * WPY / WPX), new THREE.MeshBasicMaterial({ map: tex, transparent: true, side: THREE.DoubleSide }));
+    mesh.userData.ui = true; mesh.renderOrder = 5;
+    const used = new Set(this.sides.map((x) => x.slot)), slot = SIDE_SLOTS.findIndex((_, k) => !used.has(k));
+    const sd = { mesh, ctx: c.getContext('2d'), tex, slot: slot < 0 ? this.sides.length : slot, stack: [], page: 0, buttons: [], drawn: '', menu: null, nav: null, held: null };
+    // Its place: from the eyes, 55 cm ahead, by its slot across and up.
+    const cam = this.renderer.xr.getCamera(), eye = new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld);
+    const f = cam.getWorldDirection(new THREE.Vector3()); f.y = 0; if (f.lengthSq() < 1e-6) f.set(0, 0, -1); f.normalize();
+    const right = new THREE.Vector3(-f.z, 0, f.x), [dx, dy] = SIDE_SLOTS[sd.slot % SIDE_SLOTS.length], ring = Math.floor(sd.slot / SIDE_SLOTS.length);
+    const at = eye.clone().addScaledVector(f, 0.55 + ring * 0.15).addScaledVector(right, dx).add(new THREE.Vector3(0, dy - 0.18, 0));
+    this.world.add(mesh); this.world.updateMatrixWorld(true);
+    mesh.position.copy(this.world.worldToLocal(at));
+    this.sides.push(sd);
+    return sd;
+  }
+  removeSide(sd) {
+    const k = this.sides.indexOf(sd);
+    if (k < 0) return;
+    this.sides.splice(k, 1);
+    sd.mesh.removeFromParent(); sd.mesh.geometry.dispose(); sd.mesh.material.dispose(); sd.tex.dispose();
+  }
+  sideAt(con, i) {
+    if (!this.sides.length) return null;
+    const m = new THREE.Matrix4().extractRotation(con.matrixWorld);
+    this.raycaster.ray.origin.setFromMatrixPosition(con.matrixWorld);
+    this.raycaster.ray.direction.set(0, 0, -1).applyMatrix4(m);
+    const hitOne = this.sides.find((sd) => this.raycaster.intersectObject(sd.mesh, false).length);
+    if (hitOne) return hitOne;
+    const g = this.gripOf(i), at = g && new THREE.Vector3().setFromMatrixPosition(g.matrixWorld);
+    return at ? this.sides.find((sd) => { const l = sd.mesh.worldToLocal(at.clone()); return Math.abs(l.z) < 0.12 && Math.abs(l.x) < SIDE_W / 2 + 0.05 && Math.abs(l.y) < SIDE_W * WPY / WPX / 2 + 0.05; }) : null;
+  }
+  drawSide(sd) {
+    // A panel that draws itself (the chat and its keyboard, #4784 687).
+    if (sd.custom) {
+      const hover = this.hover?.label || '';
+      const stamp = sd.custom.stamp(hover);
+      if (stamp === sd.drawn) return;
+      sd.drawn = stamp;
+      sd.buttons = sd.custom.draw(sd.ctx, WPX, WPY, { color: this.wristColor || '#7fe3ff', hover, close: () => this.removeSide(sd) });
+      sd.tex.needsUpdate = true;
+      return;
+    }
+    const m = sd.menu; if (!m) return;
+    const style = ['fan', 'ring'].includes(this.wristStyle) ? 'tiles' : this.wristStyle;   // a page to read: rows or tiles
+    const stamp = JSON.stringify([m.items.map((a) => [a.label, a.caption, a.badge, a.on, a.icon, !!(a.image && (a.image.tagName === 'CANVAS' ? a.image.width : a.image.complete && a.image.naturalWidth))]), m.title, sd.page, !!sd.nav?.back, this.hover?.label, this.wristColor, style]);
+    if (stamp === sd.drawn) return;
+    sd.drawn = stamp;
+    const out = drawWatch(sd.ctx, WPX, WPY, { noGrip: true, style, items: m.items, nav: sd.nav || {}, title: m.title, time: this.wristTitle?.() || '', page: sd.page, color: this.wristColor || '#7fe3ff', hover: this.hover?.label, turn: (p) => { sd.page = p; sd.drawn = ''; this.drawSide(sd); } });
+    sd.buttons = out.buttons; sd.page = out.page;
+    sd.tex.needsUpdate = true;
+  }
+  stepSides() {
+    if (!this.sides.length) return;
+    const eye = new THREE.Vector3().setFromMatrixPosition(this.renderer.xr.getCamera().matrixWorld);
+    // Each goes with the watch (the owner, 2026-12-12: the Enemies panel "doesn't move with the rest of the watch"):
+    // beside its menu by its slot (right, left, above, then further out), unless he has put it somewhere himself.
+    const ui = this.uiScale || 1, sw = SIDE_W * ui + 0.02, sh = SIDE_W * WPY / WPX * ui + 0.02;
+    const f = this.sideFrame(), base = f?.base, right = f?.right, flat = f?.flat, menuOn = this.wpanel.visible;
+    const menuW = menuOn ? WPANEL_W * ui : 0.06;
+    for (const sd of this.sides) {
+      sd.mesh.scale.setScalar(ui);
+      if (base && !sd.held && sd.offset) {
+        const at = base.clone().addScaledVector(right, sd.offset[0]).add(new THREE.Vector3(0, sd.offset[1], 0)).addScaledVector(flat, sd.offset[2]);
+        this.world.updateMatrixWorld(true);
+        sd.mesh.position.copy(sd.mesh.parent.worldToLocal(at));
+      } else if (base && !sd.held) {
+        const [cx, cy] = SIDE_FOLLOW[sd.slot % SIDE_FOLLOW.length];
+        const dx = cx === 0 ? 0 : Math.sign(cx) * (menuW / 2 + 0.02 + SIDE_W * ui / 2 + (Math.abs(cx) - 1) * sw);
+        const at = base.clone().addScaledVector(right, dx).add(new THREE.Vector3(0, cy * sh, 0));
+        this.world.updateMatrixWorld(true);
+        sd.mesh.position.copy(sd.mesh.parent.worldToLocal(at));
+      }
+      if (!sd.held) sd.mesh.lookAt(eye);
+      this.drawSide(sd);
+    }
+  }
+
+  // Picking a place on the floor: a red ring where the pointing hand's ray meets it, and what to do written over the
+  // ring, so he sees it is waiting for the trigger.
+  stepPick() {
+    if (!this.picking) { if (this.pickRing) this.pickRing.visible = false; return; }
+    if (!this.pickRing) {
+      this.pickRing = new THREE.Group();
+      const ring = new THREE.Mesh(new THREE.RingGeometry(0.3, 0.42, 40), new THREE.MeshBasicMaterial({ color: 0xff3b4d, transparent: true, opacity: 0.9, side: THREE.DoubleSide, depthWrite: false, toneMapped: false }));
+      ring.rotation.x = -Math.PI / 2; ring.position.y = 0.02;
+      const c = document.createElement('canvas'); c.width = 1024; c.height = 128;
+      const tag = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), depthTest: false, toneMapped: false }));
+      tag.scale.set(1.6, 0.2, 1); tag.position.y = 0.9; tag.userData.canvas = c;
+      this.pickRing.add(ring, tag);
+      this.pickRing.traverse((o) => { o.userData.ui = true; o.raycast = () => {}; });
+      this.scene.add(this.pickRing);
+    }
+    const tag = this.pickRing.children[1], text = this.pickHint || 'Point at the floor and pull the trigger';
+    if (tag.userData.text !== text) {
+      const c = tag.userData.canvas, g = c.getContext('2d');
+      g.clearRect(0, 0, c.width, c.height); g.fillStyle = 'rgba(8,10,16,0.85)'; g.beginPath(); g.roundRect(4, 4, c.width - 8, c.height - 8, 30); g.fill();
+      g.fillStyle = '#ffffff'; g.font = '600 52px system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(text, c.width / 2, c.height / 2 + 2);
+      tag.material.map.needsUpdate = true; tag.userData.text = text;
+    }
+    const room = this.around?.(), con = this.controllers[this.lastHand ?? 1];
+    const hit = room && con && (this.pickFar ? standAt(room, this.rayFrom(con)) : floorAt(room, this.rayFrom(con), this.rig.getWorldPosition(new THREE.Vector3()).y));
+    this.pickRing.visible = !!hit;
+    if (hit) {
+      this.pickRing.position.copy(hit.point);
+      // Far off, the ring and its words grow so they can still be seen (a 0.4 m ring 80 m away is a dot).
+      const eye = new THREE.Vector3().setFromMatrixPosition(this.renderer.xr.getCamera().matrixWorld);
+      this.pickRing.scale.setScalar(Math.max(1, hit.point.distanceTo(eye) / 8));
+    }
+  }
+  // Where the panels beside the menu are reckoned from: the menu's middle (with it closed, clear over the watch's
+  // face), his right and the way to his eyes, on the level.
+  sideFrame() {
+    const eye = new THREE.Vector3().setFromMatrixPosition(this.renderer.xr.getCamera().matrixWorld);
+    const ui = this.uiScale || 1, sh = SIDE_W * WPY / WPX * ui + 0.02, menuOn = this.wpanel.visible;
+    const base = menuOn ? this.wpanel.getWorldPosition(new THREE.Vector3()) : this.wristAnchor?.getWorldPosition(new THREE.Vector3());
+    if (!base) return null;
+    if (!menuOn) base.y += 0.16 + sh / 2;   // a ray at the watch must still reach it
+    const flat = eye.clone().sub(base); flat.y = 0; if (flat.lengthSq() < 1e-6) flat.set(0, 0, 1); flat.normalize();
+    return { base, flat, right: new THREE.Vector3(flat.z, 0, -flat.x) };
+  }
+  // Dragging the menu's corner: the ray's distance from the menu's middle, on the menu's plane, against where it began.
+  stepResize() {
+    const r = this.resizing;
+    if (!r) return;
+    const m = new THREE.Matrix4().extractRotation(r.con.matrixWorld);
+    const o = new THREE.Vector3().setFromMatrixPosition(r.con.matrixWorld), d = new THREE.Vector3(0, 0, -1).applyMatrix4(m);
+    const n = new THREE.Vector3(0, 0, 1).applyQuaternion(this.wpanel.getWorldQuaternion(new THREE.Quaternion()));
+    const mid = this.wpanel.getWorldPosition(new THREE.Vector3());
+    const hit = new THREE.Ray(o, d).intersectPlane(new THREE.Plane().setFromNormalAndCoplanarPoint(n, mid), new THREE.Vector3());
+    if (hit) this.uiScale = THREE.MathUtils.clamp(r.s0 * hit.distanceTo(mid) / r.d0, 0.5, 1.7);
+  }
   // The watch's HUD: shown while it has a menu and the watch shows; just over the watch, turned to your eyes.
   stepWrist() {
+    this.stepSides();
+    this.stepCards();
+    this.stepPick();
     const on = !!(this.wristMenu && this.wristAnchor);
     this.wpanel.visible = on;
     if (!on) { this.ppanel.visible = false; return; }
     const eye = new THREE.Vector3().setFromMatrixPosition(this.renderer.xr.getCamera().matrixWorld);
     const a = this.wristAnchor.getWorldPosition(new THREE.Vector3());
     const to = eye.clone().sub(a); to.y = 0; if (to.lengthSq() < 1e-6) to.set(0, 0, 1);
-    const go = a.addScaledVector(to.normalize(), -0.02); go.y += 0.05 + WPANEL_W * WPY / WPX / 2;
+    const ui = this.uiScale || 1;
+    this.wpanel.scale.setScalar(ui);
+    const go = a.addScaledVector(to.normalize(), -0.02); go.y += 0.05 + ui * WPANEL_W * WPY / WPX / 2;
     this.wpanel.parent.updateMatrixWorld(true);
     this.wpanel.position.copy(this.wpanel.parent.worldToLocal(go));
     this.wpanel.updateMatrixWorld(true);
@@ -535,7 +780,8 @@ export class VR {
     const pon = !!this.projection;
     this.ppanel.visible = pon;
     if (pon) {
-      const hudTop = WPANEL_W * WPY / WPX / 2, ph = PPANEL_W * PPY / PPX;
+      this.ppanel.scale.setScalar(ui);
+      const hudTop = ui * WPANEL_W * WPY / WPX / 2, ph = ui * PPANEL_W * PPY / PPX;
       const base = this.wpanel.getWorldPosition(new THREE.Vector3());
       const back = eye.clone().sub(base); back.y = 0; if (back.lengthSq() < 1e-6) back.set(0, 0, 1); back.normalize();
       const at = base.addScaledVector(back, -0.06); at.y += hudTop + 0.025 + ph / 2;
@@ -551,52 +797,73 @@ export class VR {
   // edges, cut corners, drawn icons, not flat boxes). A switch shows on or off.
   drawWrist() {
     const all = this.wristMenu?.items || [], nav = this.wristNav || {}, title = this.wristMenu?.title || '';
-    const per = 8, pages = Math.max(1, Math.ceil(all.length / per));
-    this.wPage = Math.min(Math.max(0, this.wPage || 0), pages - 1);
-    const acts = all.slice(this.wPage * per, this.wPage * per + per);
     const time = this.wristTitle?.() || '';
-    const stamp = JSON.stringify([all.map((a) => [a.label, a.caption, a.badge, a.on, a.icon, !!(a.image && (a.image.tagName === 'CANVAS' ? a.image.width : a.image.complete && a.image.naturalWidth))]), title, time, this.wPage, !!nav.back, nav.panelShown, this.hover?.label, this.wristColor]);
+    const stamp = JSON.stringify([all.map((a) => [a.label, a.caption, a.badge, a.on, a.icon, !!(a.image && (a.image.tagName === 'CANVAS' ? a.image.width : a.image.complete && a.image.naturalWidth))]), title, time, this.wPage, !!nav.back, nav.panelShown, this.hover?.label, this.wristColor, this.wristStyle, this.wristAgent]);
     if (stamp === this.wDrawn) return;
     this.wDrawn = stamp;
-    const g = this.wctx, color = this.wristColor || '#7fe3ff';
-    g.clearRect(0, 0, WPX, WPY);
-    hudFrame(g, WPX, WPY, color);
-    this.wbuttons = [];
-    const key = (b, icon, { lit = false } = {}) => { this.wbuttons.push(b); hudKey(g, b, icon, color, lit || this.hover?.label === b.label); };
-    // The bar: back, the page's name over the time (home: the time, big), home and the panel switch.
-    const BH = 70, BY = 20;
-    if (nav.back) key({ x: 20, y: BY, w: 76, h: BH, label: '◀ back', fn: nav.back }, 'back');
-    // Right to left: close (top right), the panel switch, home.
-    if (nav.close) key({ x: WPX - 96, y: BY, w: 76, h: BH, label: '✕ close', fn: nav.close }, 'close');
-    const rx = nav.close ? WPX - 180 : WPX - 96;
-    if (nav.panel) key({ x: rx, y: BY, w: 76, h: BH, label: nav.panelShown ? '▣ hide panel' : '▣ show panel', fn: nav.panel }, nav.panelShown ? 'panel-on' : 'panel-off', { lit: false });
-    if (nav.home) key({ x: rx - 84, y: BY, w: 76, h: BH, label: '⌂ home', fn: nav.home }, 'home');
-    const tx0 = nav.back ? 108 : 28, tw = rx - 100 - tx0;
-    g.textAlign = 'left'; g.textBaseline = 'middle';
-    if (title) {
-      g.fillStyle = '#E6F6FF'; fitFont(g, title, tw, 40, 700); g.fillText(title.toUpperCase(), tx0, BY + 24);
-      g.fillStyle = color; g.font = '600 24px ui-monospace, Menlo, monospace'; g.globalAlpha = 0.85; g.fillText(time, tx0, BY + 56); g.globalAlpha = 1;
-    } else {
-      g.save(); g.shadowColor = color; g.shadowBlur = 18; g.fillStyle = color; g.font = '700 60px ui-monospace, Menlo, monospace'; g.fillText(time, tx0, BY + BH / 2 + 2); g.restore();
-    }
-    rule(g, 20, BY + BH + 14, WPX - 40, color);
-    // The page: 4 rows of 2.
-    const top = BY + BH + 30, gap = 12, cols = 2, rows = 4, foot = pages > 1 ? 80 : 0;
-    const h = Math.floor((WPY - top - 22 - foot - (rows - 1) * gap) / rows), w = (WPX - 40 - (cols - 1) * gap) / cols;
-    for (const [k, a] of acts.entries()) {
-      const b = { x: 20 + (k % cols) * (w + gap), y: top + Math.floor(k / cols) * (h + gap), w, h, label: a.label, fn: a.fn };
-      this.wbuttons.push(b);
-      hudTile(g, b, a, color, this.hover?.label === a.label);
-    }
-    if (pages > 1) {
-      const y = WPY - 22 - 64;
-      key({ x: 20, y, w: 140, h: 64, label: '◀ page', fn: () => { this.wPage = (this.wPage + pages - 1) % pages; this.wDrawn = ''; } }, 'back');
-      key({ x: WPX - 160, y, w: 140, h: 64, label: 'page ▶', fn: () => { this.wPage = (this.wPage + 1) % pages; this.wDrawn = ''; } }, 'next');
-      // The page dots.
-      for (let i = 0; i < pages; i++) { g.fillStyle = i === this.wPage ? color : 'rgba(148,163,184,0.45)'; g.beginPath(); g.arc(WPX / 2 + (i - (pages - 1) / 2) * 26, y + 32, i === this.wPage ? 8 : 6, 0, Math.PI * 2); g.fill(); }
-    }
-    g.textAlign = 'left'; g.textBaseline = 'top';
+    const out = drawWatch(this.wctx, WPX, WPY, { style: this.wristStyle, items: all, nav, title, time, page: this.wPage, color: this.wristColor || '#7fe3ff', hover: this.hover?.label,
+      agent: this.wristAgent, turn: (p) => { this.wPage = p; this.wDrawn = ''; } });
+    this.wbuttons = out.buttons; this.wPage = out.page;
     this.wtex.needsUpdate = true;
+    this.liftWrist(all);
+  }
+
+  // The items as cards in depth, for the styles that have them; else the plate shows the whole picture.
+  liftWrist(items) {
+    const cards = liftCards(this.wristStyle, this.wbuttons, items, WPX, WPY, WPANEL_W);
+    const key = JSON.stringify(cards.map((c) => [c.uv, c.pos, c.rot]));
+    if (cards.length) {
+      const g = this.wbase; g.clearRect(0, 0, WPX, WPY); g.drawImage(this.wctx.canvas, 0, 0);
+      clearSockets(g, cards, this.wristColor || '#7fe3ff');
+      // Nothing behind the keys: the plate keeps only its bar and pager, the keys float free in front of the eyes.
+      const items = new Set(cards.map((c) => c.b.label)), rest = this.wbuttons.filter((b) => !items.has(b.label));
+      const top = Math.max(0, ...rest.filter((b) => b.y < WPY * 0.25).map((b) => b.y + b.h)) + 8;
+      const bot = Math.min(WPY, ...rest.filter((b) => b.y > WPY * 0.7).map((b) => b.y)) - 8;
+      if (bot > top) {
+        g.clearRect(0, top, WPX, bot - top);
+        for (const b of rest.filter((x) => x.y >= top && x.y + x.h <= bot)) g.drawImage(this.wctx.canvas, b.x, b.y, b.w, b.h, b.x, b.y, b.w, b.h);
+      }
+      this.wbaseTex.needsUpdate = true;
+    }
+    this.wpanel.material.map = cards.length ? this.wbaseTex : this.wtex;
+    this.wcardList = cards;
+    if (key === this.wcardKey) return;
+    this.wcardKey = key;
+    for (const m of [...this.wcards.children]) { m.traverse((o) => o.geometry?.dispose()); m.removeFromParent(); }
+    // Each key a solid thing of its own (the owner, 2026-12-12: "a detached floating 3D control, not a popup
+    // storybook"): a rounded glass block 8 mm deep, its face the key as drawn, a glow of his colour behind its edge;
+    // pointed at, it comes forward to meet the ray.
+    const color = new THREE.Color(this.wristColor || '#7fe3ff'), D = 0.008;
+    this.wcardBody ||= new THREE.MeshStandardMaterial({ color: 0x0b1220, metalness: 0.3, roughness: 0.25, transparent: true, opacity: 0.92 });
+    this.wcardGlow ||= new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.35, depthWrite: false, toneMapped: false });
+    this.wcardGlow.color.copy(color);
+    for (const c of cards) {
+      const [w, h] = c.size, grp = new THREE.Group();
+      const body = new THREE.Mesh(new RoundedBoxGeometry(w, h, D, 3, Math.min(w, h) * 0.12), this.wcardBody);
+      const geo = new THREE.PlaneGeometry(w * 0.96, h * 0.96), uv = geo.attributes.uv;
+      for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) ? c.uv[2] : c.uv[0], uv.getY(i) ? 1 - c.uv[1] : 1 - c.uv[3]);
+      const face = new THREE.Mesh(geo, this.wcardMat ||= new THREE.MeshBasicMaterial({ map: this.wtex, transparent: true, toneMapped: false }));
+      face.position.z = D / 2 + 0.0004;
+      const glow = new THREE.Mesh(new THREE.PlaneGeometry(w + 0.006, h + 0.006), this.wcardGlow);
+      glow.position.z = -D / 2 - 0.0008;
+      grp.add(glow, body, face);
+      grp.position.set(...c.pos); grp.rotation.set(c.rot[0], c.rot[1], 0, 'YXZ');
+      grp.userData = { ui: true, label: c.b.label, base: new THREE.Vector3(...c.pos), lift: 0 };
+      for (const o of [body, face, glow]) { o.userData.ui = true; o.userData.label = c.b.label; o.renderOrder = 6; }
+      this.wcards.add(grp);
+    }
+  }
+  // The keys' motion: the one pointed at comes 1.2 cm forward and grows a little, the others settle back.
+  stepCards(dt = 0.016) {
+    const on = this.hover?.label;
+    for (const g of this.wcards.children) {
+      const want = g.userData.label === on ? 1 : 0;
+      g.userData.lift += (want - g.userData.lift) * Math.min(1, dt * 14);
+      const l = g.userData.lift;
+      g.position.copy(g.userData.base); g.position.z += 0.012 * l;
+      g.scale.setScalar(1 + 0.08 * l);
+    }
+    if (this.wcardGlow) this.wcardGlow.opacity = 0.3 + 0.25 * Math.max(0, ...this.wcards.children.map((g) => g.userData.lift));
   }
 
   // The projection: a title bar (its name, a count, a button or two, close), then either a table of rows (each a
@@ -695,6 +962,7 @@ export class VR {
     this.handle.material.color.setHex(this.panelHeld ? 0x22d3ee : lit ? 0xe2e8f0 : 0x64748b);
     this.handle.scale.setScalar(lit ? 1.25 : 1);
     this.followPanel(dt);
+    this.stepResize();
     this.draw();
     this.stepWrist();
     this.turn(dt);
@@ -703,135 +971,3 @@ export class VR {
   }
 }
 
-function wrap(g, text, width) {
-  const out = [];
-  let line = '';
-  for (const word of text.split(/\s+/)) {
-    const next = line ? `${line} ${word}` : word;
-    if (g.measureText(next).width > width && line) { out.push(line); line = word; } else line = next;
-  }
-  if (line) out.push(line);
-  return out;
-}
-
-// The watch's look (the owner, 2026-12-07: "futuristic", not flat boxes): a dark glass plate with lit corner
-// brackets and faint scan lines; keys and tiles with cut corners and lit edges; icons drawn as strokes in the accent.
-function hexA(hex, a) {
-  const m = /^#?([0-9a-f]{6})$/i.exec(hex || ''); const n = m ? parseInt(m[1], 16) : 0x7fe3ff;
-  return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`;
-}
-function chamfer(g, x, y, w, h, c) {
-  g.beginPath(); g.moveTo(x + c, y); g.lineTo(x + w, y); g.lineTo(x + w, y + h - c); g.lineTo(x + w - c, y + h); g.lineTo(x, y + h); g.lineTo(x, y + c); g.closePath();
-}
-function hudFrame(g, W, H, color) {
-  const bg = g.createLinearGradient(0, 0, 0, H); bg.addColorStop(0, 'rgba(4,10,20,0.93)'); bg.addColorStop(1, 'rgba(2,6,14,0.95)');
-  chamfer(g, 4, 4, W - 8, H - 8, 34); g.fillStyle = bg; g.fill();
-  g.strokeStyle = hexA(color, 0.35); g.lineWidth = 2; g.stroke();
-  g.save(); g.globalAlpha = 0.035; g.fillStyle = color; for (let y = 8; y < H; y += 6) g.fillRect(8, y, W - 16, 1); g.restore();
-  g.save(); g.strokeStyle = color; g.lineWidth = 5; g.shadowColor = color; g.shadowBlur = 14; const L = 46;
-  for (const [x, y, dx, dy] of [[10, 10, 1, 1], [W - 10, 10, -1, 1], [10, H - 10, 1, -1], [W - 10, H - 10, -1, -1]]) { g.beginPath(); g.moveTo(x + dx * L, y); g.lineTo(x, y); g.lineTo(x, y + dy * L); g.stroke(); }
-  g.restore();
-}
-function rule(g, x, y, w, color) {
-  const gr = g.createLinearGradient(x, 0, x + w, 0); gr.addColorStop(0, hexA(color, 0)); gr.addColorStop(0.15, hexA(color, 0.7)); gr.addColorStop(0.85, hexA(color, 0.7)); gr.addColorStop(1, hexA(color, 0));
-  g.fillStyle = gr; g.fillRect(x, y, w, 2);
-}
-function fitFont(g, text, w, px, weight) { do { g.font = `${weight} ${px}px system-ui, sans-serif`; px -= 2; } while (g.measureText(text.toUpperCase()).width > w && px > 16); }
-function clip(g, t, w) { while (t.length > 2 && g.measureText(t).width > w) t = t.slice(0, -3) + '…'; return t; }
-// A small key: an icon, or a short word.
-function hudKey(g, b, name, color, lit, text) {
-  chamfer(g, b.x, b.y, b.w, b.h, 12);
-  if (lit) { g.save(); g.shadowColor = color; g.shadowBlur = 18; g.fillStyle = hexA(color, 0.92); g.fill(); g.restore(); } else { g.fillStyle = hexA(color, 0.07); g.fill(); }
-  g.strokeStyle = hexA(color, lit ? 1 : 0.55); g.lineWidth = 2; g.stroke();
-  const ink = lit ? '#04070D' : color;
-  if (text) {
-    const ic = name ? 40 : 0; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillStyle = lit ? '#04070D' : '#E6F6FF';
-    let px = 30; do { g.font = `600 ${px}px system-ui, sans-serif`; px -= 2; } while (g.measureText(text).width > b.w - 28 - ic && px > 16);
-    if (name) icon(g, name, b.x + 34, b.y + b.h / 2, 30, ink);
-    g.fillText(text, b.x + (b.w + ic) / 2, b.y + b.h / 2 + 1);
-  } else if (name) icon(g, name, b.x + b.w / 2, b.y + b.h / 2, Math.min(b.w, b.h) * 0.46, ink);
-}
-// A tile of a page: its icon at the left, its name (and a caption) beside it; a switch at the right if it has one.
-function hudTile(g, b, a, color, lit) {
-  chamfer(g, b.x, b.y, b.w, b.h, 16);
-  if (lit) { g.save(); g.shadowColor = color; g.shadowBlur = 20; g.fillStyle = hexA(color, 0.92); g.fill(); g.restore(); }
-  else { const gr = g.createLinearGradient(b.x, b.y, b.x, b.y + b.h); gr.addColorStop(0, hexA(color, 0.11)); gr.addColorStop(1, hexA(color, 0.03)); g.fillStyle = gr; g.fill(); }
-  g.strokeStyle = hexA(color, lit ? 1 : 0.42); g.lineWidth = 2; g.stroke();
-  const ink = lit ? '#04070D' : '#E6F6FF', acc = lit ? '#04070D' : color;
-  const sw = a.on === true || a.on === false;
-  // A photo or a video's frame (#4784 431): the picture fills the tile, its name and time on a strip along the foot,
-  // a clip's length in the corner.
-  if (a.image) {
-    const pic = a.image.tagName === 'CANVAS' ? (a.image.width > 0 ? a.image : null) : (a.image.complete && a.image.naturalWidth > 0 ? a.image : null);
-    const x = b.x + 8, y = b.y + 8, w = b.w - 16, h = b.h - 16;
-    g.save(); chamfer(g, x, y, w, h, 10); g.clip();
-    if (pic) { const iw = pic.naturalWidth || pic.width, ih = pic.naturalHeight || pic.height, k = Math.max(w / iw, h / ih); g.drawImage(pic, x + (w - iw * k) / 2, y + (h - ih * k) / 2, iw * k, ih * k); }
-    else { g.fillStyle = hexA(color, 0.12); g.fillRect(x, y, w, h); icon(g, 'photo', x + w / 2, y + h / 2 - 10, h * 0.35, hexA(color, 0.6)); }
-    const sh = Math.min(48, h * 0.42), sg = g.createLinearGradient(0, y + h - sh - 10, 0, y + h); sg.addColorStop(0, 'rgba(2,6,14,0)'); sg.addColorStop(0.35, 'rgba(2,6,14,0.78)'); sg.addColorStop(1, 'rgba(2,6,14,0.9)');
-    g.fillStyle = sg; g.fillRect(x, y + h - sh - 10, w, sh + 10);
-    g.restore();
-    g.textAlign = 'left'; g.textBaseline = 'middle'; g.fillStyle = '#E6F6FF'; g.font = '650 20px system-ui, sans-serif';
-    g.fillText(clip(g, a.caption ? `${a.label} \u00b7 ${a.caption}` : a.label, w - 16), x + 10, y + h - 16);
-    if (a.badge && a.badge !== 'new') {
-      g.font = '700 20px ui-monospace, Menlo, monospace'; const bw = g.measureText(a.badge).width + 14;
-      g.fillStyle = 'rgba(2,6,14,0.8)'; g.beginPath(); g.roundRect(x + w - bw - 6, y + 6, bw, 26, 6); g.fill();
-      g.fillStyle = color; g.fillText(a.badge, x + w - bw + 1, y + 19);
-    }
-    return;
-  }
-  const ic = a.icon ? 52 : 0;
-  if (false) {
-  } else if (a.icon) icon(g, a.icon, b.x + 18 + 18, b.y + b.h / 2, 34, acc);
-  if (a.badge === 'new' || (a.badge && !a.image)) { g.save(); g.shadowColor = '#ff3b4d'; g.shadowBlur = 12; g.fillStyle = '#ff3b4d'; g.beginPath(); g.arc(b.x + b.w - 18, b.y + 18, 9, 0, Math.PI * 2); g.fill(); g.restore(); }
-  if (sw) {
-    const pw = 58, ph = 30, x = b.x + b.w - pw - 14, y = b.y + (b.h - ph) / 2;
-    g.beginPath(); g.roundRect(x, y, pw, ph, ph / 2); g.fillStyle = a.on ? (lit ? '#04070D' : color) : 'rgba(51,65,85,0.9)'; g.fill();
-    g.fillStyle = a.on ? (lit ? color : '#04070D') : '#94A3B8'; g.beginPath(); g.arc(a.on ? x + pw - ph / 2 : x + ph / 2, y + ph / 2, ph / 2 - 5, 0, Math.PI * 2); g.fill();
-  }
-  const x0 = b.x + 16 + ic, room = b.w - 30 - ic - (sw ? 72 : 0);
-  let px = Math.min(30, Math.floor(b.h * (a.caption ? 0.27 : 0.32))), lines, most = a.caption ? 1 : 2;
-  for (;;) { g.font = `650 ${px}px system-ui, sans-serif`; lines = wrap(g, a.label, room); if ((lines.length <= most && lines.every((l) => g.measureText(l).width <= room)) || px <= 16) break; px -= 2; }
-  lines = lines.slice(0, most);
-  g.textAlign = 'left'; g.textBaseline = 'middle'; g.fillStyle = ink;
-  const y0 = b.y + b.h / 2 - (a.caption ? px * 0.55 : (lines.length - 1) * px * 0.6);
-  lines.forEach((l, i) => g.fillText(l, x0, y0 + i * px * 1.2, room));
-  if (a.caption) { g.font = `500 ${Math.round(px * 0.74)}px system-ui, sans-serif`; g.fillStyle = lit ? '#04070D' : hexA(color, 0.8); g.fillText(clip(g, a.caption, room), x0, b.y + b.h / 2 + px * 0.72, room); }
-}
-// Icons, drawn as strokes so they stay sharp and take the accent: centred at (cx, cy), about s across.
-function icon(g, name, cx, cy, s, color) {
-  if (!name) return;
-  const r = s / 2;
-  g.save(); g.translate(cx, cy); g.strokeStyle = color; g.fillStyle = color; g.lineWidth = Math.max(2, s / 12); g.lineCap = 'round'; g.lineJoin = 'round';
-  const P = (pts, close) => { g.beginPath(); pts.forEach(([x, y], i) => (i ? g.lineTo(x * r, y * r) : g.moveTo(x * r, y * r))); if (close) g.closePath(); g.stroke(); };
-  const C = (x, y, rr, fill) => { g.beginPath(); g.arc(x * r, y * r, rr * r, 0, Math.PI * 2); fill ? g.fill() : g.stroke(); };
-  switch (name) {
-    case 'back': g.beginPath(); g.moveTo(-0.45 * r, 0); g.lineTo(0.35 * r, -0.6 * r); g.lineTo(0.35 * r, 0.6 * r); g.closePath(); g.fill(); break;
-    case 'next': g.beginPath(); g.moveTo(0.45 * r, 0); g.lineTo(-0.35 * r, -0.6 * r); g.lineTo(-0.35 * r, 0.6 * r); g.closePath(); g.fill(); break;
-    case 'home': P([[-0.8, 0], [0, -0.75], [0.8, 0]]); P([[-0.55, -0.15], [-0.55, 0.75], [0.55, 0.75], [0.55, -0.15]]); break;
-    case 'close': P([[-0.6, -0.6], [0.6, 0.6]]); P([[0.6, -0.6], [-0.6, 0.6]]); break;
-    case 'panel-on': g.strokeRect(-0.8 * r, -0.6 * r, 1.6 * r, 1.2 * r); g.fillRect(-0.5 * r, -0.3 * r, 1.0 * r, 0.6 * r); break;
-    case 'panel-off': g.setLineDash([s / 8, s / 10]); g.strokeRect(-0.8 * r, -0.6 * r, 1.6 * r, 1.2 * r); g.setLineDash([]); break;
-    case 'talk': for (const [x, h] of [[-0.6, 0.3], [-0.3, 0.7], [0, 1], [0.3, 0.6], [0.6, 0.35]]) P([[x, -h * 0.8], [x, h * 0.8]]); break;
-    case 'mute': P([[-0.6, -0.3], [-0.6, 0.3]]); P([[-0.2, -0.7], [-0.2, 0.7]]); P([[-0.8, 0.8], [0.8, -0.8]]); break;
-    case 'bell': g.beginPath(); g.moveTo(-0.65 * r, 0.45 * r); g.quadraticCurveTo(-0.5 * r, 0.2 * r, -0.5 * r, -0.15 * r); g.arc(0, -0.15 * r, 0.5 * r, Math.PI, 0); g.quadraticCurveTo(0.5 * r, 0.2 * r, 0.65 * r, 0.45 * r); g.closePath(); g.stroke(); C(0, 0.68, 0.14, true); break;
-    case 'hand': P([[-0.5, 0.8], [-0.5, -0.2]]); P([[-0.2, 0], [-0.2, -0.75]]); P([[0.1, 0], [0.1, -0.85]]); P([[0.4, 0], [0.4, -0.6]]); P([[-0.5, -0.2], [-0.75, -0.45]]); P([[-0.5, 0.8], [0.4, 0.8], [0.4, 0]]); break;
-    case 'sword': P([[-0.7, 0.7], [0.65, -0.65]]); P([[-0.6, 0.2], [-0.2, 0.6]]); P([[-0.8, 0.8], [-0.62, 0.62]]); break;
-    case 'me': C(0, -0.45, 0.3); g.beginPath(); g.arc(0, 0.85 * r, 0.7 * r, Math.PI * 1.1, Math.PI * 1.9); g.stroke(); break;
-    case 'agent': g.strokeRect(-0.6 * r, -0.45 * r, 1.2 * r, 1.0 * r); C(-0.25, 0.05, 0.12, true); C(0.25, 0.05, 0.12, true); P([[0, -0.45], [0, -0.75]]); C(0, -0.82, 0.1, true); break;
-    case 'room': P([[0, -0.8], [0.75, -0.4], [0.75, 0.45], [0, 0.85], [-0.75, 0.45], [-0.75, -0.4]], true); P([[-0.75, -0.4], [0, 0], [0.75, -0.4]]); P([[0, 0], [0, 0.85]]); break;
-    case 'gear': C(0, 0, 0.32); for (let i = 0; i < 8; i++) { const t = i * Math.PI / 4; P([[Math.cos(t) * 0.5, Math.sin(t) * 0.5], [Math.cos(t) * 0.8, Math.sin(t) * 0.8]]); } break;
-    case 'photo': g.strokeRect(-0.8 * r, -0.5 * r, 1.6 * r, 1.1 * r); C(0, 0.05, 0.3); P([[-0.35, -0.5], [-0.2, -0.75], [0.2, -0.75], [0.35, -0.5]]); break;
-    case 'shutter': C(0, 0, 0.75); C(0, 0, 0.35, true); break;
-    case 'move': P([[0, -0.8], [0, 0.8]]); P([[-0.8, 0], [0.8, 0]]); P([[-0.2, -0.6], [0, -0.8], [0.2, -0.6]]); P([[-0.2, 0.6], [0, 0.8], [0.2, 0.6]]); P([[-0.6, -0.2], [-0.8, 0], [-0.6, 0.2]]); P([[0.6, -0.2], [0.8, 0], [0.6, 0.2]]); break;
-    case 'exit': P([[0.1, -0.75], [-0.7, -0.75], [-0.7, 0.75], [0.1, 0.75]]); P([[-0.2, 0], [0.8, 0]]); P([[0.5, -0.3], [0.8, 0], [0.5, 0.3]]); break;
-    case 'sound': P([[-0.75, -0.25], [-0.4, -0.25], [0, -0.6], [0, 0.6], [-0.4, 0.25], [-0.75, 0.25]], true); g.beginPath(); g.arc(0.05 * r, 0, 0.45 * r, -0.8, 0.8); g.stroke(); g.beginPath(); g.arc(0.05 * r, 0, 0.75 * r, -0.8, 0.8); g.stroke(); break;
-    case 'list': for (const y of [-0.5, 0, 0.5]) { C(-0.65, y, 0.08, true); P([[-0.35, y], [0.75, y]]); } break;
-    case 'check': P([[-0.65, 0], [-0.2, 0.45], [0.7, -0.5]]); break;
-    case 'trash': P([[-0.7, -0.5], [0.7, -0.5]]); P([[-0.2, -0.5], [-0.15, -0.75], [0.15, -0.75], [0.2, -0.5]]); P([[-0.5, -0.5], [-0.4, 0.8], [0.4, 0.8], [0.5, -0.5]]); break;
-    case 'level': P([[-0.7, 0.6], [-0.7, 0.2]]); P([[-0.25, 0.6], [-0.25, -0.15]]); P([[0.2, 0.6], [0.2, -0.45]]); P([[0.65, 0.6], [0.65, -0.8]]); break;
-    case 'star': P([0, 1, 2, 3, 4, 5].map((i) => { const t = -Math.PI / 2 + i * 4 * Math.PI / 5; return [Math.cos(t) * 0.8, Math.sin(t) * 0.8]; }), true); break;
-    case 'store': P([[-0.7, -0.3], [-0.55, -0.75], [0.55, -0.75], [0.7, -0.3]]); P([[-0.7, -0.3], [-0.6, 0.75], [0.6, 0.75], [0.7, -0.3]]); P([[-0.25, -0.05], [-0.25, 0.1]]); break;
-    default: C(0, 0, 0.5);
-  }
-  g.restore();
-}

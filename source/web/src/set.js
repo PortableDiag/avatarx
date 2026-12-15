@@ -4,6 +4,14 @@
 // - the camera stays inside the set's limits, and walls it names step aside when the camera is behind them;
 // - a soft patch of shadow keeps the feet on the floor.
 import * as THREE from 'three';
+import { litByTorch } from './torch.js';
+import { computeBoundsTree, disposeBoundsTree, acceleratedRaycast } from 'three-mesh-bvh';
+// Rays against a room go through a tree of its triangles, not every one of them (#4784 589/591: Big Rock Lake is
+// 190,000 triangles; every body's walk casts eight rays a frame, and the enemies' too: the frame stalls were these).
+THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
+THREE.BufferGeometry.prototype.disposeBoundsTree = disposeBoundsTree;
+THREE.Mesh.prototype.raycast = acceleratedRaycast;
+
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 
 const RAD = Math.PI / 180;
@@ -26,7 +34,8 @@ export function loopAt(l, t) {
 }
 
 /** A mark more than 5 cm over the floor stands on what is there (a table top, BnB #3910 8153): how far up. */
-export function raised(m, floor) { const up = (m.position?.[1] ?? floor) - floor; return up > 0.05 ? up : 0; }
+// Above or below the room's floor (BnB #3910 9018: levels under the Farmhouse, marks at -4.2, -9.4, -20.5 m).
+export function raised(m, floor) { const up = (m.position?.[1] ?? floor) - floor; return Math.abs(up) > 0.05 ? up : 0; }
 
 /** A set's floors (#4784 508: storeys inside its buildings) as marks to stand on, apart from its own marks: each
  *  with its name (building, label) and a camera framing for indoors unless it brings its own. */
@@ -182,8 +191,9 @@ function shaderSurface(code, sh, size, uv) {
   // The node shows the picture as it was drawn: no colour conversion, as when the shader drew on the node itself.
   const show = new THREE.ShaderMaterial({
     uniforms: { map: { value: rt.texture }, uvLo_: lo, uvHi_: hi }, side: THREE.DoubleSide,
-    vertexShader: 'varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
-    fragmentShader: 'uniform sampler2D map;\nuniform vec2 uvLo_;\nuniform vec2 uvHi_;\nvarying vec2 vUv;\nvoid main() { gl_FragColor = vec4(texture2D(map, (vUv - uvLo_) / (uvHi_ - uvLo_)).rgb, 1.0); }',
+    // With the page's logarithmic depth (app.js): its depth written the same way, or it sorts wrong against the room.
+    vertexShader: '#include <common>\n#include <logdepthbuf_pars_vertex>\nvarying vec2 vUv;\nvoid main() {\nvUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);\n#include <logdepthbuf_vertex>\n}',
+    fragmentShader: '#include <logdepthbuf_pars_fragment>\nuniform sampler2D map;\nuniform vec2 uvLo_;\nuniform vec2 uvHi_;\nvarying vec2 vUv;\nvoid main() {\n#include <logdepthbuf_fragment>\ngl_FragColor = vec4(texture2D(map, (vUv - uvLo_) / (uvHi_ - uvLo_)).rgb, 1.0);\n}',
   });
   return { mat, rt, quad, show, size: [w, h], shape, nextSize: 0 };
 }
@@ -254,12 +264,13 @@ export class StageSet {
         o.traverse((m) => { if (m.isMesh) { m.userData.beam = true; m.renderOrder = 5; m.material.depthWrite = false; } });
       });
       world.add(room);
+      litByTorch(room);   // a flashlight lights its baked surfaces
       // An escape room (adventure/1): its later states' nodes come in a second file, in the same frame as the room.
       if (doc.adventure?.states_file?.sha256) {
         try {
           const { scene: later } = await new GLTFLoader().loadAsync(`/api/sets/${encodeURIComponent(doc.id)}/states?v=${doc.adventure.states_file.sha256.slice(0, 12)}`);
           later.userData.states = true;
-          world.add(later);
+          world.add(later); litByTorch(later);
         } catch { /* the room starts as it is: the steps still run, their later looks are missing */ }
       }
       // Turnables turn about a pivot given in the set's frame: kept in each node's parent's frame now, while the
@@ -318,6 +329,9 @@ export class StageSet {
     turn.add(world);
     const shadow = shadowPatch();
     group.add(turn, shadow);
+    // Its textures sent to the graphics chip and its shaders built before it shows (BnB #3910 9105: Big Rock Lake's 8K
+    // sky froze a frame for 3.4 s the first time he looked at it, a minute into the room).
+    if (wanted()) { try { await this.warm?.(group); } catch { /* drawn, it does the same later */ } }
     const old = this.group;
     if (!wanted()) { this.drop(group); dropShaders(shaders); return false; }
     if (old) this.clear();
@@ -559,7 +573,8 @@ export class StageSet {
     controls.maxAzimuthAngle = all ? Infinity : b * RAD;
     controls.maxDistance = this.limits.distance_m[1];
     // The heights are over the room's floor; a raised mark's feet are `raise` over it.
-    const r = this.raise || 0, hi = this.limits.height_m[1] - r, lo = Math.max(0.1 - r, this.limits.height_m[0] - r, -r + 0.1);
+    // Below the floor (a basement mark) the camera keeps 10 cm over his own feet, not over the room's floor far above.
+    const r = this.raise || 0, hi = this.limits.height_m[1] - r, lo = Math.max(r < 0 ? 0.1 : 0.1 - r, this.limits.height_m[0] - r);
     const d = Math.max(0.01, controls.object.position.distanceTo(controls.target));
     const polar = (y) => Math.acos(Math.min(1, Math.max(-1, (y - controls.target.y) / d)));
     controls.minPolarAngle = Math.max(0.15, polar(hi));
@@ -579,8 +594,29 @@ export class StageSet {
       if (d > far && d > Math.hypot(at.x, at.z)) out.set(0, 0, 0);
       return out;
     }
-    if (!this.solid) { this.solid = []; this.group.traverse((o) => { if (o.isMesh && o !== this.shadow && !o.userData.beam) this.solid.push(o); }); }
-    const shown = this.solid.filter((o) => { for (let a = o; a; a = a.parent) if (!a.visible) return false; return true; });
+    if (!this.solid) {
+      this.solid = [];
+      this.group.traverse((o) => { if (o.isMesh && o !== this.shadow && !o.userData.beam) this.solid.push(o); });
+      for (const o of this.solid) if (!o.isSkinnedMesh && !o.geometry.boundsTree && o.geometry.index !== undefined) try { o.geometry.computeBoundsTree(); } catch { /* left to the plain cast */ }
+      // Each surface's box in the room's own frame (the room moves round the body, its pieces do not move in it): a
+      // step only looks at the pieces near it. Every piece cast at every step set six enemies in attack mode at 8%
+      // idle in Pripyat Courtyard (#4784 647: "when you turn on attack mode it gets really laggy").
+      this.world.updateMatrixWorld(true);
+      const inv = this.world.matrixWorld.clone().invert();
+      this.solidBox = this.solid.map((o) => { try { return new THREE.Box3().setFromObject(o).applyMatrix4(inv).expandByScalar(0.5); } catch { return null; } });
+    }
+    // The room's own surfaces only: an enemy walking in it (npcs put in the room's frame), a body or anything skinned is
+    // not a wall. A cast at a skinned mesh poses every vertex on the CPU (#4784 640: one frog walking took the page to
+    // 10 fps), and an enemy's own body blocked its own way (#4784 644: "it can't move towards us even though it's trying").
+    const P = at.clone().applyMatrix4(this.world.matrixWorld.clone().invert());
+    const R = (2.2 * step.length() + 1.8) / (this.world.getWorldScale(new THREE.Vector3()).x || 1);
+    const shown = this.solid.filter((o, i) => {
+      if (o.isSkinnedMesh) return false;
+      const b = this.solidBox?.[i];
+      if (b && !b.isEmpty() && b.distanceToPoint(P) > R) return false;
+      for (let a = o; a; a = a.parent) if (!a.visible || a.userData?.npc) return false;
+      return true;
+    });
     let hit = null, ground = null;
     const free = (v) => {
       const len = v.length();
@@ -596,10 +632,12 @@ export class StageSet {
       // And a floor to stand on there: never out through an open side.
       // (a little ahead: the head's place is a frame old).
       // A step up of up to 0.45 m (a stair's tread, a kerb) or down of 0.6 m is walked; more is a ledge.
+      // Only a surface that faces up is floor (#4784 607): never a branch, a wire or the side of something.
+      const floorHit = (hits) => hits.find((q) => !q.face || q.face.normal.clone().transformDirection(q.object.matrixWorld).y > 0.6);
       const down = new THREE.Raycaster(at.clone().add(v).addScaledVector(v.clone().normalize(), 0.25).setY(feet + 0.45), new THREE.Vector3(0, -1, 0), 0, 1.05);
-      const g = down.intersectObjects(shown, false)[0];
+      const g = floorHit(down.intersectObjects(shown, false));
       // Under the step itself too (the probe looks a little ahead): the height to stand at now.
-      const here = new THREE.Raycaster(at.clone().add(v).setY(feet + 0.45), new THREE.Vector3(0, -1, 0), 0, 1.05).intersectObjects(shown, false)[0];
+      const here = floorHit(new THREE.Raycaster(at.clone().add(v).setY(feet + 0.45), new THREE.Vector3(0, -1, 0), 0, 1.05).intersectObjects(shown, false));
       ground = here ? here.point.y : g ? g.point.y : null;
       return !!g;
     };

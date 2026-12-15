@@ -12,6 +12,7 @@
     "three": "0.187.0"
   },
   "dependencies": {
-    "@pixiv/three-vrm-animation": "^3.5.5"
+    "@pixiv/three-vrm-animation": "^3.5.5",
+    "three-mesh-bvh": "0.10.1"
   }
 }

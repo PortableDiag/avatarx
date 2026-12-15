@@ -77,7 +77,7 @@ pub fn cert_pin(data: &Path) -> Option<String> {
     Some(Sha256::digest(der).iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn pct(s: &str) -> String {
+pub fn pct(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 

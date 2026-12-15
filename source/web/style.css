@@ -103,7 +103,17 @@ body.render #app, body.render #gate { display: none !important; }
 
 #pointing { display: flex; align-items: center; gap: 8px; padding: 6px 10px; margin: 0 0 6px; border: 1px solid #22d3ee; border-radius: 8px; color: #a5f3fc; font-size: 13px; background: rgba(8, 47, 73, 0.6); }
 #pointing[hidden] { display: none; }
-#room-uses { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 6px; }
+#places { position: absolute; left: 14px; bottom: 14px; width: clamp(180px, calc(100% - 440px), 340px); max-height: calc(100% - 90px); display: flex; flex-direction: column; align-items: flex-start; gap: 6px; pointer-events: none; }
+#places[hidden] { display: none; }
+#places > * { pointer-events: auto; }
+/* A phone: the places along the top, under the header; the chat keeps the bottom. */
+@media (max-width: 640px) {
+  #places { top: 62px; bottom: auto; right: 14px; width: auto; max-height: calc(45% - 70px); }
+  #room-uses { max-height: 22vh; }
+}
+#places-toggle { padding: 4px 12px; border: 1px solid #22d3ee; border-radius: 14px; background: rgba(8, 47, 73, 0.85); color: #a5f3fc; font-size: 13px; font-weight: 600; cursor: pointer; }
+#places.closed #room-uses { display: none; }
+#room-uses { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; overflow-y: auto; max-height: 45vh; padding: 6px; border-radius: 10px; background: rgba(2, 6, 23, 0.45); }
 #room-uses[hidden] { display: none; }
 #room-uses button.who { border-color: #94a3b8; color: #e2e8f0; background: rgba(30, 41, 59, 0.8); font-weight: 600; }  /* who a place is for */
 #room-uses button.who.on { border-color: #f0abfc; color: #fdf4ff; background: rgba(112, 26, 117, 0.8); }

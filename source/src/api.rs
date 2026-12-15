@@ -45,6 +45,8 @@ pub fn access(method: &str, path: &str) -> Access {
         ("GET", p) if p.starts_with("/render/") => Access::Public,
         // A short meeting invite link (/m/<token>): the token is the check, in meet_link.
         ("GET", p) if p.starts_with("/m/") => Access::Public,
+        // The VR watch app opening its hidden hologram page: its own device token is the check, in watch_open.
+        ("GET", p) if p.starts_with("/watch/open/") => Access::Public,
         _ if path.starts_with("/agent/v1/") => Access::AgentKey,
         ("GET", p) if p.starts_with("/stage/v1/") => Access::StageKey,
         _ if path.starts_with("/meet/v1/") => Access::MeetKey,
@@ -61,6 +63,10 @@ struct App {
     subs: Mutex<Vec<Sender<String>>>,
     render: Mutex<Option<crate::render::Job>>,
     render_busy: Mutex<()>,
+    // The places a room names that a body can stand by (#4784 596), as the open page found them: set id -> [{node, label}].
+    places: Mutex<serde_json::Map<String, Value>>,
+    // What the page in VR made of a walk to the owner (#4784 597), by the ask's id, for the agent's answer.
+    acks: Mutex<serde_json::Map<String, Value>>,
 }
 
 pub fn agent_key(data: &Path) -> Result<String, String> {
@@ -86,6 +92,8 @@ pub fn serve(cfg: Config) -> Result<(), String> {
         subs: Mutex::new(vec![]),
         render: Mutex::new(None),
         render_busy: Mutex::new(()),
+        places: Mutex::new(serde_json::Map::new()),
+        acks: Mutex::new(serde_json::Map::new()),
         data,
         cfg,
     });
@@ -293,6 +301,7 @@ fn public_state(app: &App) -> Value {
     v["voice"] = json!(st.voice(&app.cfg.realtime_voice));
     v["voices"] = json!(store::VOICES.iter().map(|(n, g)| json!({ "name": n, "sounds": g })).collect::<Vec<_>>());
     v.as_object_mut().map(|o| o.remove("chat_session"));
+    v["places"] = app.places.lock().unwrap().get(&st.state.background).cloned().unwrap_or_else(|| json!([]));
     let mut bgs: Vec<String> = store::BACKGROUNDS.iter().map(|b| b.to_string()).collect();
     let custom = store::custom_backgrounds(&app.data);
     bgs.extend(custom.iter().cloned());
@@ -306,7 +315,19 @@ fn public_state(app: &App) -> Value {
     v["animations"] = json!(store::animations(&app.data));
     v["tempo"] = crate::stage::tempos(&app.data);
     v["fitted_animations"] = json!(store::fitted_clips(&app.data));
+    // The carry clips fitted to the body showing (its own file or its character's): the page's idle while a gun is
+    // worn and not in use (BnB #3910 8945).
+    let fitted: Vec<String> = st.state.active.as_ref().and_then(|id| st.state.avatars.iter().find(|a| &a.id == id))
+        .map(|a| store::fitted_names(&app.data, a, &st.state.avatars)).unwrap_or_default();
+    // A weapon with a shield also has its own idle (#4784 661: the shield hanging relaxed at the side when idle).
+    let carries: Vec<String> = fitted.iter().filter(|n| n.ends_with("-standing-carry") || (n.contains("-with-") && n.ends_with("-standing-idle"))).cloned().collect();
+    v["carry_clips"] = json!(carries);
+    // A worn gun's own talk loops fitted to this body (weapon-<item>-standing-talk-loop, -2, -3; #4784 602).
+    let talks: Vec<String> = fitted.iter().filter(|n| n.starts_with("weapon-") && n.contains("-standing-talk-loop")).cloned().collect();
+    v["weapon_talk_clips"] = json!(talks);
+    v["agent_name"] = json!(app.cfg.agent_name);
     v["props"] = json!(store::props(&app.data));
+    v["npcs"] = json!(store::npcs(&app.data));
     v["xp"] = store::xp(&app.data);
     // What each audience sees now, with the fallbacks applied (roles holds only what is assigned).
     v["role_avatars"] = json!(store::ROLES.iter().map(|r| (r.to_string(), json!(st.role_avatar(r)))).collect::<serde_json::Map<_, _>>());
@@ -412,6 +433,11 @@ fn handle(app: &App, req: tiny_http::Request) {
         ("GET", "/style.css") => asset(req, include_bytes!("../web/style.css"), "text/css; charset=utf-8"),
         ("GET", "/favicon.svg") => asset(req, include_bytes!("../web/favicon.svg"), "image/svg+xml"),
         // The owner's wristwatch (#4784 398): Bots & Borgs' model and plain dial; the page draws the time on it.
+        // CC0, "Articulated Knight Gauntlets" by Stuffin3D.com, made left-handed with a display plate (web/assets/NOTICE).
+        ("GET", "/assets/gauntlet-left.glb") => asset(req, include_bytes!("../web/assets/gauntlet-left.glb"), "model/gltf-binary"),
+        // CC BY, "wrist Device" and "wrist device (2)" by Dirk.z, fitted by Bots & Borgs (web/assets/NOTICE).
+        ("GET", "/assets/wrist-device-left.glb") => asset(req, include_bytes!("../web/assets/wrist-device-left.glb"), "model/gltf-binary"),
+        ("GET", "/assets/wrist-device-right.glb") => asset(req, include_bytes!("../web/assets/wrist-device-right.glb"), "model/gltf-binary"),
         ("GET", "/assets/watch.glb") => asset(req, include_bytes!("../web/assets/watch.glb"), "model/gltf-binary"),
         ("GET", "/assets/watch-face.png") => asset(req, include_bytes!("../web/assets/watch-face.png"), "image/png"),
         // A bare VR check: is it the headset and browser, or this page? (no data, nothing but a cube)
@@ -436,6 +462,8 @@ fn handle(app: &App, req: tiny_http::Request) {
         ("GET", "/api/status") => status(app, req),
         ("POST", "/api/setup") => setup(app, req),
         ("POST", "/api/login") => login(app, req),
+        ("POST", "/api/watch/pair") => watch_pair(app, req),
+        ("GET", p) if p.starts_with("/watch/open/") => watch_open(app, req, p, &url),
         ("POST", "/api/logout") => {
             if let Some(id) = &session_id {
                 let _ = app.auth.lock().unwrap().revoke(id);
@@ -499,8 +527,56 @@ fn handle(app: &App, req: tiny_http::Request) {
             send(req, 200, json!({ "ok": pages > 0, "reset": said, "room": room, "pages": pages }))
         }
         ("POST", "/agent/v1/use") => room_use(app, req),
+        // The agent's size in VR, on his ask (#4784 613): the open pages set it (it is kept per browser).
+        ("POST", "/agent/v1/vr-size") => {
+            let mut req = req;
+            match read_json(&mut req) {
+                Ok(v) => {
+                    let size = v["size"].as_f64().unwrap_or(0.0);
+                    if ![0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0].contains(&size) {
+                        return err(req, 400, "size is one of 0.5, 0.75, 1, 1.25, 1.5, 2, 3 (times his height)");
+                    }
+                    if app.subs.lock().unwrap().is_empty() {
+                        return err(req, 409, "no page is open: the owner opens the AvatarX page (or is in VR)");
+                    }
+                    log("vr size", &size.to_string());
+                    broadcast(app, json!({ "type": "vr_size", "size": size }));
+                    send(req, 200, json!({ "ok": true, "size": size }))
+                }
+                Err(e) => err(req, 400, &e),
+            }
+        }
+        ("POST", "/api/use-ack") => {
+            let mut req = req;
+            match read_json(&mut req) {
+                Ok(v) => {
+                    if let Some(ask) = v["ask"].as_str().filter(|a| a.len() <= 40) {
+                        let mut acks = app.acks.lock().unwrap();
+                        if acks.len() > 50 { acks.clear(); }
+                        acks.insert(ask.to_string(), json!({ "ok": v["ok"].as_bool().unwrap_or(false), "note": v["note"].as_str().unwrap_or("").chars().take(200).collect::<String>() }));
+                    }
+                    send(req, 200, json!({ "ok": true }))
+                }
+                Err(e) => err(req, 400, &e),
+            }
+        }
+        ("POST", "/api/places") => {
+            let mut req = req;
+            match read_json(&mut req) {
+                Ok(v) => {
+                    let set = v["set"].as_str().unwrap_or("").to_string();
+                    let list: Vec<Value> = v["places"].as_array().cloned().unwrap_or_default().into_iter()
+                        .filter(|p| p["node"].is_string()).take(80)
+                        .map(|p| json!({ "node": p["node"], "label": p["label"].as_str().unwrap_or(p["node"].as_str().unwrap_or("")) })).collect();
+                    if !set.is_empty() { app.places.lock().unwrap().insert(set, json!(list)); }
+                    send(req, 200, json!({ "ok": true }))
+                }
+                Err(e) => err(req, 400, &e),
+            }
+        }
         ("POST", "/agent/v1/card") => weapon_card(req),
         ("POST", "/agent/v1/wear") | ("POST", "/api/wear") => wear(app, req),
+        ("POST", "/agent/v1/backpack") | ("POST", "/api/backpack") => backpack(app, req),
         ("POST", "/agent/v1/grab") | ("POST", "/api/grab") => grab(app, req),
         ("POST", "/api/held") => held(app, req),
         // Captures (#4784 165-170): the page keeps photos and videos; the agent lists, fetches, deletes and asks.
@@ -628,8 +704,14 @@ fn handle(app: &App, req: tiny_http::Request) {
         ("GET", "/api/captures") | ("GET", "/agent/v1/captures") => send(req, 200, json!({ "captures": crate::captures::list(&app.data) })),
         ("POST", "/agent/v1/capture") => capture_ask(app, req),
         ("GET", p) if p.starts_with("/api/captures/") || p.starts_with("/agent/v1/captures/") => {
-            match crate::captures::file(&app.data, p.rsplit('/').next().unwrap_or("")).and_then(|(f, ct)| std::fs::File::open(f).ok().map(|f| (f, ct))) {
+            let id = p.rsplit('/').next().unwrap_or("").to_string();
+            match crate::captures::file(&app.data, &id).and_then(|(f, ct)| std::fs::File::open(f).ok().map(|f| (f, ct))) {
                 Some((f, ct)) => {
+                    // The agent fetching one (to send it on, or to look): the watch can say it went (#4784 605).
+                    if p.starts_with("/agent/v1/captures/") {
+                        log("capture fetched by the agent", &id);
+                        broadcast(app, json!({ "type": "capture_fetched", "id": id }));
+                    }
                     let r = with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", &ct)).with_header(h("Cache-Control", "private, max-age=86400"));
                     let _ = req.respond(r);
                 }
@@ -754,6 +836,82 @@ fn handle(app: &App, req: tiny_http::Request) {
             log("prop removed", n);
             broadcast(app, json!({ "type": "state" }));
             send(req, 200, json!({ "ok": true }))
+        }
+        // NPCs (BnB #4784 566): a pack in (the store plugin, or the owner), its model out, spawning and the attack mode.
+        ("POST", "/agent/v1/npcs") | ("POST", "/api/npcs") => {
+            let mut req = req;
+            match store::receive_npc(&app.data, &mut req.as_reader()) {
+                Ok(v) => {
+                    log("npc added", v["id"].as_str().or(v["pack"].as_str()).unwrap_or(""));
+                    broadcast(app, json!({ "type": "state" }));
+                    send(req, 200, json!({ "npc": v }))
+                }
+                Err(e) => err(req, 400, &e),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/npcs/") && p.ends_with("/file") => {
+            let n = p.trim_start_matches("/api/npcs/").trim_end_matches("/file");
+            match store::npc_model(&app.data, n).and_then(|p| std::fs::File::open(p).ok()) {
+                Some(f) => {
+                    let r = with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", "model/gltf-binary")).with_header(h("Cache-Control", "no-cache"));
+                    let _ = req.respond(r);
+                }
+                None => err(req, 404, "no such npc"),
+            }
+        }
+        ("DELETE", p) if p.starts_with("/api/npcs/") || p.starts_with("/agent/v1/npcs/") => {
+            let n = p.trim_start_matches("/api/npcs/").trim_start_matches("/agent/v1/npcs/");
+            if !store::remove_npc(&app.data, n) {
+                return err(req, 404, "no such npc");
+            }
+            log("npc removed", n);
+            broadcast(app, json!({ "type": "state" }));
+            send(req, 200, json!({ "ok": true }))
+        }
+        // The agent spawns some in front of him, or turns the attack mode on or off: the page does it.
+        ("POST", "/agent/v1/npcs/spawn") | ("POST", "/agent/v1/npcs/attack") => {
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            let spawn = path.ends_with("/spawn");
+            if spawn && !store::npcs(&app.data).iter().any(|n| n["id"] == v["id"]) {
+                return err(req, 404, "no such npc on this page");
+            }
+            // Nobody on the page: say so (#4784 579), as use and grab do, rather than an ok to an empty room.
+            if app.subs.lock().unwrap().is_empty() {
+                return err(req, 409, "no page is open: the owner opens the AvatarX page or puts the headset on, then asks again");
+            }
+            let n = v["n"].as_u64().unwrap_or(1).clamp(1, 8);
+            broadcast(app, if spawn { json!({ "type": "npc", "do": "spawn", "id": v["id"], "n": n }) } else { json!({ "type": "npc", "do": "attack", "on": v["on"].as_bool().unwrap_or(true) }) });
+            send(req, 200, json!({ "ok": true }))
+        }
+        ("POST", "/api/npcs/kill") => {
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            match store::add_npc_kill(&app.data, &v) {
+                Ok(seq) => send(req, 200, json!({ "seq": seq })),
+                Err(e) => err(req, 500, &e),
+            }
+        }
+        ("POST", "/api/npcs/event") => {
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            match store::add_npc_event(&app.data, &v) {
+                Ok(seq) => {
+                    let w = |k: &str| v[k].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(40).collect::<String>();
+                    if w("kind") != "now" { log("npc", format!("{} {} {} {}", w("kind"), w("by"), w("npc"), w("weapon")).trim_end()); }
+                    send(req, 200, json!({ "seq": seq }))
+                }
+                Err(e) => err(req, 400, &e),
+            }
+        }
+        // The fight for the agent: what happened since `after`, the tally on each side, the enemies alive.
+        ("GET", "/agent/v1/npcs/fight") => {
+            let after = query_param(&url, "after").and_then(|a| a.parse().ok()).unwrap_or(0);
+            send(req, 200, store::npc_fight(&app.data, after))
+        }
+        ("GET", "/agent/v1/npcs/kills") => {
+            let after = query_param(&url, "after").and_then(|a| a.parse().ok()).unwrap_or(0);
+            send(req, 200, json!({ "kills": store::npc_kills(&app.data, after) }))
         }
         ("POST", "/api/tts") => tts(app, req),
         ("POST", "/api/client-log") => client_log(req),
@@ -1114,6 +1272,49 @@ fn setup(app: &App, mut req: tiny_http::Request) {
     }
 }
 
+/// The VR watch app on the owner's PC (avatarx-watch, 2026-12-11) pairs from his signed-in page: one press of Add, no
+/// typing. It gets a device sign-in of its own (a year, listed and revocable with the others) by a link back to its
+/// own loopback port; the token rides in the fragment, which no server sees.
+fn watch_pair(app: &App, mut req: tiny_http::Request) {
+    if !same_origin(&req) {
+        return err(req, 403, "that came from another site");
+    }
+    let v = read_json(&mut req).unwrap_or_default();
+    let Some(port) = v["port"].as_u64().filter(|p| (1024..65536).contains(p)) else { return err(req, 400, "port: the watch app's own, 1024-65535") };
+    let page = crate::stage::pair_page(&app.cfg, &app.data, v["page"].as_str(), header(&req, "origin").as_deref(), header(&req, "x-forwarded-host").as_deref(), header(&req, "host").as_deref());
+    let Some((page, pin)) = page else { return err(req, 400, "no address to pair with") };
+    let peer = ip(app, &req);
+    let token = match app.auth.lock().unwrap().new_login(&peer, "VR watch (avatarx-watch)", true) {
+        Ok(t) => t,
+        Err(e) => return err(req, 500, &e),
+    };
+    log("watch paired", &format!("port {port}"));
+    let mut link = format!("http://127.0.0.1:{port}/paired#token={token}&page={}", crate::stage::pct(&page));
+    if let Some(p) = pin {
+        link.push_str(&format!("&pin={p}"));
+    }
+    send(req, 200, json!({ "ok": true, "link": link }))
+}
+
+/// The watch app's hidden page: its device token signs it in and it opens in hologram mode (?holo=<its port>).
+fn watch_open(app: &App, req: tiny_http::Request, path: &str, url: &str) {
+    let token = path.trim_start_matches("/watch/open/");
+    let port = query_param(url, "holo").and_then(|p| p.parse::<u16>().ok()).filter(|p| *p >= 1024);
+    let Some(port) = port else { return err(req, 400, "holo: the watch app's port") };
+    if token.len() < 32 || app.auth.lock().unwrap().check(token).is_none() {
+        log("watch open refused", "unknown or revoked device");
+        return err(req, 401, "this watch is not paired (or was signed out): pair it again from the page");
+    }
+    log("watch opened", &format!("port {port}"));
+    let r = tiny_http::Response::from_string("")
+        .with_status_code(303)
+        .with_header(h("Location", &format!("/?holo={port}{}", if query_param(url, "eyes").as_deref() == Some("2") { "&eyes=2" } else { "" })))
+        .with_header(h("Set-Cookie", &session_cookie(&app.cfg, token, 365 * 86400)))
+        .with_header(h("Cache-Control", "no-store"))
+        .with_header(h("Referrer-Policy", "no-referrer"));
+    let _ = req.respond(r);
+}
+
 fn login(app: &App, mut req: tiny_http::Request) {
     if !same_origin(&req) {
         return err(req, 403, "that came from another site");
@@ -1306,7 +1507,9 @@ fn video(app: &App, mut req: tiny_http::Request) {
     let still_asked = v["still"].as_bool().unwrap_or(false);
     let framing = v["framing"].as_str().unwrap_or(if still_asked { "portrait" } else if weapon_video { "waist" } else { "full" }).to_string();
     // HD: a weapon video or a sequence, unless quality says "sd"; a still never.
-    let hd = !still && v["quality"].as_str() != Some("sd") && (weapon_video || !then.is_empty() || v["quality"].as_str() == Some("hd"));
+    // Only where the machine can draw it in time: HD is ~25x the pixels of SD, drawn in software, and a one-core
+    // server (a one-core VPS) took 10 s a frame and ran past the 15-minute limit on every weapon video from 12-10 on.
+    let hd = !still && v["quality"].as_str() != Some("sd") && render::hd_ok() && (weapon_video || !then.is_empty() || v["quality"].as_str() == Some("hd"));
     if !render::FRAMINGS.contains(&framing.as_str()) {
         return err(req, 400, &format!("framing must be one of {:?}", render::FRAMINGS));
     }
@@ -1708,7 +1911,12 @@ fn gesture(app: &App, mut req: tiny_http::Request) {
         Err(e) => return err(req, 400, &e),
     };
     let asked = v["name"].as_str().unwrap_or("").to_string();
-    let Some(name) = store::resolve_move(&asked, &store::animations(&app.data)) else {
+    // The page's clips and the ones fitted to the body showing: a store clip made only as a fit (a sword-with-shield
+    // attack, BnB #3910 9088: fit_only, no plain copy) plays on the body it was made for.
+    let mut known = store::animations(&app.data);
+    known.extend({ let s = app.store.lock().unwrap(); s.state.active.as_ref().and_then(|id| s.state.avatars.iter().find(|a| &a.id == id))
+        .map(|a| store::fitted_names(&app.data, a, &s.state.avatars)).unwrap_or_default() });
+    let Some(name) = store::resolve_move(&asked, &known) else {
         return err(req, 400, &format!("no animation for {asked:?}: use one of the animations in the state (buy one from the store if none fits) or a head move: nod, shake_head, look_around"));
     };
     let worn = { let s = app.store.lock().unwrap(); s.state.active.as_ref().and_then(|id| s.state.avatars.iter().find(|a| &a.id == id)).and_then(|a| a.refuses(&name).or_else(|| unfitted_weapon(&app.data, &s.state.avatars, a, &name))) };
@@ -1777,6 +1985,63 @@ fn wear(app: &App, mut req: tiny_http::Request) {
     log("worn", &worn.join(","));
     broadcast(app, json!({ "type": "state" }));
     send(req, 200, json!({ "ok": true, "worn": worn }))
+}
+
+/// The agent's backpack (#4784 695): `{"action": "list" | "stow" | "retrieve", "item", "point"?}`. Stow takes a
+/// worn item off the body into one of the pack's points (the item's own stow.fits, with room by the pack's
+/// capacity); retrieve puts it back on, in the hand. The contents are kept in the state.
+fn backpack(app: &App, mut req: tiny_http::Request) {
+    let v = match read_json(&mut req) {
+        Ok(v) => v,
+        Err(e) => return err(req, 400, &e),
+    };
+    let list = store::props(&app.data);
+    let (mut worn, mut inside) = { let st = &app.store.lock().unwrap().state; (st.worn.clone(), st.backpack.clone()) };
+    let pack = list.iter().find(|p| p["stow_points"].is_object() && worn.iter().any(|w| p["name"].as_str() == Some(w.as_str())));
+    let action = v["action"].as_str().unwrap_or("list");
+    let item_of = |e: &Value| e["item"].as_str().unwrap_or("").to_string();
+    if action == "list" {
+        return send(req, 200, json!({ "ok": true, "worn": pack.is_some(), "pack": pack.map(|p| p["name"].clone()), "items": inside, "capacity": pack.map(|p| p["capacity"].clone()) }));
+    }
+    let words = |s: &str| s.to_lowercase().replace(['-', '_'], " ").trim_start_matches("the ").trim().to_string();
+    let asked = v["item"].as_str().unwrap_or("").trim().to_string();
+    let Some(p) = list.iter().find(|p| p["name"].as_str().is_some_and(|n| n == asked || words(n) == words(&asked))) else {
+        return err(req, 400, &format!("not_found: no item {asked:?}"));
+    };
+    let name = p["name"].as_str().unwrap_or("").to_string();
+    match action {
+        "stow" => {
+            let Some(pack) = pack else { return err(req, 409, "no_pack: no backpack is worn (wear one first)") };
+            let fits: Vec<String> = p["stow"]["fits"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+            if fits.is_empty() { return err(req, 400, &format!("not_stowable: {name} does not go in a backpack")); }
+            if inside.iter().any(|e| item_of(e) == name) { return err(req, 409, &format!("already: {name} is in the pack")); }
+            if !worn.contains(&name) { return err(req, 409, &format!("not_held: {name} is not worn or held (wear it first)")); }
+            let room = |pt: &str| {
+                let cap = pack["capacity"][pt].as_u64().unwrap_or(if pack["stow_points"].as_object().is_some_and(|m| m.values().any(|b| b.get(pt).is_some())) { 1 } else { 0 });
+                (inside.iter().filter(|e| e["point"].as_str() == Some(pt)).count() as u64) < cap
+            };
+            let want = v["point"].as_str().map(String::from);
+            let point = match want {
+                Some(w) if !fits.contains(&w) => return err(req, 400, &format!("not_stowable: {name} goes in {}, not {w}", fits.join(" or "))),
+                Some(w) => if room(&w) { Some(w) } else { None },
+                None => fits.iter().find(|f| room(f)).cloned(),
+            };
+            let Some(point) = point else { return err(req, 409, &format!("no_room: the pack's {} is full", fits.join(" and "))) };
+            worn.retain(|n| n != &name);
+            inside.push(json!({ "item": name, "point": point }));
+        }
+        "retrieve" => {
+            if !inside.iter().any(|e| item_of(e) == name) { return err(req, 409, &format!("not_in_pack: {name} is not in the pack")); }
+            inside.retain(|e| item_of(e) != name);
+            if !worn.contains(&name) { worn.push(name.clone()); }
+        }
+        _ => return err(req, 400, "action is one of list, stow, retrieve"),
+    }
+    let r = app.store.lock().unwrap().apply(store::Patch { worn: Some(worn.clone()), backpack: Some(inside.clone()), ..Default::default() });
+    if let Err(e) = r { return err(req, 400, &e); }
+    log("backpack", &format!("{action} {name}"));
+    broadcast(app, json!({ "type": "state" }));
+    send(req, 200, json!({ "ok": true, "action": action, "item": name, "items": inside, "worn": worn }))
 }
 
 /// Pick up a thing in the room showing now (set.json grabbables: the Night Train's newspaper, mug, book): `{"thing":
@@ -2108,6 +2373,63 @@ fn floor_named<'a>(floors: &'a [Value], asked: &str) -> Option<&'a Value> {
 
 /// Use a room prop in the set showing now (sit in its chair, play its deck): `{"mark": id}`, or `"none"` to stand up.
 /// The page moves there and plays the mark's clip until told otherwise.
+/// A labelled place of the room showing now asked for by its label or node (the page's list of reachable ones when it
+/// sent one, else every label), when no mark of the room is called that.
+fn place_named(app: &App, bg: &str, asked: &str) -> Option<(String, String)> {
+    let words = |s: &str| s.to_lowercase().replace(['-', '_'], " ").trim().trim_start_matches("go to ").trim_start_matches("to ").trim_start_matches("the ").trim_start_matches("stand by ").trim_start_matches("stand at ").trim().to_string();
+    let want = words(asked.strip_prefix("@place:").unwrap_or(asked));
+    if want.is_empty() || want == "none" || want == "any" { return None; }
+    let doc = store::sets(&app.data).into_iter().find(|x| x["id"].as_str() == Some(bg))?;
+    let marks = doc["marks"].as_array().cloned().unwrap_or_default();
+    // A mark of the same words takes plain words; "@place:<node>", the id the room lists, always means the place
+    // (#4784 627: the Farmhouse's label office_roof and its mark office-roof, and the listed id answered 400).
+    let explicit = asked.starts_with("@place:");
+    if !explicit && marks.iter().any(|m| m["id"].as_str().is_some_and(|id| words(id) == want) || m["uses"]["label"].as_str().is_some_and(|l| words(l) == want)) { return None; }
+    let listed = app.places.lock().unwrap().get(bg).and_then(|v| v.as_array().cloned());
+    let all: Vec<(String, String)> = match listed {
+        Some(l) => l.iter().filter_map(|p| Some((p["node"].as_str()?.to_string(), p["label"].as_str().unwrap_or("").to_string()))).collect(),
+        None => doc["labels"].as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), v["label"].as_str().unwrap_or(k).to_string())).collect()).unwrap_or_default(),
+    };
+    let sing = |s: String| s.strip_suffix('s').map(str::to_string).unwrap_or(s);
+    all.into_iter().find(|(n, l)| words(n) == want || words(l) == want || sing(words(l)) == sing(want.clone()))
+}
+
+/// A walk to the owner: only the page he is in VR on can make it (it knows where he stands), so the answer waits for
+/// that page to say what it did, and says so when no page did (#4784 597: "ok" while the body never moved).
+fn owner_walk(app: &App, req: tiny_http::Request, mark: &str, what: &str) {
+    let ask = random_hex(8).unwrap_or_default();
+    broadcast(app, json!({ "type": "use", "mark": mark, "ask": ask }));
+    for _ in 0..30 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Some(a) = app.acks.lock().unwrap().remove(&ask) {
+            log("walk", a["note"].as_str().unwrap_or(""));
+            if a["ok"].as_bool() == Some(true) {
+                return send(req, 200, json!({ "ok": true, "walking": what, "page": a["note"] }));
+            }
+            return err(req, 409, &format!("not moved: {}", a["note"].as_str().unwrap_or("")));
+        }
+    }
+    log("walk", "no page in VR answered");
+    err(req, 409, "not moved: no page has him in VR (walking to him needs the headset on, where the page knows where he stands); a mark or place of the room works without it")
+}
+
+/// The id of a mark whose node label (the set's labels[<mark id>]) is what was asked, "go to"/"the" aside.
+fn mark_by_label(app: &App, bg: &str, asked: &str) -> Option<String> {
+    let words = |s: &str| s.to_lowercase().replace(['-', '_'], " ").trim().trim_start_matches("take me to ").trim_start_matches("go to ").trim_start_matches("to ").trim_start_matches("the ").trim().to_string();
+    let want = words(asked);
+    if want.is_empty() { return None; }
+    let doc = store::sets(&app.data).into_iter().find(|x| x["id"].as_str() == Some(bg))?;
+    let marks = doc["marks"].as_array()?;
+    if marks.iter().any(|m| m["id"].as_str().is_some_and(|id| words(id) == want)) { return None; }
+    let labels = doc["labels"].as_object()?;
+    let is_mark = |id: &str| marks.iter().any(|m| m["id"].as_str() == Some(id));
+    // A label that names its own mark (BnB #3910 9027: labels[node].mark): the place is that mark.
+    if let Some(m) = labels.iter().find(|(node, l)| (words(node) == want || l["label"].as_str().is_some_and(|t| words(t) == want)) && l["mark"].as_str().is_some_and(is_mark)).and_then(|(_, l)| l["mark"].as_str()) {
+        return Some(m.to_string());
+    }
+    marks.iter().filter_map(|m| m["id"].as_str()).find(|id| labels.get(*id).and_then(|l| l["label"].as_str()).is_some_and(|l| words(l) == want)).map(str::to_string)
+}
+
 fn room_use(app: &App, mut req: tiny_http::Request) {
     let v = match read_json(&mut req) {
         Ok(v) => v,
@@ -2115,6 +2437,8 @@ fn room_use(app: &App, mut req: tiny_http::Request) {
     };
     let asked = v["mark"].as_str().unwrap_or("").to_string();
     let bg = app.store.lock().unwrap().state.background.clone();
+    // A mark asked for by the room's label of it ("go to the machine shed" for the mark shed, BnB #3910 9014).
+    let asked = mark_by_label(app, &bg, &asked).unwrap_or(asked);
     // A floor of the room's buildings (#4784 508), by id or name ("tower, floor 9", "floor 9 of the tower"): the page
     // stands the body there, whoever it is.
     let floors: Vec<Value> = store::sets(&app.data).into_iter().find(|x| x["id"].as_str() == Some(bg.as_str()))
@@ -2133,6 +2457,22 @@ fn room_use(app: &App, mut req: tiny_http::Request) {
             _ => broadcast(app, json!({ "type": "seat_guest", "who": who, "mark": id })),
         }
         return send(req, 200, json!({ "ok": true, "floor": id, "name": name, "who": who }));
+    }
+    // A place the room names but has no mark for (#4784 596: the silos, the shed, the soybean field): the page stands
+    // the body by it, facing it, as at a mark. Only when no mark answers to the name.
+    if let Some((node, label)) = place_named(app, &bg, &asked) {
+        if app.subs.lock().unwrap().is_empty() {
+            return err(req, 409, "no page is open: the owner opens the AvatarX page (or is in VR)");
+        }
+        let mark = format!("@place:{node}");
+        let who = v["who"].as_str().map(str::trim).filter(|w| !w.is_empty() && *w != "self").unwrap_or("self").to_string();
+        log("place", &format!("{who} {node}"));
+        match who.as_str() {
+            "owner" => broadcast(app, json!({ "type": "seat_owner", "mark": mark })),
+            "self" => broadcast(app, json!({ "type": "use", "mark": mark })),
+            _ => broadcast(app, json!({ "type": "seat_guest", "who": who, "mark": mark })),
+        }
+        return send(req, 200, json!({ "ok": true, "place": label, "node": node, "who": who, "how": "walked to stand in front of it, facing it" }));
     }
     // who: another agent in the meeting on the page: the page seats it (a named seat, or the nearest free one).
     if let Some(who) = v["who"].as_str().map(str::trim).filter(|w| !w.is_empty() && *w != "owner" && *w != "self") {
@@ -2174,6 +2514,36 @@ fn room_use(app: &App, mut req: tiny_http::Request) {
         log("seat owner", &format!("{id} {how}"));
         broadcast(app, json!({ "type": "seat_owner", "mark": id }));
         return send(req, 200, json!({ "ok": true, "owner": id, "how": how }));
+    }
+    // "Come here" (#4784 558, 560): the agent walks to the owner, to a metre in front of him, facing him. Only
+    // the page knows where he stands, so it is a target of its own.
+    // Beside him (#4784 588: only the room's marks could be asked for, none of them by him): at his side, 0.8 m off,
+    // facing his way; "beside me" takes the side nearer the agent.
+    let said = asked.trim().to_lowercase();
+    let said = said.trim_start_matches("to ").trim_start_matches("the ").trim_start_matches("stand ").trim_start_matches("go ");
+    // Said any way (#4784 593: "stand beside me", "go to my right side"): his left or right named, else beside.
+    let has = |w: &str| said.split(|c: char| !c.is_alphanumeric()).any(|x| x == w);
+    let mine = has("my") || has("me") || has("owner") || has("him") || has("her");
+    let side = if said.starts_with("@owner-") { said.strip_prefix("@owner-").filter(|x| matches!(*x, "left" | "right" | "side")) }
+        else if mine && (said.contains("my left") || said.contains("left of") || said.contains("left side")) { Some("left") }
+        else if mine && (said.contains("my right") || said.contains("right of") || said.contains("right side")) { Some("right") }
+        else if mine && (has("beside") || said.contains("next to") || said.contains("by me") || said.contains("my side") || said.contains("at his side")) { Some("side") }
+        else { None };
+    if let Some(side) = side {
+        if app.subs.lock().unwrap().is_empty() {
+            return err(req, 409, "no page is open: the owner opens the AvatarX page (or is in VR)");
+        }
+        log("use", &format!("walk beside the owner ({side})"));
+        return owner_walk(app, req, &format!("@owner-{side}"), &format!("beside the owner ({side})"));
+    }
+    // The room's middle by name: its first mark, as standing up does.
+    let asked = if matches!(said, "main" | "centre" | "center" | "middle" | "the middle" | "the centre") { "none".to_string() } else { asked };
+    if matches!(asked.trim().to_lowercase().trim_start_matches("to ").trim_start_matches("the "), "owner" | "me" | "here" | "you" | "come here" | "@owner") {
+        if app.subs.lock().unwrap().is_empty() {
+            return err(req, 409, "no page is open: the owner opens the AvatarX page (or is in VR)");
+        }
+        log("use", "walk to the owner");
+        return owner_walk(app, req, "@owner", "to the owner");
     }
     let uses: Vec<Value> = store::sets(&app.data).into_iter().find(|x| x["id"].as_str() == Some(bg.as_str()))
         .and_then(|d| d["marks"].as_array().cloned())
@@ -2237,7 +2607,7 @@ fn clip_file(app: &App, req: tiny_http::Request, path: &str) {
             Some(a) => store::fitted_for_body(&app.data, n, a, &st.state.avatars),
             None => store::fitted_clip_path(&app.data, n, &sha),
         }
-    }).filter(|_| known);
+    });  // a fit-only clip (a weapon-with-shield pair, #4784 632) has no plain copy: its fitted file is the clip
     let Some(path) = fitted.or_else(|| store::clip_path(&app.data, n).filter(|_| known)) else {
         return err(req, 404, "no such clip");
     };
@@ -3151,7 +3521,7 @@ mod tests {
 
     #[test]
     fn the_agent_key_reaches_only_its_own_routes() {
-        for p in ["/agent/v1/state", "/agent/v1/expression", "/agent/v1/gesture", "/agent/v1/room/reload", "/agent/v1/reset", "/agent/v1/avatars", "/agent/v1/animations", "/agent/v1/video", "/agent/v1/props", "/agent/v1/sets", "/agent/v1/clip-info", "/agent/v1/stage-key", "/agent/v1/use", "/agent/v1/card", "/agent/v1/wear", "/agent/v1/grab", "/agent/v1/point", "/agent/v1/game/play"] {
+        for p in ["/agent/v1/state", "/agent/v1/expression", "/agent/v1/gesture", "/agent/v1/room/reload", "/agent/v1/reset", "/agent/v1/avatars", "/agent/v1/animations", "/agent/v1/video", "/agent/v1/props", "/agent/v1/sets", "/agent/v1/clip-info", "/agent/v1/stage-key", "/agent/v1/use", "/agent/v1/card", "/agent/v1/wear", "/agent/v1/backpack", "/agent/v1/grab", "/agent/v1/point", "/agent/v1/game/play"] {
             assert_eq!(access("POST", p), Access::AgentKey);
         }
         for p in ["/api/sessions", "/api/password", "/api/logout"] {

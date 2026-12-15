@@ -74,7 +74,7 @@ export class Game {
 
   // The guns on the page the store can play: ranged weapons with a serial, at most four.
   guns(items) {
-    return [...items.entries()].filter(([, it]) => it?.serial && it.class !== 'melee').slice(0, 4).map(([prop, it]) => ({ prop, serial: it.serial, name: it.name || prop, owner: it.owner === true }));
+    return [...items.entries()].filter(([, it]) => it?.serial && it.class !== 'melee' && it.class !== 'shield').slice(0, 4).map(([prop, it]) => ({ prop, serial: it.serial, name: it.name || prop, owner: it.owner === true }));
   }
 
   // ownerGuns: guns the owner plays as their own shooter (store join, as_owner), while the agent plays `loadout` as its

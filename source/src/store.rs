@@ -135,6 +135,9 @@ pub struct State {
     /// things the owner handed over in VR. [{hand: "right"|"left", thing, from: "room"|"owner"}]; the page says.
     #[serde(default)]
     pub held: Vec<serde_json::Value>,
+    /// What is in the agent's backpack (#4784 695): [{item, point}], kept here so a reload or restart does not empty it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backpack: Vec<serde_json::Value>,
 }
 
 /// The audiences an avatar can be assigned to, as the store names them (Bots & Borgs #2951 250).
@@ -169,6 +172,7 @@ impl Default for State {
             pictures: BTreeMap::new(),
             worn: vec![],
             held: vec![],
+            backpack: vec![],
         }
     }
 }
@@ -249,6 +253,8 @@ pub struct Patch {
     pub puppet: Option<BTreeMap<String, serde_json::Value>>,
     /// The props worn now (names of props there are); [] takes them all off.
     pub worn: Option<Vec<String>>,
+    /// What is in the backpack now ([{item, point}]).
+    pub backpack: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -329,7 +335,9 @@ impl Store {
         }
         if let Some(b) = p.background {
             let Some(b) = background_name(&self.dir, &b) else {
-                return Err(format!("background must be one of {BACKGROUNDS:?}, an uploaded one {:?} or a set {:?}", custom_backgrounds(&self.dir), set_ids(&self.dir)));
+                // Say first which side it failed on (#4784 557: an owned set never put on the page read the same as a
+                // wrong name): this page does not hold it; owned in the store or not is the store's to say.
+                return Err(format!("{b:?} is not on this page: no set, built-in or uploaded background by that name here. If it is a set the agent owns, the store has not put it on the page yet (store_use on its set.json puts it up). On this page: built-in {BACKGROUNDS:?}, uploaded {:?}, sets {:?}", custom_backgrounds(&self.dir), set_ids(&self.dir)));
             };
             self.state.background = b;
         }
@@ -365,6 +373,9 @@ impl Store {
                 return Err(format!("no clip {i:?}"));
             }
             self.state.idle = i;
+        }
+        if let Some(b) = p.backpack {
+            self.state.backpack = b.into_iter().take(32).collect();
         }
         if let Some(w) = p.worn {
             let have: Vec<String> = props(&self.dir).iter().filter_map(|x| x["name"].as_str().map(String::from)).collect();
@@ -641,10 +652,12 @@ pub fn animations(dir: &std::path::Path) -> Vec<String> {
     v
 }
 
+// Up to 120 characters: a weapon-with-shield clip (weapon-compact-9mm-pistol-with-half-clear-riot-shield-standing-
+// block-attack, BnB #3910 9088) is 76, and at 60 the six actions of one pair fell on one name.
 pub fn clean_name(n: &str) -> Option<String> {
     let base = n.rsplit(['/', '\\']).next().unwrap_or(n);
     let base = base.strip_suffix(".vrma").or_else(|| base.strip_suffix(".fbx")).unwrap_or(base);
-    let c: String = base.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '_' }).take(60).collect();
+    let c: String = base.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '_' }).take(120).collect();
     (!c.is_empty()).then_some(c)
 }
 
@@ -692,7 +705,8 @@ pub fn background_path(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
 }
 
 // --- 3D sets (bnb-set/1): a room or a 360 scene the avatar stands in, chosen like a background -------------
-pub const MAX_SET: u64 = 48 * 1024 * 1024;
+// The store takes uploads to 64 MB (BnB 0.110.1, #3910 9045: Growhouse v2 is 52 MB).
+pub const MAX_SET: u64 = 64 * 1024 * 1024;
 const MAX_SET_JSON: usize = 64 * 1024;
 
 fn set_id(id: &str) -> Option<&str> {
@@ -701,14 +715,19 @@ fn set_id(id: &str) -> Option<&str> {
 
 /// The files of a zip whose entries are stored, not compressed (the store's own zips): (name, bytes).
 fn stored_zip(d: &[u8]) -> Result<Vec<(String, &[u8])>, String> {
+    stored_zip_max(d, 8)
+}
+
+/// A stored zip of at most `max` files (a set's is 8; an npc pack's is pack.json and two files per enemy, #3910 9053).
+fn stored_zip_max(d: &[u8], max: usize) -> Result<Vec<(String, &[u8])>, String> {
     let bad = || "that is not a set's zip (its files must be stored, not compressed)".to_string();
     let u16at = |o: usize| d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
     let u32at = |o: usize| d.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
     let from = d.len().saturating_sub(22 + 65535);
     let end = (from..d.len().saturating_sub(21)).rev().find(|&o| d[o..].starts_with(b"PK\x05\x06")).ok_or_else(bad)?;
     let (count, mut at) = (u16at(end + 10).ok_or_else(bad)?, u32at(end + 16).ok_or_else(bad)?);
-    if count > 8 {
-        return Err("a set's zip holds set.json, its media file, its sound and at most 4 shaders".into());
+    if count > max {
+        return Err(if max == 8 { "a set's zip holds set.json, its media file, its sound and at most 4 shaders".into() } else { format!("a zip of at most {max} files") });
     }
     let mut out = Vec::new();
     for _ in 0..count {
@@ -754,7 +773,9 @@ fn check_set(v: &serde_json::Value) -> Result<(), String> {
     }).ok_or("set.json: 1 to 16 marks, plus up to 64 viewer seats")?;
     for m in marks {
         let mark = m["id"].as_str().and_then(set_id).ok_or("set.json: a mark has an id")?;
-        let place = m["position"].as_array().is_some_and(|p| p.len() == 3 && p.iter().all(|n| num(n, -100.0, 100.0)));
+        // A tower's deck and its street lobby (BnB #3910 9062, The Towers: 172 m down, decks to 290 m up): x, z to
+        // +-500 as a floor's are, y to +-400.
+        let place = m["position"].as_array().is_some_and(|p| p.len() == 3 && num(&p[0], -500.0, 500.0) && num(&p[1], -1000.0, 1000.0) && num(&p[2], -500.0, 500.0));
         if !place || !num(&m["facing_deg"], -360.0, 360.0) || !num(&m["clear_radius_m"], 0.1, 10.0) {
             return Err(format!("set.json: mark {mark}: position, facing_deg, clear_radius_m"));
         }
@@ -767,8 +788,9 @@ fn check_set(v: &serde_json::Value) -> Result<(), String> {
                 return Err(format!("set.json: mark {mark}: uses is {{node, clip, prop?, label?}}"));
             }
         }
+        // height_m is absolute (BnB #3910 9015, 9018): a tower roof's camera at 43 m, a level under the floor's below 0.
         let c = &v["camera"][mark];
-        if !span(&c["arc_deg"], -180.0, 180.0) || !span(&c["distance_m"], 0.3, 50.0) || !span(&c["height_m"], 0.0, 20.0) {
+        if !span(&c["arc_deg"], -180.0, 180.0) || !span(&c["distance_m"], 0.3, 50.0) || !span(&c["height_m"], -1000.0, 1000.0) {
             return Err(format!("set.json: camera {mark}: arc_deg, distance_m, height_m"));
         }
     }
@@ -792,12 +814,12 @@ fn check_set(v: &serde_json::Value) -> Result<(), String> {
             return Err(format!("set.json: floor {id}: its id is a mark's or another floor's"));
         }
         let p = f["position"].as_array().filter(|p| p.len() == 3);
-        let place = p.is_some_and(|p| num(&p[0], -500.0, 500.0) && num(&p[1], -20.0, 300.0) && num(&p[2], -500.0, 500.0));
+        let place = p.is_some_and(|p| num(&p[0], -500.0, 500.0) && num(&p[1], -1000.0, 1000.0) && num(&p[2], -500.0, 500.0));
         if !text(&f["label"], 60) || !(f["building"].is_null() || text(&f["building"], 60)) || !place || !num(&f["facing_deg"], -360.0, 360.0) {
             return Err(format!("set.json: floor {id}: label, building?, position, facing_deg"));
         }
         let c = &f["camera"];
-        let framed = span(&c["arc_deg"], -180.0, 180.0) && span(&c["distance_m"], 0.3, 50.0) && span(&c["height_m"], -20.0, 320.0);
+        let framed = span(&c["arc_deg"], -180.0, 180.0) && span(&c["distance_m"], 0.3, 50.0) && span(&c["height_m"], -1000.0, 1000.0);
         if !(c.is_null() || framed) {
             return Err(format!("set.json: floor {id}: camera has arc_deg, distance_m, height_m"));
         }
@@ -832,17 +854,19 @@ fn check_set(v: &serde_json::Value) -> Result<(), String> {
                 let place = |k: &str, m: f64| l[k].as_array().is_some_and(|a| a.len() == 3 && a.iter().all(|n| num(n, -m, m)));
                 num(&l["period_s"], 3.0, 60.0) && num(&l["angle_deg"], 0.0, 25.0) && place("pivot", 100.0) && place("axis", 1.0) && (l["phase"].is_null() || num(&l["phase"], -1.0, 1.0))
             }
-            // BnB #4784 524: a node driven round a closed course (a boat round an island).
+            // BnB #4784 524: a node driven round a closed course (a boat round an island). Sets are drawn at their own
+            // scale: Big Rock Lake's boat runs 200 m below its origin and 543 m out (#4784 548), so the course may
+            // run 2 km out and 500 m up or down.
             Some("path") => {
                 let pts = l["points"].as_array().filter(|a| (3..=32).contains(&a.len()));
-                pts.is_some_and(|a| a.iter().all(|p| p.as_array().is_some_and(|q| q.len() == 3 && num(&q[0], -500.0, 500.0) && num(&q[1], -20.0, 300.0) && num(&q[2], -500.0, 500.0))))
+                pts.is_some_and(|a| a.iter().all(|p| p.as_array().is_some_and(|q| q.len() == 3 && num(&q[0], -2000.0, 2000.0) && num(&q[1], -500.0, 500.0) && num(&q[2], -2000.0, 2000.0))))
                     && num(&l["period_s"], 10.0, 600.0) && (l["phase"].is_null() || num(&l["phase"], 0.0, 1.0))
             }
             Some(_) => true,
             None => false,
         };
         if !ok {
-            return Err("set.json: a loop is frames (count, fps, cols, du, dv), pulse (min, max, period_s), sway (axis, amount_m, period_s), swing (pivot, axis, angle_deg, period_s) or path (points: 3 to 32 [x,y,z], period_s 10 to 600, phase 0 to 1), on a node".into());
+            return Err("set.json: a loop is frames (count, fps, cols, du, dv), pulse (min, max, period_s), sway (axis, amount_m, period_s), swing (pivot, axis, angle_deg, period_s) or path (points: 3 to 32 [x,y,z] within 2 km, period_s 10 to 600, phase 0 to 1), on a node".into());
         }
         if !l["audio"].is_null() && !audio_ok(&l["audio"], false) {
             return Err("set.json: a loop's audio is {level|bass|mid|high: gain 0 to 1}".into());
@@ -1150,7 +1174,8 @@ pub fn custom_backgrounds(dir: &std::path::Path) -> Vec<String> {
 // rig) or on the floor. The page shows it only while one of those clips plays; with no props, or a
 // broken one, every clip plays exactly as before.
 
-pub const MAX_PROP: u64 = 24 * 1024 * 1024;
+// 48 MB: the store's shields are 24.5 MB each (the owner's riot shield was refused at 24, 2026-12-13).
+pub const MAX_PROP: u64 = 48 * 1024 * 1024;
 pub const MAX_ATTACH: u64 = 1024 * 1024;
 
 /// The VRM humanoid bones a prop may hold on to, plus the floor.
@@ -1295,7 +1320,7 @@ fn parse_item(v: &serde_json::Value) -> Result<serde_json::Value, String> {
     }
     let mut out = serde_json::json!({
         "serial": id("serial", 64)?, "def": id("def", 64)?, "name": text("name", 120), "kind": text("kind", 24),
-        "class": if ["melee", "ranged"].contains(&class.as_str()) { class } else { String::new() },
+        "class": if ["melee", "ranged", "shield"].contains(&class.as_str()) { class } else { String::new() },
         "edition": text("edition", 40), "credit": text("credit", 400), "sounds": sounds,
     });
     // Weapons v2: the definition's weapon part (fire modes, recoil, its effects) and version, and its sockets.
@@ -1305,6 +1330,14 @@ fn parse_item(v: &serde_json::Value) -> Result<serde_json::Value, String> {
             return Err("item weapon is too big".into());
         }
         out["weapon"] = w;
+    }
+    // A shield's block (store 0.111): what share of each kind of hit gets through, {retain: {melee, ballistic, blunt}}.
+    if let Some(b) = o.get("block").filter(|b| b.is_object()) {
+        let b = clean_weapon(b, 0)?;
+        if serde_json::to_vec(&b).map(|x| x.len()).unwrap_or(usize::MAX) > 4 * 1024 {
+            return Err("item block is too big".into());
+        }
+        out["block"] = b;
     }
     // Its handling clips (Weapons v2), stance-action -> {clip, loop, duration_s, events}: the agent's body plays them.
     if let Some(h) = o.get("handling").filter(|h| h.is_object()) {
@@ -1484,7 +1517,11 @@ fn placements(v: Option<&serde_json::Value>, base: &serde_json::Map<String, serd
 pub fn parse_attach(text: &str) -> Result<serde_json::Value, String> {
     let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("attach.json is not JSON: {e}"))?;
     let o = v.as_object().ok_or("attach.json is an object")?;
-    let clips = placements(o.get("clips"), o, "clips")?;
+    // A backpack's clips are its stow and retrieve moves (#4784 705: clips.stow.<class>.<hand>, clips.retrieve...,
+    // clips.unsupported), not placements: they go to pack_moves; the store may also send pack_moves itself.
+    let pack_shape = o.get("clips").and_then(|c| c.as_object()).is_some_and(|c| c.contains_key("stow") || c.contains_key("retrieve"));
+    let pack_moves = parse_pack_moves(o.get("pack_moves").or(if pack_shape { o.get("clips") } else { None }));
+    let clips = placements(if pack_shape { None } else { o.get("clips") }, o, "clips")?;
     // No clips is allowed only for a prop that is held or worn (keep_on): it shows once given, or in your VR hand.
     if clips.is_empty() && o.get("keep_on").is_none_or(|k| k.is_null()) {
         return Err("attach.json names no clips and no keep_on: a prop shows only while a clip it lists plays".into());
@@ -1566,7 +1603,7 @@ pub fn parse_attach(text: &str) -> Result<serde_json::Value, String> {
             out["broad"] = placement(b, None, "keep_on broad")?;
         }
         let slot = k.get("slot").and_then(|x| x.as_str()).unwrap_or("");
-        if ["head", "hand_right", "hand_left", "body"].contains(&slot) {
+        if ["head", "hand_right", "hand_left", "body", "back"].contains(&slot) {
             out["slot"] = serde_json::json!(slot);
         }
         for f in ["put_on", "take_off"] {
@@ -1583,7 +1620,93 @@ pub fn parse_attach(text: &str) -> Result<serde_json::Value, String> {
         None => serde_json::Value::Null,
     };
     let season = parse_season(o.get("season"));
-    Ok(serde_json::json!({ "clips": clips, "fits": fits, "unsupported": unsupported, "families": families, "keep_on": keep_on, "stand_in": stand_in, "item": item, "season": season }))
+    Ok(serde_json::json!({ "clips": clips, "fits": fits, "unsupported": unsupported, "families": families, "keep_on": keep_on, "stand_in": stand_in, "item": item, "season": season,
+        "spring": parse_spring(o.get("spring")), "hit": parse_hit(o.get("hit")),
+        "stow_points": by_base(o.get("stow_points")), "hair_collider": by_base(o.get("hair_collider")),
+        "capacity": parse_capacity(o.get("capacity")), "stow": parse_stow(o.get("stow")), "pack_moves": pack_moves }))
+}
+
+/// A backpack's stow and retrieve moves (#4784 705): {stow|retrieve: {<class>: {<hand>: {clip, duration_s, release|grab}}},
+/// unsupported: {<base>: [class]}}. Each move kept with a clean clip name and its times; anything else dropped.
+fn parse_pack_moves(v: Option<&serde_json::Value>) -> serde_json::Value {
+    let Some(v) = v.and_then(|x| x.as_object()) else { return serde_json::Value::Null };
+    let mut out = serde_json::Map::new();
+    for (kind, at) in [("stow", "release"), ("retrieve", "grab")] {
+        let mut classes = serde_json::Map::new();
+        for (cls, hands) in v.get(kind).and_then(|x| x.as_object()).into_iter().flatten().take(16) {
+            let Some(cls) = node_name(&serde_json::json!(cls)) else { continue };
+            let mut hs = serde_json::Map::new();
+            for (hand, m) in hands.as_object().into_iter().flatten() {
+                if !["right", "left", "crouch_right", "crouch_left"].contains(&hand.as_str()) { continue; }
+                let Some(clip) = m["clip"].as_str().and_then(clean_name) else { continue };
+                let d = finite(&m["duration_s"], 0.05, 30.0).unwrap_or(1.2);
+                let t = finite(&m[at], 0.0, 30.0).unwrap_or(d / 2.0).min(d);
+                hs.insert(hand.clone(), serde_json::json!({ "clip": clip, "duration_s": d, at: t }));
+            }
+            if !hs.is_empty() { classes.insert(cls, serde_json::Value::Object(hs)); }
+        }
+        if !classes.is_empty() { out.insert(kind.into(), serde_json::Value::Object(classes)); }
+    }
+    let uns: serde_json::Map<String, serde_json::Value> = v.get("unsupported").and_then(|x| x.as_object()).into_iter().flatten().take(16)
+        .filter_map(|(b, l)| Some((node_name(&serde_json::json!(b))?, serde_json::json!(l.as_array()?.iter().filter_map(node_name).take(16).collect::<Vec<_>>())))).collect();
+    if !uns.is_empty() { out.insert("unsupported".into(), serde_json::Value::Object(uns)); }
+    if out.is_empty() { serde_json::Value::Null } else { serde_json::Value::Object(out) }
+}
+
+/// A backpack's per-base data as the store sends it (#4784 698: stow_points, hair_collider; {<base>: {...}}): kept
+/// when it is an object of objects and small, else dropped (never the prop with it).
+fn by_base(v: Option<&serde_json::Value>) -> serde_json::Value {
+    match v {
+        Some(x) if x.as_object().is_some_and(|m| !m.is_empty() && m.len() <= 16 && m.values().all(|b| b.is_object())) && x.to_string().len() <= 32_000 => x.clone(),
+        _ => serde_json::Value::Null,
+    }
+}
+
+/// A backpack's capacity: {point: count}, 0..=16 each.
+fn parse_capacity(v: Option<&serde_json::Value>) -> serde_json::Value {
+    let Some(m) = v.and_then(|x| x.as_object()) else { return serde_json::Value::Null };
+    let out: serde_json::Map<String, serde_json::Value> = m.iter().filter_map(|(k, n)| Some((node_name(&serde_json::json!(k))?, serde_json::json!(n.as_u64()?.min(16))))).take(16).collect();
+    if out.is_empty() { serde_json::Value::Null } else { serde_json::Value::Object(out) }
+}
+
+/// A stowable item's stow (#4784 698): {fits: [points], offset: {<base>: {position, rotation}}, size_m: {<base>: [x,y,z]}}.
+fn parse_stow(v: Option<&serde_json::Value>) -> serde_json::Value {
+    let Some(v) = v.filter(|v| v.is_object()) else { return serde_json::Value::Null };
+    let fits: Vec<String> = v["fits"].as_array().map(|a| a.iter().filter_map(node_name).take(16).collect()).unwrap_or_default();
+    if fits.is_empty() { return serde_json::Value::Null; }
+    // clip_class (#4784 703): which of the pack's stow/retrieve move sets this item uses (pistol, longgun, sword, ...).
+    let class = v.get("clip_class").and_then(node_name).map(serde_json::Value::String).unwrap_or(serde_json::Value::Null);
+    serde_json::json!({ "fits": fits, "clip_class": class, "offset": by_base(v.get("offset")), "size_m": v.get("size_m").filter(|x| x.is_object() && x.to_string().len() <= 4000).cloned().unwrap_or(serde_json::Value::Null) })
+}
+
+/// A node name as a prop's spring or break names it (a trailing * matches a prefix).
+fn node_name(v: &serde_json::Value) -> Option<String> {
+    v.as_str().filter(|n| (1..=64).contains(&n.chars().count()) && !n.chars().any(char::is_control)).map(String::from)
+}
+
+fn finite(v: &serde_json::Value, lo: f64, hi: f64) -> Option<f64> {
+    v.as_f64().filter(|x| x.is_finite() && (lo..=hi).contains(x))
+}
+
+/// spring: a chain of joints that swing (a balloon's string, BnB #4784 659): {chain: [joint names, root first],
+/// stiffness, drag, gravity: [x, y, z], radius}. Anything else: none.
+fn parse_spring(v: Option<&serde_json::Value>) -> serde_json::Value {
+    let Some(v) = v.filter(|v| v.is_object()) else { return serde_json::Value::Null };
+    let chain: Vec<String> = v["chain"].as_array().map(|a| a.iter().filter_map(node_name).take(64).collect()).unwrap_or_default();
+    if chain.len() < 2 { return serde_json::Value::Null; }
+    let g: Vec<f64> = v["gravity"].as_array().map(|a| a.iter().filter_map(|x| finite(x, -50.0, 50.0)).collect()).unwrap_or_default();
+    serde_json::json!({ "chain": chain, "stiffness": finite(&v["stiffness"], 0.0, 10.0).unwrap_or(0.5), "drag": finite(&v["drag"], 0.0, 1.0).unwrap_or(0.4),
+        "gravity": if g.len() == 3 { g } else { vec![0.0, -1.0, 0.0] }, "radius": finite(&v["radius"], 0.0, 1.0).unwrap_or(0.0) })
+}
+
+/// hit: a prop a shot breaks (a balloon pops, BnB #4784 659): {hp, on_break: {hide: [names], effect, sound, drop}}.
+fn parse_hit(v: Option<&serde_json::Value>) -> serde_json::Value {
+    let Some(v) = v.filter(|v| v.is_object()) else { return serde_json::Value::Null };
+    let b = &v["on_break"];
+    let hide: Vec<String> = b["hide"].as_array().map(|a| a.iter().filter_map(node_name).take(32).collect()).unwrap_or_default();
+    let word = |x: &serde_json::Value, n: usize| x.as_str().filter(|t| (1..=n).contains(&t.chars().count()) && t.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))).map(String::from);
+    serde_json::json!({ "hp": finite(&v["hp"], 0.0, 10000.0).unwrap_or(1.0),
+        "on_break": { "hide": hide, "effect": word(&b["effect"], 20), "sound": word(&b["sound"], 120), "drop": node_name(&b["drop"]) } })
 }
 
 /// A prop's season (Bots & Borgs llms.txt "Seasonal items": {from, to} as "MM-DD", UTC, a season may wrap the new
@@ -1793,7 +1916,7 @@ pub fn props(dir: &std::path::Path) -> Vec<serde_json::Value> {
                     files.insert(f.to_string(), serde_json::json!(format!("{}-{}", s.0, s.1)));
                 }
             }
-            Some(serde_json::json!({ "name": n, "rev": format!("{}-{}-{}-{}", a.0, a.1, b.0, b.1), "clips": attach["clips"], "fits": attach["fits"], "files": files, "unsupported": attach["unsupported"], "families": attach["families"], "keep_on": attach["keep_on"], "stand_in": attach["stand_in"], "item": item_here(&folder, &n, &attach["item"]), "season": attach["season"] }))
+            Some(serde_json::json!({ "name": n, "rev": format!("{}-{}-{}-{}", a.0, a.1, b.0, b.1), "clips": attach["clips"], "fits": attach["fits"], "files": files, "unsupported": attach["unsupported"], "families": attach["families"], "keep_on": attach["keep_on"], "stand_in": attach["stand_in"], "item": item_here(&folder, &n, &attach["item"]), "season": attach["season"], "stow_points": attach["stow_points"], "hair_collider": attach["hair_collider"], "capacity": attach["capacity"], "stow": attach["stow"], "pack_moves": attach["pack_moves"], "spring": attach["spring"], "hit": attach["hit"] }))
         })
         .collect()
 }
@@ -1876,6 +1999,11 @@ pub fn fitted_moves(dir: &std::path::Path, clip: &str, a: &Avatar, all: &[Avatar
     let cut = ["-standing-", "-crouching-", "-walking-", "-prone-", "-kneeling-"].iter().filter_map(|s| clip.find(s)).min();
     let Some(cut) = cut else { return Vec::new() };
     let prefix = format!("{}-", &clip[..cut]);
+    fitted_names(dir, a, all).into_iter().filter(|n| n.starts_with(&prefix)).collect()
+}
+
+/// Every clip name fitted to this body: its own file's, or an outfit of the same store character's.
+pub fn fitted_names(dir: &std::path::Path, a: &Avatar, all: &[Avatar]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for o in all.iter().filter(|o| o.sha256 == a.sha256 || (!a.store.is_empty() && o.store == a.store)) {
         let Some(sha) = body_sha(&o.sha256) else { continue };
@@ -1883,7 +2011,7 @@ pub fn fitted_moves(dir: &std::path::Path, clip: &str, a: &Avatar, all: &[Avatar
             for e in rd.flatten() {
                 let f = e.file_name().to_string_lossy().to_string();
                 if let Some(stem) = f.strip_suffix(".vrma").or_else(|| f.strip_suffix(".fbx")) {
-                    if stem.starts_with(&prefix) && !out.iter().any(|x| x == stem) {
+                    if !out.iter().any(|x| x == stem) {
                         out.push(stem.to_string());
                     }
                 }
@@ -2253,6 +2381,28 @@ mod tests {
         assert_eq!(role_name("owner"), None);
     }
 
+    /// A whole enemy pack, 49 of them as Ultimate Monsters is (#3910 9053: the set-zip file cap refused it).
+    #[test]
+    fn a_pack_of_49_enemies_goes_in_whole() {
+        let dir = std::env::temp_dir().join(format!("avatarx-npcpack-{}", std::process::id()));
+        let ids: Vec<String> = (0..49).map(|i| format!("um-test-{i}")).collect();
+        let pack = serde_json::json!({ "format": "bnb-npc-pack/1", "id": "test-monsters", "title": "Test Monsters", "npcs": ids }).to_string();
+        let docs: Vec<(String, String)> = ids.iter().map(|i| (format!("{i}/npc.json"), serde_json::json!({ "format": "bnb-npc/1", "id": i }).to_string())).collect();
+        let mut files: Vec<(String, Vec<u8>)> = vec![("pack.json".into(), pack.into_bytes())];
+        for (i, (n, d)) in ids.iter().zip(&docs) {
+            files.push((n.clone(), d.clone().into_bytes()));
+            files.push((format!("{i}/npc.glb"), b"glTF fake".to_vec()));
+        }
+        let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+        let got = receive_npc(&dir, &mut zip(&refs).as_slice()).expect("the pack goes in");
+        assert_eq!(got["pack"], "test-monsters");
+        assert_eq!(got["npcs"].as_array().map(|a| a.len()), Some(49));
+        let all = npcs(&dir);
+        assert_eq!(all.len(), 49);
+        assert!(all.iter().all(|n| n["pack"]["id"] == "test-monsters"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A zip with its files stored, as the store makes them.
     fn zip(files: &[(&str, &[u8])]) -> Vec<u8> {
         let (mut out, mut dir) = (Vec::new(), Vec::new());
@@ -2296,6 +2446,37 @@ mod tests {
         plain.extend((0..16).map(|i| seat(i, &["sit"])));
         doc["marks"] = serde_json::json!(plain);
         assert!(check_set(&doc).is_err(), "17 ordinary marks is over the cap");
+    }
+
+    #[test]
+    fn a_full_height_tower_keeps_its_ground_at_zero() {
+        // BnB #3910 9125: the 828 m tower at 1:1, its decks at 452 m and 556 m, a camera on the top deck.
+        let mut doc = set_doc("burj", b"x");
+        doc["marks"][0]["position"] = serde_json::json!([0, 555.7, 0]);
+        doc["camera"]["main"]["height_m"] = serde_json::json!([556.5, 557.4]);
+        assert!(check_set(&doc).is_ok(), "{:?}", check_set(&doc));
+        doc["marks"][0]["position"] = serde_json::json!([0, 1200.0, 0]);
+        assert!(check_set(&doc).is_err(), "past 1000 m is refused");
+    }
+
+    #[test]
+    fn camera_heights_are_absolute_above_a_roof_and_below_the_floor() {
+        // BnB #3910 9015, 9022: a tower roof's camera at 43 m and a level under the floor's at -3 m are taken.
+        let mut doc = set_doc("farm", b"x");
+        doc["camera"]["main"]["height_m"] = serde_json::json!([-3.0, -2.1]);
+        assert!(check_set(&doc).is_ok(), "{:?}", check_set(&doc));
+        doc["camera"]["main"]["height_m"] = serde_json::json!([42.5, 43.4]);
+        assert!(check_set(&doc).is_ok(), "{:?}", check_set(&doc));
+        doc["marks"][0]["position"] = serde_json::json!([0, -20.5, 0]);
+        assert!(check_set(&doc).is_ok(), "{:?}", check_set(&doc));
+        // #3910 9062, The Towers: a street lobby 172 m down, a deck 290 m up and 180 m across, and its camera.
+        doc["marks"][0]["position"] = serde_json::json!([180, -172, -150]);
+        assert!(check_set(&doc).is_ok(), "{:?}", check_set(&doc));
+        doc["marks"][0]["position"] = serde_json::json!([0, 290, 0]);
+        doc["camera"]["main"]["height_m"] = serde_json::json!([290.0, 291.6]);
+        assert!(check_set(&doc).is_ok(), "{:?}", check_set(&doc));
+        doc["marks"][0]["position"] = serde_json::json!([0, 1001, 0]);
+        assert!(check_set(&doc).is_err(), "past 1000 m is refused");
     }
 
     #[test]
@@ -2714,6 +2895,42 @@ mod tests {
     }
 
     #[test]
+    fn a_weapon_with_shield_clip_keeps_its_whole_name() {
+        let a = clean_name("weapon-compact-9mm-pistol-with-half-clear-riot-shield-standing-block-attack.vrma").unwrap();
+        let b = clean_name("weapon-compact-9mm-pistol-with-half-clear-riot-shield-standing-carry").unwrap();
+        assert_eq!(a, "weapon-compact-9mm-pistol-with-half-clear-riot-shield-standing-block-attack");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn a_balloon_keeps_its_spring_and_its_pop() {
+        let v = serde_json::json!({ "clips": { "balloon-hold": { "bone": "rightHand", "position": [0, 0, 0], "rotation": [0, 0, 0], "scale": 1 } },
+            "spring": { "chain": ["ribbon00", "ribbon01", "ribbon13"], "stiffness": 0.15, "drag": 0.4, "gravity": [0, 0.6, 0], "radius": 0.004 },
+            "hit": { "hp": 1, "on_break": { "hide": ["balloon", "ribbon*"], "effect": "pop", "sound": "balloon-pop.ogg", "drop": "ribbon", "x": "y" } } });
+        let p = parse_attach(&v.to_string()).unwrap();
+        assert_eq!(p["spring"]["chain"].as_array().unwrap().len(), 3);
+        assert_eq!(p["spring"]["gravity"], serde_json::json!([0.0, 0.6, 0.0]));
+        assert_eq!(p["hit"]["on_break"]["hide"], serde_json::json!(["balloon", "ribbon*"]));
+        assert_eq!(p["hit"]["on_break"]["sound"], "balloon-pop.ogg");
+        assert!(p["hit"]["on_break"].get("x").is_none());
+        let bad = parse_attach(&serde_json::json!({ "clips": v["clips"], "spring": { "chain": ["only"] }, "hit": "no" }).to_string()).unwrap();
+        assert!(bad["spring"].is_null() && bad["hit"].is_null());
+    }
+
+    #[test]
+    fn a_shield_keeps_its_class_and_block() {
+        let d = dir();
+        let attach = r##"{"keep_on":{"slot":"hand_left","placements":{"standard":{"bone":"leftHand","position":[0,0,0],"rotation":[0,0,0]}}},
+            "item":{"serial":"CRS-1","def":"clear-riot-shield","name":"Clear Riot Shield","kind":"prop","class":"shield",
+                "block":{"retain":{"melee":0,"ballistic":0.4,"blunt":0.1}}}}"##;
+        receive_prop(&d, "clear-riot-shield.glb", &mut glb(r#"{"asset":{"version":"2.0"}}"#).as_slice()).unwrap();
+        receive_prop(&d, "clear-riot-shield", &mut attach.as_bytes()).unwrap();
+        let p = props(&d);
+        assert_eq!(p[0]["item"]["class"], "shield");
+        assert_eq!(p[0]["item"]["block"]["retain"]["ballistic"], 0.4);
+    }
+
+    #[test]
     fn an_item_is_a_held_prop_with_its_serial_and_its_own_sounds() {
         use sha2::Digest;
         let d = dir();
@@ -2890,6 +3107,22 @@ mod fitted_weapon_tests {
     // A backpack weapon (store 0.107.2): the tank's bone and socket offset kept for the page; a bone that is not the back
     // is refused; no offset gives the store's default.
     #[test]
+    fn pack_moves_from_the_store_row() {
+        // The store's live Daypack row (#4784 705): its clips are stow/retrieve moves, not placements.
+        let a = parse_attach(include_str!("testdata-pack-705.json")).expect("the pack's row parses");
+        assert_eq!(a["clips"].as_object().map(|m| m.len()), Some(0));
+        let m = &a["pack_moves"];
+        assert_eq!(m["stow"]["pistol"]["right"]["clip"], "stow-pistol-right");
+        assert_eq!(m["stow"]["pistol"]["right"]["release"], 0.62);
+        assert_eq!(m["retrieve"]["longgun"]["crouch_left"]["clip"], "retrieve-longgun-left-crouch");
+        assert_eq!(m["retrieve"]["longgun"]["crouch_left"]["grab"], 0.48);
+        assert_eq!(m["unsupported"]["netrunner"][0], "crowbar");
+        assert!(m["note"].is_null());
+        let s = parse_stow(Some(&serde_json::json!({"fits": ["holster_right"], "clip_class": "pistol"})));
+        assert_eq!(s["clip_class"], "pistol");
+    }
+
+    #[test]
     fn a_backpack_weapon_keeps_its_back_bone() {
         let p = parse_attach(r#"{"clips":{"w-fire":{"bone":"rightHand","back_bone":"upperChest","back_position":[0.01,0.05,-0.09]},
             "w-idle":{"bone":"rightHand","back_bone":"chest"},"w-plain":{"bone":"rightHand"}}}"#).map_err(|e| panic!("{e}")).unwrap();
@@ -2901,4 +3134,161 @@ mod fitted_weapon_tests {
             assert!(parse_attach(&format!(r#"{{"clips":{{"a":{{"bone":"rightHand",{bad}}}}}}}"#)).is_err(), "{bad}");
         }
     }
+}
+
+// NPCs (BnB #4784 566): a store pack, one stored zip of npc.json (bnb-npc/1) and the glb it names. Kept as
+// npcs/<id>.glb and npcs/<id>.json; the same id replaces it. The page runs them (web/src/npcs.js).
+pub const MAX_NPC: u64 = 64 * 1024 * 1024;
+
+pub fn receive_npc(dir: &std::path::Path, body: &mut dyn Read) -> Result<serde_json::Value, String> {
+    let mut data = Vec::new();
+    body.take(MAX_NPC + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
+    if data.len() as u64 > MAX_NPC {
+        return Err(format!("the npc pack is over {} MB", MAX_NPC / 1024 / 1024));
+    }
+    let files = stored_zip_max(&data, 1 + 2 * 200).map_err(|e| e.replace("set's", "npc pack's"))?;
+    // A pack of them (BnB #3910 9038: bnb-npc-pack/1, pack.json and one folder per npc): each one put in as a single
+    // npc is, tagged with its pack so the watch can list the pack as one.
+    if let Some((_, pj)) = files.iter().find(|(n, b)| n == "pack.json" && b.len() <= 64 * 1024) {
+        let p: serde_json::Value = serde_json::from_slice(pj).map_err(|e| format!("pack.json: {e}"))?;
+        if p["format"] != "bnb-npc-pack/1" {
+            return Err("pack.json is not bnb-npc-pack/1".into());
+        }
+        let pid = p["id"].as_str().and_then(set_id).ok_or("pack.json's id must be a-z, 0-9 and -, at most 48")?.to_string();
+        let title = p["title"].as_str().unwrap_or(&pid).chars().take(60).collect::<String>();
+        let ids: Vec<String> = p["npcs"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().and_then(set_id).map(String::from)).collect()).unwrap_or_default();
+        if ids.is_empty() || ids.len() > 200 {
+            return Err("pack.json lists 1 to 200 npcs".into());
+        }
+        let mut done = vec![];
+        for id in &ids {
+            let text = files.iter().find(|(n, b)| *n == format!("{id}/npc.json") && b.len() <= 64 * 1024).ok_or(format!("{id}/npc.json is not in the pack"))?.1;
+            let mut v: serde_json::Value = serde_json::from_slice(text).map_err(|e| format!("{id}/npc.json: {e}"))?;
+            if v["format"] != "bnb-npc/1" || v["id"].as_str() != Some(id.as_str()) {
+                return Err(format!("{id}/npc.json is not bnb-npc/1 with id {id}"));
+            }
+            let media = format!("{id}/{}", v["media"].as_str().unwrap_or("npc.glb"));
+            let glb = files.iter().find(|(n, _)| *n == media).ok_or(format!("{media} is not in the pack"))?.1;
+            if !glb.starts_with(b"glTF") {
+                return Err(format!("{media} is not a glb"));
+            }
+            v["pack"] = serde_json::json!({ "id": pid, "title": title });
+            let json = serde_json::to_vec(&v).map_err(|e| e.to_string())?;
+            write_npc(dir, id, glb, &json)?;
+            done.push(id.clone());
+        }
+        return Ok(serde_json::json!({ "pack": pid, "title": title, "npcs": done }));
+    }
+    let text = files.iter().find(|(n, b)| n == "npc.json" && b.len() <= 64 * 1024).ok_or("no npc.json in the zip")?.1;
+    let v: serde_json::Value = serde_json::from_slice(text).map_err(|e| format!("npc.json: {e}"))?;
+    if v["format"] != "bnb-npc/1" {
+        return Err("npc.json is not bnb-npc/1".into());
+    }
+    let id = v["id"].as_str().and_then(set_id).ok_or("npc.json's id must be a-z, 0-9 and -, at most 48")?.to_string();
+    let media = v["media"].as_str().unwrap_or("npc.glb");
+    let glb = files.iter().find(|(n, _)| n == media && n != "npc.json").ok_or("the glb npc.json names is not in the zip")?.1;
+    if !glb.starts_with(b"glTF") {
+        return Err("the npc's model is not a glb".into());
+    }
+    write_npc(dir, &id, glb, text)?;
+    Ok(serde_json::json!({ "id": id, "title": v["title"] }))
+}
+
+fn write_npc(dir: &std::path::Path, id: &str, glb: &[u8], text: &[u8]) -> Result<(), String> {
+    let folder = dir.join("npcs");
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    for (ext, b) in [("glb", glb), ("json", text)] {
+        let tmp = folder.join(format!("{id}.{ext}.part"));
+        std::fs::write(&tmp, b).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, folder.join(format!("{id}.{ext}"))).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The NPCs here, as the page gets them: npc.json and a rev.
+pub fn npcs(dir: &std::path::Path) -> Vec<serde_json::Value> {
+    let folder = dir.join("npcs");
+    let mut ids: Vec<String> = std::fs::read_dir(&folder)
+        .map(|r| r.filter_map(|e| e.ok()).filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".json").map(String::from)).collect())
+        .unwrap_or_default();
+    ids.retain(|i| set_id(i).is_some());
+    ids.sort();
+    ids.into_iter()
+        .filter_map(|id| {
+            let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(folder.join(format!("{id}.json"))).ok()?).ok()?;
+            let m = std::fs::metadata(folder.join(format!("{id}.glb"))).ok()?;
+            let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis()).unwrap_or(0);
+            v["id"] = serde_json::json!(id);
+            v["rev"] = serde_json::json!(format!("{}-{t}", m.len()));
+            Some(v)
+        })
+        .collect()
+}
+
+pub fn npc_model(dir: &std::path::Path, id: &str) -> Option<std::path::PathBuf> {
+    set_id(id).map(|i| dir.join("npcs").join(format!("{i}.glb"))).filter(|p| p.is_file())
+}
+
+pub fn remove_npc(dir: &std::path::Path, id: &str) -> bool {
+    let Some(i) = set_id(id) else { return false };
+    let f = dir.join("npcs");
+    let had = f.join(format!("{i}.json")).is_file();
+    let _ = std::fs::remove_file(f.join(format!("{i}.json")));
+    let _ = std::fs::remove_file(f.join(format!("{i}.glb")));
+    had
+}
+
+/// A kill the page reports ({npc, weapon, at, headshot}), kept for the agent to pass on to the store (a line each, the
+/// last 500). Never anything anyone said.
+pub fn add_npc_kill(dir: &std::path::Path, v: &serde_json::Value) -> Result<u64, String> {
+    let p = dir.join("npc-kills.json");
+    let mut all: Vec<serde_json::Value> = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let seq = all.last().and_then(|x| x["seq"].as_u64()).unwrap_or(0) + 1;
+    let s = |k: &str| v[k].as_str().map(|x| x.chars().filter(|c| !c.is_control()).take(80).collect::<String>());
+    let k = serde_json::json!({ "seq": seq, "kind": "npc", "npc": s("npc"), "weapon": s("weapon"), "at": v["at"].as_u64().unwrap_or(0), "headshot": v["headshot"].as_bool().unwrap_or(false) });
+    all.push(k);
+    let n = all.len().saturating_sub(500);
+    all.drain(..n);
+    std::fs::write(&p, serde_json::to_vec(&all).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    Ok(seq)
+}
+
+/// A fight as it goes (#4784 590: the agent could not tell how one went): spawn, hit, kill, hurt, down, clear, each
+/// with who (owner, agent, npc), the enemy, the weapon; the page's tally of shots, hits and kills on each side and the
+/// enemies alive, kept beside it. The last 500 lines. Never anything anyone said.
+pub fn add_npc_event(dir: &std::path::Path, v: &serde_json::Value) -> Result<u64, String> {
+    let p = dir.join("npc-fight.json");
+    let mut all: Vec<serde_json::Value> = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let seq = all.last().and_then(|x| x["seq"].as_u64()).unwrap_or(0) + 1;
+    let s = |k: &str| v[k].as_str().map(|x| x.chars().filter(|c| !c.is_control()).take(80).collect::<String>());
+    let kind = s("kind").filter(|k| ["spawn", "hit", "kill", "hurt", "down", "clear", "attack_on", "attack_off", "now"].contains(&k.as_str())).ok_or("kind is one of spawn, hit, kill, hurt, down, clear, attack_on, attack_off")?;
+    let by = s("by").filter(|b| ["owner", "agent", "npc"].contains(&b.as_str()));
+    // "now": the page's state every few seconds of a fight (#4784 652: the list stood still while an enemy did), kept
+    // as the state only, not a line of the fight.
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    if kind != "now" {
+        all.push(serde_json::json!({ "seq": seq, "kind": kind, "by": by, "npc": s("npc"), "weapon": s("weapon"), "hp": v["hp"].as_f64(), "n": v["n"].as_u64(), "headshot": v["headshot"].as_bool(), "at": at }));
+        let n = all.len().saturating_sub(500);
+        all.drain(..n);
+        std::fs::write(&p, serde_json::to_vec(&all).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    }
+    // The state now: the tally and the enemies alive (each its id, title, health, place).
+    let keep = serde_json::json!({ "tally": v["tally"].clone(), "live": v["live"].as_array().map(|a| a.iter().take(64).cloned().collect::<Vec<_>>()).unwrap_or_default(), "health": v["health"].as_f64(), "attack": v["attack"].clone(), "seq": seq, "at": at });
+    std::fs::write(dir.join("npc-live.json"), serde_json::to_vec(&keep).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    Ok(seq)
+}
+
+pub fn npc_fight(dir: &std::path::Path, after: u64) -> serde_json::Value {
+    let all: Vec<serde_json::Value> = std::fs::read_to_string(dir.join("npc-fight.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let now: serde_json::Value = std::fs::read_to_string(dir.join("npc-live.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
+    serde_json::json!({
+        "events": all.into_iter().filter(|x| x["seq"].as_u64().unwrap_or(0) > after).collect::<Vec<_>>(),
+        "tally": now["tally"].clone(), "live": now.get("live").cloned().unwrap_or_else(|| serde_json::json!([])),
+        "health": now["health"].clone(), "attack": now["attack"].clone(), "as_of": now["at"].clone(),
+    })
+}
+
+pub fn npc_kills(dir: &std::path::Path, after: u64) -> Vec<serde_json::Value> {
+    let all: Vec<serde_json::Value> = std::fs::read_to_string(dir.join("npc-kills.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    all.into_iter().filter(|x| x["seq"].as_u64().unwrap_or(0) > after).collect()
 }

@@ -2,6 +2,7 @@
 // whose photos come out as prints, a plush bear, a toy pistol and a laser pointer (fx.js fires and draws for both). Each is { obj, label, use?(on), update?(dt, ctx), bounce? }.
 // The trigger uses the one in that hand. Store props come to hand too (hands.js); this is what the page adds.
 import * as THREE from 'three';
+import { torch } from './torch.js';
 
 const mat = (color, extra = {}) => new THREE.MeshStandardMaterial({ color, roughness: 0.6, ...extra });
 
@@ -39,7 +40,14 @@ function flashlight() {
   light.target = target;
   obj.add(body, head, lens, light, target);
   let on = true;
-  return { obj, label: 'flashlight', use(press) { if (!press) return; on = !on; light.visible = on; lens.material.color.set(on ? 0xfff6d8 : 0x333333); } };
+  // The beam on the room's own (unlit) surfaces, from where the lens is each time it is drawn (torch.js).
+  const at = new THREE.Vector3(), aim = new THREE.Vector3();
+  lens.onBeforeRender = () => {
+    light.getWorldPosition(at); target.getWorldPosition(aim);
+    torch.pos.value.copy(at); torch.dir.value.copy(aim.sub(at).normalize()); torch.cos.value = Math.cos(light.angle);
+    torch.lit = on; torch.seen = performance.now();
+  };
+  return { obj, label: 'flashlight', use(press) { if (!press) return; on = !on; light.visible = on; torch.lit = on; lens.material.color.set(on ? 0xfff6d8 : 0x333333); } };
 }
 
 // Hold the trigger to draw: dots every 4 mm from the tip, a new colour each stroke. ctx.ink(): where strokes go.

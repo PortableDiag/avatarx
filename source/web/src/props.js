@@ -6,6 +6,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
+import { Spring, Breakable } from './propphys.js';
 
 const DEG = Math.PI / 180;
 // A copy of a loaded model for one holder. A skinned one (the backpack flamethrower's hose) is copied with its
@@ -124,12 +125,25 @@ export function isTalk(name) { return clipKeys(name).some((k) => TALK_LOOP.test(
 
 // A clip's name as a prop lists it: the page may hold it as bnb-<name> (named after a built-in), and
 // a broad version as <name>-broad.
+// A weapon's own talk loop (weapon-<id>-<stance>-talk-loop[-n]): the gun stays in the hand while it talks (the owner,
+// 2026-12-13: "while the grip was there the gun disappears when it talks"). Its pack places the gun for the stance's
+// idle, the same grip; the talk loop is placed as that.
+const WEAPON_TALK = /^(?:bnb-)?weapon-(.+)-(standing|crouching|prone|walking-aim|walking)-talk[-_]loop(?:[-_]\d+)?$/;
+export function weaponTalk(name, prop) {
+  const m = WEAPON_TALK.exec(name || '');
+  // A pair's talk loop (weapon-<gun>-with-<shield>-...) keeps both: the gun and the shield (#4784 661).
+  const mine = m && (!prop || m[1] === prop || m[1].startsWith(`${prop}-with-`) || m[1].endsWith(`-with-${prop}`));
+  return mine ? { prop: m[1], idle: `weapon-${m[1]}-${m[2]}-idle` } : null;
+}
 export function clipKeys(name) {
   if (!name) return [];
   const keys = [name];
   const bare = name.replace(/^bnb-/, '');
   if (bare !== name) keys.push(bare);
   for (const k of [...keys]) if (k.endsWith('-broad')) keys.push(k.slice(0, -6));
+  // A placement kept before pages took 120-character names was cut at 60 (#4784 637: the pistol's with-shield grips
+  // under weapon-compact-9mm-pistol-with-clear-riot-shield-standi): the cut name finds it until the store resends it.
+  for (const k of [...keys]) if (k.length > 60) keys.push(k.slice(0, 60));
   return keys;
 }
 
@@ -170,6 +184,30 @@ function trackAt(track, t) {
     }
   }
   return track[track.length - 1];
+}
+
+// A weapon node turned deg degrees about an axis through a pivot, both in the weapon's own space (its fitted model's
+// root), from its rest place and turn.
+const _m = new THREE.Matrix4(), _r = new THREE.Matrix4(), _ax = new THREE.Vector3();
+export function rotateNode(f, node, axis, pivot, deg) {
+  let rest = f.restTurn?.get(node);
+  f.restTurn ||= new Map();
+  if (!rest) {
+    f.root.updateWorldMatrix(true, true);
+    rest = { p: node.position.clone(), q: node.quaternion.clone(), s: node.scale.clone(), inRoot: f.root.matrixWorld.clone().invert().multiply(node.matrixWorld) };
+    f.restTurn.set(node, rest);
+  }
+  if (!deg || !Array.isArray(axis)) { node.position.copy(rest.p); node.quaternion.copy(rest.q); node.scale.copy(rest.s); return; }
+  const pv = Array.isArray(pivot) ? pivot.map((x) => +x || 0) : [0, 0, 0];
+  _ax.set(+axis[0] || 0, +axis[1] || 0, +axis[2] || 0);
+  if (_ax.lengthSq() < 1e-9) return;
+  _ax.normalize();
+  // In the root's space: about the pivot, then into the node's parent.
+  _r.makeTranslation(pv[0], pv[1], pv[2]).multiply(_m.makeRotationAxis(_ax, deg * Math.PI / 180)).multiply(new THREE.Matrix4().makeTranslation(-pv[0], -pv[1], -pv[2])).multiply(rest.inRoot);
+  f.root.updateWorldMatrix(true, false);
+  node.parent.updateWorldMatrix(true, false);
+  _m.copy(node.parent.matrixWorld).invert().multiply(f.root.matrixWorld).multiply(_r);
+  _m.decompose(node.position, node.quaternion, node.scale);
 }
 
 // A weapon node moved d metres along an axis of the weapon's own space (its fitted model's root), from its rest place.
@@ -257,6 +295,7 @@ export class Props {
     this.store = null;    // the worn body's store name ("racer-blue"), for props the store says do not fit it
     this.performance = false;  // a performance video: talk loops may bring their props
     this.worn = [];       // props worn until taken off (state.worn): on their bone whatever plays
+    this.stowed = new Map();  // things in the backpack (state.backpack): name -> their place on the pack, null inside
     this.wornCache = new Map();
     // A VRM 0.x model faces -Z in its own (and its normalized bones') space; VRM 1.0 faces +Z. Placements
     // are written for 1.0, so on a 0.x model a bone prop's frame turns half a circle first.
@@ -348,6 +387,9 @@ export class Props {
       slot.obj = obj;
       slot.frame = frame;
       slot.holder = holder;
+      // A string that swings, a prop a shot breaks (BnB #4784 659).
+      if (p.spring) { const sp = new Spring(obj, p.spring); if (sp.ok) slot.spring = sp; }
+      if (p.hit) slot.breakable = new Breakable(obj, p.hit);
       this.onLoad?.(obj);
     } catch (err) {
       this.report('prop_failed', `${s.key}: ${err.message}`);
@@ -430,7 +472,8 @@ export class Props {
   // clip's own timing and animation stay), else the pack's. None where it does not fit this body.
   placementFor(p, clip) {
     if (this.unsupported(p, clip)) return null;
-    for (const k of clipKeys(clip)) {
+    const wt = weaponTalk(clip, p.name);
+    for (const k of [...clipKeys(clip), ...(wt ? [...clipKeys(wt.idle), ...clipKeys(wt.idle.replace(/-idle$/, '-carry'))] : [])]) {
       const fit = this.hash && p.fits?.[this.hash]?.clips?.[k];
       if (fit) return fit;
       const at = p.clips?.[k];
@@ -478,6 +521,31 @@ export class Props {
     return !!(p && this.placementFor(p, clip) && this.held.get('pole')?.frame);
   }
 
+  // A round along `ray` (a Raycaster, its far set): the nearest shown breakable prop it meets takes `damage`. Its
+  // name, the point and whether it broke, or null.
+  // Tests: a prop's string and break state (the most any joint is turned off its rest, the balloon's place).
+  springView(name) {
+    const h = this.held.get(name);
+    if (!h?.obj) return null;
+    const ang = (h.spring?.joints || []).map((j) => j.bone.quaternion.angleTo(j.q0));
+    const b = h.breakable;
+    const node = (n) => { const o = h.obj.getObjectByName(n); return o ? o.getWorldPosition(new THREE.Vector3()).toArray() : null; };
+    return { joints: ang.length, maxTurn: ang.length ? Math.max(...ang) : 0, broken: !!b?.broken, limp: !!b?.limp, shown: !!h.frame?.visible,
+      balloon: node('balloon'), balloonVisible: !!h.obj.getObjectByName('balloon')?.visible, tip: node(h.spring?.def.chain.at(-1) || '') };
+  }
+
+  shotAt(ray, damage = 1, scene = null) {
+    let best = null;
+    for (const [key, h] of this.held) {
+      if (!h.breakable || !h.frame?.visible) continue;
+      const q = h.breakable.hitBy(ray);
+      if (q && (!best || q.distance < best.q.distance)) best = { key, h, q };
+    }
+    if (!best) return null;
+    const broke = best.h.breakable.take(damage, scene);
+    return { name: best.key.split('~')[0], point: best.q.point, distance: best.q.distance, broke, effect: best.h.breakable.def.on_break?.effect || null };
+  }
+
   // active: the clips driving the body now, the one that shows most first ([{name, weight}]).
   update(active, dt = 0) {
     // A hand holding a worn item (a weapon, #4784): another prop's clip placement on that hand stays away, so a
@@ -489,6 +557,13 @@ export class Props {
     // The items an item clip is playing now: one gun at a time (the owner, 2026-12-10: the Glock stayed in hand while the
     // AKM reloaded at the chest), so another item worn in a hand is put away for the whole clip.
     const clipItems = new Set();
+    // One worn item to a hand (#4784 630: three guns worn showed in the right hand together on a walk): the first worn
+    // there, the one the carry pose is for; the others are away until a clip of theirs takes the hand.
+    const handHas = new Map();
+    for (const n of this.worn) {
+      const p = this.list.find((x) => x.name === n && x.item), b = p && this.wornAt(p)?.bone;
+      if (b && /Hand$/.test(b) && !handHas.has(b)) handHas.set(b, n);
+    }
     for (const p of this.list) {
       if (!p.item) continue;
       const a = active.find((x) => x.weight >= 0.1 && this.placementFor(p, x.name));
@@ -504,7 +579,7 @@ export class Props {
       let at = null;
       let by = null;
       for (const a of active) {
-        if (isTalk(a.name) && !this.performance) continue;
+        if (isTalk(a.name) && !this.performance && !weaponTalk(a.name, p.name)) continue;
         // Shown from a quarter in and kept to a tenth out, so a weight hovering near one line never flickers.
         if (a.weight < (shown ? 0.1 : 0.25)) continue;
         at = this.placementFor(p, a.name);
@@ -531,14 +606,21 @@ export class Props {
         if (!busy) {
           at = this.wornAt(p);
           if (at && p.item && (clipHands.has(at.bone) || (/Hand$/.test(at.bone) && [...clipItems].some((n) => n !== p.name)))) at = null;
+          if (at && p.item && /Hand$/.test(at.bone) && handHas.get(at.bone) !== p.name) at = null;
           // A weapon video shows only the items its own clips use (the owner, 2026-12-11: a Glock left in the hand
           // stood there before and after an RPG video's moves).
           if (at && p.item && this.onlyItems && !this.onlyItems.has(p.name) && /Hand$/.test(at.bone)) at = null;
         }
       }
+      // In the backpack (#4784 695): on the pack at its stow point, or out of sight inside it.
+      if (!at && this.stowed.has(p.name)) at = this.stowed.get(p.name);
       // The build this placement names, when it is here; else the prop's own model.
       const h = (at?.file && mine.find((x) => x.file === at.file)) || base;
-      for (const x of mine) if (x !== h || !at) { x.frame.visible = false; this.animate(x, null, null, dt); }
+      for (const x of mine) if (x !== h || !at) {
+        x.frame.visible = false; this.animate(x, null, null, dt);
+        // Put away: whole again, its string at rest, for the next time it is shown.
+        x.breakable?.restore(); if (x.spring) for (const j of x.spring.joints) j.tail = null;
+      }
       this.wear(p, !!at);
       if (!at) continue;
       const floor = at.bone === 'floor';
@@ -562,6 +644,8 @@ export class Props {
       if (h === base && p.item) this.fitted(p, h, at, by);
       this.animate(h, at, by, dt);
       if (at.back_bone) this.backpack(h, at);
+      if (h.spring) { h.frame.updateMatrixWorld(true); h.spring.step(dt, !!h.breakable?.limp); }
+      h.breakable?.step(dt);
     }
     for (const p of this.list) {
       const h = this.held.get(p.name);
@@ -615,10 +699,20 @@ export class Props {
     const empty = (this.rounds?.(h.obj) ?? 1) <= 0;
     // Moving nodes: the clip's track, else rest; a mechanism that locks on empty stays back after the last round.
     const nodes = { ...Object.fromEntries(Object.entries(fit?.mechanisms || {}).map(([, m]) => [m.node, { axis: m.axis, keys: null, travel: m.travel_m, lock: m.lock_on_empty }])) };
-    for (const [n, tr] of Object.entries(mech.nodes || {})) nodes[n] = { ...(nodes[n] || {}), axis: tr.axis, keys: tr.keys };
+    // A hinged part (BnB #4784 731: a bipod's legs, a fire selector, a folding stock): kind "rotate", turned by its
+    // track's angle (degrees, linear between keys) about axis through pivot_m, both in the weapon's space; 0 = its rest.
+    for (const [k, tr] of Object.entries(mech.nodes || {})) {
+      const n = tr.node || k;
+      if (tr.kind === 'rotate') nodes[n] = { rotate: true, axis: tr.axis, pivot: tr.pivot_m, keys: tr.track || tr.keys };
+      else nodes[n] = { ...(nodes[n] || {}), axis: tr.axis, keys: tr.keys };
+    }
+    // One that turned in the last clip and has no track in this one goes back to its rest.
+    for (const node of h.turned || []) if (!Object.entries(nodes).some(([n, m]) => m.rotate && f.root.getObjectByName(n) === node)) rotateNode(f, node, [0, 1, 0], [0, 0, 0], 0);
+    h.turned = new Set();
     for (const [n, m] of Object.entries(nodes)) {
       const node = f.root.getObjectByName(n);
       if (!node || !Array.isArray(m.axis)) continue;
+      if (m.rotate) { rotateNode(f, node, m.axis, m.pivot, m.keys && t !== null ? track1(m.keys, t) : 0); h.turned.add(node); continue; }
       let d = m.keys && t !== null ? trackPeak(m.keys, t) : 0;
       if (m.lock && empty && !reloading) d = Math.max(d, m.travel || 0);
       slideNode(f, node, m.axis, d);
@@ -743,9 +837,12 @@ export class Props {
     h.fireT = t; h.fireClip = by?.name;
     // A store weapon's handling clip (weapon-<id>-<stance>-<action>) with its own fire times fires at them, auto too.
     if (t === null || !this.onFire || !((Array.isArray(at.fire_at) && /^weapon-/.test(by.name || '')) || /(^|[-_])(fire|shoot|shot)([-_]|$)/i.test(by.name || ''))) return;
+    // A spin-up or spin-down clip (fire_start, fire_end) fires only at its own fire times: by default none (the
+    // minigun's spin-down fired a round after the fight, #4784 716).
+    if (!Array.isArray(at.fire_at) && /fire_(start|end)$/.test(by.name || '')) return;
     const times = [].concat(at.fire_at ?? at.prop_anim?.at ?? 0.1).filter((x) => typeof x === 'number');
     const crossed = times.some((x) => x > prev && x <= t);
-    if (crossed) this.onFire(h.obj);
+    if (crossed) this.onFire(h.obj, by?.name || "");
   }
 
   // The prop's own animations while it shows: prop_loop loops for as long as it shows; prop_anim plays once
