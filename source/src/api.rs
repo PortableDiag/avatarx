@@ -320,10 +320,12 @@ fn public_state(app: &App) -> Value {
     let fitted: Vec<String> = st.state.active.as_ref().and_then(|id| st.state.avatars.iter().find(|a| &a.id == id))
         .map(|a| store::fitted_names(&app.data, a, &st.state.avatars)).unwrap_or_default();
     // A weapon with a shield also has its own idle (#4784 661: the shield hanging relaxed at the side when idle).
-    let carries: Vec<String> = fitted.iter().filter(|n| n.ends_with("-standing-carry") || (n.contains("-with-") && n.ends_with("-standing-idle"))).cloned().collect();
+    // A gun with no carry clip has its standing idle for it (the Barrett, BnB #3910 9234); the page takes the carry first.
+    let carries: Vec<String> = fitted.iter().filter(|n| n.starts_with("weapon-") && (n.ends_with("-standing-carry") || n.ends_with("-standing-idle"))).cloned().collect();
     v["carry_clips"] = json!(carries);
-    // A worn gun's own talk loops fitted to this body (weapon-<item>-standing-talk-loop, -2, -3; #4784 602).
-    let talks: Vec<String> = fitted.iter().filter(|n| n.starts_with("weapon-") && n.contains("-standing-talk-loop")).cloned().collect();
+    // A worn gun's own talk loops fitted to this body (weapon-<item>-standing-talk-loop, -2, -3; #4784 602), and its
+    // aim-talk and fire-talk loops for talking with the gun up (#4784 719, 728: <stance>-aim-talk-loop, -fire-talk-loop).
+    let talks: Vec<String> = fitted.iter().filter(|n| n.starts_with("weapon-") && n.contains("-talk-loop")).cloned().collect();
     v["weapon_talk_clips"] = json!(talks);
     v["agent_name"] = json!(app.cfg.agent_name);
     v["props"] = json!(store::props(&app.data));

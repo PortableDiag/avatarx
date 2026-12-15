@@ -2540,7 +2540,8 @@ function fillGestures() {
 // loop for the posture (or a pole, a dance): none, and the body talks with its face and hands only.
 function postureOf(name) {
   const n = (name || '').toLowerCase();
-  return /floor/.test(n) ? 'floor' : /perch/.test(n) ? 'perch' : /seat|sit|chair|bench|sofa|couch/.test(n) ? 'seated' : POLE_CLIP.test(n) ? 'pole' : 'standing';
+  // Prone (the Barrett's, #3910 9234): no talk loop of its own, so the face talks and it stays down.
+  return /prone/.test(n) ? 'prone' : /floor/.test(n) ? 'floor' : /perch/.test(n) ? 'perch' : /seat|sit|chair|bench|sofa|couch/.test(n) ? 'seated' : POLE_CLIP.test(n) ? 'pole' : 'standing';
 }
 const TALK_FOR = { seated: 'seated-talk-loop', floor: 'floor-sit-talk-loop', perch: 'perch-talk-loop' };
 function pickTalk(idle = motion?.idleName) {
@@ -2557,13 +2558,24 @@ function pickTalk(idle = motion?.idleName) {
   const FIRING = /^(bnb-)?weapon-.+-(aim|fire|auto|fire_start|fire_loop|fire_end)$/;
   let aiming = false;
   try { aiming = !!gameAim || !!spinWas || !!npcFight || FIRING.test(idle || '') || FIRING.test(motion.clip?.name || ''); } catch { /* before the fight code loads */ }
-  const name = aiming ? '' : gun || (want === 'standing' ? (names.find((n) => n === 'talk-loop') || names.find((n) => n.endsWith('-talk-loop') && !n.startsWith('weapon-') && postureOf(n) === 'standing') || '')
+  // With its own aim-talk or fire-talk loop for the stance (#4784 728), that loop: the gun stays up and the body talks.
+  const upTalk = aiming ? gunUpTalk(motion.clip?.name && FIRING.test(motion.clip.name) ? motion.clip.name : idle) : '';
+  const name = aiming ? upTalk : gun || (want === 'standing' ? (names.find((n) => n === 'talk-loop') || names.find((n) => n.endsWith('-talk-loop') && !n.startsWith('weapon-') && postureOf(n) === 'standing') || '')
     : has(TALK_FOR[want] || ''));
   window.__talkPick = { idle: idle || '', posture: want, talk: name };
   if (motion.talkName === name) return;
   vrNote('talk_loop', name || 'none (face and hands only)');
   motion.useTalk(name).catch((err) => report('motion_failed', `talk loop ${name}: ${err.message}`));
 }
+// weapon-<id>-<stance>-aim (or -fire, -auto, -fire_loop...) → weapon-<id>-<stance>-aim-talk-loop / -fire-talk-loop,
+// when this body has it fitted.
+function gunUpTalk(clip) {
+  const m = /^(?:bnb-)?(weapon-.+)-(aim|fire|auto|fire_start|fire_loop|fire_end)$/.exec(clip || '');
+  if (!m) return '';
+  const want = `${m[1]}-${m[2] === 'aim' ? 'aim' : 'fire'}-talk-loop`;
+  return (state?.weapon_talk_clips || []).includes(want) && !refused(want) ? want : '';
+}
+window.__gunUpTalk = (c) => gunUpTalk(c);
 window.__pickTalkFor = (idle) => { pickTalk(idle); return window.__talkPick; };
 // The ground under a spent casing, in the world: the room's first surface below it within 30 m (the floor under the
 // owner when there is no room), or null.
@@ -2600,6 +2612,7 @@ function carryIdle() {
   // With a shield: the pair's idle (shield relaxed at the side, #4784 661), else the pair's carry.
   for (const name of worn) for (const s of shields) for (const k of ['idle', 'carry']) { const c = `weapon-${name}-with-${s}-standing-${k}`; if (s !== name && ok(c)) return c; }
   for (const name of worn) { const c = `weapon-${name}-standing-carry`; if (ok(c)) return c; }
+  for (const name of worn) { const c = `weapon-${name}-standing-idle`; if (ok(c)) return c; }   // no carry clip: its idle
   return '';
 }
 window.__carryIdle = carryIdle;
@@ -5699,7 +5712,7 @@ vr = new VR({
   doorstep: () => stageSet.doorstep(),
   around: () => stageSet.group,
   // Standing or talking it turns; in a move, on a chair, the floor or the pole it stays as the clip has it.
-  mayTurn: () => !walking && !meeting.on && !game.on && !!motion && !motion.clip && !motion.gesture && !/sit|seat|chair|floor|kneel|lie|lying|pole/.test(`${motion.idleName || ''} ${motion.talking ? motion.talkName || '' : ''}`),
+  mayTurn: () => !walking && !meeting.on && !game.on && !!motion && !motion.clip && !motion.gesture && !/sit|seat|chair|floor|kneel|lie|lying|prone|pole/.test(`${motion.idleName || ''} ${motion.talking ? motion.talkName || '' : ''}`),
   body: () => {
     const n = vrm?.humanoid?.getNormalizedBoneNode('head');
     if (!n) return null;
