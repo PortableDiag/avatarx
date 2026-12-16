@@ -445,7 +445,9 @@ fn handle(app: &App, req: tiny_http::Request) {
         // A bare VR check: is it the headset and browser, or this page? (no data, nothing but a cube)
         ("GET", "/vr-check") => asset(req, include_bytes!("../web/vrcheck.html"), "text/html; charset=utf-8"),
         ("GET", "/vrcheck.js") => asset(req, include_bytes!("../web/vrcheck.js"), "text/javascript; charset=utf-8"),
-        ("GET", "/api/health") => send(req, 200, json!({ "status": "ok", "version": VERSION, "busy": busy() })),
+        ("GET", "/api/health") => send(req, 200, json!({ "status": "ok", "version": VERSION, "busy": busy(),
+            // whether an agent is asking for problem reports (so one made on the page would be carried to the store)
+            "reports": { "carrier": crate::diag::diag().lock().unwrap().carrier() } })),
         ("GET", p) if p.starts_with("/m/") => {
             let t = p.trim_start_matches("/m/").trim_end_matches('/').to_string();
             match crate::meet::resolve_link(&app.data, &t) {

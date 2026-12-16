@@ -140,7 +140,7 @@ impl Diag {
         if summary.chars().count() < 5 {
             return Err("say what went wrong in a few words (5 to 200 characters)".into());
         }
-        if self.asked.is_none_or(|t| t.elapsed().as_secs() >= CARRIER_S) {
+        if !self.carrier() {
             return Err("no_carrier: this agent has no Bots & Borgs store plugin running to carry a report (store plugin 0.33.17 or later)".into());
         }
         if self.reports.len() >= REPORTS_MAX {
@@ -175,6 +175,11 @@ impl Diag {
         let id = format!("r{}", self.next);
         self.reports.push(json!({ "id": id, "summary": summary, "kind": "game", "context": c, "images": image.map(|i| vec![i]).unwrap_or_default() }));
         Ok(json!({ "id": id, "image": image.is_some(), "waiting": self.reports.len() }))
+    }
+
+    /// An agent asked for reports lately: one made now would be carried.
+    pub fn carrier(&self) -> bool {
+        self.asked.is_some_and(|t| t.elapsed().as_secs() < CARRIER_S)
     }
 
     pub fn reports(&mut self) -> Value {
@@ -241,7 +246,9 @@ mod tests {
         assert!(d.add_report(&json!({ "summary": "bad" })).is_err());
         // no agent has asked for reports: nothing would carry one, and the page is told
         assert!(d.add_report(&json!({ "summary": "it was slow" })).unwrap_err().starts_with("no_carrier"));
+        assert!(!d.carrier());
         d.reports();
+        assert!(d.carrier());
         let img = "A".repeat(200);
         let r = d.add_report(&json!({ "summary": "  the drone did not respond\n", "device": "vr", "image": img,
             "context": { "game": "scrapyard-holdout", "wave": 2, "fps": 71.5, "vr": true, "app": "other", "Bad Key": 1, "nested": { "a": 1 }, "log": ["mine"] } })).unwrap();

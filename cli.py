@@ -532,6 +532,7 @@ def _setup(args) -> int:
     else:
         print(f"From another machine: ssh -N -L {url.rsplit(':', 1)[1]}:127.0.0.1:{url.rsplit(':', 1)[1]} THIS_MACHINE, then open that address there.")
     print("Whoever logs in acts as you, with this agent's tools. Keep the page on your own network.")
+    print("A new page has no body yet: upload a .vrm in Settings, or with the Bots & Borgs store plugin ask the agent to wear one.")
     return 0 if ok and st.get("has_password") and (api or args.no_restart) else 1
 
 
