@@ -299,7 +299,6 @@ fn public_state(app: &App) -> Value {
     let st = app.store.lock().unwrap();
     let mut v = serde_json::to_value(&st.state).unwrap_or_default();
     v["voice"] = json!(st.voice(&app.cfg.realtime_voice));
-    v["speech"] = json!(st.speech());
     v["voices"] = json!(store::VOICES.iter().map(|(n, g)| json!({ "name": n, "sounds": g })).collect::<Vec<_>>());
     v.as_object_mut().map(|o| o.remove("chat_session"));
     v["places"] = app.places.lock().unwrap().get(&st.state.background).cloned().unwrap_or_else(|| json!([]));
@@ -2752,7 +2751,7 @@ fn upload(app: &App, mut req: tiny_http::Request, url: &str, by_agent: bool) {
             // ?store=racer-blue: the store body this is (the store plugin says so), for props it does not fit.
             let store = query_param(url, "store").and_then(|b| store::store_body(&b)).unwrap_or_default();
             let link = query_param(url, "link").and_then(|l| store::link_id(&l)).unwrap_or_default();
-            let mut a = Avatar { id, name, size, voice: String::new(), speech: String::new(), sha256: String::new(), store, link, by_agent, ..Default::default() };
+            let mut a = Avatar { id, name, size, voice: String::new(), sha256: String::new(), store, link, by_agent, ..Default::default() };
             let r = match &replace {
                 Some(old) => app.store.lock().unwrap().replace_avatar(old, a.clone()).map(|_| ()),
                 None => app.store.lock().unwrap().add_avatar(a.clone()),
@@ -3115,7 +3114,6 @@ fn voice_session_for(app: &App, req: tiny_http::Request, note: Option<String>) {
         moves_said(&store::animations(&app.data), s.state.active.as_ref().and_then(|id| s.state.avatars.iter().find(|a| &a.id == id)))
     };
     let mut body = voice_body(&app.cfg, &voice, &moves);
-    add_speech(&mut body, &app.store.lock().unwrap().speech());
     let guns: Vec<String> = weapon_mags(&app.data).into_iter().map(|(n, _)| n.replace('-', " ")).collect();
     add_game(&mut body, &guns);
     // The owner's pick in Settings › Voice model, else the server's realtime_model.
@@ -3379,14 +3377,6 @@ fn versioned(req: &tiny_http::Request) -> &'static str {
     }
 }
 
-/// The body's own accent or dialect, in its live voice's instructions (#4784 742), when it has one.
-pub fn add_speech(body: &mut Value, speech: &str) {
-    if speech.trim().is_empty() { return; }
-    if let Some(i) = body["session"]["instructions"].as_str() {
-        body["session"]["instructions"] = json!(format!("{i} Speak always with this accent and way of talking: {}.", speech.trim().trim_end_matches('.')));
-    }
-}
-
 pub fn voice_body(cfg: &Config, voice: &str, moves: &str) -> Value {
     let name = &cfg.agent_name;
     let body = if moves.is_empty() {
@@ -3408,7 +3398,8 @@ pub fn voice_body(cfg: &Config, voice: &str, moves: &str) -> Value {
              ask_agent: for anything beyond small talk (a fact, their life, a task, what happened, what you remember) call \
              it with what they asked. It does not wait: you keep talking with them while you work on it, and what you \
              found comes later as a system message; that is your own answer: say it as yours (\"I found\", \"I remember\"), \
-             keeping every fact. Ask once per request, never again for one still under way, and never invent an answer. {body}"),
+             keeping every fact. Ask once per request, never again for one still under way, and never invent an answer. \
+             Always speak English, whatever language a name, a word or a line seems to be in, unless your owner asks you for another language. {body}"),
         "audio": {
             // A headset mic sits by the mouth; noise and the voice's own sound in the ear are not the owner speaking.
             "input": { "transcription": { "model": "gpt-4o-mini-transcribe" }, "turn_detection": { "type": "semantic_vad", "eagerness": "low" }, "noise_reduction": { "type": "near_field" } },
@@ -3595,12 +3586,6 @@ mod tests {
     fn the_voice_has_no_tool_but_the_agent_and_no_key_in_it() {
         let v = voice_body(&Config::default(), "marin", "");
         assert_eq!(v["session"]["audio"]["output"]["voice"], "marin");
-        let mut w = v.clone();
-        add_speech(&mut w, "a soft Scottish accent.");
-        assert!(w["session"]["instructions"].as_str().unwrap().ends_with("way of talking: a soft Scottish accent."));
-        let mut plain = v.clone();
-        add_speech(&mut plain, "  ");
-        assert_eq!(plain, v);
         assert_eq!(v["session"]["tools"].as_array().unwrap().len(), 1);
         assert_eq!(v["session"]["tools"][0]["name"], "ask_agent");
     }

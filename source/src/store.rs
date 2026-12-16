@@ -20,10 +20,6 @@ pub struct Avatar {
     /// woman speaking in a man's voice, or the reverse. Nothing picks one silently.
     #[serde(default)]
     pub voice: String,
-    /// How this body talks, beyond its voice (#4784 742: "text-to-speech and dialect"): an accent, a dialect, a manner
-    /// ("a soft Scottish accent"). Its live voice, in a meeting too, speaks that way; empty, plain.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub speech: String,
     /// The file's sha256: a prop's per-body fit (attach.json `fits`) is keyed by it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sha256: String,
@@ -244,8 +240,6 @@ pub struct Patch {
     pub adult_view: Option<bool>,
     /// For the avatar showing now.
     pub voice: Option<String>,
-    /// For the avatar showing now: its accent or dialect; empty clears it.
-    pub speech: Option<String>,
     pub idle: Option<String>,
     /// Role -> avatar id; an empty id unsets the role (personal cannot be unset: it is the page's).
     pub roles: Option<BTreeMap<String, String>>,
@@ -470,16 +464,6 @@ impl Store {
                 a.voice = v;
             }
         }
-        if let Some(v) = p.speech {
-            let v = v.trim().to_string();
-            if v.chars().count() > 200 || v.chars().any(|c| c.is_control()) {
-                return Err("speech: at most 200 characters, one line (an accent or dialect, e.g. \"a soft Scottish accent\")".into());
-            }
-            let active = self.state.active.clone().ok_or("show an avatar first: its way of talking belongs to one")?;
-            if let Some(a) = self.state.avatars.iter_mut().find(|a| a.id == active) {
-                a.speech = v;
-            }
-        }
         self.save()
     }
 
@@ -492,11 +476,6 @@ impl Store {
     }
 
     /// The showing avatar's own voice, else the server's configured one; empty means none chosen yet.
-    /// The accent or dialect of the avatar showing now; empty, none.
-    pub fn speech(&self) -> String {
-        self.state.avatars.iter().find(|a| Some(&a.id) == self.state.active.as_ref()).map(|a| a.speech.clone()).unwrap_or_default()
-    }
-
     pub fn voice(&self, configured: &str) -> String {
         let own = self.state.avatars.iter().find(|a| Some(&a.id) == self.state.active.as_ref()).map(|a| a.voice.clone()).unwrap_or_default();
         if own.is_empty() { configured.to_string() } else { own }
@@ -528,7 +507,6 @@ impl Store {
         };
         a.name = prev.name;
         a.voice = prev.voice;
-        a.speech = prev.speech;
         if a.store.is_empty() {
             a.store = prev.store;
         }
@@ -2750,7 +2728,7 @@ mod tests {
         receive_clip(&d, "cabbage-patch", &mut vrma().as_slice()).unwrap();
         receive_fitted_clip(&d, "cabbage-patch", &sha, &mut vrma().as_slice()).unwrap();
         // An outfit built on the same store base plays the base's fitted clip; a body on another base does not.
-        let body = |sha: &str, base: &str| Avatar { id: sha[..6].into(), name: base.into(), size: 1, voice: String::new(), speech: String::new(), sha256: sha.into(), store: base.into(), detail: String::new(), link: String::new(), by_agent: false, look: serde_json::Value::Null, blocked: serde_json::Value::Null };
+        let body = |sha: &str, base: &str| Avatar { id: sha[..6].into(), name: base.into(), size: 1, voice: String::new(), sha256: sha.into(), store: base.into(), detail: String::new(), link: String::new(), by_agent: false, look: serde_json::Value::Null, blocked: serde_json::Value::Null };
         let all = [body(&sha, "spacer-black"), body(&"cd".repeat(32), "spacer-black"), body(&"ef".repeat(32), "spacer-white")];
         assert!(fitted_for_body(&d, "cabbage-patch", &all[1], &all).is_some(), "the outfit plays the base's fit");
         assert!(fitted_for_body(&d, "cabbage-patch", &all[2], &all).is_none(), "another base does not");
