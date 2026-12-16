@@ -47,8 +47,8 @@ export function standAt(room, ray) {
 }
 
 export class VR {
-  constructor({ renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint, onGrab, onRelease, onUse, onNote, onButton }) {
-    Object.assign(this, { renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint, onGrab, onRelease, onUse, onNote, onButton });
+  constructor({ renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint, onGrab, onRelease, onUse, onNote, onButton, onMoved }) {
+    Object.assign(this, { renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint, onGrab, onRelease, onUse, onNote, onButton, onMoved });
     this.lastHand = 1;
     this.away = 0; this.turning = false;
     this.hands = [0, 1].map(() => ({ track: [], side: 0, turns: [], patted: 0 }));
@@ -91,7 +91,7 @@ export class VR {
   }
 
   floorFor(name) {
-    const look = { nebula: ['#1a2348', 0.9, true], dusk: ['#3b2650', 0.9, false], studio: ['#b4bccb', 1, false], black: ['#16181d', 0.95, false] }[name] || ['#141a2a', 0.85, false];
+    const look = { nebula: ['#0e1328', 0.9, true], dusk: ['#3b2650', 0.9, false], studio: ['#b4bccb', 1, false], black: ['#16181d', 0.95, false] }[name] || ['#141a2a', 0.85, false];
     if (this.floorLook === look) return;
     this.floorLook = look;
     const [color, alpha, stars] = look;
@@ -299,6 +299,7 @@ export class VR {
     const step = want;
     this.rig.position.add(step.applyAxisAngle(new THREE.Vector3(0, 1, 0), -(this.pivot?.rotation.y || 0)));
     this.onNote?.('vr_move', `to ${hit.point.toArray().map((v) => v.toFixed(2)).join(' ')}`);
+    this.onMoved?.(hit.point);
     this.bringPanel();
     return true;
   }

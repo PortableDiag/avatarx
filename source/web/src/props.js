@@ -571,6 +571,9 @@ export class Props {
       if (a) clipItems.add(p.name);
       if (bone && bone !== 'floor' && a.weight >= 0.25) clipHands.add(bone);
     }
+    // What each hand shows this frame (#4784 735: the laser pointer and the Glock in the right hand together): one thing
+    // to a hand, the one a clip holds there most; worn and held by no clip counts least, the first such one kept.
+    const handShown = new Map();
     for (const p of this.list) {
       const base = this.held.get(p.name);
       if (!base?.frame) continue;
@@ -593,7 +596,9 @@ export class Props {
         if (at && at.bone !== 'floor' && this.handFull?.(at.bone)) at = null;
         // An item's own clip always takes its hand (the AKM's aim while the Glock is worn in that hand, which steps aside:
         // clipHands); a plain prop's clip there gives way to the worn item.
-        if (at && itemHands.has(at.bone) && !p.item) at = null;
+        // Only a clip the worn item has a placement of its own for (a blaster clip with the pistol worn): a plain prop's
+        // own move (the laser's point, #4784 735) takes the hand, and the one-to-a-hand rule below puts the item away.
+        if (at && itemHands.has(at.bone) && !p.item && this.list.some((q) => q.item && this.worn.includes(q.name) && this.wornAt(q)?.bone === at.bone && this.placementFor(q, a.name))) at = null;
         // show: [on, off] seconds into the clip: only then (a hand closing on it in an -in clip, opening in -out).
         if (at && Array.isArray(at.show) && typeof a.t === 'number' && (a.t < at.show[0] || a.t > at.show[1])) at = null;
         if (at) { by = a; break; }
@@ -614,8 +619,14 @@ export class Props {
       }
       // In the backpack (#4784 695): on the pack at its stow point, or out of sight inside it.
       if (!at && this.stowed.has(p.name)) at = this.stowed.get(p.name);
+      if (at && /Hand$/.test(at.bone)) {
+        const w = by ? by.weight : 0, o = handShown.get(at.bone);
+        if (o && w > o.w) { if (o.h) o.h.frame.visible = false; this.wear(o.p, false); }
+        else if (o) at = null;
+      }
       // The build this placement names, when it is here; else the prop's own model.
       const h = (at?.file && mine.find((x) => x.file === at.file)) || base;
+      if (at && /Hand$/.test(at.bone)) handShown.set(at.bone, { p, h, w: by ? by.weight : 0 });
       for (const x of mine) if (x !== h || !at) {
         x.frame.visible = false; this.animate(x, null, null, dt);
         // Put away: whole again, its string at rest, for the next time it is shown.

@@ -16,6 +16,7 @@ import { Game } from './game.js';
 import { WeaponFx } from './weaponfx.js';
 import { lighten, capTextures, textureBudget, loadStarted, loadHeld } from './lite.js';
 import { VR, floorAt, standAt } from './vr.js';
+import { nebulaSky } from './nebula.js';
 import { drawWatch, hexA, liftCards, clearSockets } from './hud.js';
 import { Meeting, OwnerBody, THIRD_PERSON } from './meet.js';
 import { openMic, keepMic, mics, loudest } from './mic.js';
@@ -1216,23 +1217,36 @@ window.__seatDebug = () => { if (!ownerSeat) return null; const at = new THREE.V
 // agent looked much taller than him). A floor up to 0.5 m above his feet (sunk; a stair) or any way below them
 // (floating), never a seat he is on, never while the room is moving.
 let groundAt = 0;
+// The floor height of the place he was last put on purpose (a Move), until the room changes; null when none.
+let groundTrust = null;
+window.__groundTrust = (y) => { groundTrust = y; };
 const groundRay = new THREE.Raycaster();
+function groundHit(head, feet) {
+  groundRay.set(new THREE.Vector3(head.x, Math.max(head.y, feet + 1.2), head.z), new THREE.Vector3(0, -1, 0)); groundRay.far = 1200;
+  return groundRay.intersectObject(stageSet.world, true).find((q) => q.face && !q.object.isSkinnedMesh && q.object.visible
+    && q.face.normal.clone().transformDirection(q.object.matrixWorld).y > 0.7 && q.point.y <= feet + 0.5);
+}
 function groundOwner(dt) {
   if (!renderer.xr.isPresenting || !vr?.rig || !stageSet.world || !stageSet.doc || (ownerSeat && seatEyes != null)) return;
   if (performance.now() - roomMovedAt < 600 || performance.now() - groundAt < 200) return;
   groundAt = performance.now();
   const head = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
   const feet = vr.rig.getWorldPosition(new THREE.Vector3()).y;
-  groundRay.set(new THREE.Vector3(head.x, Math.max(head.y, feet + 1.2), head.z), new THREE.Vector3(0, -1, 0)); groundRay.far = 1200;
-  const hit = groundRay.intersectObject(stageSet.world, true).find((q) => q.face && !q.object.isSkinnedMesh && q.object.visible
-    && q.face.normal.clone().transformDirection(q.object.matrixWorld).y > 0.7 && q.point.y <= feet + 0.5);
+  const hit = groundHit(head, feet);
   if (!hit) return;
   const off = hit.point.y - feet;
   if (Math.abs(off) < 0.08) return;
+  // Where he was put on purpose (a Move to a floor he pointed at, a mark he took) he stays: a straight-down look from
+  // his head missed that floor (a ledge's edge, a thin deck) and dropped him 115 m, then 200 m, into the Burj's lobby
+  // and 11.9 m off the top of the falls (#3910 9251, 9254). Only a small step down there.
+  const trust = ownerSeat ? stageSet.spotOf(ownerSeat)?.pos?.y : groundTrust;
+  if (trust != null && Math.abs(feet - trust) < 0.3 && off < -0.5) return;
   vr.rig.position.y += off;
   if (Math.abs(off) > 0.5) vrNote('ground', `${off > 0 ? 'up' : 'down'} ${Math.abs(off).toFixed(2)} m onto the floor under you`);
 }
 window.__groundOwner = () => { groundAt = 0; groundOwner(1); };
+// A test's probe: the floor groundOwner would put feet at y (world) on, from a head at hx, hy, hz: its height minus feet.
+window.__floorDown = (hx, hy, hz, feet) => { const h = groundHit(new THREE.Vector3(hx, hy, hz), feet); return h ? +(h.point.y - feet).toFixed(2) : null; };
 function holdSeatEyes(dt) {
   if (!ownerSeat || !renderer.xr.isPresenting || !vr?.rig) return;
   // Walked or slid off the seat (stick or feet): you are up, and your body comes with you. It stayed on the seat,
@@ -1241,6 +1255,7 @@ function holdSeatEyes(dt) {
   // (Not while the room moves: the agent turning 60 m off swung his spot metres a frame against a stale head, and
   // let him go 2 s after he was put there, #4784 610.)
   if (s && performance.now() - seatSince > 1500 && performance.now() - roomMovedAt > 250 && Math.hypot(at.x - s.pos.x, at.z - s.pos.z) > 0.75) {
+    groundTrust = s.pos.y;   // still on the mark's floor (a ledge): no drop through it
     ownerSeat = null; window.__ownerSeat = null; seatEyes = null; ownerBody.sit(null);
     $('room-uses').dataset.key = ''; fillRoomUses();
     vrNote('seat', 'you walked off the seat: standing');
@@ -1603,6 +1618,7 @@ function thingsAt(point, first) {
   return [...out.values()].sort((a, b) => a.d - b.d).slice(0, 4);
 }
 window.__setWorld = () => stageSet.world;
+window.__Raycaster = THREE.Raycaster;
 window.__setDoc = () => stageSet.doc;
 window.__setFloor = () => stageSet.floor;
 window.__Box3 = THREE.Box3;
@@ -1807,7 +1823,7 @@ function showSet(doc) {
     playAmbience(null);
     stageSet.clear();
     settle();
-    scene.background = new THREE.Color(BACKGROUNDS.nebula);
+    scene.background = nebulaBg();
     report('set', `${doc.id}: ${e.message || e}`);
   });
 }
@@ -1839,7 +1855,15 @@ function warmNextRoom() {
   fetch(`/api/sets/${encodeURIComponent(next.id)}/file?v=${next.sha256.slice(0, 12)}`, { priority: 'low' }).then((r) => r.arrayBuffer()).catch(() => warmed.delete(next.sha256));
 }
 window.__warmed = () => [...warmed];
+// The Nebula: the drawn sky (nebula.js), its plain colour if the device cannot make it.
+function nebulaBg() { try { return nebulaSky(renderer, navigator.hardwareConcurrency > 2 ? 1024 : 512); } catch (e) { report('background', `nebula: ${e.message}`); return new THREE.Color(BACKGROUNDS.nebula); } }
+window.__nebulaBg = () => nebulaBg();
+window.__scene = () => scene;
+// A test's look round from where the camera is, yaw degrees about it (the drawn sky at each heading).
+window.__lookYaw = (deg) => { if (!controls) return; const t = controls.target, c = camera.position, r = Math.max(0.5, Math.hypot(c.x - t.x, c.z - t.z)), a = deg * Math.PI / 180;
+  controls.target.set(c.x + Math.sin(a) * r, c.y + 0.6, c.z - Math.cos(a) * r); controls.update(); };
 function setBackground(name) {
+  groundTrust = null;
   if (HOLO) { showSet(null); scene.background = null; scene.fog = null; return; }  // the game behind is the room
   // A video can ask for its own background; the page's setting stays as it is.
   if (RENDER && renderJob?.background) name = renderJob.background;
@@ -1852,7 +1876,7 @@ function setBackground(name) {
   vr?.floorFor(BACKGROUNDS[name] !== undefined ? name : 'picture');
   if (!(state.custom_backgrounds || []).includes(name)) {
     bg.name = '';
-    scene.background = new THREE.Color(BACKGROUNDS[name] ?? BACKGROUNDS.nebula);
+    scene.background = (BACKGROUNDS[name] === undefined || name === 'nebula') ? nebulaBg() : new THREE.Color(BACKGROUNDS[name]);
     bg.ready = Promise.resolve();
     return;
   }
@@ -5682,6 +5706,7 @@ vr = new VR({
   renderer, scene, camera,
   onGrab: (i, grip, ray) => hands.grab(i, grip, ray),
   onRelease: (i, grip) => hands.release(grip),
+  onMoved: (p) => { groundTrust = p.y; },
   onUse: (i, grip, on) => hands.use(grip, on),
   // A store weapon in that hand: A/X reloads it, B/Y turns its fire selector (safe, auto, semi), told on the wrist;
   // anything else, A/X leaves it hanging in the air where it is.
