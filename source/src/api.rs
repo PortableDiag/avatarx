@@ -917,6 +917,34 @@ fn handle(app: &App, req: tiny_http::Request) {
         }
         ("POST", "/api/tts") => tts(app, req),
         ("POST", "/api/client-log") => client_log(req),
+        // Faults and problem reports for the store (Bots & Borgs 0.115.1): the agent carries them (diag.rs).
+        ("POST", "/agent/v1/diag/take") => send(req, 200, crate::diag::diag().lock().unwrap().take()),
+        ("POST", "/api/report") => {
+            let mut req = req;
+            let r = read_json_max(&mut req, crate::diag::REPORT_BODY_MAX).and_then(|v| crate::diag::diag().lock().unwrap().add_report(&v));
+            match r {
+                Ok(out) => {
+                    // never its words: the id and whether a picture came with it
+                    log("report", &format!("{} waits for the agent (picture: {})", out["id"].as_str().unwrap_or(""), out["image"]));
+                    send(req, 200, out)
+                }
+                Err(e) => err(req, 400, &e),
+            }
+        }
+        ("GET", "/agent/v1/reports") => send(req, 200, crate::diag::diag().lock().unwrap().reports()),
+        ("POST", "/agent/v1/reports/done") => {
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            let r = crate::diag::diag().lock().unwrap().done(&v);
+            match r {
+                Ok(event) => {
+                    log("report", &format!("{} {}", event["id"].as_str().unwrap_or(""), if event["ok"] == json!(true) { "sent to the store" } else { "not taken by the store" }));
+                    broadcast(app, event.clone());
+                    send(req, 200, json!({ "ok": true }))
+                }
+                Err(e) => err(req, 404, &e),
+            }
+        }
         ("POST", "/api/avatars") => upload(app, req, &url, false),
         ("POST", "/agent/v1/avatars") => upload(app, req, &url, true),
         ("POST", "/api/backgrounds") | ("POST", "/agent/v1/backgrounds") => upload_background(app, req, &url),
@@ -2692,6 +2720,8 @@ fn client_log(mut req: tiny_http::Request) {
     let kind: String = v["kind"].as_str().unwrap_or("?").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(30).collect();
     let note: String = v["note"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(200).collect();
     log("page", &format!("kind={kind} note={note}"));
+    // Kept for a problem report's log, and (errors and failures) counted for the store's fault collection (diag.rs).
+    crate::diag::diag().lock().unwrap().note(crate::diag::device(v["device"].as_str().unwrap_or("")), &kind, &note);
     send(req, 200, json!({ "ok": true }))
 }
 

@@ -52,6 +52,15 @@ browser never sees the agent's key; the agent gets its own key, which opens only
 (avatar, expressions, settings), never the password or the logins. The certificate is the server's own,
 self-signed: a browser warns once.
 
+## Faults and problem reports (with the Bots & Borgs store plugin)
+
+Only when the agent also runs the Bots & Borgs store plugin: the page's own faults (script errors, failed loads,
+game events the store refused) are counted and sent to the store's makers once a minute at most, as a kind, a
+short note the page composed, the version and the device. *Report a problem* (watch menu, *Settings*, or offered
+after an error) sends one line, what the page knows about the moment, its recent log lines and a picture of the
+view. Never chat, speech or anything typed to the agent. `STORE_DIAG=0` in the agent's `.env` turns both off.
+Without the store plugin nothing is sent anywhere.
+
 ## Models
 
 No model or motion clip is included. Upload your own `.vrm` (VRM 0.x or 1.0) in Settings. VRoid Hub's free

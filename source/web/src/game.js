@@ -152,6 +152,7 @@ export class Game {
       this.seenRejects.add(r.seq);
       this.rejected++;
       this.h.report?.('game', `rejected ${r.seq}: ${r.reason}`);
+      this.h.offer?.('The store refused an event in the round');
       const sh = this.shots?.get(r.seq);
       if (sh && !sh.refused) { sh.refused = true; sh.gun.inMag = Math.max(0, sh.gun.inMag - sh.rounds); sh.gun.total = Math.max(0, sh.gun.total - sh.rounds); }
     }

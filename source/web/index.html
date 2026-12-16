@@ -76,6 +76,10 @@
     <label for="mic-pick">Microphone</label><select id="mic-pick"></select>
     <div class="row"><button id="mic-test" type="button">Test microphone</button><meter id="mic-level" min="0" max="64" value="0" style="flex:1"></meter></div>
     <p id="mic-note" class="note"></p>
+    <h3>Report a problem</h3>
+    <div class="row"><input id="problem-text" type="text" maxlength="200" placeholder="What went wrong, in a line" style="flex:1"><button id="problem-send" type="button">Send</button></div>
+    <div class="row"><button class="problem-pick" type="button">It looked wrong</button><button class="problem-pick" type="button">It did not respond</button><button class="problem-pick" type="button">It was slow</button></div>
+    <p class="note">One line, the page's recent log and a picture of the view go to Bots &amp; Borgs through your agent. Never your chat or your voice.</p>
     <h3>Avatar</h3>
     <ul id="avatars"></ul>
     <div class="row"><button id="link-locker" type="button">Link my Bots &amp; Borgs avatars</button></div>

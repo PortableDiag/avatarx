@@ -55,14 +55,71 @@ let reported = 0;
 // Each kind of report has its own budget a page load: menu presses (many, to trace a fault the owner hits in VR) do not
 // use up the one errors have (the owner's test 2026-12-07 ran out after 20 presses).
 const reportBudget = new Map();
+// What this page runs on, as the store names devices (its fault collection groups by it).
+function deviceKind() {
+  try { if (HOLO || renderer.xr.isPresenting) return 'vr'; } catch { /* asked before the renderer is made */ }
+  return /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) ? 'mobile' : 'desktop';
+}
 function report(kind, note) {
   const ui = /^(watch_hud|vr_panel|watch)$/.test(kind), k = ui ? 'ui' : /error|failed/.test(kind) ? 'error' : 'other';
   const n = reportBudget.get(k) || 0;
   if (n >= (k === 'ui' ? 300 : 40)) return;
   reportBudget.set(k, n + 1); reported++;
-  fetch('/api/client-log', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind, note: String(note || '').slice(0, 200) }) }).catch(() => {});
+  fetch('/api/client-log', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind, note: String(note || '').slice(0, 200), device: deviceKind() }) }).catch(() => {});
+  if (kind === 'script_error' || kind === 'promise_error') offerReport('An error on the page');
 }
 window.__report = report;
+// Report a problem (the store's fault collection, #3910 9278): one line, a few facts the page knows and a picture of
+// the view go to this server, the agent passes them to Bots & Borgs, and the page says when it is sent. One press.
+const PROBLEMS = ['It looked wrong', 'It did not respond', 'It was slow'];
+let problemBusy = false, noCarrier = false;
+async function reportProblem(summary) {
+  const text = String(summary || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+  if (text.length < 5) { addMsg('note', 'Say what went wrong in a few words, then Send.'); return null; }
+  if (problemBusy) return null;
+  problemBusy = true;
+  const say = (t) => { addMsg('note', t); try { if (renderer.xr.isPresenting || HOLO) watchNotice('alert', t); } catch { /* no renderer yet */ } };
+  try {
+    let image = null;
+    // The view as a picture: the plain body (it leaves the house), none of the headset's own furniture.
+    try { image = shooter.draw(viewCamera(), [960, 540]).canvas.toDataURL('image/jpeg', 0.8).split(',')[1] || null; } catch { image = null; }
+    const wave = game.on ? (game.waves || []).findIndex((w) => w.cleared == null) : -1;
+    const av = state?.avatars?.find((a) => a.id === state?.active);
+    const context = {
+      ...(game.on ? { game: 'scrapyard-holdout', session: game.sid || '', rules_version: game.view?.session?.game?.version ?? game.rules?.version ?? '', wave: wave < 0 ? (game.waves || []).length : wave + 1,
+        rejected: game.rejected || 0, shots: game.stats?.shots || 0 } : {}),
+      set: stageSet?.doc?.id || '', avatar: av?.store || av?.name || '', item: (state?.worn || []).join(', '),
+      ...(perf.at && perf.n ? { fps: Math.round(perf.n / Math.max(1, (performance.now() - perf.at) / 1000)) } : {}),
+      vr: deviceKind() === 'vr', screen: `${innerWidth}x${innerHeight}`,
+    };
+    const r = await api('POST', '/api/report', { summary: text, device: deviceKind(), context, ...(image ? { image } : {}) });
+    say('Problem report made: your agent is sending it to Bots & Borgs.');
+    return r;
+  } catch (e) {
+    // An agent with no store plugin has nobody to carry a report: said once, and never offered again by itself.
+    noCarrier = /no_carrier/.test(e.message);
+    say(noCarrier ? 'This agent cannot send reports: it has no Bots & Borgs store plugin running.' : `The report was not made: ${e.message}`);
+    return null;
+  } finally { problemBusy = false; }
+}
+window.__reportProblem = reportProblem;
+// Offered by itself after a script error or an event the store refused in a round: one button, at most three a page
+// load and one a minute.
+let offered = 0, offeredAt = -1e9;
+function offerReport(why) {
+  const now = performance.now();
+  if (noCarrier || offered >= 3 || now - offeredAt < 60000 || !$('log')) return;
+  offered++; offeredAt = now;
+  try {
+    const d = addMsg('note', `${why}. `);
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'problem-offer'; b.textContent = 'Report this problem';
+    b.addEventListener('click', () => { b.disabled = true; reportProblem(why); });
+    d.append(b);
+    if (renderer.xr.isPresenting || HOLO) watchNotice('alert', `${why}. Report a problem is on your watch.`);
+  } catch { /* the page is not up yet: the line is in the log all the same */ }
+}
+window.__offered = () => offered;
 // Line and column (the bundle is a few very long lines: a line alone does not find the code) and the stack's top.
 addEventListener('error', (e) => report('script_error', `${e.message} @${(e.filename || '').split('/').pop()}:${e.lineno}:${e.colno} ${String(e.error?.stack || '').split('\n').slice(1, 4).map((l) => l.trim().replace(/https?:\/\/[^/]+\//, '')).join(' < ')}`.slice(0, 600)));
 addEventListener('unhandledrejection', (e) => report('promise_error', e.reason?.message || 'rejected'));
@@ -2483,6 +2540,8 @@ function stepOwnerWear(dt) {
   ownerProps.update([], dt);
 }
 window.__youMenu = () => youMenu().map((x) => x.label);
+window.__problemMenu = () => problemMenu().map((x) => x.label);
+window.__homeLabels = (where) => homeItems(where).map((x) => x.label);
 window.__openThings = () => openMenu(() => thingsMenu(0), 'Things');
 window.__ownerWear = () => ownerProps && [...ownerProps.held].map(([n, h]) => ({ name: n, shown: !!h.frame?.visible, bone: h.frame?.parent?.name || null, at: h.holder ? h.holder.getWorldPosition(new THREE.Vector3()).toArray().map((x) => +x.toFixed(3)) : null }));
 window.__ownerHead = () => ownerBody.vrm?.humanoid?.getNormalizedBoneNode('head')?.getWorldPosition(new THREE.Vector3()).toArray().map((x) => +x.toFixed(3)) || null;
@@ -2701,6 +2760,7 @@ const game = new Game({
   // The agent faces and aims at its target while it fights (the owner, 2026-12-11): its body turns to the bot, and the
   // worn gun's own fitted aim clip (the store's, per body) loops; done, it turns back and its idle returns.
   agentAim: (at, done) => gameAimAt(at, done),
+  offer: (why) => offerReport(why),
   agentGun: () => {
     for (const name of state?.worn || []) {
       const it = itemSounds.itemOf(name), h = motion?.props?.held.get(name);
@@ -3961,6 +4021,7 @@ function homeItems(where) {
     { label: 'Settings', icon: 'gear', caption: 'mic, panel', fn: () => openMenu(settingsPage, 'Settings') },
     // On the watch these come on its second page: the first holds the eight most used.
     { label: 'Photos', icon: 'photo', caption: `${captures.length} kept`, fn: () => openMenu(() => capturesMenu(), 'Photos') },
+    { label: 'Report a problem', icon: 'bell', caption: 'one press, with a picture', fn: () => openMenu(problemMenu, 'Report a problem') },
     // On the SteamVR watch: the headset's own view (the app's screenshot), into Photos.
     ...(vr ? [{ label: 'Chat', icon: 'talk', caption: 'messages; type to the agent', fn: () => openChatPad() }] : []),
     ...(where === 'wrist' ? [{ label: 'Quick photo', icon: 'shutter', caption: 'what you see', fn: HOLO ? () => { headsetShot({ by: 'owner' }).then(() => watchNotice('alert', 'Photo saved to your captures')).catch((e) => report('capture_failed', e.message)); } : quickPhoto }] : []),
@@ -4132,6 +4193,10 @@ function roomPage() {
     ...clickItem('music-toggle', 'Music: pause/play'), ...levelItems('music-vol', 'Music'),
     ...clickItem('film-toggle', 'Film: pause/play'), ...levelItems('film-vol', 'Film'),
   ];
+}
+// Report a problem, on the watch and the panel: one press on what kind of problem it was sends it.
+function problemMenu() {
+  return [...PROBLEMS, 'Something else went wrong'].map((label) => ({ label, icon: 'bell', caption: 'send now', fn: () => { reportProblem(label); watchMenuTo(null); } }));
 }
 function settingsPage() {
   return [
@@ -4771,6 +4836,7 @@ function connectEvents() {
     if (e.type === 'npc' && document.visibilityState === 'visible') { if (e.do === 'spawn') for (let i = 0; i < (e.n || 1); i++) npcSpawnSomewhere(e.id, i); else if (e.do === 'attack') npcAttack(!!e.on, false, 'agent'); }
     if (e.type === 'watch' && e.settings) watch.configure(e.settings);
     if (e.type === 'game') game.onState(e.game);
+    if (e.type === 'report') { const t = e.ok ? `Problem report sent to Bots & Borgs${e.store_id ? ` (${e.store_id})` : ''}. Thank you.` : `The store did not take the report: ${e.error || 'try again later'}`; addMsg('note', t); if (renderer.xr.isPresenting || HOLO) watchNotice('alert', t); }
     // The agent pressed Play or End for the owner (avatar_game): only the page the owner is looking at acts on it.
     if (e.type === 'game_cmd' && document.visibilityState === 'visible') {
       const running = game.on || ['starting', 'live', 'ending'].includes(game.view.state);
@@ -5826,7 +5892,7 @@ function whyNoVr() {
 VR.supported('immersive-ar').then((yes) => { $('ar').hidden = !yes; });
 // Each step of starting VR goes to the server's log (no words, no keys): a headset that hangs the page says where.
 function vrNote(kind, note) {
-  const body = JSON.stringify({ kind, note: String(note).slice(0, 200) });
+  const body = JSON.stringify({ kind, note: String(note).slice(0, 200), device: deviceKind() });
   if (!navigator.sendBeacon?.('/api/client-log', new Blob([body], { type: 'application/json' }))) report(kind, note);
 }
 function gpuName() {
@@ -6210,6 +6276,10 @@ window.__gamePunch = (instance) => !!game.punch(null, instance ? { instance } : 
     if (e.key === 'f' || e.key === 'F') game.punch(null);
   });
 }
+// Report a problem, in Settings: a line of your own, or one of the ready ones.
+$('problem-send')?.addEventListener('click', async () => { if (await reportProblem($('problem-text').value)) $('problem-text').value = ''; });
+$('problem-text')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('problem-send').click(); } });
+for (const b of document.querySelectorAll('.problem-pick')) b.addEventListener('click', () => reportProblem(b.textContent));
 fillVroidLinks();
 renderer.setAnimationLoop(animate);
 start().catch((err) => { document.body.append(err.message); });

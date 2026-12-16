@@ -10,6 +10,7 @@ mod auth;
 mod captures;
 mod card;
 mod config;
+mod diag;
 mod game;
 mod meet;
 mod notices;
