@@ -16,6 +16,7 @@ import { Game } from './game.js';
 import { WeaponFx } from './weaponfx.js';
 import { lighten, capTextures, textureBudget, loadStarted, loadHeld } from './lite.js';
 import { VR, floorAt, standAt } from './vr.js';
+import { faceShot } from './face.js';
 import { nebulaSky } from './nebula.js';
 import { drawWatch, hexA, liftCards, clearSockets } from './hud.js';
 import { Meeting, OwnerBody, THIRD_PERSON } from './meet.js';
@@ -2136,6 +2137,8 @@ async function loadAvatar(id) {
     $('load-note').hidden = true;
     if (!RENDER) setTimeout(() => { if (vrmId === id) loadHeld(id, failed); }, 30000);
     wirePuppet(id);
+    // Its face for the panel beside its words (#4784 738), taken once it stands in its own pose.
+    agentFace = null; faceDue = { id, at: performance.now() + 1500 };
     // Which file this body drew (the owner, 2026-12-11: the detail body seemed not to be used), in the page's log.
     if (!RENDER) report('avatar_loaded', `${id}: ${vrmDetail ? 'detail' : detailWanted(id) ? 'plain (the detail file was refused)' : state?.adult_view ? 'plain (this body has no detail file)' : 'plain'}${failed ? `, lightened ${failed}x after a crash` : ''}`);
     window.__avatar = { ready: true, id, presets: [...presets], lookAt: !!v.lookAt, look: { colors: wornLook.colors, morphs: wornLook.morphs, pieces: wornLook.pieces, hidden: wornLook.hidden } };
@@ -2349,6 +2352,11 @@ function animate() {
     if (controls && !renderer.xr.isPresenting && !ownerSeat) stageSet.clampControls(controls);  // a viewer seat is outside the set's camera arc
   }
   if (controls && !renderer.xr.isPresenting) controls.update();
+  // In the frame, before it is drawn, with the camera's layers (in the headset a picture taken between frames was black).
+  if (faceDue && performance.now() > faceDue.at && vrm) {
+    const id = faceDue.id; faceDue = null;
+    if (vrmId === id) try { agentFace = faceShot(renderer, scene, vrm, 128, camera.layers.mask); if (agentFace) agentFace.dataset.id = id; } catch (e) { report('face_failed', e.message); }
+  }
   if (HOLO_3D) holoEyes();
   else if (!skipDraw) renderer.render(scene, lensCam() || camera);
   if (HOLO) { holoFrame(); holoWatch(); }
@@ -3786,10 +3794,14 @@ let sideCtx = null, lastSide = null, lastSideAt = 0;
 function sideFor() { const sd = sideCtx || (performance.now() - lastSideAt < 1500 ? lastSide : null); return sd && vr?.sides.includes(sd) ? sd : null; }
 // The chat on a panel of its own: the last messages, and a keyboard (#4784 687). One at a time.
 const chatPad = new ChatPad({
-  log: () => [...($('log')?.children || [])].filter((d) => /\b(user|agent)\b/.test(d.className)).map((d) => ({ role: d.classList.contains('user') ? 'user' : 'agent', text: d.textContent || '' })),
+  // The agent's lines, typed or spoken, and a meeting's ("assistant", headed by the speaker's name: they were left out).
+  log: () => [...($('log')?.children || [])].filter((d) => /\b(user|agent|assistant)\b/.test(d.className)).map((d) => ({ role: d.classList.contains('user') ? 'user' : 'agent', text: d.textContent || '' })),
   send: (t) => { $('text').value = t; $('say').requestSubmit(); vrNote('watch_chat', `sent ${t.length} chars`); },
   agent: () => status?.agent || 'Agent',
+  // Everyone who may head a line with their name: the meeting's agents, and any that were in this visit's meetings.
+  speakers: () => [...new Set([...(meeting.members || []).map((m) => m.agent), ...meetGuestNames()])],
 });
+function meetGuestNames() { try { return (meetGuests || []).map((g) => g.agent).filter(Boolean); } catch { return []; } }
 function openChatPad() {
   if (!vr) return null;
   const was = vr.sides.find((x) => x.custom === chatPad);
@@ -3802,6 +3814,9 @@ function openChatPad() {
 window.__chatPad = () => ({ open: !!vr?.sides.some((x) => x.custom === chatPad), text: chatPad.text, sent: chatPad.sent, log: chatPad.log().length });
 window.__chatPress = (keys) => { for (const k of keys) chatPad.press(k); return chatPad.text; };
 window.__openChatPad = () => !!openChatPad();
+// A test's look at the panel as drawn, and a press of one of its buttons by label.
+window.__chatPadShot = () => { const c = document.createElement('canvas'); c.width = 560; c.height = 720; const b = chatPad.draw(c.getContext('2d'), 560, 720, {}); return { url: c.toDataURL('image/png'), buttons: b.map((x) => x.label), back: chatPad.back }; };
+window.__chatPadButton = (label) => { const c = document.createElement('canvas').getContext('2d'); const b = chatPad.draw(c, 560, 720, {}).find((x) => x.label === label); b?.fn(); return chatPad.back; };
 function openSide(title, build) {
   // One of each (the owner, 2026-12-12: Enemies "opens duplicates"): a page already out comes back to its first view.
   const was = title && vr.sides.find((x) => x.stack[0]?.title === title);
@@ -3918,7 +3933,12 @@ function roomOnly(it) {
 function homeItems(where) {
   const weapons = (state?.props || []).filter((p) => p.item).length;
   return [
-    ...(meeting.on ? [{ label: meetStarting ? 'Connecting' : meeting.voice ? 'Stop' : 'Talk', fn: meetVoice }, { label: 'Leave', fn: toggleMeeting }]
+    ...(meeting.on ? [{ label: meetStarting ? 'Connecting' : meeting.voice ? 'Stop' : 'Talk', fn: meetVoice },
+      // One agent muted on its own (#4784 741): its voice silent for him and given no turns; the others go on.
+      ...meeting.members.filter((m) => m.status !== 'failed').map((m) => ({ label: `${m.muted ? 'Unmute' : 'Mute'} ${m.agent}`, caption: m.muted ? 'muted: answers in words' : 'in the talk', on: !!m.muted, fn: () => { meeting.mute(m, !m.muted); if (vr) vr.lastDrawn = ''; if (wr()?.wristMenu) showWrist(); } })),
+      ...(meeting.members.filter((m) => m.status !== 'failed').length > 1 ? [(() => { const all = meeting.members.filter((m) => m.status !== 'failed'), on = all.every((m) => m.muted);
+        return { label: on ? 'Unmute all' : 'Mute all', caption: on ? 'all muted' : 'every agent', on, fn: () => { for (const m of all) meeting.mute(m, !on); if (vr) vr.lastDrawn = ''; if (wr()?.wristMenu) showWrist(); } }; })()] : []),
+      { label: 'Leave', fn: toggleMeeting }]
       : [{ label: talkStarting ? 'Connecting' : call ? 'Stop' : 'Talk', icon: 'talk', caption: call ? 'talking now' : 'to the agent', fn: () => (talkStarting ? null : call ? stopTalk() : startTalk()) }, ...(meetGuests.length ? [{ label: 'Meet', icon: 'agent', fn: toggleMeeting }] : [])]),
     ...(call ? [{ label: call.muted ? 'Unmute' : 'Mute', icon: 'mute', fn: () => setMute(!call.muted) }] : []),
     // The SteamVR watch: hologram mode, the agent small and in 3D over the watch (the owner, 2026-12-12).
@@ -5756,6 +5776,7 @@ vr = new VR({
     const own = (state?.animations || []).filter((n) => /(^|[-_])wave([-_]|$)/.test(n) && !/-(in|out|once)$/.test(n)).sort((a, b) => a.length - b.length)[0];
     playGesture(own || 'nod');
   },
+  face: () => agentFace,
   lines: () => {
     // While anyone is still on the way (or did not make it), they head the panel.
     const coming = meetStatus.filter((g) => STATUS_KIND(g.status) !== 'on').map((g) => ({ role: g.status === 'failed' ? 'msg error' : 'msg note', text: `${g.agent}: ${g.status}${g.why ? ` (${g.why})` : ''}` }));
@@ -5763,6 +5784,8 @@ vr = new VR({
   },
 });
 window.__vr = vr;  // for the tests
+window.__addMsg = (role, text) => addMsg(role, text);  // for the tests
+window.__agentFace = () => agentFace ? agentFace.toDataURL('image/png') : null;
 window.__reach = () => motion?.lastReach || {};
 window.__handsVsHips = () => {
   if (!motion) return null;
@@ -5902,7 +5925,8 @@ const VR_SIZES = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 let vrSize = Number(localStorage.getItem('avatarx.vrSize')) || 1;
 const ownShadow = makeShadow();
 scene.add(ownShadow);
-let viewerEyes = 0, sizedRest = null;
+let agentFace = null, faceDue = null;
+let viewerEyes = 0, sizedRest = null, eyeSamples = [], sizeSaid = 0;
 function setVrSize(x) { vrSize = x; localStorage.setItem('avatarx.vrSize', String(x)); if ($('vr-size')) $('vr-size').value = String(x); if (vr) vr.lastDrawn = ''; }
 function nextVrSize() { setVrSize(VR_SIZES[(VR_SIZES.indexOf(vrSize) + 1) % VR_SIZES.length]); }
 function fitToViewer(head) {
@@ -5913,18 +5937,32 @@ function fitToViewer(head) {
     // floor or a roof, the room's height under him made him "taller" for the rest of the visit and the agent with him
     // (#4784 633: "it seems like you're a little bigger than 1x").
     const rig = vr?.rig, own = rig ? rig.worldToLocal(head.clone()).y * (rig.getWorldScale(new THREE.Vector3()).y || 1) : head.y;
-    viewerEyes = Math.max(viewerEyes, Math.min(2.2, own));
+    // His standing eye height: the 90th percentile of the last two minutes' heights between 1 and 2.1 m, one a half second.
+    // The highest ever seen (to 2.2 m) kept one spike (the headset lifted on, put on a shelf) for the whole visit, and
+    // the agent stood half again his height at "1x" (#4784 736: "way bigger than 1x, even though you're set to 1x").
+    const now = performance.now();
+    if (own >= 1.0 && own <= 2.1 && now - (eyeSamples.at(-1)?.t ?? -1e9) > 500) { eyeSamples.push({ t: now, y: own }); while (eyeSamples.length && now - eyeSamples[0].t > 120000) eyeSamples.shift(); }
+    if (eyeSamples.length >= 4) { const ys = eyeSamples.map((e) => e.y).sort((x, y) => x - y); viewerEyes = ys[Math.floor((ys.length - 1) * 0.9)]; }
+    else viewerEyes = Math.max(viewerEyes, Math.min(2.1, own));
     const eyes = viewerEyes >= 1.3 ? viewerEyes : 1.6;
     if (sizedRest?.v !== vrm) sizedRest = { v: vrm, h: meeting.restHeight(vrm) || 1.45 };
     // The head bone sits a little below the eyes: put the avatar's eyes at yours.
     s = THREE.MathUtils.clamp(((eyes - 0.06) * vrSize) / sizedRest.h, 0.2, 6);
-  } else viewerEyes = 0;
+    // In the page log when it changes by a tenth or more: his eyes and the scale it gave.
+    if (Math.abs(s - sizeSaid) / Math.max(sizeSaid, 0.01) > 0.1) { sizeSaid = s; vrNote('vr_fit', `eyes ${viewerEyes.toFixed(2)} m, body ${sizedRest.h.toFixed(2)} m, size ${vrSize}x: scale ${s.toFixed(2)}`); }
+  } else { viewerEyes = 0; eyeSamples = []; sizeSaid = 0; }
   if (Math.abs(vrm.scene.scale.x - s) > 1e-3) vrm.scene.scale.setScalar(s);
 }
 $('vr-size').replaceChildren(...VR_SIZES.map((x) => { const o = document.createElement('option'); o.value = String(x); o.textContent = x === 1 ? 'Your height' : `${x} × your height`; return o; }));
 $('vr-size').value = String(vrSize);
 $('vr-size').addEventListener('change', () => setVrSize(Number($('vr-size').value)));
-window.__vrSize = () => ({ size: vrSize, eyes: viewerEyes, scale: vrm?.scene.scale.x ?? null });
+window.__vrSize = () => ({ size: vrSize, eyes: viewerEyes, scale: vrm?.scene.scale.x ?? null, rest: sizedRest?.h ?? null });
+// A test's measure of the body showing: its rest height as the sizing reads it, and its head's real height over its
+// feet at scale 1 (both in metres).
+window.__restCheck = () => { if (!vrm) return null; const s0 = vrm.scene.scale.x; vrm.scene.scale.setScalar(1); vrm.scene.updateMatrixWorld(true);
+  const head = vrm.humanoid?.getNormalizedBoneNode('head'), foot = vrm.humanoid?.getNormalizedBoneNode('leftFoot'), T = THREE.Vector3;
+  const r = { rest: meeting.restHeight(vrm), head: head ? +head.getWorldPosition(new T()).y.toFixed(3) : null, foot: foot ? +foot.getWorldPosition(new T()).y.toFixed(3) : null, root: +vrm.scene.position.y.toFixed(3) };
+  vrm.scene.scale.setScalar(s0); vrm.scene.updateMatrixWorld(true); return r; };
 
 const ownerBody = new OwnerBody(scene);
 // A body nobody has seen yet has its textures sent to the graphics chip and its shaders built on the first frame it

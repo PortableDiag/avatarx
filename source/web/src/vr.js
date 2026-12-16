@@ -47,8 +47,8 @@ export function standAt(room, ray) {
 }
 
 export class VR {
-  constructor({ renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint, onGrab, onRelease, onUse, onNote, onButton, onMoved }) {
-    Object.assign(this, { renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint, onGrab, onRelease, onUse, onNote, onButton, onMoved });
+  constructor({ renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint, onGrab, onRelease, onUse, onNote, onButton, onMoved, face }) {
+    Object.assign(this, { renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint, onGrab, onRelease, onUse, onNote, onButton, onMoved, face });
     this.lastHand = 1;
     this.away = 0; this.turning = false;
     this.hands = [0, 1].map(() => ({ track: [], side: 0, turns: [], patted: 0 }));
@@ -474,7 +474,7 @@ export class VR {
     // told him nothing); the rest are the usual buttons below.
     const tiles = all.filter((a) => a.image), acts = all.filter((a) => !a.image);
     const lines = tiles.length ? [] : this.lines();
-    const stamp = JSON.stringify([all.map((a) => [a.label, !!a.image?.complete || !!a.image?.width]), lines, this.hover?.label]);
+    const stamp = JSON.stringify([all.map((a) => [a.label, !!a.image?.complete || !!a.image?.width]), lines, this.hover?.label, this.face?.()?.dataset?.id ?? null]);
     if (stamp === this.lastDrawn) return;
     this.lastDrawn = stamp;
     const g = this.ctx;
@@ -486,12 +486,21 @@ export class VR {
     // Buttons in rows of up to 5 (a menu of things has many), from the bottom up; the chat above them.
     const per = acts.length <= 6 ? Math.max(1, acts.length) : 5, rows = Math.ceil(acts.length / per);
     let y = PY - 110 - (rows - 1) * 72;
+    // The agent's words with its face beside them (#4784 738), a small round picture at the start of each.
+    const face = this.face?.();
     for (const l of lines.slice().reverse()) {
-      const wrapped = wrap(g, l.text, PX - 60).slice(-5);
-      y -= wrapped.length * 32 + 12;
+      const pic = face && l.role.includes('assistant'), tx = pic ? 96 : 30;
+      const wrapped = wrap(g, l.text, PX - tx - 30).slice(-5);
+      y -= Math.max(wrapped.length * 32, pic ? 58 : 0) + 12;
       if (y < 16) break;
+      if (pic) {
+        g.save(); g.beginPath(); g.arc(24 + 28, y + 28, 28, 0, Math.PI * 2); g.clip();
+        try { g.drawImage(face, 24, y, 56, 56); } catch { /* not drawable */ }
+        g.restore();
+        g.strokeStyle = '#22D3EE'; g.lineWidth = 2; g.beginPath(); g.arc(24 + 28, y + 28, 28, 0, Math.PI * 2); g.stroke();
+      }
       g.fillStyle = l.role.includes('user') ? '#22D3EE' : '#E6EDF7';
-      wrapped.forEach((t, i) => g.fillText(t, 30, y + i * 32));
+      wrapped.forEach((t, i) => g.fillText(t, tx, y + i * 32 + (pic && wrapped.length === 1 ? 12 : 0)));
     }
     this.buttons = [];
     const TW = (PX - 48 - 2 * 12) / 3, TH = Math.round(TW * 0.75);

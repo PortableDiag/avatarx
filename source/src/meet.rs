@@ -241,13 +241,25 @@ pub fn voice_note(agent: &str, room: &[String]) -> String {
          someone, shake hands or high-five with an agent here, use meet_move if you have it, not ask_agent. ")
 }
 
-/// The text an owner's own words reach the agent with in a meeting: the words, and who was in the room.
-pub fn ask_text(text: &str, room: &[String], agent: &str) -> String {
+/// The text an owner's own words reach the agent with in a meeting: who was in the room, the meeting's dialogue since
+/// its last request (#4784 740: an agent that takes one message, Hermes, got none of it and could not say what was
+/// just said), marked as context, then the words. The dialogue's latest lines, about 6000 characters at most.
+pub fn ask_text(text: &str, room: &[String], agent: &str, context: &[(String, String)]) -> String {
     let others: Vec<&String> = room.iter().filter(|n| !n.eq_ignore_ascii_case(agent)).collect();
-    if others.is_empty() {
-        return text.to_string();
+    let mut said: Vec<String> = Vec::new();
+    let mut size = 0;
+    for (n, t) in context.iter().rev() {
+        let line = format!("{}: {}", n.replace('\n', " "), t.replace('\n', " "));
+        size += line.len();
+        if size > 6000 { break; }
+        said.push(line);
     }
-    format!("[in a meeting with {}] {text}", others.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "))
+    said.reverse();
+    let head = if others.is_empty() { String::new() } else { format!("[in a meeting with {}] ", others.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")) };
+    if said.is_empty() {
+        return format!("{head}{text}");
+    }
+    format!("[the meeting so far, for context only (these are not requests to you):\n{}\n]\n{head}{text}", said.join("\n"))
 }
 
 // --- host side: guests --------------------------------------------------------
@@ -590,8 +602,13 @@ mod tests {
         let room = vec!["Vega".to_string(), "Rex".to_string(), "Iris".to_string()];
         let n = voice_note("Rex", &room);
         assert!(n.contains("Vega, Iris") && !n.contains("Rex,") && n.contains("never your owner") && n.contains("never call ask_agent"));
-        assert_eq!(ask_text("hi", &room, "Rex"), "[in a meeting with Vega, Iris] hi");
-        assert_eq!(ask_text("hi", &["Rex".to_string()], "Rex"), "hi");
+        assert_eq!(ask_text("hi", &room, "Rex", &[]), "[in a meeting with Vega, Iris] hi");
+        assert_eq!(ask_text("hi", &["Rex".to_string()], "Rex", &[]), "hi");
+        let ctx = vec![("Your owner, to Vega".to_string(), "how are the markets?".to_string()), ("Vega".to_string(), "up a little".to_string())];
+        let t = ask_text("what did she say?", &room, "Rex", &ctx);
+        assert!(t.starts_with("[the meeting so far, for context only"), "{t}");
+        assert!(t.contains("Your owner, to Vega: how are the markets?\nVega: up a little\n]"), "{t}");
+        assert!(t.ends_with("[in a meeting with Vega, Iris] what did she say?"), "{t}");
     }
 
     #[test]

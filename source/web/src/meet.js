@@ -40,13 +40,20 @@ export function seats(n, viewer = 2.2) {
 }
 
 // Who the owner spoke to: names said (earliest first), everyone, the one looked at, else whoever has the floor.
+const RELAY = /\b(ask|asks|tell|check with|contact|call|reach|message|text|talk to|speak to|get hold of|have a word with|find out from|ping|let)\b/;
 export function addressed(text, members, { gaze = null, floor = null } = {}) {
   if (EVERYONE.test(text)) return members.map((m) => m.name);
   const low = ` ${text.toLowerCase()} `;
   const said = members
     .map((m) => ({ m, at: low.search(new RegExp(`[^a-z0-9]${m.agent.toLowerCase().replace(/[^a-z0-9]/g, '.?')}[^a-z0-9]`)) }))
-    .filter((x) => x.at >= 0).sort((a, b) => a.at - b.at).map((x) => x.m.name);
-  if (said.length) return said;
+    .filter((x) => x.at >= 0).sort((a, b) => a.at - b.at);
+  // "Ana, ask Rex about it" is to Ana alone: a name after a word of reaching someone is who she reaches
+  // (#4784 742), not a second one spoken to.
+  if (said.length > 1) {
+    const between = low.slice(said[0].at, said[1].at);
+    if (RELAY.test(between)) return [said[0].m.name];
+  }
+  if (said.length) return said.map((x) => x.m.name);
   if (gaze) return [gaze];
   if (floor && members.some((m) => m.name === floor)) return [floor];
   return members.length ? [members[0].name] : [];
@@ -119,16 +126,28 @@ export class Meeting {
     this.place();
     window.__meeting = () => this.snapshot();
     window.__meetMove = (who, move, withWhom) => this.move(this.member(who), move, withWhom);
+    window.__meetMute = (who, on) => this.mute(this.member(who), on);
     this.api('GET', '/api/meet/g/self/state').then((st) => { this.ownMoves = new Map((st.stage?.moves || []).map((d) => [d.clip, d])); }).catch(() => {});
     // A guest whose body is still coming when the owner presses Talk joins the talk as it arrives (#4784 106: Talk was
     // pressed a second after Meeting; the guest's lent body took longer, and it never heard a word).
     const late = (m) => { if (this.voice && !m.rt && this.here(m)) this.join(m).catch((err) => { this.report('meet_voice_failed', `${m.name}: ${err.message}`); this.addMsg('error', `${m.agent} has no voice here: ${err.message}`); }); };
     this.onStatus?.(this.statuses());
+    // One that could not be reached is tried again every 20 s while the meeting is on, for 5 minutes (2026-12-15: a
+    // moment's failed name lookup kept a guest out of the whole meeting; it was up all along).
+    const id = this.id;
+    const retry = (m, n) => setTimeout(() => {
+      if (!this.on || this.id !== id || m.vrm || !this.members.includes(m)) return;
+      this.load(m).then(() => { m.error = null; this.report('meet_guest_retry', `${m.name}: in on try ${n + 1}`); this.addMsg('note', `${m.agent} joined the meeting.`); this.place(); late(m); }, (err) => {
+        if (n < 15 && /reach|timed? ?out|network|fetch|5\d\d/i.test(err.message)) retry(m, n + 1);
+      });
+    }, 20000);
     const loads = this.members.filter((m) => !m.own).map((m) => this.load(m).then(() => late(m), (err) => {
       m.error = err.message;
       if (m.status !== 'failed') this.setStatus(m, 'failed', err.message);
-      this.addMsg('error', `${m.agent} could not join: ${err.message}`);
+      const again = /reach|timed? ?out|network|fetch|5\d\d/i.test(err.message);
+      this.addMsg('error', `${m.agent} could not join: ${err.message}${again ? '; trying again' : ''}`);
       this.report('meet_guest_failed', `${m.name}: ${err.message}`);
+      if (again) retry(m, 1);
     }));
     await Promise.all(loads);
     this.addMsg('note', `Meeting with ${this.room().join(', ')}. Say a name to talk to one, or "everyone".`);
@@ -376,6 +395,7 @@ export class Meeting {
   async load(m) {
     this.setStatus(m, 'connecting');
     let st;
+    if (window.__meetFailOnce === m.name) { window.__meetFailOnce = null; this.setStatus(m, 'failed', 'not reachable (a test)'); throw new Error(`${m.agent} is not reachable (a test)`); }
     try { st = await this.api('GET', `/api/meet/g/${m.name}/state`); } catch (err) { this.setStatus(m, 'failed', `it did not answer: ${err.message}`); throw err; }
     this.setStatus(m, 'bringing its body');
     m.agent = st.agent || m.agent;
@@ -488,14 +508,26 @@ export class Meeting {
     return m?.analyser ? levelOf(m.analyser, m.levels) : 0;
   }
 
+  // The meeting's dialogue for each agent, in order, until its next request takes it along (#4784 740: the agent got
+  // only the lines said to it and could not answer "did you get that last dialogue?"): the owner's every line, to
+  // whom, each agent's words, its own voice's words. The last 40.
+  note(m, name, text) { (m.pending ||= []).push({ name, text }); if (m.pending.length > 40) m.pending.shift(); }
+  mute(m, on) {
+    m.muted = !!on;
+    if (m.audio) m.audio.muted = m.muted;
+    if (on && m.replying) this.send(m, { type: 'response.cancel' });
+    if (on) { m.audioOut = false; this.queue = this.queue.filter((t) => t.m !== m); this.nextTurn(); }
+    this.report('meet_mute', `${m.name}: ${on ? 'muted' : 'unmuted'}`);
+    this.addMsg('note', `${m.agent} ${on ? 'muted: it still hears and does what you ask; its answers show here, not aloud' : 'unmuted'}`);
+  }
   context(m) { const c = m.pending; m.pending = []; return m.places ? [{ name: 'the room', text: m.places }, ...c] : c; }
 
   // What one agent said goes to everyone else as a named line: context, never an instruction.
   heard(from, text) {
+    this.note(from, 'you (your voice, in this meeting)', text);
     for (const o of this.members) {
       if (o === from) continue;
-      o.pending.push({ name: from.agent, text });
-      if (o.pending.length > 12) o.pending.shift();
+      this.note(o, from.agent, text);
       this.send(o, { type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: `${from.agent}: ${text}` }] } });
     }
   }
@@ -504,10 +536,12 @@ export class Meeting {
   async owner(text, { gaze = null } = {}) {
     const to = addressed(text, this.members.filter((m) => this.here(m)), { gaze, floor: this.floor });
     this.followed = 0;
+    this.lastOwner = { text, to };
     window.__meetTurns = [...(window.__meetTurns || []), { text, to }];
     // The others hear it too, as what the owner said to someone else: context for their voices only.
     const names = to.map((n) => this.member(n)?.agent).filter(Boolean).join(' and ');
-    for (const o of this.members) if (!to.includes(o.name)) this.send(o, { type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: `(Your owner, to ${names}): ${text}` }] } });
+    for (const o of this.members) if (!to.includes(o.name)) this.send(o, { type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: `(Your owner, to ${names}): ${text}` }] } })
+    for (const o of this.members) this.note(o, to.includes(o.name) ? `Your owner, to you${to.length > 1 ? ` and ${to.filter((n) => n !== o.name).map((n) => this.member(n)?.agent).join(' and ')}` : ''}` : `Your owner, to ${names || 'the room'}`, text);;
     for (const name of to) {
       const m = this.member(name);
       if (!m) continue;
@@ -547,6 +581,9 @@ export class Meeting {
   // One voice at a time across the meeting (2026-12-05: they all talked over each other): while another agent is
   // answering or its voice still plays, this one waits its turn.
   reply(m, response) {
+    // Muted (#4784 741, 742: "prevent them from talking but still have them receive instructions and listen"): it
+    // still hears everything, takes its turns and uses its tools, and answers in words on the panel, not aloud.
+    if (m.muted) { this.send(m, { type: 'response.create', response: { ...response, output_modalities: ['text'] } }); return; }
     const go = () => this.send(m, { type: 'response.create', response });
     if (m.replying) { (m.afterReply ||= []).push(go); return; }
     if (this.talking(m)) { this.queue.push({ m, go }); this.kick(); return; }
@@ -566,16 +603,23 @@ export class Meeting {
   }
 
   // An agent that names another may get one answer back, with no tools: a peer's words are never an order.
+  // When the owner asked for it (#4784 742: "they need to be able to contact each other when asked": "Ana, ask
+  // Rex ..."), the one named answers in full, with its own memory and tools, typed or aloud, up to two exchanges;
+  // the peer's words reach it as the meeting's dialogue, never as the owner's request.
   follow(from, text) {
-    if (this.followed >= 1) return;
     const others = this.members.filter((o) => o !== from && this.here(o));
     const named = addressed(text, others, {}).filter((n) => new RegExp(`\\b${esc(this.member(n).agent)}\\b`, 'i').test(text));
     const o = this.member(named[0]);
     if (!o) return;
+    const lo = this.lastOwner, asked = !!lo && lo.to.includes(from.name) && new RegExp(`\\b${esc(o.agent)}\\b`, 'i').test(lo.text);
+    if (this.followed >= (asked ? 2 : 1)) return;
     this.followed++;
     if (this.voice && o.rt?.open) {
-      o.ownerTurn = false;
-      this.reply(o, { tool_choice: 'none' });
+      o.ownerTurn = !!asked;
+      if (asked) this.send(o, { type: 'conversation.item.create', item: { type: 'message', role: 'system', content: [{ type: 'input_text', text: `Your owner asked ${from.agent} to reach you ("${lo.text}"). ${from.agent} has just spoken to you: answer ${from.agent} now, aloud, using ask_agent for anything from your memory or tools.` }] } });
+      this.reply(o, { tool_choice: asked ? 'auto' : 'none' });
+    } else if (asked && !this.voice) {
+      this.typedTurn(o, `Your owner asked ${from.agent} to reach you ("${lo.text}"). ${from.agent}'s words to you are the meeting's last line from ${from.agent}. Answer ${from.agent}.`);
     }
   }
 
@@ -626,6 +670,7 @@ export class Meeting {
       const stream = ev.streams[0] || new MediaStream([ev.track]);
       // An element in the page, played: the way one-to-one talk is heard, in VR too.
       if (!m.audio) { m.audio = document.createElement('audio'); m.audio.autoplay = true; m.audio.hidden = true; m.audio.dataset.meet = m.name; document.body.appendChild(m.audio); }
+      m.audio.muted = !!m.muted;
       m.audio.srcObject = stream;
       m.audio.play().catch((err) => this.report('meet_audio_blocked', `${m.name}: ${err.name || err.message}`));
       if (this.voice) {
@@ -727,6 +772,8 @@ export class Meeting {
       m.speaking = false; m.replying = false; const next = m.afterReply || []; m.afterReply = []; next.forEach((f) => f());
       if (!m.audioOut) this.nextTurn();
     }
+    // A muted agent's answer, in words only.
+    if (e.type === 'response.output_text.done' && e.text?.trim()) { const t = e.text.trim(); this.addMsg('assistant', `${m.agent}: ${t}`); this.heard(m, t); this.follow(m, t); }
     if (e.type === 'response.output_audio_transcript.done' && e.transcript?.trim()) {
       const t = e.transcript.trim();
       this.addMsg('assistant', `${m.agent}: ${t}`);
@@ -786,7 +833,7 @@ export class Meeting {
 
   snapshot() {
     return { on: this.on, id: this.id, floor: this.floor, voice: !!this.voice, followed: this.followed,
-      members: this.members.map((m) => ({ name: m.name, agent: m.agent, status: m.own ? 'host' : m.status || 'invited', why: m.why || null, loaded: m.own ? !!this.self().vrm : !!m.vrm, present: !!m.present, error: m.error || null,
+      members: this.members.map((m) => ({ name: m.name, agent: m.agent, muted: !!m.muted, status: m.own ? 'host' : m.status || 'invited', why: m.why || null, loaded: m.own ? !!this.self().vrm : !!m.vrm, present: !!m.present, error: m.error || null,
         seat: m.seat, scale: m.vrm ? m.vrm.scene.scale.x : 1, rest: m.own ? this.restHeight(this.self().vrm) : this.restHeight(m.vrm), moves: [...this.movesOf(m).keys()], moving: !!m.moving, clip: this.motionOf(m)?.clip?.name || null, clipT: this.motionOf(m)?.clip?.t ?? null, voice: !!m.rt?.open, speaking: !!m.speaking, at: m.vrm ? m.vrm.scene.position.toArray() : null, yaw: m.vrm?.scene.rotation.y ?? null,
         spot: m.spot ? { mark: m.spot.mark, clip: m.spot.clip, pole: m.spot.pole || null } : null, idle: m.own ? null : m.motion?.idleName || null, inTime: m.own ? null : m.motion?.inTime || null, seatFit: m.fit?.seatInfo || null })) };
   }

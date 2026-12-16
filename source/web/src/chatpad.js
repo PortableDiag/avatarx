@@ -19,10 +19,19 @@ function wrap(g, text, w) {
   return out;
 }
 
+// Each speaker's own colour: you in cyan, each agent its own, the same every time.
+const COLOURS = ['#FBBF24', '#A78BFA', '#34D399', '#F472B6', '#FB923C', '#60A5FA'];
+function speakerColour(name, you) {
+  if (you) return '#22D3EE';
+  let h = 0; for (const c of name.toLowerCase()) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  return COLOURS[h % COLOURS.length];
+}
+
 export class ChatPad {
-  // log(): [{ role: 'user' | 'agent', text }], oldest first; send(text): hands the line to the chat.
-  constructor({ log, send, agent }) {
-    Object.assign(this, { log, send, agent, text: '', shift: false, mode: 'abc', sent: 0 });
+  // log(): [{ role: 'user' | 'agent', text }], oldest first (a meeting's lines start with the speaker's name);
+  // send(text): hands the line to the chat.
+  constructor({ log, send, agent, speakers }) {
+    Object.assign(this, { log, send, agent, speakers, text: '', shift: false, mode: 'abc', sent: 0, back: 0 });
   }
 
   press(key) {
@@ -38,9 +47,18 @@ export class ChatPad {
     this.text = this.text.slice(0, 500);
   }
 
+  // Redrawn when any of the last lines changes (#4784 744/745 "way behind on the dialogue": the page keeps only its
+  // last messages, so their count stopped changing and the panel was never redrawn).
   stamp(hover) {
     const l = this.log();
-    return JSON.stringify([this.text, this.shift, this.mode, l.length, l.at(-1)?.text?.length || 0, hover]);
+    return JSON.stringify([this.text, this.shift, this.mode, this.back, l.slice(-3).map((m) => `${m.role}${m.text}`), hover]);
+  }
+
+  // Who said it: the owner, or the speaker named at the line's head in a meeting ("Name: ..."), else the agent.
+  who(m) {
+    if (m.role === 'user') return { name: 'You', text: m.text };
+    const named = /^([^:\n]{1,32}):\s+([\s\S]*)$/.exec(m.text), known = (this.speakers?.() || []).map((n) => n.toLowerCase());
+    return named && known.includes(named[1].trim().toLowerCase()) ? { name: named[1].trim(), text: named[2] } : { name: this.agent?.() || 'Agent', text: m.text };
   }
 
   // Draws it; the keys and the close button, each { x, y, w, h, label, fn }.
@@ -56,17 +74,36 @@ export class ChatPad {
     buttons.push(x);
     g.fillStyle = hover === x.label ? color : 'rgba(127,227,255,0.12)'; g.beginPath(); g.roundRect(x.x, x.y, x.w, x.h, 10); g.fill();
     g.fillStyle = hover === x.label ? '#04070D' : '#E6F6FF'; g.textAlign = 'center'; g.fillText('✕', x.x + x.w / 2, x.y + x.h / 2);
-    // The last messages, newest at the bottom.
-    const top = 64, bottom = 330;
-    g.font = '20px system-ui, sans-serif'; g.textAlign = 'left';
+    // The messages, newest at the bottom; each under its speaker's name in that speaker's colour (#4784 744: "very hard
+    // to see who says what"), and scrolled back with ▲ ▼ beside them.
+    const top = 64, bottom = 330, TW = W - 96;
+    g.textAlign = 'left';
     const lines = [];
-    for (const m of this.log().slice(-12)) {
-      const who = m.role === 'user' ? 'You' : this.agent?.() || 'Agent';
-      for (const [k, l] of wrap(g, `${who}: ${m.text}`, W - 40).entries()) lines.push({ text: l, user: m.role === 'user', first: k === 0 });
+    for (const m of this.log().slice(-60)) {
+      const { name, text } = this.who(m), col = speakerColour(name, m.role === 'user');
+      lines.push({ text: name, name: true, col });
+      g.font = '20px system-ui, sans-serif';
+      for (const l of wrap(g, text, TW)) lines.push({ text: l, col });
     }
-    const fit = Math.floor((bottom - top) / 24);
-    lines.slice(-fit).forEach((l, i) => { g.fillStyle = l.user ? '#9fdcff' : '#E6F6FF'; g.fillText(l.text, 20, top + 12 + i * 24); });
-    if (!lines.length) { g.fillStyle = '#94A3B8'; g.fillText('No messages yet.', 20, top + 12); }
+    const fit = Math.floor((bottom - top) / 23);
+    const most = Math.max(0, lines.length - fit);
+    this.back = Math.min(this.back, most);
+    const end = lines.length - this.back;
+    lines.slice(Math.max(0, end - fit), end).forEach((l, i) => {
+      g.font = l.name ? '600 19px system-ui, sans-serif' : '20px system-ui, sans-serif';
+      g.fillStyle = l.name ? l.col : '#E6EDF7';
+      g.fillText(l.text, l.name ? 20 : 30, top + 12 + i * 23);
+    });
+    if (!lines.length) { g.font = '20px system-ui, sans-serif'; g.fillStyle = '#94A3B8'; g.fillText('No messages yet.', 20, top + 12); }
+    const step = Math.max(1, fit - 2);
+    for (const [k, sc] of [['▲', { y: top, dis: this.back >= most, go: () => { this.back = Math.min(most, this.back + step); } }], ['▼', { y: bottom - 56, dis: this.back === 0, go: () => { this.back = Math.max(0, this.back - step); } }]]) {
+      const b = { x: W - 66, y: sc.y, w: 56, h: 56, label: `chat:${k === '▲' ? 'up' : 'down'}`, fn: sc.go };
+      buttons.push(b);
+      g.fillStyle = hover === b.label && !sc.dis ? color : `rgba(127,227,255,${sc.dis ? 0.04 : 0.12})`; g.beginPath(); g.roundRect(b.x, b.y, b.w, b.h, 10); g.fill();
+      g.fillStyle = sc.dis ? '#475569' : hover === b.label ? '#04070D' : '#E6F6FF'; g.font = '600 26px system-ui, sans-serif'; g.textAlign = 'center'; g.fillText(k, b.x + b.w / 2, b.y + b.h / 2);
+      g.textAlign = 'left';
+    }
+    if (this.back) { g.font = '16px system-ui, sans-serif'; g.fillStyle = '#94A3B8'; g.textAlign = 'center'; g.fillText('older', W - 38, top + 70); g.textAlign = 'left'; }
     // The line being typed.
     g.fillStyle = 'rgba(127,227,255,0.10)'; g.beginPath(); g.roundRect(14, 338, W - 28, 56, 10); g.fill();
     g.strokeStyle = color; g.lineWidth = 1.5; g.stroke();

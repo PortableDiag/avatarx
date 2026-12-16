@@ -299,6 +299,7 @@ fn public_state(app: &App) -> Value {
     let st = app.store.lock().unwrap();
     let mut v = serde_json::to_value(&st.state).unwrap_or_default();
     v["voice"] = json!(st.voice(&app.cfg.realtime_voice));
+    v["speech"] = json!(st.speech());
     v["voices"] = json!(store::VOICES.iter().map(|(n, g)| json!({ "name": n, "sounds": g })).collect::<Vec<_>>());
     v.as_object_mut().map(|o| o.remove("chat_session"));
     v["places"] = app.places.lock().unwrap().get(&st.state.background).cloned().unwrap_or_else(|| json!([]));
@@ -2751,7 +2752,7 @@ fn upload(app: &App, mut req: tiny_http::Request, url: &str, by_agent: bool) {
             // ?store=racer-blue: the store body this is (the store plugin says so), for props it does not fit.
             let store = query_param(url, "store").and_then(|b| store::store_body(&b)).unwrap_or_default();
             let link = query_param(url, "link").and_then(|l| store::link_id(&l)).unwrap_or_default();
-            let mut a = Avatar { id, name, size, voice: String::new(), sha256: String::new(), store, link, by_agent, ..Default::default() };
+            let mut a = Avatar { id, name, size, voice: String::new(), speech: String::new(), sha256: String::new(), store, link, by_agent, ..Default::default() };
             let r = match &replace {
                 Some(old) => app.store.lock().unwrap().replace_avatar(old, a.clone()).map(|_| ()),
                 None => app.store.lock().unwrap().add_avatar(a.clone()),
@@ -3114,6 +3115,7 @@ fn voice_session_for(app: &App, req: tiny_http::Request, note: Option<String>) {
         moves_said(&store::animations(&app.data), s.state.active.as_ref().and_then(|id| s.state.avatars.iter().find(|a| &a.id == id)))
     };
     let mut body = voice_body(&app.cfg, &voice, &moves);
+    add_speech(&mut body, &app.store.lock().unwrap().speech());
     let guns: Vec<String> = weapon_mags(&app.data).into_iter().map(|(n, _)| n.replace('-', " ")).collect();
     add_game(&mut body, &guns);
     // The owner's pick in Settings › Voice model, else the server's realtime_model.
@@ -3188,10 +3190,12 @@ fn meeting_id(v: &Value) -> String {
     if s.is_empty() { "meeting".into() } else { s }
 }
 
-/// What the other agents said since this one last spoke: context only, at most 12 lines of 1000 characters.
+/// The meeting's dialogue since this agent's last request (#4784 740: the owner's lines to anyone, every agent's words,
+/// its own voice's): context only, the latest 40 lines of at most 1000 characters.
 fn context_of(v: &Value, me: &str) -> Vec<(String, String)> {
-    v["context"].as_array().map(|a| a.iter().filter_map(|x| Some((x["name"].as_str()?.chars().take(40).collect::<String>(), x["text"].as_str()?.chars().take(1000).collect::<String>())))
-        .filter(|(n, t)| !n.trim().is_empty() && !t.trim().is_empty() && !n.eq_ignore_ascii_case(me)).take(12).collect()).unwrap_or_default()
+    let all: Vec<(String, String)> = v["context"].as_array().map(|a| a.iter().filter_map(|x| Some((x["name"].as_str()?.chars().take(60).collect::<String>(), x["text"].as_str()?.chars().take(1000).collect::<String>())))
+        .filter(|(n, t)| !n.trim().is_empty() && !t.trim().is_empty() && !n.eq_ignore_ascii_case(me)).collect()).unwrap_or_default();
+    all[all.len().saturating_sub(40)..].to_vec()
 }
 
 /// The owner's own words to this agent in a meeting (only the owner's: the page never sends a peer's as `text`).
@@ -3375,6 +3379,14 @@ fn versioned(req: &tiny_http::Request) -> &'static str {
     }
 }
 
+/// The body's own accent or dialect, in its live voice's instructions (#4784 742), when it has one.
+pub fn add_speech(body: &mut Value, speech: &str) {
+    if speech.trim().is_empty() { return; }
+    if let Some(i) = body["session"]["instructions"].as_str() {
+        body["session"]["instructions"] = json!(format!("{i} Speak always with this accent and way of talking: {}.", speech.trim().trim_end_matches('.')));
+    }
+}
+
 pub fn voice_body(cfg: &Config, voice: &str, moves: &str) -> Value {
     let name = &cfg.agent_name;
     let body = if moves.is_empty() {
@@ -3499,8 +3511,10 @@ mod tests {
     fn peers_context_drops_the_agent_itself_and_is_capped() {
         let v = json!({ "context": [{ "name": "Vega", "text": "hi" }, { "name": "Rex", "text": "me" }, { "name": "", "text": "x" }, { "name": "Iris" }] });
         assert_eq!(context_of(&v, "rex"), vec![("Vega".to_string(), "hi".to_string())]);
-        let many = json!({ "context": (0..40).map(|i| json!({ "name": "Vega", "text": i.to_string() })).collect::<Vec<_>>() });
-        assert_eq!(context_of(&many, "x").len(), 12);
+        let many = json!({ "context": (0..50).map(|i| json!({ "name": "Vega", "text": i.to_string() })).collect::<Vec<_>>() });
+        let kept = context_of(&many, "x");
+        assert_eq!(kept.len(), 40);
+        assert_eq!(kept.last().unwrap().1, "49");  // the latest kept, not the oldest
         assert_eq!(meeting_id(&json!({ "meeting": "a b/../c" })), "abc");
         assert_eq!(meeting_id(&json!({})), "meeting");
     }
@@ -3581,6 +3595,12 @@ mod tests {
     fn the_voice_has_no_tool_but_the_agent_and_no_key_in_it() {
         let v = voice_body(&Config::default(), "marin", "");
         assert_eq!(v["session"]["audio"]["output"]["voice"], "marin");
+        let mut w = v.clone();
+        add_speech(&mut w, "a soft Scottish accent.");
+        assert!(w["session"]["instructions"].as_str().unwrap().ends_with("way of talking: a soft Scottish accent."));
+        let mut plain = v.clone();
+        add_speech(&mut plain, "  ");
+        assert_eq!(plain, v);
         assert_eq!(v["session"]["tools"].as_array().unwrap().len(), 1);
         assert_eq!(v["session"]["tools"][0]["name"], "ask_agent");
     }

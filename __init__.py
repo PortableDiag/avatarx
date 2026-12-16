@@ -195,7 +195,7 @@ def _qr_png(rows: list, name: str = "pair-lull.png") -> str:
 def avatar_set(args: dict, **kw) -> str:
     if not _owner_turn(kw.get("turn_id", "")):
         return REFUSED
-    patch = {k: args[k] for k in ("active", "background", "zoom", "look_at_you", "mood", "speak_replies", "voice", "idle", "roles") if k in args}
+    patch = {k: args[k] for k in ("active", "background", "zoom", "look_at_you", "mood", "speak_replies", "voice", "speech", "idle", "roles") if k in args}
     # A place inside the room you are in is walked to, not a map change (#4784 620: "you keep thinking that they're
     # other maps"): the living room, the basement, the office roof of the Farmhouse.
     inside = _inside_place(str(patch.get("background") or "")) if patch.get("background") else None
@@ -901,6 +901,7 @@ SET = {
         "speak_replies": {"type": "boolean", "description": "Whether typed replies are spoken aloud"},
         "idle": {"type": "string", "description": "A clip from avatar_state's animations to loop while standing; empty for the built-in casual stance"},
         "voice": {"type": "string", "description": "The voice of the avatar showing now, from avatar_state's voices. It must suit that body; each avatar keeps its own."},
+        "speech": {"type": "string", "description": "How the avatar showing now talks in its live voice (talk and meetings): an accent, dialect or manner in a few words, e.g. 'a soft Scottish accent'; empty clears it. Only when the owner asks, or to keep the accent you already speak with."},
         "reload_room": {"type": "boolean", "description": "true: fetch the newest version of the room you are in from the store and rebuild it in place, where you both stand (after a room fix is published, or when he asks to reload the room)"},
         "roles": {"type": "object", "description": "Only when the owner assigns them: which avatar each audience sees, as {role: avatar id}. Roles: public (strangers, profile pictures), assistant (you acting for the owner with others: texts, calls, videos to contacts), personal (the owner and the page; the same as active). An empty id unsets public or assistant, which then show the page's avatar.",
                   "properties": {"public": {"type": "string"}, "assistant": {"type": "string"}, "personal": {"type": "string"}}},
