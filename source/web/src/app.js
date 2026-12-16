@@ -2257,6 +2257,7 @@ function animate() {
   stepOwnerWear(dt);
   fx.update(dt);
   wfx.update(dt);
+  gamePunches(dt);
   game.update(dt);
   itemSounds.step(dt, heldBlades());
   laserWatch(dt);
@@ -6173,7 +6174,21 @@ async function meetVoice() {
 }
 $('meet').addEventListener('click', toggleMeeting);
 $('game').addEventListener('click', () => gameToggle().catch((e) => report('game', e.message)));
-// On a screen: click the yard to shoot with the picked gun (1-4 pick, R reloads). A drag still turns the view.
+// In VR a swung hand punches (the store's bare-hand melee, rules v10): a fist moving faster than 1.2 m/s that is at
+// a bot which reached you. Either hand, a gun in it or not; the game keeps the store's punch rate.
+const punchHands = [null, null];
+function gamePunches(dt) {
+  if (!game.on || game.over || !game.melee || !vr || !renderer.xr.isPresenting || !(dt > 0)) { punchHands[0] = punchHands[1] = null; return; }
+  for (const i of [0, 1]) {
+    const p = vr.gripOf(i).getWorldPosition(new THREE.Vector3()), was = punchHands[i];
+    punchHands[i] = p;
+    if (!was || p.distanceTo(was) / dt < 1.2) continue;
+    if (game.punch(p)) { vr.buzz(i, 0.8, 60); }
+  }
+}
+window.__gamePunch = (instance) => !!game.punch(null, instance ? { instance } : {});
+// On a screen: click the yard to shoot with the picked gun (1-4 pick, R reloads, F punches what reached you; a click
+// on such a bot punches too when the gun will not fire). A drag still turns the view.
 {
   let down = null, pick = 0;
   canvas.addEventListener('pointerdown', (e) => { down = { x: e.clientX, y: e.clientY }; });
@@ -6185,13 +6200,14 @@ $('game').addEventListener('click', () => gameToggle().catch((e) => report('game
     ray.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), camera);
     const at = ray.ray.origin.clone().addScaledVector(ray.ray.direction, 0.3);
     if (game.shot(g.serial, at, ray.ray.direction.clone())) { fx.launch(null, at, ray.ray.direction.clone(), { speed: 250, life: 0.5, gravity: 0 }); itemSounds.play(g.prop, ['fire', 'fire_single']); }
-    else itemSounds.play(g.prop, ['dry_fire']);
+    else if (!game.punch(null)) itemSounds.play(g.prop, ['dry_fire']);
   });
   addEventListener('keydown', (e) => {
     if (!game.on || renderer.xr.isPresenting || /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || '')) return;
     const guns = game.guns(itemSounds.items);
     if (/^[1-4]$/.test(e.key)) { pick = +e.key - 1; addMsg('note', `Gun: ${guns[pick % Math.max(1, guns.length)]?.name || 'none'}`); }
     if (e.key === 'r' || e.key === 'R') { const g = guns[pick % Math.max(1, guns.length)]; if (g) { game.reload(g.serial); itemSounds.play(g.prop, ['mag_out', 'reload']); } }
+    if (e.key === 'f' || e.key === 'F') game.punch(null);
   });
 }
 fillVroidLinks();

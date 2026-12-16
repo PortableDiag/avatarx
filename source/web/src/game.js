@@ -1,6 +1,7 @@
 // Store games (Bots & Borgs 0.101.0). First: Scrapyard Holdout, a stationary wave shooter. You stand on a night
-// watchtower with your guns; rogue bots walk the yard's lanes to the tower and hit it until it falls; shoot their
-// glowing cores. Wave 5 is the Junk Titan.
+// watchtower with your guns; rogue bots walk the yard's lanes to the wall in front of the tower and beat on it until
+// it falls; drones fly in at eye level and come for you; shoot their glowing cores, punch what reaches you. The last
+// wave is the Junk Titan. (Rules version 10, store 0.114.0: the wall, flying lanes, bare-hand punches, music.)
 //
 // The store is the authority. It seeds the enemy schedule (the same instances both sides name), and checks every
 // shot, hit and kill against each gun's stats and the combat rules. So this page plays by the store's numbers, not
@@ -119,6 +120,7 @@ export class Game {
     if (v.join && !this.joined) {
       this.joined = true;
       const me = v.join.session?.shooter || 's2';
+      this.ownerShooter = me;
       for (const x of v.join.guns || []) this.armed.set(x.serial, { ...x, shooter: x.shooter || me, next: 0, inMag: 0, total: 0, reloadUntil: 0 });
       this.h.note?.(`You play as your own shooter (${me}); the agent as its own.`);
       this.hudDirty = true;
@@ -197,6 +199,7 @@ export class Game {
   }
 
   finished(v) {
+    this.stopMusic();
     this.h.agentAim?.(null, true);  // the round over: it stops aiming, turns back, its idle returns
     const r = v.result || {};
     const xp = (r.shooters || []).map((s) => s.xp).filter((x) => x != null).reduce((a, b) => a + b, 0);
@@ -222,6 +225,14 @@ export class Game {
     this.paths = new Map((arena.paths || []).map((p) => [p.id, p.waypoints || []]));
     this.standY = num(arena.stand?.pos?.[1], 6);
     this.towerHp = num(g.tower?.hp, 1000);
+    // The wall the ground lanes end at (rules v10); none in an older game, where the bots reach the tower itself.
+    this.barricade = Array.isArray(arena.barricade?.pos) ? arena.barricade : null;
+    this.melee = g.melee && num(g.melee.damage, 0) > 0 ? g.melee : null;
+    this.stand = new THREE.Vector3(...(arena.stand?.pos || [0, this.standY, 0]));
+    this.eyeH = num(arena.stand?.eye_height_m, 1.6);
+    this.playR = num(arena.play_radius_m, 1.5);
+    this.flies = new Map((arena.paths || []).map((p) => [p.id, (p.waypoints || []).some((w) => num(w[1], 0) > num(arena.ground_y_m, 0) + 0.01)]));
+    this.punchNext = 0; this.ownerShooter = null;
     this.waves = (s.waves || []).map((w) => ({ ...w, cleared: null }));
     this.armed = new Map((s.guns || []).map((x) => [x.serial, { ...x, next: 0, inMag: 0, total: 0, reloadUntil: 0 }]));
     this.bots = [];
@@ -230,20 +241,23 @@ export class Game {
     }
     this.byInstance = new Map(this.bots.map((b) => [b.instance, b]));
     this.seq = 0; this.queue = []; this.shots = new Map(); this.seenRejects = new Set(); this.ownerUsed = new Map(); this.towerTaken = 0; this.over = null; this.rejected = 0; this.result = null;
-    this.stats = { shots: 0, counted: 0, hits: 0, kills: 0, tower: 0 };
+    this.stats = { shots: 0, counted: 0, hits: 0, kills: 0, tower: 0, punches: 0 };
     this.t0 = performance.now();
     this.loadSounds(g.sounds);
     this.on = true;
+    this.startMusic();
     this.build(arena);
     this.h.setWorld?.(true);
     this.place();
     this.horn(`Wave 1 in ${Math.round(num(this.waves[0]?.start_s, 5))} s`);
-    this.h.note?.(`Scrapyard Holdout: ${this.waves.length} waves, ${this.bots.length} bots. Shoot the glowing cores; hold the tower.`);
+    this.h.note?.(`Scrapyard Holdout: ${this.waves.length} waves, ${this.bots.length} bots. Shoot the glowing cores; hold the ${this.barricade ? 'wall' : 'tower'}${this.melee ? '; punch what reaches you (swing a hand, or F)' : ''}.`);
   }
 
   stop(quiet) {
+    this.stopMusic();
     this.h.agentAim?.(null, true);
     if (this.arena) { this.arena.removeFromParent(); this.arena.traverse((o) => { o.geometry?.dispose?.(); }); this.arena = null; }
+    this.wallTex?.dispose?.(); this.wallTex = null; this.wallCtx = null; this.wallBar = null;
     if (this.on) this.h.setWorld?.(false);
     this.on = false;
     if (!quiet) this.h.unplace?.();
@@ -383,6 +397,51 @@ export class Game {
     if (b.damage + 1e-6 >= num(b.type.hp, 100)) this.kill(b, shot.serial, t);
   }
 
+  // Can this bot be punched at all (the store's own test): its lane ends within the fists' reach, its body and the
+  // room you have to move in, from where you stand; and it is there. Drones qualify; walkers stop at the wall.
+  punchable(b, t = this.now()) {
+    if (!this.melee || !this.alive(b, t)) return false;
+    const wp = this.paths.get(b.path);
+    if (!wp?.length) return false;
+    this.botPos(b, t);
+    if (!b.arrived) return false;
+    const end = new THREE.Vector3(...wp[wp.length - 1]);
+    const far = Math.max(end.distanceTo(this.stand), end.distanceTo(this.stand.clone().setY(this.stand.y + this.eyeH)));
+    return far <= num(this.melee.reach_m, 1.1) + num(b.type.hitbox?.radius, 0.4) + this.playR;
+  }
+
+  // One punch with bare hands (rules.melee, no item). atWorld: the fist (a hand in VR), which must be at the bot;
+  // none (the F key, a tap): the nearest bot within reach. No faster than the store's rate. Returns the bot or null.
+  punch(atWorld = null, { instance = null } = {}) {
+    if (!this.on || this.over || !this.melee || !this.arena) return null;
+    const t = this.now(), M = this.melee;
+    if (t < this.punchNext) return null;
+    this.arena.updateMatrixWorld(true);
+    const at = atWorld ? this.toArena(atWorld) : null;
+    let best = null;
+    for (const b of this.bots) {
+      if (instance ? b.instance !== instance : false) continue;
+      if (!this.punchable(b, t)) continue;
+      const c = this.coreAt(b) || this.botPos(b, t);
+      const d = at ? at.distanceTo(c) : c.distanceTo(this.stand);
+      if (at && d > num(b.type.hitbox?.radius, 0.4) + 0.3) continue;
+      if (!best || d < best.d) best = { b, c, d };
+    }
+    if (!best) return null;
+    const b = best.b;
+    // The store's interval, and a little over: a punch a frame early would be a strike.
+    this.punchNext = t + 1000 / Math.max(num(M.rate_per_s, 2.5), 0.1) * (1 + num(this.limits.rate_tolerance, 0.1)) + 20;
+    const who = this.joined ? this.ownerShooter : null;
+    this.push('melee', { instance: b.instance, ...(who ? { shooter: who } : {}), point: v3(at || best.c) }, t);
+    b.damage += this.damage({ damage: { base: num(M.damage, 25), type: M.damage_type || 'blunt', armor_penetration: 0 } }, b.type, 'body', 0);
+    b.ownerAt = t; b.lastHit = null; b.flash = 0.15;
+    this.stats.punches++;
+    this.sound('hit', 0.7, 0.06);
+    if (b.damage + 1e-6 >= num(b.type.hp, 100)) this.kill(b, null, t, who);
+    this.hudDirty = true;
+    return b;
+  }
+
   // The store's formula (games.rs damage(), without the shooter's XP multiplier, which only adds): base x falloff x
   // part x armor.
   damage(g, enemy, part, d) {
@@ -394,11 +453,12 @@ export class Game {
     return num(dm.base, 10) * falloff(dm.falloff, d) * pm * armor;
   }
 
-  kill(b, serial, t) {
+  // serial null: killed with bare hands (no gun's log); `shooter` then names who punched.
+  kill(b, serial, t, shooter = null) {
     b.dead = true; b.deadAt = t;
     this.sound('death', 0.8, 0.05);
-    const who = this.armed.get(serial)?.shooter;
-    this.push('kill', { instance: b.instance, serial, ...(who && this.joined ? { shooter: who } : {}) }, t);
+    const who = serial ? this.armed.get(serial)?.shooter : shooter;
+    this.push('kill', { instance: b.instance, ...(serial ? { serial } : {}), ...(who && this.joined ? { shooter: who } : {}) }, t);
     this.stats.kills++;
     this.clears(t);
   }
@@ -428,18 +488,21 @@ export class Game {
   // Where a bot is at t: along its path at its speed, then at the tower.
   botPos(b, t) {
     const wp = this.paths.get(b.path) || [[0, 0, 40], [0, 0, 3]];
+    // A lane with heights of its own (rules v10: drones fly at eye level) is followed as given; on a ground lane a
+    // drone's stand-in hovers over it.
+    const hov = this.flies?.get(b.path) ? 0 : hoverOf(b.type);
     let left = Math.max(0, (t - this.spawnAt(b)) / 1000) * num(b.type.speed_mps, 1);
     const out = new THREE.Vector3(...wp[0]);
     for (let i = 1; i < wp.length; i++) {
       const a = new THREE.Vector3(...wp[i - 1]), c = new THREE.Vector3(...wp[i]);
       const seg = a.distanceTo(c);
-      if (left <= seg) { out.copy(a).lerp(c, seg ? left / seg : 1); b.arrived = false; b.facing = Math.atan2(c.x - a.x, c.z - a.z); return out.setY(out.y + hoverOf(b.type)); }
+      if (left <= seg) { out.copy(a).lerp(c, seg ? left / seg : 1); b.arrived = false; b.facing = Math.atan2(c.x - a.x, c.z - a.z); return out.setY(out.y + hov); }
       left -= seg;
       out.copy(c);
     }
     if (!b.arrived) { b.arrived = true; b.arrivedAt = this.spawnAt(b) + pathLen(wp) / num(b.type.speed_mps, 1) * 1000; }
-    b.facing = Math.atan2(-out.x, -out.z);  // at the tower: facing it
-    return out.setY(out.y + hoverOf(b.type));
+    b.facing = Math.atan2(-out.x, -out.z);  // at the wall, or at you: facing the tower
+    return out.setY(out.y + hov);
   }
 
   update(dt) {
@@ -452,7 +515,7 @@ export class Game {
         if (b.dead || t < this.spawnAt(b)) continue;
         if (!b.spawned) { b.spawned = true; this.sound('spawn', 0.4, 0.25); }
         this.botPos(b, t);
-        // At the tower: it hits it, dps a second, told to the store once a second.
+        // At the wall (a drone: at you): it hits, dps a second, told to the store once a second.
         if (b.arrived && t - (b.reported || b.arrivedAt) >= 1000) {
           const from = Math.max(b.reported || 0, b.arrivedAt);
           const amount = Math.min(num(b.type.attack?.dps, 5) * (t - from) / 1000, this.towerHp - this.towerTaken);
@@ -460,9 +523,10 @@ export class Game {
           if (amount > 1e-6) {
             this.towerTaken += amount; b.towerDealt += amount;
             this.push('tower_damage', { instance: b.instance, amount: +amount.toFixed(3) }, t);
+            this.sound('wall_hit', 0.55, 0.12);
             this.stats.tower = this.towerTaken;
             this.hudDirty = true;
-            if (this.towerTaken + 1e-6 >= this.towerHp) { this.push('tower_down', {}, t); this.over = 'lost'; this.horn('The tower fell'); this.flush(true); this.finish(); }
+            if (this.towerTaken + 1e-6 >= this.towerHp) { this.push('tower_down', {}, t); this.over = 'lost'; this.horn(this.fellText()); this.flush(true); this.finish(); }
           }
         }
       }
@@ -576,6 +640,21 @@ export class Game {
     for (const [x, z, w, d] of [[0, 2.15, 4.4, 0.08], [0, -2.15, 4.4, 0.08], [2.15, 0, 0.08, 4.4], [-2.15, 0, 0.08, 4.4]]) {
       const rail = new THREE.Mesh(new THREE.BoxGeometry(w, 0.06, d), mat(0x8a7a5a)); rail.position.set(x, y + 1.0, z); S.add(rail);
     }
+    // the wall the lanes end at (the store's scene has its own), and over it the hit points it has left
+    if (this.barricade) {
+      const B = this.barricade, bw = num(B.width_m, 26), bh = num(B.height_m, 1.7);
+      const wall = new THREE.Mesh(new THREE.BoxGeometry(bw, bh, 0.6), mat(0x5a4a3a)); wall.position.set(B.pos[0], num(B.pos[1], 0) + bh / 2, B.pos[2]); S.add(wall);
+      const wc = document.createElement('canvas'); wc.width = 1024; wc.height = 128;
+      this.wallCtx = wc.getContext('2d');
+      this.wallTex = new THREE.CanvasTexture(wc); this.wallTex.colorSpace = THREE.SRGBColorSpace;
+      const ww = Math.min(bw * 0.6, 14);
+      const bar = new THREE.Mesh(new THREE.PlaneGeometry(ww, ww / 8), new THREE.MeshBasicMaterial({ map: this.wallTex, transparent: true, toneMapped: false, depthWrite: false }));
+      bar.name = 'avatarx-game-wall-hp';
+      bar.position.set(B.pos[0], num(B.pos[1], 0) + bh + ww / 16 + 0.5, B.pos[2]); bar.rotation.y = Math.PI;  // facing the tower
+      bar.userData.ui = true;
+      A.add(bar);
+      this.wallBar = bar;
+    }
     // night: a moon, a dim sky light, a flood on the yard
     A.add(new THREE.HemisphereLight(0x3a4a7a, 0x120f0c, 0.5));
     const moon = new THREE.DirectionalLight(0xaabbff, 0.6); moon.position.set(-30, 60, 40); A.add(moon);
@@ -685,9 +764,9 @@ export class Game {
     const wave = this.waves.findIndex((w) => w.cleared == null);
     const hp = Math.max(0, this.towerHp - this.towerTaken);
     g.fillStyle = '#ffd7a8'; g.font = 'bold 34px sans-serif';
-    g.fillText(this.over ? (this.over === 'won' ? 'The yard held!' : this.over === 'lost' ? 'The tower fell' : 'Game over') : `Wave ${wave < 0 ? this.waves.length : wave + 1} of ${this.waves.length}`, 20, 48);
+    g.fillText(this.over ? (this.over === 'won' ? 'The yard held!' : this.over === 'lost' ? this.fellText() : 'Game over') : `Wave ${wave < 0 ? this.waves.length : wave + 1} of ${this.waves.length}`, 20, 48);
     g.font = '26px sans-serif'; g.fillStyle = '#e6edf6';
-    g.fillText(`Tower ${Math.round(hp)} / ${this.towerHp}`, 20, 92);
+    g.fillText(`${this.barricade ? 'Wall' : 'Tower'} ${Math.round(hp)} / ${this.towerHp}`, 20, 92);
     g.fillStyle = '#2a2f38'; g.fillRect(20, 102, 472, 14); g.fillStyle = hp / this.towerHp > 0.3 ? '#5ad17a' : '#ff4a3a'; g.fillRect(20, 102, 472 * hp / this.towerHp, 14);
     g.fillStyle = '#e6edf6';
     g.fillText(`Score ${this.result?.score ?? this.acks.score ?? 0}   Kills ${this.stats.kills}`, 20, 152);
@@ -695,6 +774,28 @@ export class Game {
     g.font = '22px sans-serif'; g.fillText(guns.join('   ').slice(0, 44), 20, 196);
     if (this.rejected) { g.fillStyle = '#ff8a8a'; g.fillText(`${this.rejected} not counted by the store`, 20, 236); }
     this.hudTex.needsUpdate = true;
+    this.drawWall(hp);
+  }
+
+  fellText() { return this.barricade ? 'The wall fell' : 'The tower fell'; }
+
+  // The wall's hit points, over the wall, read from the tower 20 m away: a wide bar and its number.
+  drawWall(hp) {
+    const g = this.wallCtx;
+    if (!g) return;
+    const W = 1024, H = 128, k = Math.max(0, Math.min(1, hp / this.towerHp));
+    g.clearRect(0, 0, W, H);
+    g.fillStyle = 'rgba(8,12,20,0.8)'; g.fillRect(0, 0, W, H);
+    g.fillStyle = '#2a2f38'; g.fillRect(12, 12, W - 24, H - 24);
+    g.fillStyle = k > 0.5 ? '#5ad17a' : k > 0.25 ? '#ffb02a' : '#ff4a3a'; g.fillRect(12, 12, (W - 24) * k, H - 24);
+    g.strokeStyle = '#ffd7a8'; g.lineWidth = 6; g.strokeRect(6, 6, W - 12, H - 12);
+    g.fillStyle = '#ffffff'; g.font = 'bold 76px sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.lineWidth = 8; g.strokeStyle = 'rgba(0,0,0,0.75)';
+    const text = `WALL ${Math.round(hp)} / ${Math.round(this.towerHp)}`;
+    g.strokeText(text, W / 2, H / 2 + 4); g.fillText(text, W / 2, H / 2 + 4);
+    g.textAlign = 'start'; g.textBaseline = 'alphabetic';
+    this.wallShown = Math.round(hp);
+    this.wallTex.needsUpdate = true;
   }
 
   // The store's game sounds (rules.sounds, store 0.105: {kind: {url, sha256}}), content-addressed on the store; none
@@ -710,6 +811,21 @@ export class Game {
         .then((b) => ac.decodeAudioData(b)).catch((e) => { this.h.report?.('game_sound', `${k}: ${e.message}`); return null; }));
     }
   }
+
+  // The game's music (rules.sounds.music, a seamless loop): quietly under the effects, for as long as the round runs.
+  startMusic() {
+    const ac = this.audio(), p = this.snd?.get('music'), sid = this.sid;
+    if (!ac || !p) return;
+    p.then((buf) => {
+      if (!buf || !this.on || this.sid !== sid || this.music || this.over) return;
+      const src = ac.createBufferSource(), v = ac.createGain();
+      src.buffer = buf; src.loop = true; v.gain.value = 0.12;
+      src.connect(v).connect(ac.destination); src.start();
+      this.music = src;
+    });
+  }
+
+  stopMusic() { try { this.music?.stop(); } catch { /* never started */ } this.music = null; }
 
   v3(x, y, z) { return new THREE.Vector3(x, y, z); }
 
@@ -757,7 +873,7 @@ export class Game {
 
   snapshot() {
     return { on: this.on, state: this.view.state, sid: this.sid, seq: this.seq, queued: this.queue.length, over: this.over, rejected: this.rejected, acks: this.acks,
-      stats: this.stats, models: this.modelsShown || 0, scene: this.sceneState || 'none', sounds: [...(this.snd?.keys() || [])], played: this.played || 0, bots: this.bots?.length || 0, alive: (this.bots || []).filter((b) => !b.dead && this.on && this.now() >= this.spawnAt(b)).length,
+      stats: this.stats, models: this.modelsShown || 0, scene: this.sceneState || 'none', wall: this.wallBar ? { hp: this.wallShown ?? null, z: this.barricade.pos[2] } : null, music: !!this.music, melee: !!this.melee, sounds: [...(this.snd?.keys() || [])], played: this.played || 0, bots: this.bots?.length || 0, alive: (this.bots || []).filter((b) => !b.dead && this.on && this.now() >= this.spawnAt(b)).length,
       waves: (this.waves || []).map((w) => w.cleared),
       targets: (this.bots || []).filter((b) => this.on && this.alive(b, this.now())).map((b) => b.instance), guns: [...(this.armed?.values() || [])].map((g) => ({ serial: g.serial, inMag: g.inMag, total: g.total, ...(g.magazine != null ? this.rounds(g) : {}), store: !!g.storeCount })) };
   }
