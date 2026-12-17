@@ -611,6 +611,7 @@ const npcs = new Npcs({
   stepper: (body) => (stageSet.world ? stageSet.stepper(body) : null),
   clearAir: (at, step, heights, half) => (stageSet.world ? stageSet.clearAir(at, step, heights, half) : true),
   aside: (at, dir, y, half) => (stageSet.world ? stageSet.aside(at, dir, y, half) : null),
+  cast: (from, dir, far) => (stageSet.world ? stageSet.cast(from, dir, far) : null),
   warm: (o) => warmUp(o),
   report: (k, t) => vrNote(k, t),
   kill: (k) => { api('POST', '/api/npcs/kill', { ...k, at: Math.floor(Date.now() / 1000) }).catch(() => {}); fightTally[k.by]?.kills !== undefined && fightTally[k.by].kills++; fightNote('kill', k); if (onWrist()) showWrist(); },

@@ -764,6 +764,28 @@ export class StageSet {
     return out;
   }
 
+  /** The room's first surface along a line (world): {point, normal, name} or null. For a body that crawls on things
+   *  (npcs.js, #4784 773): the normal is the face's, in the world, turned to face the line's start. Leaves are no
+   *  surface, nor is a body or anything hidden. */
+  cast(from, dir, far) {
+    if (!this.group || this.doc.kind === 'equirect') return null;
+    this.index();
+    const sc = this.world.getWorldScale(new THREE.Vector3()).x || 1;
+    const P = from.clone().applyMatrix4(this.world.matrixWorld.clone().invert()), R = far / sc + 0.5;
+    const shown = this.solid.filter((o, i) => {
+      if (o.isSkinnedMesh) return false;
+      const b = this.solidBox?.[i];
+      if (b && !b.isEmpty() && b.distanceToPoint(P) > R) return false;
+      for (let q = o; q; q = q.parent) if (!q.visible || q.userData?.npc) return false;
+      return true;
+    });
+    const h = new THREE.Raycaster(from, dir.clone().normalize(), 0, far).intersectObjects(shown, false).find((q) => q.face && !this.leafy(q));
+    if (!h) return null;
+    const normal = h.face.normal.clone().transformDirection(h.object.matrixWorld);
+    if (normal.dot(dir) > 0) normal.negate();
+    return { point: h.point.clone(), normal, name: h.object.name || h.object.parent?.name || '' };
+  }
+
   /** Is the air clear for a step (something that flies): rays at these heights over `at`, the body's width. */
   clearAir(at, step, heights, half = 0.3) {
     if (!this.group || this.doc.kind === 'equirect') return true;

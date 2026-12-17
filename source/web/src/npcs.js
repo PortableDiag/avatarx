@@ -162,6 +162,7 @@ export class Npcs {
 
   die(n, front, local, weapon, headshot) {
     n.dead = 0.0001; n.state = 'dead';
+    if (n.cl) { const sc = this.h.world()?.getWorldScale(new THREE.Vector3()).x || 1; n.fl = { v: n.cl.N.clone().multiplyScalar(0.6 * sc), t: 0 }; n.cl = null; }
     // death falls back (shot from the front), death_front forward (from behind).
     if (!this.play(n, front ? 'death' : 'death_front', true)) {
       if (n.act) n.act.paused = true;
@@ -248,6 +249,7 @@ export class Npcs {
       }
       if (n.dead) {
         n.dead += dt;
+        if (n.fl) this.fallTick(n, dt, w, inv, head, w.getWorldScale(new THREE.Vector3()).x || 1);   // shot off a wall: it comes down
         if (n.fall) { n.fall.t = Math.min(1, n.fall.t + dt / 0.6); const e = n.fall.t * n.fall.t; n.body.quaternion.setFromAxisAngle(n.fall.axis, e * Math.PI / 2).multiply(n.fall.q0); }
         if (n.dead > LIE_S) {
           const o = Math.max(0, 1 - (n.dead - LIE_S) / FADE_S);
@@ -258,6 +260,8 @@ export class Npcs {
       }
       if (n.hitT > 0) { n.hitT -= dt; continue; }   // its hit clip plays out
       n.cool = Math.max(0, n.cool - dt);
+      // On a surface, or in the air off one (#4784 773).
+      if (n.cl || n.fl) { const sc = w.getWorldScale(new THREE.Vector3()).x || 1; if (n.cl) this.climbTick(n, dt, w, inv, head, sc); else this.fallTick(n, dt, w, inv, head, sc); continue; }
       const att = n.def.attack || {}, range = num(att.range_m, 1.2), ranged = att.kind === 'ranged';
       const to = new THREE.Vector3(me.x - H.position.x, 0, me.z - H.position.z), dist = to.length();
       // Its own size in the room: half its width (0.2 to 0.45 m) and two heights on its body, not a person's chest.
@@ -341,6 +345,8 @@ export class Npcs {
       } else {
         out = this.h.walk(atW, stepW, atW.y, size);
         n.stuck = Math.hypot(out.x, out.z) < stepW.length() * 0.3 ? n.stuck + dt : 0;
+        // One that crawls goes up what bars it, and down off a ledge, before it looks for a way round (#4784 773).
+        if (n.stuck > 0.35 && this.climbs(n) && this.clock > (n.noClimb || 0) && this.grab(n, atW, stepW, size, sc)) continue;
         // Off a wall it goes along: its body's half width kept clear at its side, a little each frame, where there
         // is floor to step to.
         const off = this.h.aside?.(atW, stepW, size.heights[1], size.half);
@@ -364,7 +370,7 @@ export class Npcs {
     }
     // Never two in one place (#4784 768: two spiders at the same spot, one inside the other): those that overlap move
     // apart, by the room's own step so not into a wall.
-    const up = this.live.filter((n) => !n.dead && !n.def.flies);
+    const up = this.live.filter((n) => !n.dead && !n.def.flies && !n.cl && !n.fl);
     for (let i = 0; i < up.length; i++) for (let j = i + 1; j < up.length; j++) {
       const a = up[i], b = up[j], need = (num(a.def.footprint_m, 0.6) + num(b.def.footprint_m, 0.6)) * 0.35;
       let dx = b.holder.position.x - a.holder.position.x, dz = b.holder.position.z - a.holder.position.z; const d = Math.hypot(dx, dz);
@@ -378,6 +384,122 @@ export class Npcs {
       }
     }
   }
+  // ---- crawling on things (#4784 773: "upgrade the spiders so they can climb up the trees or anything vertically").
+  // An enemy whose npc.json has a `climb` clip goes up what bars its way: on a surface its +Y is the surface's normal
+  // and +Z the way it crawls, the surface its y = 0 (the store's rule, #3910 9348), moved at speed_mps.climb so its
+  // feet do not slide. Up a wall or a bank to the top of it and on; round a trunk to his side, then off it; under
+  // something, it drops on him. `hang` while it clings still, `drop` as it lets go.
+  climbs(n) { return !n.def.flies && !!this.h.cast && !!this.clipFor(n, 'climb'); }
+
+  grab(n, atW, stepW, size, sc) {
+    const dir = stepW.clone().setY(0);
+    if (dir.lengthSq() < 1e-10) return false;
+    dir.normalize();
+    for (const y of [size.heights[1], 0.15, size.heights[0]]) {
+      const h = this.h.cast(atW.clone().setY(atW.y + y * sc), dir, (size.half + 0.7) * sc);
+      if (!h || h.normal.y > 0.6) continue;
+      n.cl = { pos: h.point.clone(), N: h.normal.clone(), dir: new THREE.Vector3(0, 1, 0), y0: atW.y, t: 0, hang: 0, mark: h.point.clone(), markT: 0, on: h.name };
+      n.state = 'climb'; n.via = null; n.plan = null; n.stuck = 0; n.climbed = (n.climbed || 0) + 1;
+      this.h.report('npc_climb', `${n.def.id}: up ${h.name || 'what bars it'}`);
+      return true;
+    }
+    // Nothing before it, and no floor: a ledge. Off it, where there is ground below.
+    const g = this.h.cast(atW.clone().addScaledVector(dir, (size.half + 0.5) * sc).setY(atW.y + 0.3 * sc), new THREE.Vector3(0, -1, 0), 40 * sc);
+    if (g && atW.y - g.point.y > 0.5 * sc) {
+      n.fl = { v: dir.multiplyScalar(1.5 * sc).setY(0.8 * sc), t: 0 }; n.state = 'fall'; n.via = null; n.plan = null; n.stuck = 0;
+      this.play(n, 'drop', true);
+      this.h.report('npc_climb', `${n.def.id}: off a ledge, ${((atW.y - g.point.y) / sc).toFixed(1)} m down`);
+      return true;
+    }
+    return false;
+  }
+
+  // Its holder on the surface, eased there.
+  cling(n, w, inv, dt) {
+    const c = n.cl, H = n.holder, y = c.N, z = c.dir.clone().addScaledVector(y, -c.dir.dot(y));
+    if (z.lengthSq() < 1e-6) z.set(0, 1, 0).addScaledVector(y, -y.y);
+    if (z.lengthSq() < 1e-6) z.set(1, 0, 0).addScaledVector(y, -y.x);
+    z.normalize();
+    const q = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(new THREE.Vector3().crossVectors(y, z), y, z));
+    q.premultiply(w.getWorldQuaternion(new THREE.Quaternion()).invert());
+    H.quaternion.slerp(q, 1 - Math.exp(-10 * dt));
+    H.position.lerp(c.pos.clone().applyMatrix4(inv), 1 - Math.exp(-14 * dt));
+  }
+
+  // On its feet at a place (world), facing him.
+  stand(n, w, inv, at, head) {
+    const H = n.holder, p = at.clone().applyMatrix4(inv), me = head.clone().applyMatrix4(inv);
+    H.position.copy(p); H.rotation.set(0, Math.atan2(me.x - p.x, me.z - p.z), 0);
+    n.cl = null; n.fl = null; n.stuck = 0; n.gauge = null; n.gaugeT = 0; n.stalled = false; n.via = null;
+    if (!n.dead) { n.state = 'idle'; this.play(n, 'idle'); }
+  }
+
+  letGo(n, head, sc, why) {
+    const c = n.cl, at = n.holder.getWorldPosition(new THREE.Vector3());
+    const to = head.clone().sub(at).setY(0); if (to.lengthSq() > 1e-6) to.normalize();
+    n.fl = { v: to.multiplyScalar(1.6 * sc).addScaledVector(c.N.clone().setY(0), 0.8 * sc).setY(1.0 * sc), t: 0 };
+    n.cl = null; n.state = 'fall'; n.drops = (n.drops || 0) + 1;
+    this.play(n, 'drop', true);
+    this.h.report('npc_climb', `${n.def.id}: lets go ${((c.pos.y - c.y0) / sc).toFixed(1)} m up (${why})`);
+  }
+
+  climbTick(n, dt, w, inv, head, sc) {
+    const c = n.cl, N = c.N, chest = head.clone().setY(head.y - 0.5 * sc);
+    c.t += dt;
+    if (c.hang > 0) {
+      c.hang -= dt; if (!this.play(n, 'hang')) this.play(n, 'idle');
+      this.cling(n, w, inv, dt);
+      if (c.hang <= 0) this.letGo(n, head, sc, c.why);
+      return;
+    }
+    const toO = chest.sub(c.pos), far = toO.length() || 1, high = (c.pos.y - c.y0) / sc;
+    const hold = (s, why, wait = 0) => { c.hang = s; c.why = why; if (wait) n.noClimb = this.clock + wait; };
+    // Nothing between it and him any more (round the trunk, or over him): off it.
+    if (c.t > 0.6 && toO.dot(N) / far > 0.3) return hold(high > 0.5 ? 0.5 : 0.01, 'he is on its side of it');
+    if (high > 14 || c.t > 45) return hold(1.2, 'as high as it goes', 8);
+    // Getting nowhere on it: off, and a way round instead for a while.
+    c.markT += dt;
+    if (c.markT > 2) { const moved = c.pos.distanceTo(c.mark); c.mark.copy(c.pos); c.markT = 0; if (moved < 0.15 * sc) return hold(0.6, 'no way on', 8); }
+    // The way: up the surface, and across it toward him. On the underside of something, across it only.
+    const tu = new THREE.Vector3(0, 1, 0).addScaledVector(N, -N.y), lat = toO.clone().addScaledVector(N, -toO.dot(N));
+    let d;
+    if (tu.lengthSq() < 0.05) d = lat;
+    else { tu.normalize(); lat.addScaledVector(tu, -lat.dot(tu)); if (lat.lengthSq() > 1e-6) lat.normalize(); d = tu.addScaledVector(lat, 0.6); }
+    if (d.lengthSq() < 1e-6) return hold(0.8, 'nowhere to go on it');
+    d.normalize(); c.dir = d;
+    this.play(n, 'climb');
+    const len = num(n.def.speed_mps?.climb, 0.45) * dt * sc, next = c.pos.clone().addScaledVector(d, len);
+    // Something in its way up there (a branch, an overhang): onto that. Else the surface under its next step; else
+    // over the edge it came to: the top of the thing, or round its corner.
+    const h = this.h.cast(c.pos.clone().addScaledVector(N, 0.12 * sc), d, 0.3 * sc + len)
+      || this.h.cast(next.clone().addScaledVector(N, 0.35 * sc), N.clone().negate(), 0.8 * sc)
+      || this.h.cast(next.clone().addScaledVector(N, -0.12 * sc).addScaledVector(d, 0.35 * sc), d.clone().negate(), 0.9 * sc);
+    if (!h) return hold(0.8, 'the end of it');
+    if (h.normal.y > 0.6) {
+      this.h.report('npc_climb', `${n.def.id}: onto the top, ${((h.point.y - c.y0) / sc).toFixed(1)} m up`);
+      n.tops = (n.tops || 0) + 1;
+      return this.stand(n, w, inv, h.point, head);
+    }
+    c.pos.copy(h.point); N.lerp(h.normal, 0.5).normalize();
+    this.cling(n, w, inv, dt);
+  }
+
+  // Off a surface: it falls, comes upright, and lands on what is below it.
+  fallTick(n, dt, w, inv, head, sc) {
+    const f = n.fl, H = n.holder, at = H.getWorldPosition(new THREE.Vector3());
+    f.t += dt; f.v.y -= 9.8 * sc * dt;
+    const step = f.v.clone().multiplyScalar(dt), side = new THREE.Vector3(step.x, 0, step.z), sl = side.length();
+    if (sl > 1e-6 && this.h.cast(at.clone().setY(at.y + 0.25 * sc), side, sl + 0.35 * sc)) { f.v.x = f.v.z = 0; step.x = step.z = 0; }
+    if (step.y < 0) {
+      const g = this.h.cast(at.clone().add(new THREE.Vector3(step.x, 0.3 * sc, step.z)), new THREE.Vector3(0, -1, 0), 0.32 * sc - step.y);
+      if (g) { this.h.report('npc_climb', `${n.def.id}: down${n.dead ? ', dead' : ''}`); return this.stand(n, w, inv, g.point, head); }
+    }
+    if (f.t > 8) return this.stand(n, w, inv, n.from.clone().applyMatrix4(w.matrixWorld), head);   // nothing under it: back where it came in
+    const me = head.clone().applyMatrix4(inv), p = at.add(step).applyMatrix4(inv);
+    H.position.copy(p);
+    H.quaternion.slerp(new THREE.Quaternion().setFromEuler(new THREE.Euler(0, Math.atan2(me.x - p.x, me.z - p.z), 0)), 1 - Math.exp(-8 * dt));
+  }
+
 
   hurt(damage, n) {
     if (this.health <= 0) return;
@@ -396,6 +518,6 @@ export class Npcs {
   }
 
   view() {
-    return { live: this.live.map((n) => ({ id: n.def.id, state: n.state, swings: n.swings || 0, attacks: n.attacks || 0, clipT: +(n.act?.time || 0).toFixed(2), dur: +(n.act?.getClip().duration || 0).toFixed(2), stuck: +(n.stuck || 0).toFixed(2), cool: +(n.cool || 0).toFixed(2), hp: +n.hp.toFixed(2), dead: !!n.dead, at: n.holder.position.toArray().map((x) => +x.toFixed(2)), from: n.from.toArray().map((x) => +x.toFixed(2)), lift: +n.body.position.y.toFixed(2), boxes: n.hit.map((b) => { const v = b.o.getWorldPosition(new THREE.Vector3()); if (b.up) v.y += b.up; return v.toArray(); }) })), health: this.health, kills: this.kills, attack: this.attack ? { wave: this.attack.wave, made: this.attack.made } : null };
+    return { live: this.live.map((n) => ({ id: n.def.id, state: n.state, clip: n.actName, climbed: n.climbed || 0, drops: n.drops || 0, tops: n.tops || 0, on: n.cl?.on ?? null, up: new THREE.Vector3(0, 1, 0).applyQuaternion(n.holder.quaternion).toArray().map((v) => +v.toFixed(2)), swings: n.swings || 0, attacks: n.attacks || 0, clipT: +(n.act?.time || 0).toFixed(2), dur: +(n.act?.getClip().duration || 0).toFixed(2), stuck: +(n.stuck || 0).toFixed(2), cool: +(n.cool || 0).toFixed(2), hp: +n.hp.toFixed(2), dead: !!n.dead, at: n.holder.position.toArray().map((x) => +x.toFixed(2)), from: n.from.toArray().map((x) => +x.toFixed(2)), lift: +n.body.position.y.toFixed(2), boxes: n.hit.map((b) => { const v = b.o.getWorldPosition(new THREE.Vector3()); if (b.up) v.y += b.up; return v.toArray(); }) })), health: this.health, kills: this.kills, attack: this.attack ? { wave: this.attack.wave, made: this.attack.made } : null };
   }
 }
