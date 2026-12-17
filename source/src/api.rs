@@ -1073,6 +1073,17 @@ fn handle(app: &App, req: tiny_http::Request) {
                 None => err(req, 404, "this set has no sound"),
             }
         }
+        ("GET", p) if p.starts_with("/api/sets/") && p.contains("/sound-at/") => {
+            let (n, i) = p.trim_start_matches("/api/sets/").split_once("/sound-at/").unwrap_or(("", ""));
+            match i.parse::<usize>().ok().and_then(|i| store::placed_sound_file(&app.data, n, i)).and_then(|p| std::fs::File::open(&p).ok().map(|f| (p, f))) {
+                Some((p, f)) => {
+                    let ct = match p.extension().and_then(|e| e.to_str()) { Some("ogg") => "audio/ogg", Some("mp3") => "audio/mpeg", Some("m4a") => "audio/mp4", _ => "audio/wav" };
+                    let r = with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", ct)).with_header(h("Cache-Control", versioned(&req)));
+                    let _ = req.respond(r);
+                }
+                None => err(req, 404, "this set has no such sound"),
+            }
+        }
         ("GET", p) if p.starts_with("/api/sets/") && p.contains("/sound/") => {
             let (n, key) = p.trim_start_matches("/api/sets/").split_once("/sound/").unwrap_or(("", ""));
             match store::set_sound_file(&app.data, n, key).and_then(|p| std::fs::File::open(&p).ok().map(|f| (p, f))) {

@@ -722,7 +722,7 @@ fn set_id(id: &str) -> Option<&str> {
 
 /// The files of a zip whose entries are stored, not compressed (the store's own zips): (name, bytes).
 fn stored_zip(d: &[u8]) -> Result<Vec<(String, &[u8])>, String> {
-    stored_zip_max(d, 8)
+    stored_zip_max(d, 28)
 }
 
 /// A stored zip of at most `max` files (a set's is 8; an npc pack's is pack.json and two files per enemy, #3910 9053).
@@ -734,7 +734,7 @@ fn stored_zip_max(d: &[u8], max: usize) -> Result<Vec<(String, &[u8])>, String> 
     let end = (from..d.len().saturating_sub(21)).rev().find(|&o| d[o..].starts_with(b"PK\x05\x06")).ok_or_else(bad)?;
     let (count, mut at) = (u16at(end + 10).ok_or_else(bad)?, u32at(end + 16).ok_or_else(bad)?);
     if count > max {
-        return Err(if max == 8 { "a set's zip holds set.json, its media file, its sound and at most 4 shaders".into() } else { format!("a zip of at most {max} files") });
+        return Err(if max == 28 { "a set's zip holds set.json, its media file, its sounds and shaders: at most 28 files".into() } else { format!("a zip of at most {max} files") });
     }
     let mut out = Vec::new();
     for _ in 0..count {
@@ -990,6 +990,7 @@ pub fn receive_set(dir: &std::path::Path, body: &mut dyn Read) -> Result<serde_j
     // Its sound, checked before anything is written: a refused one leaves what is there alone.
     let amb = ambience_in(&v, &files)?;
     let sounds = sounds_in(&v, &files)?;
+    let placed = placed_sounds_in(&v, &files)?;
     let shaders = shaders_in(&v, &files)?;
     let states = states_in(&v, &files)?;
     let mut v = v;
@@ -1004,6 +1005,17 @@ pub fn receive_set(dir: &std::path::Path, body: &mut dyn Read) -> Result<serde_j
             if files.iter().any(|(n, _)| *n == file) {
                 if let Some((stored, _)) = it.next() {
                     x["stored"] = serde_json::json!(stored);
+                }
+            }
+        }
+    }
+    // Sounds at places: each entry keeps the name its file is stored under; one the zip lacked has none and is silent.
+    if let Some(list) = v["sounds"].as_array_mut() {
+        for (i, x) in list.iter_mut().enumerate() {
+            if let Some(o) = x.as_object_mut() {
+                o.remove("stored");  // only this server names where it keeps a file
+                if let Some((_, n, _)) = placed.iter().find(|p| p.0 == i) {
+                    o.insert("stored".into(), serde_json::json!(n));
                 }
             }
         }
@@ -1041,13 +1053,16 @@ pub fn receive_set(dir: &std::path::Path, body: &mut dyn Read) -> Result<serde_j
     for (_, sname, bytes) in &sounds {
         put(sname, bytes)?;
     }
+    for (_, sname, bytes) in &placed {
+        put(sname, bytes)?;
+    }
     if let Some((sname, bytes)) = &states {
         put(sname, bytes)?;
     }
     put("set.json", &serde_json::to_vec(&v).unwrap_or_default())?;
     for f in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
         let n = f.file_name().to_string_lossy().to_string();
-        if n != "set.json" && n != name && amb.as_ref().map(|a| a.0.as_str()) != Some(n.as_str()) && !shaders.iter().any(|x| x.0 == n) && !sounds.iter().any(|x| x.1 == n) && states.as_ref().map(|a| a.0.as_str()) != Some(n.as_str()) {
+        if n != "set.json" && n != name && amb.as_ref().map(|a| a.0.as_str()) != Some(n.as_str()) && !shaders.iter().any(|x| x.0 == n) && !sounds.iter().any(|x| x.1 == n) && !placed.iter().any(|x| x.1 == n) && states.as_ref().map(|a| a.0.as_str()) != Some(n.as_str()) {
             let _ = std::fs::remove_file(f.path());
         }
     }
@@ -1121,6 +1136,59 @@ fn sounds_in(v: &serde_json::Value, files: &[(String, &[u8])]) -> Result<Vec<(St
         out.push((k.clone(), format!("sound-{k}.{ext}"), bytes.to_vec()));
     }
     Ok(out)
+}
+
+/// A room's sounds at places (BnB #3910 9338): `sounds: [{id, node | position: [x, y, z], file, sha256?, volume 0-1,
+/// radius_m 1-200}]`, 1 to 16, each a seamless loop in the zip of at most 2 MB, heard from its place and fading to
+/// nothing at radius_m. (index, stored name, bytes) for each whose file is in the zip; several may share one file.
+fn placed_sounds_in(v: &serde_json::Value, files: &[(String, &[u8])]) -> Result<Vec<(usize, String, Vec<u8>)>, String> {
+    let s = &v["sounds"];
+    if s.is_null() {
+        return Ok(Vec::new());
+    }
+    let list = s.as_array().filter(|a| !a.is_empty() && a.len() <= 16).ok_or("set.json: sounds is a list of 1 to 16 {id, node or position, file, volume, radius_m}")?;
+    let mut out = Vec::new();
+    for (i, x) in list.iter().enumerate() {
+        let id = x["id"].as_str().unwrap_or("");
+        if id.is_empty() || id.len() > 32 || !id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_') {
+            return Err("set.json: a sound's id is 1 to 32 of a-z, 0-9, - and _".into());
+        }
+        let node = x["node"].as_str().filter(|n| !n.is_empty() && n.len() <= 128);
+        let at = x["position"].as_array().filter(|p| p.len() == 3 && p.iter().all(|c| c.as_f64().is_some_and(|f| f.abs() <= 5000.0)));
+        if node.is_some() == at.is_some() {
+            return Err(format!("set.json: sound {id} has one of node (a name) or position ([x, y, z])"));
+        }
+        if x.get("volume").is_some_and(|x| !x.as_f64().is_some_and(|f| (0.0..=1.0).contains(&f))) {
+            return Err(format!("set.json: sound {id}: volume is 0 to 1"));
+        }
+        if !x["radius_m"].as_f64().is_some_and(|f| (1.0..=200.0).contains(&f)) {
+            return Err(format!("set.json: sound {id}: radius_m is 1 to 200"));
+        }
+        let file = x["file"].as_str().ok_or(format!("set.json: sound {id} names its file"))?;
+        let Some(bytes) = files.iter().find(|(n, _)| n == file && n != "set.json").map(|f| f.1) else { continue };
+        if bytes.len() > 2 * 1024 * 1024 {
+            return Err(format!("the sound {id} is over 2 MB"));
+        }
+        use sha2::{Digest, Sha256};
+        let sha: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+        if x["sha256"].as_str().is_some_and(|w| !w.eq_ignore_ascii_case(&sha)) {
+            return Err(format!("the sound {id} is not the file set.json names (its sha256 differs)"));
+        }
+        let ext = sound_ext(bytes).ok_or(format!("the sound {id} is an OGG, MP3, M4A or WAV sound"))?;
+        out.push((i, format!("place-{}.{ext}", &sha[..16]), bytes.to_vec()));
+    }
+    Ok(out)
+}
+
+/// One of a room's sounds at places, by its place in the list.
+pub fn placed_sound_file(dir: &std::path::Path, id: &str, i: usize) -> Option<PathBuf> {
+    let v = set_json(dir, id)?;
+    let n = v["sounds"].as_array()?.get(i)?["stored"].as_str()?.to_string();
+    if !n.starts_with("place-") || n.contains('/') || n.contains("..") {
+        return None;
+    }
+    let p = dir.join("sets").join(set_id(id)?).join(n);
+    p.is_file().then_some(p)
 }
 
 /// One of a room's game sounds, by its key.

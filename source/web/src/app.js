@@ -19,6 +19,7 @@ import { VR, floorAt, standAt, lookOf, forgetStops } from './vr.js';
 import { routeOn } from './paths.js';
 import { Planner } from './nav.js';
 import { Radar } from './radar.js';
+import { PlacedSounds } from './placesound.js';
 import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { faceShot } from './face.js';
 import { nebulaSky } from './nebula.js';
@@ -4131,8 +4132,19 @@ function handIndex(side) {
 }
 let watchTouch = false;
 let watchEnv = null;
+// A room's sounds at their places (set.json sounds): at the room sound's own level and mute.
+const placed = new PlacedSounds();
+function placedTick() {
+  if (RENDER) return;
+  placed.room(stageSet.doc?.sounds?.length ? stageSet.doc : null, stageSet.group, stageSet.world);
+  if (!placed.list.length) return;
+  const cam = renderer.xr.isPresenting ? renderer.xr.getCamera() : camera;
+  placed.update(new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld), new THREE.Vector3(1, 0, 0).transformDirection(cam.matrixWorld), ambMute ? 0 : ambVol * (ambDuck ? 0.5 : 1));
+}
+window.__placedSounds = () => placed.view();
 function stepWatch(dt) {
   npcMarksTick();
+  placedTick();
   radarTick(dt || 0);
   miniTick(dt || 0);
   if (!renderer.xr.isPresenting) { watch.hide(); if (vr?.wpanel) vr.wpanel.visible = false; return; }
