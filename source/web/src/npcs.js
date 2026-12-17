@@ -125,13 +125,23 @@ export class Npcs {
   }
 
   // An explosion: every NPC within rad takes a hit, more the nearer.
-  blast(at, rad, weapon) {
+  // falloff: the store's [{distance_m, multiplier}], straight lines between its points; without one, even to the edge.
+  blast(at, rad, weapon, falloff = null) {
+    const pts = Array.isArray(falloff) ? falloff.map((p) => [+p?.distance_m, +p?.multiplier]).filter((p) => p.every(Number.isFinite)).sort((a, b) => a[0] - b[0]) : [];
+    const by = (d) => {
+      if (pts.length < 2) return 1 + (1 - d / rad);
+      if (d <= pts[0][0]) return 2 * pts[0][1];
+      for (let i = 1; i < pts.length; i++) if (d <= pts[i][0]) { const [a, b] = [pts[i - 1], pts[i]]; return 2 * (a[1] + (b[1] - a[1]) * (d - a[0]) / Math.max(1e-6, b[0] - a[0])); }
+      return 0;
+    };
+    this.lastBlast = [];
     const c = new THREE.Vector3();
     for (const n of this.live) {
       if (n.dead) continue;
       n.holder.getWorldPosition(c);
       const d = c.distanceTo(at);
-      if (d < rad) this.damage(n, weapon, 1 + (1 - d / rad), c.clone().sub(at).setY(0).normalize());
+      const m = d < rad ? by(d) : 0;
+      if (m > 0) { this.lastBlast.push({ d: +d.toFixed(2), mult: +m.toFixed(3) }); this.damage(n, weapon, m, c.clone().sub(at).setY(0).normalize()); }
     }
   }
 

@@ -106,7 +106,7 @@ export class WeaponFx {
       this.models.set(key, !here ? Promise.resolve(null) : fetch(`/api/props/${encodeURIComponent(prop)}/fx?file=${encodeURIComponent(sha)}`)
         .then((r) => { if (!r.ok) throw new Error(`the server answered ${r.status}`); return r.arrayBuffer(); })
         .then((b) => new GLTFLoader().parseAsync(b, ''))
-        .then((g) => { g.scene.traverse((o) => { o.userData.fx = true; if (o.material) { for (const m of [].concat(o.material)) { m.depthWrite = false; m.transparent = true; } } }); return g.scene; })
+        .then((g) => { this.loaded = (this.loaded || 0) + 1; g.scene.traverse((o) => { o.userData.fx = true; if (o.material) { for (const m of [].concat(o.material)) { m.depthWrite = false; m.transparent = true; } } }); return g.scene; })
         .catch((e) => { this.h.report?.('weapon_fx', `${prop} ${sha.slice(0, 8)}: ${e.message}`); return null; }));
     }
     return this.models.get(key);
@@ -389,7 +389,7 @@ export class WeaponFx {
       this.live.push({ obj: sm, t: 0, life: 1.5 + Math.random(), v: new THREE.Vector3(0, 0.6 + Math.random(), 0), grow: 2.5, fade: true });
     }
     this.h.items.play(wd.prop, [e.sound_action || 'explosion', 'impact_stone']);
-    this.h.onExplode?.(at, rad, tok);
+    this.h.onExplode?.(at, rad, tok, e);
   }
 
   backblast(wd, b) {
@@ -595,6 +595,6 @@ export class WeaponFx {
 
   snapshot() {
     return { shots: this.shots, tracers: this.tracers, impacts: this.impacts.slice(-10), decals: this.decals.length, casings: this.casings.length,
-      live: this.live.length, explosions: this.explosions, flames: this.flames, firing: this.firing.size, lastShot: this.lastShot || null, kicks: this.kicks || 0, kickPeak: +(this.kickPeak || 0).toFixed(4) };
+      live: this.live.length, explosions: this.explosions, models: this.loaded || 0, flames: this.flames, firing: this.firing.size, lastShot: this.lastShot || null, kicks: this.kicks || 0, kickPeak: +(this.kickPeak || 0).toFixed(4) };
   }
 }

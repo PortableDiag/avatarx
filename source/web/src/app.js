@@ -640,6 +640,7 @@ function npcFree(from, dir, far) {
   return hit.distance;
 }
 window.__npcs = () => npcs.view();
+window.__npcsObj = npcs;
 window.__npcClear = () => npcs.clear();
 window.__npcHurtOwner = (d) => npcs.hurt(d, null);
 window.__npcSpawn = (id, ahead = 6) => npcSpawnAhead(id, ahead).then((n) => !!n);
@@ -3267,7 +3268,8 @@ window.__lastClipFire = () => lastClipFire;
 setInterval(() => { const now = performance.now(); for (const [o, until] of clipFlames) if (now > until || !o.parent) { clipFlames.delete(o); if (npcFight?.holding !== o) wfx.trigger(o, false); } }, 100);
 window.__clipFlames = () => clipFlames.size;
 wfx.h.onShot = (o, wd, at, dir) => (wd.w.projectile?.kind !== 'rocket' && npcShot(o, wd, at, dir), game.on && !game.agentFiring && gameSerial(wd) ? game.shot(gameSerial(wd), at, dir, { ray: wd.w.projectile?.kind !== 'rocket', agent: onAgent(o) }) : null);
-wfx.h.onExplode = (at, rad, tok) => { npcs.blast(at, rad, 'rpg grenade'); if (tok) game.blast(tok, at, rad); };
+// The fireball is fx.radius_m; the hurt reaches blast_radius_m, by the store's falloff where it gives one (#3910 9307).
+wfx.h.onExplode = (at, rad, tok, e) => { npcs.blast(at, Math.max(rad, +e?.blast_radius_m || 0), 'rpg grenade', e?.falloff); if (tok) game.blast(tok, at, rad); };
 // A short made sound where the store sends none for it yet (a grenade's pin, its spoon, its blast).
 function madeSound(kind) {
   const out = sound.sfx(), ctx = sound.ctx;
@@ -3297,7 +3299,7 @@ const grenades = new Grenades({
   sound: (kind, at, name) => { if (!itemSounds.play(name, grenadeSounds[kind])) madeSound(kind); },
   explode: (at, rad, block, node, name) => {
     const had = itemSounds.play(name, grenadeSounds.boom);
-    wfx.explode({ w: { explosive: { ...(block || {}), blast_radius_m: rad, sound_action: had ? '-' : block?.sound_action } }, prop: name, root: node }, at);
+    wfx.explode({ w: { explosive: { ...(block || {}), blast_radius_m: rad, sound_action: had ? '-' : block?.sound_action } }, prop: name, item: itemSounds.itemOf(name) || {}, root: node }, at);
     if (!had && !itemSounds.itemOf?.(name)?.sounds?.[block?.sound_action || 'explosion']?.length) madeSound('boom');
     hands.gone(node);
   },
