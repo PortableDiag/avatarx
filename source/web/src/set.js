@@ -336,6 +336,8 @@ export class StageSet {
     if (!wanted()) { this.drop(group); dropShaders(shaders); return false; }
     if (old) this.clear();
     Object.assign(this, { doc, group, hide, loops, shaders, shaderNotes, turnNodes, t: 0, mark, shadow, limits: doc.camera[mark.id], solid: null, world, turn, floor, raise });
+    // The ray index, once the room is up and drawn (a big room's takes a moment: not in the frame it appears in).
+    setTimeout(() => { if (this.doc === doc) try { this.index(); } catch { /* left to the first step */ } }, 400);
     this.pageLights.forEach((l, i) => { l.intensity = lights.length ? 0 : this.usual[i]; });
     this.scene.add(group);
     return true;
@@ -608,10 +610,47 @@ export class StageSet {
     controls.maxPolarAngle = Math.max(controls.minPolarAngle + 0.01, Math.min(Math.PI * 0.62, polar(lo)));
   }
 
+  /** The room's pieces indexed for rays (a tree over each piece's triangles) and boxed for steps. Built when the room
+   *  has come up, not at the first step: until someone walked, every ray (the Move ring each frame, a spawn pick,
+   *  the binoculars' range) went through every triangle, 89 ms a ray in the Deep Dark Woods' 513,825 (#3910 9331:
+   *  "it's laggy"); 1.5 ms in a small room. */
+  /** Leaves are walked through: a cut-out card (alphaTest) of a plant, by its material's or its node's name. Sapling
+   *  boughs were walls (#4784 768: enemies that came in among saplings never took a step, and "are they still here?");
+   *  a cut-out that is not a plant (a chain-link fence, a grille) still stops. */
+  leafy(h) {
+    const m = [].concat(h.object.material)[h.face?.materialIndex || 0];
+    if (!m || !(m.alphaTest > 0)) return false;
+    this.leafMemo ||= new WeakMap();
+    let memo = this.leafMemo.get(h.object); if (!memo) this.leafMemo.set(h.object, memo = new Map());
+    if (!memo.has(m)) {
+      const re = /leaf|leaves|bough|foliage|frond|fern|grass|bush|shrub|sapling|plant|ivy|vine|weed|flower|canopy|needle|twig|reed|moss|branch|hedge|crop|corn|wheat|tree/i;
+      let yes = re.test(m.name || '');
+      for (let q = h.object; q && q !== this.group && !yes; q = q.parent) yes = re.test(q.name || '');
+      memo.set(m, yes);
+    }
+    return memo.get(m);
+  }
+
+  index() {
+    if (!this.group || this.solid || this.doc?.kind === 'equirect') return;
+    this.solid = [];
+    this.group.traverse((o) => { if (o.isMesh && o !== this.shadow && !o.userData.beam) this.solid.push(o); });
+    for (const o of this.solid) if (!o.isSkinnedMesh && !o.geometry.boundsTree && o.geometry.index !== undefined) try { o.geometry.computeBoundsTree(); } catch { /* left to the plain cast */ }
+    // Each surface's box in the room's own frame (the room moves round the body, its pieces do not move in it): a
+    // step only looks at the pieces near it. Every piece cast at every step set six enemies in attack mode at 8%
+    // idle in Pripyat Courtyard (#4784 647: "when you turn on attack mode it gets really laggy").
+    this.world.updateMatrixWorld(true);
+    const inv = this.world.matrixWorld.clone().invert();
+    this.solidBox = this.solid.map((o) => { try { return new THREE.Box3().setFromObject(o).applyMatrix4(inv).expandByScalar(0.5); } catch { return null; } });
+  }
+
   /** In VR: how far a step from `at` (the head) along `step` may go, kept off the walls and inside the set; `feet` is
    *  the height you stand at. The step's y is the climb to the floor there: a stair's next tread, a ramp, the
    *  storey you walk onto (#4784 508: a stair could not be climbed). */
-  walk(at, step, feet = 0) {
+  // body: { half, heights } for something wider or lower than a person (an enemy: #4784 767, "the NPCs are able to
+  // clip through pretty much everything": a 1.2 m spider was tested as a 0.4 m person at chest height).
+  walk(at, step, feet = 0, plan = false, body = null) {   // plan: a question, not a step (nav.js): no sliding, and the true height there
+    const half = body?.half ?? 0.2, heights = body?.heights ?? [1.35, 0.9];
     if (!this.group || step.lengthSq() < 1e-10) return step;
     const out = step.clone();
     if (this.doc.kind === 'equirect') {
@@ -621,22 +660,12 @@ export class StageSet {
       if (d > far && d > Math.hypot(at.x, at.z)) out.set(0, 0, 0);
       return out;
     }
-    if (!this.solid) {
-      this.solid = [];
-      this.group.traverse((o) => { if (o.isMesh && o !== this.shadow && !o.userData.beam) this.solid.push(o); });
-      for (const o of this.solid) if (!o.isSkinnedMesh && !o.geometry.boundsTree && o.geometry.index !== undefined) try { o.geometry.computeBoundsTree(); } catch { /* left to the plain cast */ }
-      // Each surface's box in the room's own frame (the room moves round the body, its pieces do not move in it): a
-      // step only looks at the pieces near it. Every piece cast at every step set six enemies in attack mode at 8%
-      // idle in Pripyat Courtyard (#4784 647: "when you turn on attack mode it gets really laggy").
-      this.world.updateMatrixWorld(true);
-      const inv = this.world.matrixWorld.clone().invert();
-      this.solidBox = this.solid.map((o) => { try { return new THREE.Box3().setFromObject(o).applyMatrix4(inv).expandByScalar(0.5); } catch { return null; } });
-    }
+    this.index();
     // The room's own surfaces only: an enemy walking in it (npcs put in the room's frame), a body or anything skinned is
     // not a wall. A cast at a skinned mesh poses every vertex on the CPU (#4784 640: one frog walking took the page to
     // 10 fps), and an enemy's own body blocked its own way (#4784 644: "it can't move towards us even though it's trying").
     const P = at.clone().applyMatrix4(this.world.matrixWorld.clone().invert());
-    const R = (2.2 * step.length() + 1.8) / (this.world.getWorldScale(new THREE.Vector3()).x || 1);
+    const R = (2.2 * step.length() + 1.6 + half) / (this.world.getWorldScale(new THREE.Vector3()).x || 1);
     const shown = this.solid.filter((o, i) => {
       if (o.isSkinnedMesh) return false;
       const b = this.solidBox?.[i];
@@ -648,33 +677,35 @@ export class StageSet {
     const free = (v) => {
       const len = v.length();
       if (len < 1e-6) return true;
-      const dir = v.clone().normalize(), ray = new THREE.Raycaster(at.clone(), dir, 0, 2 * len + 0.3);
+      const dir = v.clone().normalize(), ray = new THREE.Raycaster(at.clone(), dir, 0, 2 * len + 0.1 + half);
       // A body, not a point: the middle and each shoulder, so the end of a wall is not slipped past.
       const across = new THREE.Vector3(-dir.z, 0, dir.x);
-      for (const side of [0, -0.2, 0.2]) for (const y of [1.35, 0.9]) {
+      for (const side of [0, -half, half]) for (const y of heights) {
         ray.ray.origin.copy(at).addScaledVector(across, side).setY(feet + y);
-        const h = ray.intersectObjects(shown, false)[0];
-        if (h) { hit = h; return false; }
+        const h = ray.intersectObjects(shown, false).find((q) => !this.leafy(q));
+        if (h) { hit = h; this.barred = h; return false; }
       }
       // And a floor to stand on there: never out through an open side.
       // (a little ahead: the head's place is a frame old).
       // A step up of up to 0.45 m (a stair's tread, a kerb) or down of 0.6 m is walked; more is a ledge.
       // Only a surface that faces up is floor (#4784 607): never a branch, a wire or the side of something.
-      const floorHit = (hits) => hits.find((q) => !q.face || q.face.normal.clone().transformDirection(q.object.matrixWorld).y > 0.6);
+      const floorHit = (hits) => hits.find((q) => (!q.face || q.face.normal.clone().transformDirection(q.object.matrixWorld).y > 0.6) && !this.leafy(q));
       const down = new THREE.Raycaster(at.clone().add(v).addScaledVector(v.clone().normalize(), 0.25).setY(feet + 0.45), new THREE.Vector3(0, -1, 0), 0, 1.05);
       const g = floorHit(down.intersectObjects(shown, false));
       // Under the step itself too (the probe looks a little ahead): the height to stand at now.
       const here = floorHit(new THREE.Raycaster(at.clone().add(v).setY(feet + 0.45), new THREE.Vector3(0, -1, 0), 0, 1.05).intersectObjects(shown, false));
       ground = here ? here.point.y : g ? g.point.y : null;
+      if (!g) this.barred = null;
       return !!g;
     };
     const climb = (v) => {
       if (ground == null) return v;
       const dy = ground - feet;
-      v.y = Math.abs(dy) < 0.04 ? dy : dy * 0.5;
+      v.y = plan || Math.abs(dy) < 0.04 ? dy : dy * 0.5;
       return v;
     };
     if (free(out)) return climb(out);
+    if (plan) return null;
     // Along the wall, when straight on is barred: along its own face, so a room turned to face you slides the same
     // (sliding along the world's axes crept into a turned wall a little each step, and then through it).
     const slides = [];
@@ -684,6 +715,47 @@ export class StageSet {
     }
     for (const slide of slides) if (slide.lengthSq() > 1e-10 && free(slide)) return climb(slide);
     return out.set(0, 0, 0);
+  }
+
+  /** "May I step from here to there", in the room's own frame, for finding a way (nav.js): (at {x, y, z}, dx, dz) ->
+   *  the height stood at after, or null. Asked in pieces of 12 cm or less: a log or a rock lower than the body's rays
+   *  is only seen by the floor under each piece, and a half-metre stride stepped clean over one the walker then met. */
+  stepper(body = null) {
+    const w = this.world, a = new THREE.Vector3(), d = new THREE.Vector3();
+    return (at, dx, dz) => {
+      const n = Math.max(1, Math.ceil(Math.hypot(dx, dz) / 0.125)), sc = w.getWorldScale(d).x || 1;
+      let y = at.y;
+      for (let i = 0; i < n; i++) {
+        w.localToWorld(a.set(at.x + dx * i / n, y, at.z + dz * i / n));
+        const len = Math.hypot(dx, dz) / n * sc;
+        const out = this.walk(a, d.set(dx, 0, dz).transformDirection(w.matrixWorld).multiplyScalar(len), a.y, true, body);
+        if (!out) return null;
+        y += out.y / sc;
+      }
+      return y;
+    };
+  }
+
+  /** Is the air clear for a step (something that flies): rays at these heights over `at`, the body's width. */
+  clearAir(at, step, heights, half = 0.3) {
+    if (!this.group || this.doc.kind === 'equirect') return true;
+    this.index();
+    const len = step.length();
+    if (len < 1e-6) return true;
+    const dir = step.clone().normalize(), across = new THREE.Vector3(-dir.z, 0, dir.x), ray = new THREE.Raycaster(at.clone(), dir, 0, 2 * len + 0.2 + half);
+    const P = at.clone().applyMatrix4(this.world.matrixWorld.clone().invert()), R = (2.2 * len + 4 + half) / (this.world.getWorldScale(new THREE.Vector3()).x || 1);
+    const shown = this.solid.filter((o, i) => {
+      if (o.isSkinnedMesh) return false;
+      const b = this.solidBox?.[i];
+      if (b && !b.isEmpty() && b.distanceToPoint(P) > R) return false;
+      for (let q = o; q; q = q.parent) if (!q.visible || q.userData?.npc) return false;
+      return true;
+    });
+    for (const side of [0, -half, half]) for (const y of heights) {
+      ray.ray.origin.copy(at).addScaledVector(across, side).setY(at.y + y);
+      if (ray.intersectObjects(shown, false).some((q) => !this.leafy(q))) return false;
+    }
+    return true;
   }
 
   /** Where somebody coming in by VR stands: in front of the avatar, as near as the set's camera may be, never past it. */

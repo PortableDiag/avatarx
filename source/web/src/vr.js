@@ -201,6 +201,17 @@ export class VR {
     this.wbase = bc.getContext('2d');
     this.wbaseTex = new THREE.CanvasTexture(bc); this.wbaseTex.colorSpace = THREE.SRGBColorSpace;
     this.wcards = new THREE.Group(); this.wpanel.add(this.wcards); this.wcardList = [];
+    // A tack at the menu's top right corner (#4784 766: "a pin button and icon, like a tack icon, on the top right of
+    // the floating main UI to be able to stick it in various places in the world"): on, the menu stays where it is in
+    // the room while he goes elsewhere; off, it is back over the watch.
+    const tack = document.createElement('canvas'); tack.width = tack.height = 128;
+    this.pinTex = new THREE.CanvasTexture(tack); this.pinTex.colorSpace = THREE.SRGBColorSpace;
+    this.pinBtn = new THREE.Mesh(new THREE.PlaneGeometry(0.04, 0.04), new THREE.MeshBasicMaterial({ map: this.pinTex, transparent: true, side: THREE.DoubleSide, depthTest: false }));
+    this.pinBtn.position.set(WPANEL_W / 2 - 0.02, WPANEL_W * WPY / WPX / 2 + 0.026, 0.004);
+    this.pinBtn.renderOrder = 7; this.pinBtn.userData.ui = true;
+    this.wpanel.add(this.pinBtn);
+    this.pinned = null; this.pinKey = { label: 'pin', fn: () => this.togglePin() };
+    this.drawPin();
     // The projection (the owner, 2026-12-07): a bigger screen the watch throws up over itself, a table to read and
     // press (the notifications); text sized to read at arm's length.
     const pc = document.createElement('canvas');
@@ -328,6 +339,7 @@ export class VR {
     if (this.picking) {
       const cb = this.picking, room = this.around?.(), hit = room && (this.pickFar ? standAt(room, this.raycaster) : floorAt(room, this.raycaster, this.rig.getWorldPosition(new THREE.Vector3()).y));
       this.picking = null; this.lastDrawn = '';
+      this.onNote?.('pick_ring', hit ? `picked ${hit.distance.toFixed(1)} m off on ${hit.object.name || hit.object.parent?.name || hit.object.type}` : 'picked: no place');
       cb(hit ? hit.point.clone() : null);
       return;
     }
@@ -409,6 +421,7 @@ export class VR {
       if (h?.uv) { const x = h.uv.x * WPX, y = (1 - h.uv.y) * WPY; return sd.buttons.find((b) => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) || { label: '', fn: () => {} }; }
     }
     if (this.wpanel.visible) {
+      if (this.raycaster.intersectObject(this.pinBtn, false).length) return this.pinKey;
       // A card standing off the plate first: it is nearer.
       const c = this.raycaster.intersectObjects(this.wcards.children, true)[0];
       if (c) { const b = this.wbuttons.find((x) => x.label === c.object.userData.label); if (b) return b; }
@@ -417,7 +430,16 @@ export class VR {
     }
     // The watch itself, from the other hand: a button like any other (it wins over a prop in that hand, and lights up
     // when the ray is on it), #4784 423.
-    if (this.watchTarget?.parent && this.wristAnchor && this.raycaster.intersectObject(this.watchTarget, false).length) {
+    // Generously: the ray on any part of the watch, or passing within 9 cm of its middle from within arm's reach.
+    // With Move on, a pull that just missed the 7 cm target went to the floor behind it, and he could not get to the
+    // watch to turn Move off (#4784 774: "the click goes through the watch and just moves me").
+    const onWatch = () => {
+      if (this.raycaster.intersectObject(this.watchTarget, false).length) return true;
+      if (this.watchRoot?.visible && this.raycaster.intersectObject(this.watchRoot, true).length) return true;
+      const c = this.watchTarget.getWorldPosition(new THREE.Vector3()), r = this.raycaster.ray, along = c.clone().sub(r.origin).dot(r.direction);
+      return along > 0 && along < 1.2 && r.distanceToPoint(c) < 0.09;
+    };
+    if (this.watchTarget?.parent && this.wristAnchor && onWatch()) {
       const own = this.wristAnchor.getWorldPosition(new THREE.Vector3()).distanceTo(this.raycaster.ray.origin) < 0.2;
       if (!own) return this.watchButton;
     }
@@ -799,6 +821,19 @@ export class VR {
     const hit = room && con && (move ? floorAt(room, this.rayFrom(con), feet, this.reach?.() || 15)
       : this.pickFar ? standAt(room, this.rayFrom(con)) : floorAt(room, this.rayFrom(con), feet));
     this.pickRing.visible = !!hit; this.pickRing.userData.mode = move ? 'move' : 'pick';
+    // What the ring is doing while he points, every 2 s, for a report of "it stops 20 feet off" (#4784 771) that the
+    // emulator does not show: how far it lies and on what, or what the ray met where there is no ring.
+    if (!move && room && con && performance.now() - (this.pickTold || 0) > 2000) {
+      this.pickTold = performance.now();
+      const ray = this.rayFrom(con), down = (-Math.asin(Math.max(-1, Math.min(1, ray.ray.direction.y))) * 180 / Math.PI).toFixed(1);
+      const nm = (o) => o.name || o.parent?.name || o.type;
+      if (hit) this.onNote?.('pick_ring', `ring ${hit.distance.toFixed(1)} m off on ${nm(hit.object)}, hand aimed ${down} deg down`);
+      else {
+        ray.far = 6000;
+        const met = ray.intersectObject(room, true).slice(0, 4).map((h) => `${nm(h.object)} at ${h.distance.toFixed(1)} m (${!standable(h) ? 'no floor' : 'not level'})`);
+        this.onNote?.('pick_ring', `no ring, hand aimed ${down} deg down: ${met.join(', ') || 'nothing that way'}`);
+      }
+    }
     if (hit) {
       this.pickRing.position.copy(hit.point);
       // Far off, the ring and its words grow so they can still be seen (a 0.4 m ring 80 m away is a dot).
@@ -829,6 +864,34 @@ export class VR {
     const hit = new THREE.Ray(o, d).intersectPlane(new THREE.Plane().setFromNormalAndCoplanarPoint(n, mid), new THREE.Vector3());
     if (hit) this.uiScale = THREE.MathUtils.clamp(r.s0 * hit.distanceTo(mid) / r.d0, 0.5, 1.7);
   }
+  // The tack: grey with the menu over the watch, lit and upright with it pinned in the room.
+  drawPin(hover = false) {
+    const c = this.pinTex.image, g = c.getContext('2d'), on = !!this.pinned, col = this.wristColor || '#7fe3ff';
+    g.clearRect(0, 0, 128, 128);
+    g.fillStyle = on ? col : 'rgba(8,10,16,0.85)'; g.strokeStyle = hover ? '#ffffff' : col; g.lineWidth = hover ? 8 : 5;
+    g.beginPath(); g.arc(64, 64, 56, 0, Math.PI * 2); g.fill(); g.stroke();
+    g.save(); g.translate(64, 64); g.rotate(on ? 0 : Math.PI / 5);
+    g.fillStyle = g.strokeStyle = on ? '#0a0f18' : '#ffffff'; g.lineWidth = 6; g.lineCap = 'round'; g.lineJoin = 'round';
+    g.beginPath(); g.roundRect(-20, -38, 40, 11, 5); g.fill();                                    // the head
+    g.beginPath(); g.moveTo(-11, -27); g.lineTo(11, -27); g.lineTo(15, -2); g.lineTo(-15, -2); g.closePath(); g.fill();   // the body
+    g.beginPath(); g.roundRect(-26, -2, 52, 9, 4); g.fill();                                      // the collar
+    g.beginPath(); g.moveTo(0, 7); g.lineTo(0, 40); g.stroke();                                   // the needle
+    g.restore();
+    this.pinTex.needsUpdate = true; this.pinDrawn = `${on}${hover}${col}`;
+  }
+  // Pinned: where the menu is now, kept in the room's own frame (the room moves round the agent as it walks: the menu
+  // stays on its wall). Unpinned: over the watch again on the next frame.
+  togglePin() {
+    if (this.pinned) this.pinned = null;
+    else {
+      const room = this.around?.() || this.scene; room.updateMatrixWorld(true); this.wpanel.updateMatrixWorld(true);
+      this.pinned = { room, at: room.worldToLocal(this.wpanel.getWorldPosition(new THREE.Vector3())),
+        turn: room.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(this.wpanel.getWorldQuaternion(new THREE.Quaternion())) };
+    }
+    this.drawPin(); this.lastDrawn = '';
+    this.onNote?.('watch_hud', this.pinned ? 'menu pinned where it is' : 'menu unpinned: back over the watch');
+  }
+
   // The watch's HUD: shown while it has a menu and the watch shows; just over the watch, turned to your eyes.
   stepWrist() {
     this.stepSides();
@@ -836,7 +899,11 @@ export class VR {
     this.stepPick();
     const on = !!(this.wristMenu && this.wristAnchor);
     this.wpanel.visible = on;
+    // Closed, or another room: the pin is let go (opened again, the menu is over the watch, never left behind).
+    if (this.pinned && (!on || (this.around?.() || this.scene) !== this.pinned.room)) { this.pinned = null; this.drawPin(); }
     if (!on) { this.ppanel.visible = false; return; }
+    const pinHover = this.hover === this.pinKey, pinKey = `${!!this.pinned}${pinHover}${this.wristColor || '#7fe3ff'}`;
+    if (this.pinDrawn !== pinKey) this.drawPin(pinHover);
     const eye = new THREE.Vector3().setFromMatrixPosition(this.renderer.xr.getCamera().matrixWorld);
     const a = this.wristAnchor.getWorldPosition(new THREE.Vector3());
     const to = eye.clone().sub(a); to.y = 0; if (to.lengthSq() < 1e-6) to.set(0, 0, 1);
@@ -844,9 +911,16 @@ export class VR {
     this.wpanel.scale.setScalar(ui);
     const go = a.addScaledVector(to.normalize(), -0.02); go.y += 0.05 + ui * WPANEL_W * WPY / WPX / 2;
     this.wpanel.parent.updateMatrixWorld(true);
-    this.wpanel.position.copy(this.wpanel.parent.worldToLocal(go));
-    this.wpanel.updateMatrixWorld(true);
-    this.wpanel.lookAt(eye);
+    if (this.pinned) {
+      const pr = this.pinned.room; pr.updateMatrixWorld(true);
+      this.wpanel.position.copy(this.wpanel.parent.worldToLocal(pr.localToWorld(this.pinned.at.clone())));
+      this.wpanel.quaternion.copy(this.wpanel.parent.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(pr.getWorldQuaternion(new THREE.Quaternion())).multiply(this.pinned.turn));
+      this.wpanel.updateMatrixWorld(true);
+    } else {
+      this.wpanel.position.copy(this.wpanel.parent.worldToLocal(go));
+      this.wpanel.updateMatrixWorld(true);
+      this.wpanel.lookAt(eye);
+    }
     this.drawWrist();
     // The projection: over the HUD, a little further off, turned to your eyes.
     const pon = !!this.projection;

@@ -5,6 +5,7 @@
 // they stay put as the room moves round the agent.
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { Planner } from './nav.js';
 import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
 
 const loader = new GLTFLoader();
@@ -19,7 +20,7 @@ export class Npcs {
   constructor(h) {
     this.h = h; this.defs = new Map(); this.models = new Map(); this.live = []; this.health = OWNER_HEALTH;
     this.attack = null;   // { npcs: [defs], max, left, next }
-    this.kills = 0; this.spawned = 0;
+    this.kills = 0; this.spawned = 0; this.clock = 0;
   }
 
   setDefs(list) {
@@ -78,7 +79,7 @@ export class Npcs {
     const bone = (n) => n && (body.getObjectByName(n) || body.getObjectByName(sane(n)));
     const hit = (def.hitboxes || []).map((b) => ({ o: bone(b.bone), r: num(b.radius_m, 0.2), mult: num(b.mult, 1) })).filter((b) => b.o);
     const n = { def, holder, body, mixer, clips, hit, reach: bone(def.attack?.melee_reach_bone), hp: 1, state: 'idle', act: null, actName: '', t: 0,
-      from: p.clone(), cool: 0, swung: false, knock: null, flash: 0, stuck: 0, dead: 0, fall: null, id: ++this.spawned };
+      from: p.clone(), cool: 0, swung: false, knock: null, flash: 0, stuck: 0, dead: 0, fall: null, id: ++this.spawned, flyY: body.position.y, baseY: p.y };
     if (!hit.length) n.hit = [{ o: holder, r: Math.max(0.3, num(def.footprint_m, 0.6) / 2), mult: 1, up: num(def.height_m, 1.8) * 0.55 }];
     this.live.push(n);
     this.h.spawned?.(n);
@@ -259,8 +260,17 @@ export class Npcs {
       n.cool = Math.max(0, n.cool - dt);
       const att = n.def.attack || {}, range = num(att.range_m, 1.2), ranged = att.kind === 'ranged';
       const to = new THREE.Vector3(me.x - H.position.x, 0, me.z - H.position.z), dist = to.length();
-      // Turn to him.
-      const want = Math.atan2(to.x, to.z), dr = Math.atan2(Math.sin(want - H.rotation.y), Math.cos(want - H.rotation.y));
+      // Its own size in the room: half its width (0.2 to 0.45 m) and two heights on its body, not a person's chest.
+      const tall = num(n.def.height_m, 1.8), low = Math.max(0.45, Math.min(0.9, tall * 0.5));
+      const size = n.size ||= { half: Math.min(0.45, Math.max(0.2, num(n.def.footprint_m, 0.6) * 0.35)), heights: [Math.max(low + 0.15, Math.min(1.35, tall * 0.85)), low] };
+      // A way round what stands between (#4784 767, 768: one behind a log stood there for good, and he could not find
+      // it): its points are walked to in turn; a new way when he has gone 4 m from where it led.
+      if (n.via && (!n.via.length || n.viaFor.distanceTo(me) > 4)) n.via = null;
+      while (n.via?.length && Math.hypot(n.via[0].x - H.position.x, n.via[0].z - H.position.z) < 0.45) n.via.shift();
+      const stop = ranged ? (n.stuck > 0.3 || n.stuckT > 0 ? range : Math.min(range, 12)) : range;
+      const aim = n.via?.length && dist > stop && n.state !== 'attack' ? new THREE.Vector3(n.via[0].x - H.position.x, 0, n.via[0].z - H.position.z) : to;
+      // Turn to him, or to the way.
+      const want = Math.atan2(aim.x, aim.z), dr = Math.atan2(Math.sin(want - H.rotation.y), Math.cos(want - H.rotation.y));
       H.rotation.y += Math.sign(dr) * Math.min(Math.abs(dr), 4 * dt);
       if (n.state === 'attack') {
         // A pose for an attack (no length: the Night Ops Soldier's, #4784 647) is timed here: its playhead never moves,
@@ -285,24 +295,76 @@ export class Npcs {
       }
       // A shooter comes to 12 m; held up on the way, it fires from where it is when he is in its range (#4784 647: the
       // Night Ops Soldier stood still, its way blocked, and never fired).
-      if (dist <= (ranged ? (n.stuck > 0.3 || n.stuckT > 0 ? range : Math.min(range, 12)) : range) && Math.abs(dr) < 0.5) {
+      if (dist <= stop && Math.abs(dr) < 0.5) {
         if (n.cool <= 0 && this.play(n, 'attack', true)) { n.state = 'attack'; n.swung = false; n.attT = 0; n.attacks = (n.attacks || 0) + 1; }
         else { n.state = 'idle'; this.play(n, 'idle'); }
         continue;
       }
       // Walking to him, running in the last 10 m; held up STUCK_S, it stops where it is.
+      // Held up half a second: a way round is looked for (one enemy's search a frame, 2.5 ms of it), again at most
+      // every 2.5 s, and 8 s after none was found.
+      if (n.stuck > 0.5 && !n.def.flies && !n.plan && this.clock - (n.planAt ?? -9) > (n.noWay ? 8 : 2.5)) {
+        const step = this.h.stepper?.(size);
+        if (step) {
+          n.planAt = this.clock; n.via = null; n.viaFor = me.clone();
+          n.plan = new Planner({ from: { x: H.position.x, y: H.position.y, z: H.position.z }, to: { x: me.x, y: H.position.y, z: me.z }, step, maxNodes: 2500 });
+        }
+      }
       if (n.stuck > STUCK_S) { n.stuckT = (n.stuckT || 0) + dt; if (n.stuckT < 2) { this.play(n, 'idle'); continue; } n.stuck = 0; n.stuckT = 0; }
       const run = dist < 10, speed = run ? num(n.def.speed_mps?.run, 2.4) : num(n.def.speed_mps?.walk, 0.9);
       n.state = run ? 'run' : 'walk'; this.play(n, n.state);
       if (Math.abs(dr) > 0.8) continue;
-      const len = Math.min(speed * dt, Math.max(0, dist - (ranged ? Math.min(range, 12) * 0.9 : range * 0.8)));
+      const len = Math.min(speed * dt, aim === to ? Math.max(0, dist - (ranged ? Math.min(range, 12) * 0.9 : range * 0.8)) : aim.length());
       if (len <= 0) continue;
-      const atW = H.getWorldPosition(new THREE.Vector3());
-      const stepW = to.normalize().transformDirection(w.matrixWorld).multiplyScalar(len * w.getWorldScale(new THREE.Vector3()).x);
-      const out = n.def.flies ? stepW : this.h.walk(atW, stepW, atW.y);
-      n.stuck = Math.hypot(out.x, out.z) < stepW.length() * 0.3 ? n.stuck + dt : 0;
+      const atW = H.getWorldPosition(new THREE.Vector3()), sc = w.getWorldScale(new THREE.Vector3()).x;
+      const stepW = aim.clone().normalize().transformDirection(w.matrixWorld).multiplyScalar(len * sc);
+      let out;
+      if (n.def.flies) {
+        // In the air it goes over what is in its way, never through it (#4784 767): barred ahead, it rises (where there
+        // is air above it); clear again and clear lower down, it comes back to its own height.
+        const fy = n.flyY ?? 0, air = [fy + 0.2, fy + tall * 0.8];
+        if (this.h.clearAir?.(atW, stepW, air, size.half) ?? true) {
+          out = stepW;
+          if (H.position.y > n.baseY + 0.01 && this.h.clearAir(atW, stepW.clone().multiplyScalar(6), [fy - 0.5, fy + 0.2], size.half)) H.position.y = Math.max(n.baseY, H.position.y - 0.8 * dt);
+        } else {
+          out = new THREE.Vector3();
+          if (H.position.y < n.baseY + 30 && this.h.clearAir(atW, new THREE.Vector3(0, 0.3 * sc, 0), [fy + tall], 0)) { H.position.y += 1.5 * dt; n.rose = true; }
+        }
+        n.stuck = out.lengthSq() || n.rose ? 0 : n.stuck + dt; n.rose = false;
+      } else {
+        out = this.h.walk(atW, stepW, atW.y, size);
+        n.stuck = Math.hypot(out.x, out.z) < stepW.length() * 0.3 ? n.stuck + dt : 0;
+        if (n.via?.length && n.stuck > 0.6) n.via = null;   // the way found does not go: another
+      }
       const local = out.clone().applyMatrix3(new THREE.Matrix3().setFromMatrix4(inv));
       H.position.add(local);
+    }
+    // One search a frame, in turn.
+    this.clock += dt;
+    const planning = this.live.filter((n) => n.plan && !n.dead);
+    for (const n of this.live) if (n.plan && n.dead) n.plan = null;
+    if (planning.length) {
+      const n = planning[(this.turn = (this.turn || 0) + 1) % planning.length], r = n.plan.run(2.5);
+      if (r !== 'busy') {
+        const calls = n.plan.calls; n.plan = null; n.noWay = !r;
+        if (r?.length > 1) { n.via = r.slice(0, -1); n.stuck = 0; n.stuckT = 0; this.h.report('npc_way', `${n.def.id}: round what stands between by ${n.via.length} points (${calls} steps tried)`); }
+        else if (!r) this.h.report('npc_way', `${n.def.id}: no way to him on foot (${calls} steps tried)`);
+      }
+    }
+    // Never two in one place (#4784 768: two spiders at the same spot, one inside the other): those that overlap move
+    // apart, by the room's own step so not into a wall.
+    const up = this.live.filter((n) => !n.dead && !n.def.flies);
+    for (let i = 0; i < up.length; i++) for (let j = i + 1; j < up.length; j++) {
+      const a = up[i], b = up[j], need = (num(a.def.footprint_m, 0.6) + num(b.def.footprint_m, 0.6)) * 0.35;
+      let dx = b.holder.position.x - a.holder.position.x, dz = b.holder.position.z - a.holder.position.z; const d = Math.hypot(dx, dz);
+      if (d >= need || Math.abs(b.holder.position.y - a.holder.position.y) > 1.5) continue;
+      if (d < 1e-3) { const ang = (a.id * 2.399) % (Math.PI * 2); dx = Math.sin(ang); dz = Math.cos(ang); } else { dx /= d; dz /= d; }
+      const push = Math.min((need - d) / 2, 1.5 * dt), sc = w.getWorldScale(new THREE.Vector3()).x;
+      for (const [n, sg] of [[a, -1], [b, 1]]) {
+        const atW = n.holder.getWorldPosition(new THREE.Vector3());
+        const out = this.h.walk(atW, new THREE.Vector3(dx * sg, 0, dz * sg).transformDirection(w.matrixWorld).multiplyScalar(push * sc), atW.y, n.size);
+        n.holder.position.add(out.applyMatrix3(new THREE.Matrix3().setFromMatrix4(inv)));
+      }
     }
   }
 

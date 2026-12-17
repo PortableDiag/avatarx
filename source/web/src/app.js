@@ -17,6 +17,7 @@ import { WeaponFx } from './weaponfx.js';
 import { lighten, capTextures, textureBudget, loadStarted, loadHeld } from './lite.js';
 import { VR, floorAt, standAt, lookOf, forgetStops } from './vr.js';
 import { routeOn } from './paths.js';
+import { Planner } from './nav.js';
 import { faceShot } from './face.js';
 import { nebulaSky } from './nebula.js';
 import { drawWatch, hexA, liftCards, clearSockets } from './hud.js';
@@ -546,6 +547,35 @@ function moveRoom(fn) {
   rig.updateMatrixWorld(true);
   vr.carry(move);
 }
+// Its own way there (nav.js, #4784 764/765): the room's step test is asked, a few milliseconds a frame, while it
+// stands; the way found is walked as a path's points are. The room must not move meanwhile (it is planned in the
+// world as it stands).
+function planWalk(k) {
+  const w = stageSet.world;
+  if (!w || !vrm) return;
+  w.updateMatrixWorld(true);
+  // Worked out in the room's own frame, so the room may turn under it meanwhile (the agent turns to the way as it thinks).
+  const from = w.worldToLocal(vrm.scene.getWorldPosition(new THREE.Vector3()));
+  k.plan = { t: 0, p: new Planner({ from: { x: from.x, y: from.y, z: from.z }, to: { x: k.to.x, y: from.y, z: k.to.y }, step: stageSet.stepper() }) };
+  k.plans = (k.plans || 0) + 1;
+}
+// One frame of it: true while it is still being worked out (the agent stands).
+function planTick(k, dt, w) {
+  const pl = k.plan;
+  pl.t += dt;
+  const r = pl.t > 8 ? null : pl.p.run(renderer.xr.isPresenting ? 4 : 8);
+  if (r === 'busy') return true;
+  k.plan = null;
+  if (!r) { walking = null; vrNote('walk', `${k.label}: no way there on foot (${pl.p.calls} steps tried), went across`); k.arrive(false); return true; }
+  if (!r.length) return false;   // the straight line is clear
+  let len = 0, last = new THREE.Vector2(-w.position.x, -w.position.z);
+  k.via = r.map((q) => { const v = new THREE.Vector2(q.x, q.z); len += v.distanceTo(last); last = v; return v; });
+  if (len > 120) { walking = null; vrNote('walk', `${k.label}: ${len.toFixed(0)} m round, too far to walk, went across`); k.arrive(false); return true; }
+  while (k.via.length && k.via[k.via.length - 1].distanceTo(k.to) < 0.35) k.via.pop();
+  k.passed = 0; k.skips = 0; k.stuck = 0; k.prev = null; k.found = (k.found || 0) + 1;
+  vrNote('walk', `${k.label}: round what stands between, ${len.toFixed(1)} m by ${k.via.length} points (${pl.p.calls} steps tried in ${pl.t.toFixed(1)} s): ${k.via.map((v) => `${v.x.toFixed(1)},${v.y.toFixed(1)}`).join(' ')}`);
+  return false;
+}
 function walkTo(x, z, faceRad, arrive, label) {
   const w = stageSet.world, clip = walkClip();
   if (!clip || RENDER || !w || !vrm || stageSet.doc?.kind === 'equirect' || window.__walkOff) return false;  // __walkOff: tests, stood there at once
@@ -561,6 +591,7 @@ function walkTo(x, z, faceRad, arrive, label) {
   while (via.length && Math.hypot(via[0].x + w.position.x, via[0].y + w.position.z) < 0.35) via.shift();
   while (via.length && via[via.length - 1].distanceTo(new THREE.Vector2(x, z)) < 0.35) via.pop();
   walking = { to: new THREE.Vector2(x, z), face: faceRad, arrive, clip, stuck: 0, label, doc: stageSet.doc, via, passed: 0 };
+  if (!by) planWalk(walking);   // no path of the room's serves: its own way, the straight line first
   vrNote('walk', by ? `to ${label}, ${far.toFixed(1)} m by the path (${via.length} points; ${d.toFixed(1)} m straight)` : `to ${label}, ${d.toFixed(1)} m`);
   pickIdle();
   return true;
@@ -573,7 +604,9 @@ const npcs = new Npcs({
   world: () => stageSet.world || npcHome,
   owner: npcHead,
   ownerLook: () => (renderer.xr.isPresenting ? lookOf(renderer.xr.getCamera()) : camera.getWorldDirection(new THREE.Vector3())),
-  walk: (at, step, feet) => (stageSet.world ? stageSet.walk(at, step, feet) : step),
+  walk: (at, step, feet, body) => (stageSet.world ? stageSet.walk(at, step, feet, false, body) : step),
+  stepper: (body) => (stageSet.world ? stageSet.stepper(body) : null),
+  clearAir: (at, step, heights, half) => (stageSet.world ? stageSet.clearAir(at, step, heights, half) : true),
   warm: (o) => warmUp(o),
   report: (k, t) => vrNote(k, t),
   kill: (k) => { api('POST', '/api/npcs/kill', { ...k, at: Math.floor(Date.now() / 1000) }).catch(() => {}); fightTally[k.by]?.kills !== undefined && fightTally[k.by].kills++; fightNote('kill', k); if (onWrist()) showWrist(); },
@@ -650,6 +683,7 @@ function npcFree(from, dir, far) {
   return hit.distance;
 }
 window.__npcs = () => npcs.view();
+window.__setObj = stageSet;
 window.__npcsObj = npcs;
 window.__npcClear = () => npcs.clear();
 window.__npcHurtOwner = (d) => npcs.hurt(d, null);
@@ -958,14 +992,18 @@ function walkTick(dt) {
   // A point is passed when it is reached, or when the agent is abreast of it or beyond on the way to the next (it
   // slid round something that stands by the way: the point itself need not be touched).
   const px = -w.position.x, pz = -w.position.z;
-  const passedIt = (v, next) => Math.hypot(v.x - px, v.y - pz) < 0.3 || (next && (px - v.x) * (next.x - v.x) + (pz - v.y) * (next.y - v.y) >= 0);
-  while (k.via?.length && passedIt(k.via[0], k.via[1] || k.to)) { k.via.shift(); k.passed++; }
+  // (beyond it the way it was coming, from the point before: a short step back to get clear of something is a point
+  // like any other, and was skipped when "beyond" was judged by the way on from it.)
+  if (!k.prev) k.prev = new THREE.Vector2(px, pz);
+  const passedIt = (v) => Math.hypot(v.x - px, v.y - pz) < 0.3 || (v.distanceTo(k.prev) > 0.3 && (px - v.x) * (v.x - k.prev.x) + (pz - v.y) * (v.y - k.prev.y) >= 0);
+  while (k.via?.length && passedIt(k.via[0])) { k.prev = k.via.shift(); k.passed++; }
   const aim = k.via?.length ? k.via[0] : k.to, last = aim === k.to;
   const dx = aim.x + w.position.x, dz = aim.y + w.position.z, dist = Math.hypot(dx, dz), there = last && dist < 0.06;
   const want = there ? k.face : -Math.atan2(dx, dz);
   const dr = Math.atan2(Math.sin(want - turn.rotation.y), Math.cos(want - turn.rotation.y));
   const rot = Math.sign(dr) * Math.min(Math.abs(dr), WALK_TURN * dt);
   if (Math.abs(rot) > 1e-5) moveRoom(() => { turn.rotation.y += rot; });
+  if (k.plan) { if (planTick(k, dt, w) || walking !== k) return; return; }   // it turns to the place while the way is worked out; the way is taken up next frame
   if (there) { if (Math.abs(dr) < 0.03) { walking = null; k.arrive(true); } return; }
   if (Math.abs(dr) > (k.passed && !last ? 0.9 : 0.25)) return;   // turned to the way first (#4784 589: it set off still turned); a bend of a path is taken in its stride
   const len = Math.min(WALK_SPEED * dt, dist);
@@ -976,7 +1014,13 @@ function walkTick(dt) {
   k.stuck = Math.hypot(out.x, out.z) < len * 0.3 ? k.stuck + dt : 0;
   // Held up on the way to a point of a path: the next point is aimed at instead (three times at most), so a thing
   // standing on the line between two points is slid round as on a straight walk.
-  if (k.stuck > 0.6 && k.via?.length && (k.skips || 0) < 3) { k.via.shift(); k.skips = (k.skips || 0) + 1; k.stuck = 0; return; }
+  // Held up on a way it found itself (it drifted a hand's width off the line and met what the line cleared): another
+  // way from where it now stands, up to four times. On a path of the room's: the next point is aimed at instead
+  // (three times at most), so a thing standing on the line between two points is slid round; then its own way, once.
+  const where = `held up at ${px.toFixed(2)}, ${pz.toFixed(2)} going to ${aim.x.toFixed(2)}, ${aim.y.toFixed(2)}`;
+  if (k.stuck > 0.6 && k.found && (k.plans || 0) < 5) { vrNote('walk', `${k.label}: ${where}; another way`); k.stuck = 0; k.via = []; k.prev = null; planWalk(k); return; }
+  if (k.stuck > 0.6 && !k.found && k.via?.length && (k.skips || 0) < 3) { vrNote('walk', `${k.label}: ${where}; the next point instead`); k.via.shift(); k.prev = new THREE.Vector2(px, pz); k.skips = (k.skips || 0) + 1; k.stuck = 0; return; }
+  if (k.stuck > 1.2 && !k.found && !k.again) { vrNote('walk', `${k.label}: ${where}; its own way`); k.again = true; k.stuck = 0; k.via = []; k.prev = null; planWalk(k); return; }
   if (k.stuck > 1.2) { walking = null; vrNote('walk', `${k.label}: the way is blocked, went across`); k.arrive(false); return; }
   const local = out.clone().applyMatrix3(new THREE.Matrix3().setFromMatrix4(turn.matrixWorld.clone().invert()));
   moveRoom(() => { w.position.sub(local); });
@@ -1083,7 +1127,7 @@ function ownerTick() {
   }
 }
 if (!RENDER) setInterval(ownerTick, 500);
-window.__walking = () => walking && { to: [walking.to.x, walking.to.y], clip: walking.clip, label: walking.label, via: walking.via?.length || 0, passed: walking.passed || 0 };
+window.__walking = () => walking && { to: [walking.to.x, walking.to.y], clip: walking.clip, label: walking.label, via: walking.via?.length || 0, passed: walking.passed || 0, planning: !!walking.plan, found: walking.found || 0 };
 window.__routeOn = (from, to) => routeOn(stageSet.doc?.paths, from, to);
 window.__walkTo = (x, z, deg = 0) => walkTo(x, z, -deg * WALK_RAD, () => pickIdle(), 'a test spot');
 window.__agentAt = () => { const w = stageSet.world; return w ? [-w.position.x, -w.position.y, -w.position.z, w.parent.rotation.y] : null; };
@@ -1779,7 +1823,11 @@ window.__roomWall = (name, min, max) => {
   const w = stageSet.world; if (!w) return false;
   const m = new THREE.Mesh(new THREE.BoxGeometry(Math.max(0.002, max[0] - min[0]), max[1] - min[1], Math.max(0.002, max[2] - min[2])), new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.15, side: THREE.DoubleSide }));
   m.name = name; m.position.set((min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2);
-  w.add(m); m.updateMatrixWorld(true); forgetStops(w); return true;
+  w.add(m); m.updateMatrixWorld(true); forgetStops(w);
+  // A wall to walkers too (the room's own surfaces were listed when it loaded).
+  stageSet.index();
+  if (stageSet.solid) { stageSet.solid.push(m); stageSet.solidBox.push(new THREE.Box3().setFromObject(m).applyMatrix4(w.matrixWorld.clone().invert()).expandByScalar(0.5)); }
+  return true;
 };
 window.__Raycaster = THREE.Raycaster;
 window.__setDoc = () => stageSet.doc;
@@ -4047,7 +4095,7 @@ function stepWatch(dt) {
   // Its HUD rides the watch while the menu shows the watch's own functions.
   if (vr && !vr.wristTitle) vr.wristTitle = () => watch.timeText?.() || '';
   if (vr && !vr.watchButton) vr.watchButton = { label: '\u231a watch', fn: () => clickWatch('ray') };
-  if (vr) { vr.watchTarget = watch.target; vr.onWristPress ||= (l) => report('watch_hud', `pressed ${l}`); vr.onSurface ||= (w) => { menuSurface = w; }; vr.onUiScale ||= (s) => setUiScale(s); vr.uiScale = uiScale(); }
+  if (vr) { vr.watchTarget = watch.target; vr.watchRoot = watch.root; vr.onWristPress ||= (l) => report('watch_hud', `pressed ${l}`); vr.onSurface ||= (w) => { menuSurface = w; }; vr.onUiScale ||= (s) => setUiScale(s); vr.uiScale = uiScale(); }
   watch.aimed = vr?.hover === vr?.watchButton;
   if (vr) { vr.wristColor = watch.settings.color; vr.wristStyle = watchStyle(); vr.wristAgent = wristAgent(); vr.wristAnchor = watch.root.visible ? watch.root : null; vr.stepWrist(); }  // its HUD, after the watch moved this frame
   // Your other hand on it: its menu, once a touch.
@@ -6142,7 +6190,7 @@ $('vr').addEventListener('click', async () => {
     session?.requestAnimationFrame(count);
     const layer = session?.renderState.layers?.length ? 'projection layer' : session?.renderState.baseLayer ? 'XRWebGLLayer' : 'no layer';
     handSeen.n = 0; handSeen.t = 0;
-    vrNote('vr_started', `session in ${ms()} ms, ${session?.visibilityState}, try ${window.__vrRetried ? 2 : 1}`);
+    vrNote('vr_started', `page ${status?.version || '?'}, session in ${ms()} ms, ${session?.visibilityState}, try ${window.__vrRetried ? 2 : 1}`);
     setTimeout(() => {
       if (renderer.xr.getSession() !== session) return;
       if (vr.frames === f0 && tries > 0) {

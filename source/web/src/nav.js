@@ -1,0 +1,110 @@
+// The agent finds its own way (#4784 764, 765: "you seem to get stuck if it's not a beeline ... ideally you'll also be
+// able to freely walk"). No map of the room is kept: the room's own step test (set.js walk: the body's width at two
+// heights, a floor to stand on, a step up of 0.45 m, down of 0.6 m) is asked "may I step from here to there" for the
+// squares the search reaches, nearest-looking first, a few milliseconds a frame. First the straight line is tried
+// (nothing to find where the way is clear); then a search round what stands between; then the way found is pulled
+// straight wherever the body can go directly.
+//
+// step(at {x, y, z}, dx, dz) -> the height it would stand at after that step, or null when it may not be taken.
+const DIRS = [[1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1], [1, 1, Math.SQRT2], [1, -1, Math.SQRT2], [-1, 1, Math.SQRT2], [-1, -1, Math.SQRT2]];
+
+export class Planner {
+  constructor({ step, from, to, cell = 0.5, maxNodes = 5000, greed = 1.5 }) {
+    Object.assign(this, { stepFn: step, from: { ...from }, to: { ...to }, cell, maxNodes, greed, calls: 0, phase: 'line', result: undefined });
+    this.dist = Math.hypot(to.x - from.x, to.z - from.z);
+    this.linePos = { ...from }; this.lineLeft = this.dist;
+  }
+
+  // Straight from a to b by steps of a cell: the height at the end, or null where it is barred.
+  walkLine(a, b) {
+    let at = { ...a }, left = Math.hypot(b.x - a.x, b.z - a.z);
+    while (left > 1e-3) {
+      const len = Math.min(this.cell, left), dx = (b.x - at.x) / left * len, dz = (b.z - at.z) / left * len;
+      this.calls++;
+      const y = this.stepFn(at, dx, dz);
+      if (y == null) return null;
+      at = { x: at.x + dx, y, z: at.z + dz }; left -= len;
+    }
+    return at.y;
+  }
+
+  // A few milliseconds of the search: 'busy', or the way as [{x, y, z}, ...] (empty: straight there), or null (none found).
+  run(ms = 5, now = () => performance.now()) {
+    if (this.result !== undefined) return this.result;
+    const t0 = now(), over = () => now() - t0 > ms;
+    if (this.phase === 'line') {
+      while (this.lineLeft > 1e-3) {
+        const len = Math.min(this.cell, this.lineLeft), dx = (this.to.x - this.linePos.x) / this.lineLeft * len, dz = (this.to.z - this.linePos.z) / this.lineLeft * len;
+        this.calls++;
+        const y = this.stepFn(this.linePos, dx, dz);
+        if (y == null) { this.phase = 'search'; this.begin(); break; }
+        this.linePos = { x: this.linePos.x + dx, y, z: this.linePos.z + dz }; this.lineLeft -= len;
+        if (over()) return 'busy';
+      }
+      if (this.phase === 'line') return (this.result = []);
+    }
+    if (this.phase === 'search') {
+      const c = this.cell, key = (i, j) => i * 65536 + j;
+      while (this.open.length) {
+        if (over()) return 'busy';
+        const n = this.pop();
+        if (n.closed) continue;
+        n.closed = true;
+        const px = this.from.x + n.i * c, pz = this.from.z + n.j * c;
+        if (Math.hypot(this.to.x - px, this.to.z - pz) <= c * 1.5) {
+          // The last step, off the squares to the place itself.
+          this.calls++;
+          const y = this.stepFn({ x: px, y: n.y, z: pz }, this.to.x - px, this.to.z - pz);
+          if (y != null || Math.hypot(this.to.x - px, this.to.z - pz) < 0.3) {
+            const way = [];
+            for (let q = n; q; q = q.prev) way.push({ x: this.from.x + q.i * c, y: q.y, z: this.from.z + q.j * c });
+            way.reverse(); way.push({ ...this.to, y: y ?? n.y });
+            this.way = way; this.phase = 'pull'; this.pullAt = 0; this.pulled = [way[0]];
+            break;
+          }
+        }
+        if (this.nodes.size >= this.maxNodes) { this.open.length = 0; break; }
+        for (const [di, dj, w] of DIRS) {
+          const i = n.i + di, j = n.j + dj, k = key(i + 32768, j + 32768);
+          let m = this.nodes.get(k);
+          if (m?.closed) continue;
+          const g = n.g + w * c;
+          if (m && m.g <= g) continue;
+          // Not far out of the way: a detour of over twice the straight line and 20 m is no walk.
+          const x = this.from.x + i * c, z = this.from.z + j * c;
+          const h = Math.hypot(this.to.x - x, this.to.z - z);
+          if (g + h > this.dist * 2.5 + 20) continue;
+          this.calls++;
+          const y = this.stepFn({ x: px, y: n.y, z: pz }, di * c, dj * c);
+          if (y == null) continue;
+          if (!m) { m = { i, j }; this.nodes.set(k, m); }
+          Object.assign(m, { g, y, prev: n, f: g + h * this.greed });
+          this.push(m);
+        }
+      }
+      if (this.phase === 'search') return (this.result = null);
+    }
+    // Pulled straight: from each point kept, the furthest later point the body can walk to directly.
+    while (this.pullAt < this.way.length - 1) {
+      if (over()) return 'busy';
+      let best = this.pullAt + 1;
+      for (let j = Math.min(this.way.length - 1, this.pullAt + 40); j > this.pullAt + 1; j--) {
+        if (this.walkLine(this.way[this.pullAt], this.way[j]) != null) { best = j; break; }
+      }
+      this.pulled.push(this.way[best]); this.pullAt = best;
+    }
+    return (this.result = this.pulled.slice(1));
+  }
+
+  begin() {
+    this.nodes = new Map(); this.open = [];
+    const s = { i: 0, j: 0, g: 0, y: this.from.y, prev: null, f: this.dist * this.greed };
+    this.nodes.set(32768 * 65536 + 32768, s); this.push(s);
+  }
+  push(n) { const h = this.open; h.push(n); let i = h.length - 1; while (i > 0) { const p = (i - 1) >> 1; if (h[p].f <= h[i].f) break; [h[p], h[i]] = [h[i], h[p]]; i = p; } }
+  pop() {
+    const h = this.open, top = h[0], last = h.pop();
+    if (h.length) { h[0] = last; let i = 0; for (;;) { const l = 2 * i + 1, r = l + 1; let m = i; if (l < h.length && h[l].f < h[m].f) m = l; if (r < h.length && h[r].f < h[m].f) m = r; if (m === i) break; [h[m], h[i]] = [h[i], h[m]]; i = m; } }
+    return top;
+  }
+}
