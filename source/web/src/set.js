@@ -513,8 +513,35 @@ export class StageSet {
   }
 
   /** Every frame: the walls the camera stands behind step aside, the shadow follows the hips. */
+  // A room's own sky (a node named sky, a shell hundreds of metres across with him inside it) is drawn round the
+  // eyes and behind everything, wherever he walks to. Left round the room's origin, its far side went past the far
+  // plane once he was out from the middle: a black patch in the sky that moved as he looked about (#3910 9295).
+  skyFollow(camera) {
+    if (this.skyOf !== this.group) {
+      this.skyOf = this.group; this.skies = [];
+      this.group.traverse((o) => {
+        if (!o.isMesh || o.userData.sky || !/^sky(box|dome)?(_|$)/i.test(o.name || o.parent?.name || '')) return;
+        if (!o.geometry.boundingSphere) o.geometry.computeBoundingSphere();
+        const r = o.geometry.boundingSphere.radius * (o.getWorldScale(new THREE.Vector3()).x || 1);
+        if (!(r >= 300)) return;
+        for (const m of Array.isArray(o.material) ? o.material : [o.material]) { m.depthTest = false; m.depthWrite = false; m.fog = false; }
+        o.renderOrder = -1000; o.frustumCulled = false;
+        this.skies.push({ o, home: o.position.clone() });
+      });
+    }
+    if (!this.skies.length) return;
+    const eye = new THREE.Vector3().setFromMatrixPosition(camera.matrixWorld);
+    for (const { o, home } of this.skies) {
+      // As it was made it is right from the room's middle: it goes as far from there as he has.
+      o.parent.updateWorldMatrix(true, false); this.world.updateWorldMatrix(true, false);
+      const at = o.parent.worldToLocal(eye.clone()), mid = o.parent.worldToLocal(this.world.localToWorld(new THREE.Vector3()));
+      o.position.copy(home).add(at.sub(mid)); o.updateMatrixWorld(true);
+    }
+  }
+
   update(camera, hips, height, inside = false, dt = 0) {
     if (!this.group) return;
+    this.skyFollow(camera);
     this.t += dt;
     const r = this.renderer;
     for (const x of this.shaders || []) {
@@ -550,7 +577,7 @@ export class StageSet {
       x.node.position.copy(turned?.moved || x.at).addScaledVector(x.axis, loopAt(x.l, this.t) * audioGain(x.l.audio, this.bands));
     }
     // World positions: in VR the camera rides a rig.
-    const at = camera.getWorldPosition(new THREE.Vector3());
+    const at = new THREE.Vector3().setFromMatrixPosition(camera.matrixWorld);   // never getWorldPosition on the headset camera: it drops the rig (vr.js lookOf)
     const yaw = Math.atan2(at.x, at.z) / RAD + this.mark.facing_deg;
     for (const h of this.hide) for (const n of h.nodes) n.visible = true;
     // Standing in the room every wall is there; what is hidden all round (the day's window, at night) stays hidden.

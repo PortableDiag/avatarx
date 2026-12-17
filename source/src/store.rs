@@ -103,6 +103,8 @@ pub struct State {
     pub background: String,
     pub zoom: f64,
     pub look_at_you: bool,
+    /// "Stay by my side" (#4784 755): in VR the agent keeps to the owner's side as he moves, until turned off.
+    pub stay_by_side: bool,
     pub mood: String,
     pub speak_replies: bool,
     /// The talking voice's model: one of VOICE_MODELS, or empty for the server's realtime_model.
@@ -160,6 +162,7 @@ impl Default for State {
             background: "nebula".into(),
             zoom: 1.0,
             look_at_you: true,
+            stay_by_side: false,
             mood: "neutral".into(),
             speak_replies: true,
             voice_model: String::new(),
@@ -234,6 +237,7 @@ pub struct Patch {
     pub background: Option<String>,
     pub zoom: Option<f64>,
     pub look_at_you: Option<bool>,
+    pub stay_by_side: Option<bool>,
     pub mood: Option<String>,
     pub speak_replies: Option<bool>,
     pub voice_model: Option<String>,
@@ -349,6 +353,9 @@ impl Store {
         }
         if let Some(l) = p.look_at_you {
             self.state.look_at_you = l;
+        }
+        if let Some(f) = p.stay_by_side {
+            self.state.stay_by_side = f;
         }
         if let Some(m) = p.mood {
             if !MOODS.contains(&m.as_str()) {
@@ -971,6 +978,7 @@ pub fn receive_set(dir: &std::path::Path, body: &mut dyn Read) -> Result<serde_j
     };
     // Its sound, checked before anything is written: a refused one leaves what is there alone.
     let amb = ambience_in(&v, &files)?;
+    let sounds = sounds_in(&v, &files)?;
     let shaders = shaders_in(&v, &files)?;
     let states = states_in(&v, &files)?;
     let mut v = v;
@@ -987,6 +995,13 @@ pub fn receive_set(dir: &std::path::Path, body: &mut dyn Read) -> Result<serde_j
                     x["stored"] = serde_json::json!(stored);
                 }
             }
+        }
+    }
+    // A game's sounds (bowling.sounds: {roll, hit, reset}): which are here, by the name each is kept under.
+    if let Some(b) = v.get_mut("bowling").and_then(|b| b.as_object_mut()) {
+        b.remove("sounds_stored");  // only this server names where it keeps a file
+        if !sounds.is_empty() {
+            b.insert("sounds_stored".into(), sounds.iter().map(|(k, n, _)| (k.clone(), serde_json::json!(n))).collect::<serde_json::Map<_, _>>().into());
         }
     }
     let folder = dir.join("sets").join(&id);
@@ -1012,13 +1027,16 @@ pub fn receive_set(dir: &std::path::Path, body: &mut dyn Read) -> Result<serde_j
     for (sname, text) in &shaders {
         put(sname, text)?;
     }
+    for (_, sname, bytes) in &sounds {
+        put(sname, bytes)?;
+    }
     if let Some((sname, bytes)) = &states {
         put(sname, bytes)?;
     }
     put("set.json", &serde_json::to_vec(&v).unwrap_or_default())?;
     for f in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
         let n = f.file_name().to_string_lossy().to_string();
-        if n != "set.json" && n != name && amb.as_ref().map(|a| a.0.as_str()) != Some(n.as_str()) && !shaders.iter().any(|x| x.0 == n) && states.as_ref().map(|a| a.0.as_str()) != Some(n.as_str()) {
+        if n != "set.json" && n != name && amb.as_ref().map(|a| a.0.as_str()) != Some(n.as_str()) && !shaders.iter().any(|x| x.0 == n) && !sounds.iter().any(|x| x.1 == n) && states.as_ref().map(|a| a.0.as_str()) != Some(n.as_str()) {
             let _ = std::fs::remove_file(f.path());
         }
     }
@@ -1058,6 +1076,52 @@ pub fn states_file(dir: &std::path::Path, id: &str) -> Option<PathBuf> {
 
 const MAX_AMBIENCE: usize = 12 * 1024 * 1024;
 const AMBIENCE_EXT: [&str; 4] = ["ogg", "mp3", "m4a", "wav"];
+
+/// What a sound is by its first bytes: its extension.
+fn sound_ext(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(b"OggS") {
+        Some("ogg")
+    } else if b.starts_with(b"ID3") || (b.len() > 1 && b[0] == 0xFF && b[1] & 0xE0 == 0xE0) {
+        Some("mp3")
+    } else if b.len() > 12 && &b[4..8] == b"ftyp" {
+        Some("m4a")
+    } else if b.len() > 12 && b.starts_with(b"RIFF") && &b[8..12] == b"WAVE" {
+        Some("wav")
+    } else {
+        None
+    }
+}
+
+/// A room's game sounds from its zip (bowling.sounds: {roll: "bowl_roll.ogg", ...}; BnB #3910 9303): (key, stored
+/// name, bytes) for each that is in the zip, at most 8, 2 MB each. One the zip lacks is left out: the game is silent
+/// there rather than the room refused.
+fn sounds_in(v: &serde_json::Value, files: &[(String, &[u8])]) -> Result<Vec<(String, String, Vec<u8>)>, String> {
+    let Some(m) = v["bowling"]["sounds"].as_object() else { return Ok(Vec::new()) };
+    let mut out = Vec::new();
+    for (k, f) in m.iter().take(8) {
+        if k.is_empty() || k.len() > 24 || !k.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_') {
+            continue;
+        }
+        let Some((_, bytes)) = f.as_str().and_then(|f| files.iter().find(|(n, _)| n == f)) else { continue };
+        if bytes.len() > 2 * 1024 * 1024 {
+            return Err(format!("the {k} sound is over 2 MB"));
+        }
+        let ext = sound_ext(bytes).ok_or(format!("the {k} sound is an OGG, MP3, M4A or WAV sound"))?;
+        out.push((k.clone(), format!("sound-{k}.{ext}"), bytes.to_vec()));
+    }
+    Ok(out)
+}
+
+/// One of a room's game sounds, by its key.
+pub fn set_sound_file(dir: &std::path::Path, id: &str, key: &str) -> Option<PathBuf> {
+    let v = set_json(dir, id)?;
+    let n = v["bowling"]["sounds_stored"][key].as_str()?;
+    if !n.starts_with("sound-") || n.contains('/') || n.contains("..") {
+        return None;
+    }
+    let p = dir.join("sets").join(set_id(id)?).join(n);
+    p.is_file().then_some(p)
+}
 
 /// A set's ambience from its zip: (stored name, bytes), checked against its sha256 and by what it is. None when it has none.
 fn ambience_in(v: &serde_json::Value, files: &[(String, &[u8])]) -> Result<Option<(String, Vec<u8>)>, String> {
@@ -1522,8 +1586,10 @@ pub fn parse_attach(text: &str) -> Result<serde_json::Value, String> {
     let pack_shape = o.get("clips").and_then(|c| c.as_object()).is_some_and(|c| c.contains_key("stow") || c.contains_key("retrieve"));
     let pack_moves = parse_pack_moves(o.get("pack_moves").or(if pack_shape { o.get("clips") } else { None }));
     let clips = placements(if pack_shape { None } else { o.get("clips") }, o, "clips")?;
-    // No clips is allowed only for a prop that is held or worn (keep_on): it shows once given, or in your VR hand.
-    if clips.is_empty() && o.get("keep_on").is_none_or(|k| k.is_null()) {
+    // No clips is allowed only for a prop that is held or worn (keep_on): it shows once given, or in your VR hand;
+    // or one that is the owner's own to hold (grabbable, or with optics: the range finder, BnB #3910 9302).
+    let own = o.get("optics").is_some_and(|x| x.is_object()) || o.get("grabbable").and_then(|g| g.as_bool()) == Some(true);
+    if clips.is_empty() && o.get("keep_on").is_none_or(|k| k.is_null()) && !own {
         return Err("attach.json names no clips and no keep_on: a prop shows only while a clip it lists plays".into());
     }
     let mut fits = serde_json::Map::new();
@@ -1621,7 +1687,7 @@ pub fn parse_attach(text: &str) -> Result<serde_json::Value, String> {
     };
     let season = parse_season(o.get("season"));
     Ok(serde_json::json!({ "clips": clips, "fits": fits, "unsupported": unsupported, "families": families, "keep_on": keep_on, "stand_in": stand_in, "item": item, "season": season,
-        "spring": parse_spring(o.get("spring")), "hit": parse_hit(o.get("hit")),
+        "spring": parse_spring(o.get("spring")), "hit": parse_hit(o.get("hit")), "optics": parse_optics(o.get("optics")),
         "stow_points": by_base(o.get("stow_points")), "hair_collider": by_base(o.get("hair_collider")),
         "capacity": parse_capacity(o.get("capacity")), "stow": parse_stow(o.get("stow")), "pack_moves": pack_moves }))
 }
@@ -1697,6 +1763,18 @@ fn parse_spring(v: Option<&serde_json::Value>) -> serde_json::Value {
     let g: Vec<f64> = v["gravity"].as_array().map(|a| a.iter().filter_map(|x| finite(x, -50.0, 50.0)).collect()).unwrap_or_default();
     serde_json::json!({ "chain": chain, "stiffness": finite(&v["stiffness"], 0.0, 10.0).unwrap_or(0.5), "drag": finite(&v["drag"], 0.0, 1.0).unwrap_or(0.4),
         "gravity": if g.len() == 3 { g } else { vec![0.0, -1.0, 0.0] }, "radius": finite(&v["radius"], 0.0, 1.0).unwrap_or(0.0) })
+}
+
+/// optics: a prop looked through (binoculars, a range finder; BnB #3910 9302): {eye_node, ray_node, zoom: [4, 8, 16],
+/// range_m}. The nodes are names in its model; zooms 1 to 64, at most 8; the range 10 m to 20 km.
+fn parse_optics(v: Option<&serde_json::Value>) -> serde_json::Value {
+    let Some(v) = v.filter(|v| v.is_object()) else { return serde_json::Value::Null };
+    let zoom: Vec<f64> = v["zoom"].as_array().map(|a| a.iter().filter_map(|z| z.as_f64()).filter(|z| (1.0..=64.0).contains(z)).take(8).collect()).unwrap_or_default();
+    let mut out = serde_json::json!({ "zoom": if zoom.is_empty() { vec![4.0, 8.0, 16.0] } else { zoom }, "range_m": v["range_m"].as_f64().unwrap_or(2000.0).clamp(10.0, 20000.0) });
+    for f in ["eye_node", "ray_node"] {
+        if let Some(n) = node_name(&v[f]) { out[f] = serde_json::json!(n); }
+    }
+    out
 }
 
 /// hit: a prop a shot breaks (a balloon pops, BnB #4784 659): {hp, on_break: {hide: [names], effect, sound, drop}}.
@@ -1916,7 +1994,7 @@ pub fn props(dir: &std::path::Path) -> Vec<serde_json::Value> {
                     files.insert(f.to_string(), serde_json::json!(format!("{}-{}", s.0, s.1)));
                 }
             }
-            Some(serde_json::json!({ "name": n, "rev": format!("{}-{}-{}-{}", a.0, a.1, b.0, b.1), "clips": attach["clips"], "fits": attach["fits"], "files": files, "unsupported": attach["unsupported"], "families": attach["families"], "keep_on": attach["keep_on"], "stand_in": attach["stand_in"], "item": item_here(&folder, &n, &attach["item"]), "season": attach["season"], "stow_points": attach["stow_points"], "hair_collider": attach["hair_collider"], "capacity": attach["capacity"], "stow": attach["stow"], "pack_moves": attach["pack_moves"], "spring": attach["spring"], "hit": attach["hit"] }))
+            Some(serde_json::json!({ "name": n, "rev": format!("{}-{}-{}-{}", a.0, a.1, b.0, b.1), "clips": attach["clips"], "fits": attach["fits"], "files": files, "unsupported": attach["unsupported"], "families": attach["families"], "keep_on": attach["keep_on"], "stand_in": attach["stand_in"], "optics": attach["optics"], "item": item_here(&folder, &n, &attach["item"]), "season": attach["season"], "stow_points": attach["stow_points"], "hair_collider": attach["hair_collider"], "capacity": attach["capacity"], "stow": attach["stow"], "pack_moves": attach["pack_moves"], "spring": attach["spring"], "hit": attach["hit"] }))
         })
         .collect()
 }

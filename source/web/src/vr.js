@@ -16,9 +16,24 @@ const SIDE_W = 0.27, SIDE_SLOTS = [[0.3, -0.08], [-0.3, -0.08], [0, 0.26], [0.58
 // The floor a pointing ray finds within 15 m, or null: a surface facing up (a ramp or a rounded tread up to 60°), or
 // the tread behind a stair's riser where the ray meets the riser. Within 4 m of the height you stand at (`feet`), with
 // room above it for a person when it is not the floor you are on.
-export function floorAt(room, ray, feet = 0) {
-  const first = ray.intersectObject(room, true)[0];
-  if (!first || first.distance >= 15 || !first.face) return null;
+// The way a camera looks, read from its world matrix as it stands. Never getWorldDirection on the headset's camera:
+// that rebuilds its world matrix from its own pose alone (it has no parent), which drops the rig's place and turn
+// until the next frame is drawn. Everything read after it then put him where he came into the room, not where he had
+// moved to (#4784 756), and a turned rig gave the wrong way.
+export function lookOf(cam, out = new THREE.Vector3()) {
+  const e = cam.matrixWorld.elements;
+  return out.set(-e[8], -e[9], -e[10]).normalize();
+}
+
+// reach: how far a jump may go. 15 m in a room; in a big outdoor room, as far as it is drawn (#3910 9290: "it looks
+// like we're confined just to this couple houses": the ground 16 m and 107 m off that he pointed at was refused by
+// the 15 m reach and the 4 m rise or drop). There, what he points through that is no surface (leaves, grass, glass)
+// is looked through, and the ground may be any height: a hillside, the valley below.
+export function floorAt(room, ray, feet = 0, reach = 15) {
+  const wide = reach > 15;
+  if (wide) ray.far = reach;
+  const first = wide ? ray.intersectObject(room, true).find((h) => standable(h)) : ray.intersectObject(room, true)[0];
+  if (!first || first.distance >= reach || !first.face) return null;
   const up = (h) => h.face.normal.clone().transformDirection(h.object.matrixWorld).y;
   let hit = up(first) > 0.5 ? first : null;
   if (!hit && Math.abs(up(first)) < 0.35) {
@@ -30,7 +45,7 @@ export function floorAt(room, ray, feet = 0) {
       if (t?.face && up(t) > 0.5) hit = t;
     }
   }
-  if (!hit || Math.abs(hit.point.y - feet) > 4) return null;
+  if (!hit || (!wide && Math.abs(hit.point.y - feet) > 4)) return null;
   if (Math.abs(hit.point.y - feet) < 0.3) return hit;  // the floor you are on: as before
   const head = new THREE.Raycaster(hit.point.clone().setY(hit.point.y + 0.05), new THREE.Vector3(0, 1, 0), 0, 1.6).intersectObject(room, true)[0];
   return head ? null : hit;
@@ -38,17 +53,28 @@ export function floorAt(room, ray, feet = 0) {
 
 // A place an enemy can stand, anywhere the ray reaches (the owner, 2026-12-13: "point across the map and spawn one,
 // or spawn one in a building from down below"): the first up-facing surface along the ray, at any distance or
-// height; a wall or a ceiling it meets first is looked past, up to 12 surfaces.
+// height; a wall or a ceiling it meets first is looked past, however many there are.
+// Only what can be stood on (#4784 757: "whatever I'm pointing at, however far away that is, not at some point
+// between there and the air"): leaves, grass cards, glass and wire (cut-out or see-through materials) are no floor,
+// nor is the sky's shell or anything hidden, so a treetop on the way no longer takes the enemy; and a line of trees
+// used up the 12 surfaces it looked through, which left no ring at all past them.
+const skyish = (o) => { for (let q = o; q; q = q.parent) if (q.userData?.sky || /^sky(box|dome)?(_|$)/i.test(q.name || '')) return true; return false; };
+export function standable(h) {
+  if (!h.face || h.object.userData.ui) return false;
+  for (let q = h.object; q; q = q.parent) if (!q.visible) return false;
+  const m = Array.isArray(h.object.material) ? h.object.material[h.face.materialIndex ?? 0] : h.object.material;
+  if (m && (m.transparent || m.alphaTest > 0 || m.depthWrite === false)) return false;
+  return !skyish(h.object);
+}
 export function standAt(room, ray) {
-  ray.far = 3000;
+  ray.far = 6000;
   const up = (h) => h.face.normal.clone().transformDirection(h.object.matrixWorld).y;
-  const hits = ray.intersectObject(room, true).filter((h) => h.face && !h.object.userData.ui).slice(0, 12);
-  return hits.find((h) => up(h) > 0.5) || null;
+  return ray.intersectObject(room, true).find((h) => standable(h) && up(h) > 0.5) || null;
 }
 
 export class VR {
-  constructor({ renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint, onGrab, onRelease, onUse, onNote, onButton, onMoved, face }) {
-    Object.assign(this, { renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, mayTurn, onPoint, onGrab, onRelease, onUse, onNote, onButton, onMoved, face });
+  constructor({ renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, reach, mayTurn, onPoint, onGrab, onRelease, onUse, onNote, onButton, onMoved, face }) {
+    Object.assign(this, { renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, reach, mayTurn, onPoint, onGrab, onRelease, onUse, onNote, onButton, onMoved, face });
     this.lastHand = 1;
     this.away = 0; this.turning = false;
     this.hands = [0, 1].map(() => ({ track: [], side: 0, turns: [], patted: 0 }));
@@ -290,7 +316,7 @@ export class VR {
     const room = this.around?.();
     if (!room) return false;
     const feet = this.rig.getWorldPosition(new THREE.Vector3()).y;
-    const hit = floorAt(room, ray, feet);
+    const hit = floorAt(room, ray, feet, this.reach?.() || 15);
     if (!hit) { this.onNote?.('vr_move', 'no floor where pointed'); return false; }
     const head = new THREE.Vector3().setFromMatrixPosition(this.renderer.xr.getCamera().matrixWorld);
     const want = new THREE.Vector3(hit.point.x - head.x, hit.point.y - feet, hit.point.z - head.z);
@@ -643,7 +669,7 @@ export class VR {
     const sd = { mesh, ctx: c.getContext('2d'), tex, slot: slot < 0 ? this.sides.length : slot, stack: [], page: 0, buttons: [], drawn: '', menu: null, nav: null, held: null };
     // Its place: from the eyes, 55 cm ahead, by its slot across and up.
     const cam = this.renderer.xr.getCamera(), eye = new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld);
-    const f = cam.getWorldDirection(new THREE.Vector3()); f.y = 0; if (f.lengthSq() < 1e-6) f.set(0, 0, -1); f.normalize();
+    const f = lookOf(cam); f.y = 0; if (f.lengthSq() < 1e-6) f.set(0, 0, -1); f.normalize();
     const right = new THREE.Vector3(-f.z, 0, f.x), [dx, dy] = SIDE_SLOTS[sd.slot % SIDE_SLOTS.length], ring = Math.floor(sd.slot / SIDE_SLOTS.length);
     const at = eye.clone().addScaledVector(f, 0.55 + ring * 0.15).addScaledVector(right, dx).add(new THREE.Vector3(0, dy - 0.18, 0));
     this.world.add(mesh); this.world.updateMatrixWorld(true);
@@ -716,11 +742,15 @@ export class VR {
   // Picking a place on the floor: a red ring where the pointing hand's ray meets it, and what to do written over the
   // ring, so he sees it is waiting for the trigger.
   stepPick() {
-    if (!this.picking) { if (this.pickRing) this.pickRing.visible = false; return; }
+    // Move on: the same ring (blue) where the trigger would take him, so he sees what can be reached before he pulls.
+    const move = !this.picking && this.moving && !this.hover;
+    if (!this.picking && !move) { if (this.pickRing) this.pickRing.visible = false; return; }
     if (!this.pickRing) {
       this.pickRing = new THREE.Group();
-      const ring = new THREE.Mesh(new THREE.RingGeometry(0.3, 0.42, 40), new THREE.MeshBasicMaterial({ color: 0xff3b4d, transparent: true, opacity: 0.9, side: THREE.DoubleSide, depthWrite: false, toneMapped: false }));
-      ring.rotation.x = -Math.PI / 2; ring.position.y = 0.02;
+      // Drawn over the ground it lies on: far off, a ring 2 cm above a hillside lost to the depth buffer (it "only
+      // appears at a certain distance", #4784 757).
+      const ring = new THREE.Mesh(new THREE.RingGeometry(0.3, 0.42, 40), new THREE.MeshBasicMaterial({ color: 0xff3b4d, transparent: true, opacity: 0.9, side: THREE.DoubleSide, depthWrite: false, depthTest: false, fog: false, toneMapped: false }));
+      ring.rotation.x = -Math.PI / 2; ring.position.y = 0.02; ring.renderOrder = 9;
       const c = document.createElement('canvas'); c.width = 1024; c.height = 128;
       const tag = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), depthTest: false, toneMapped: false }));
       tag.scale.set(1.6, 0.2, 1); tag.position.y = 0.9; tag.userData.canvas = c;
@@ -728,7 +758,8 @@ export class VR {
       this.pickRing.traverse((o) => { o.userData.ui = true; o.raycast = () => {}; });
       this.scene.add(this.pickRing);
     }
-    const tag = this.pickRing.children[1], text = this.pickHint || 'Point at the floor and pull the trigger';
+    this.pickRing.children[0].material.color.setHex(move ? 0x22d3ee : 0xff3b4d);
+    const tag = this.pickRing.children[1], text = move ? 'Pull the trigger to go here' : this.pickHint || 'Point at the floor and pull the trigger';
     if (tag.userData.text !== text) {
       const c = tag.userData.canvas, g = c.getContext('2d');
       g.clearRect(0, 0, c.width, c.height); g.fillStyle = 'rgba(8,10,16,0.85)'; g.beginPath(); g.roundRect(4, 4, c.width - 8, c.height - 8, 30); g.fill();
@@ -736,13 +767,16 @@ export class VR {
       tag.material.map.needsUpdate = true; tag.userData.text = text;
     }
     const room = this.around?.(), con = this.controllers[this.lastHand ?? 1];
-    const hit = room && con && (this.pickFar ? standAt(room, this.rayFrom(con)) : floorAt(room, this.rayFrom(con), this.rig.getWorldPosition(new THREE.Vector3()).y));
-    this.pickRing.visible = !!hit;
+    const feet = this.rig.getWorldPosition(new THREE.Vector3()).y;
+    const hit = room && con && (move ? floorAt(room, this.rayFrom(con), feet, this.reach?.() || 15)
+      : this.pickFar ? standAt(room, this.rayFrom(con)) : floorAt(room, this.rayFrom(con), feet));
+    this.pickRing.visible = !!hit; this.pickRing.userData.mode = move ? 'move' : 'pick';
     if (hit) {
       this.pickRing.position.copy(hit.point);
       // Far off, the ring and its words grow so they can still be seen (a 0.4 m ring 80 m away is a dot).
       const eye = new THREE.Vector3().setFromMatrixPosition(this.renderer.xr.getCamera().matrixWorld);
       this.pickRing.scale.setScalar(Math.max(1, hit.point.distanceTo(eye) / 8));
+      this.pickRing.userData.at = hit.point.toArray();
     }
   }
   // Where the panels beside the menu are reckoned from: the menu's middle (with it closed, clear over the watch's
@@ -939,6 +973,26 @@ export class VR {
     this.ptex.needsUpdate = true;
   }
 
+  // The room was moved under him (the agent walked: the room slides, he is carried with it). What he has put up
+  // around him goes with HIM (#4784 758): the menu and the side panels kept their place by the agent, so they
+  // slid off as it walked. m: the move, in the world.
+  carry(m) {
+    const a = new THREE.Matrix4(), inv = new THREE.Matrix4(), s = new THREE.Vector3();
+    const put = (o) => {
+      if (!o?.parent || o.parent !== this.world) return;   // in his hand: it is on the rig already
+      o.parent.updateWorldMatrix(true, false); o.updateMatrix();
+      inv.copy(o.parent.matrixWorld).invert();
+      a.multiplyMatrices(o.parent.matrixWorld, o.matrix).premultiply(m).premultiply(inv);
+      const keep = o.scale.clone(); a.decompose(o.position, o.quaternion, s); o.scale.copy(keep); o.updateMatrixWorld(true);
+    };
+    put(this.panel);
+    for (const sd of this.sides) put(sd.mesh);
+    if (this.panelGo && this.panel?.parent) {
+      const p = this.panel.parent;
+      this.panelGo.copy(p.worldToLocal(p.localToWorld(this.panelGo.clone()).applyMatrix4(m)));
+    }
+  }
+
   followPanel(dt) {
     if (this.panelHeld) return;  // in your hand
     const cam = this.renderer.xr.getCamera();
@@ -948,7 +1002,7 @@ export class VR {
       // Where you put it stays (#4784 411): it comes back only when you are a metre further off than you set it.
       if (!this.panelForce && (this.hover || Math.hypot(at.x - eye.x, at.z - eye.z) < Math.max(PANEL_REACH, this.panelDist() + 1))) return;
       this.panelForce = false;
-      const f = cam.getWorldDirection(new THREE.Vector3()); f.y = 0;
+      const f = lookOf(cam); f.y = 0;
       if (f.lengthSq() < 1e-6) f.set(0, 0, -1);
       f.normalize().applyAxisAngle(new THREE.Vector3(0, 1, 0), -0.5);
       const go = eye.clone().addScaledVector(f, this.panelDist()); go.y = eye.y - 0.3;

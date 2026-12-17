@@ -139,7 +139,8 @@ function longAxis(obj) {
 
 export class Hands {
   // h: { set, agentNode(name) -> its node while the agent holds it, fromAgent(name), toAgent(name), agentAt() -> world
-  //      position of the agent's chest or null, took(name), buzz(i) }
+  //      position of the agent's chest or null, took(name), buzz(i), extra() -> more [{g, node}] to pick up,
+//      thrown(node, worldPosition, velocity) -> true when something else takes a thing let go }
   constructor(h) {
     this.h = h;
     this.held = new Map();   // grip -> { g, node, samples: [[t, Vector3]], snap }
@@ -154,7 +155,8 @@ export class Hands {
 
   candidates() {
     const room = (this.h.set.doc?.grabbables || []).map((g) => ({ g, node: this.h.agentNode(g.node) || this.h.set.nodesNamed(g.node)[0] }));
-    return [...room, ...this.loose.map((x) => ({ g: x.g, node: x.node }))]
+    // extra: things of the room a game of its own keeps (a lane's bowling balls)
+    return [...room, ...(this.h.extra?.() || []), ...this.loose.map((x) => ({ g: x.g, node: x.node }))]
       .filter((c) => c.node && [...this.held.values()].every((x) => x.node !== c.node));
   }
 
@@ -194,6 +196,8 @@ export class Hands {
     // its up, it came in a quarter turn to the left).
     const lensR = toy ? null : lensFrame(obj);
     if (lensR) { obj.userData.lensR = lensR; obj.userData.aimRay = this.h.rayOf?.(i) || null; obj.position.set(0, 0.02, -0.06); }
+    // A thing with a way of its own to sit in the hand (binoculars: looking along the ray, the eyepieces to him).
+    if (prop && !toy && !lensR) this.h.inHand?.(obj, i);
     this.held.set(grip, { g: x.g, node: obj, samples: [], snap: null, toy, prop });
     this.h.buzz?.(i);
     return true;
@@ -216,6 +220,8 @@ export class Hands {
     const x = grip && this.held.get(grip);
     // A store weapon (Weapons v2): its fire modes, hold to fire, a round a press, safe (weaponfx.js).
     if (x?.node && this.h.trigger?.(x.node, on)) return true;
+    // A thing whose trigger is its own (a grenade's pin).
+    if (x?.node && this.h.arm?.(x, on, grip)) return true;
     // A store prop with a move of its own (foam finger: the cheer): your body does it (#4784 235).
     // A prop with a muzzle fires, one with an emitter turns its beam off and on (#4784 305); its move plays as well.
     // A store prop with a camera of its own (the camera phone's lenses) works as the Camera does (#4784 362).
@@ -331,7 +337,11 @@ export class Hands {
     this.held.delete(grip);
     grip.userData.letGo = performance.now() / 1000;
     const { node, g } = x;
-    const v = velocity(x.samples);
+    // Thrown: the swing at its fastest in the last fifth of a second, when that is the way the hand still goes
+    // (#4784 759: "throw it in the direction that you're swinging"). A grip lets go late, a pressure grip later:
+    // by then the arm is slowing and dropping, and the throw fell short and low.
+    let v = velocity(x.samples);
+    if (v.length() >= SLOW) { const s = swing(x.samples); if (s.length() > v.length() && s.dot(v) > 0) v = s; }
     const p = node.getWorldPosition(new THREE.Vector3());
     const agent = this.h.agentAt?.();
     if (agent && v.length() < 1.2 && p.distanceTo(agent) < PASS) {
@@ -340,6 +350,8 @@ export class Hands {
       this.h.toAgent(g.node);
       return true;
     }
+    // A thing with a game of its own where it was let go (a bowling ball over a lane) is that game's from here.
+    if (this.h.thrown?.(node, p, v)) return true;
     if (v.length() < SLOW && this.setDown(node, g)) return true;
     this.room().attach(node);
     const s = new THREE.Box3().setFromObject(node).getSize(new THREE.Vector3());
@@ -452,6 +464,14 @@ export class Hands {
   }
 
   // Taken out of the hands and the air (an escape room put it in its socket).
+  // A thing that is no more (a grenade gone off): out of every hand and list, and out of the room.
+  gone(node) {
+    for (const [grip, x] of this.held) if (x.node === node) this.held.delete(grip);
+    this.flying = this.flying.filter((f) => f.node !== node);
+    this.loose = this.loose.filter((l) => l.node !== node);
+    node.parent?.remove(node);
+  }
+
   drop(name) {
     for (const [grip, x] of this.held) if (x.g.node === name) { this.held.delete(grip); this.goHome(x.node); }
     this.flying = this.flying.filter((f) => { if (f.g.node !== name) return true; this.goHome(f.node); return false; });
@@ -471,7 +491,7 @@ export class Hands {
     const now = performance.now() / 1000;
     for (const [grip, x] of this.held) {
       x.samples.push([now, grip.getWorldPosition(new THREE.Vector3())]);
-      while (x.samples.length > 2 && now - x.samples[0][0] > 0.1) x.samples.shift();
+      while (x.samples.length > 2 && now - x.samples[0][0] > 0.25) x.samples.shift();
       if (x.snap && x.snap.t < 1) { x.snap.t = Math.min(1, x.snap.t + dt / 0.15); x.node.position.lerpVectors(x.snap.from, x.snap.to, x.snap.t); }
       const ray = x.node.userData.aimRay, aimer = x.node.userData.aimer;
       if (ray && (x.node.userData.lensR || x.node.userData.rayR) && x.node.parent === grip) {
@@ -561,10 +581,25 @@ export class Hands {
   }
 }
 
+// The hand's speed over its last tenth of a second.
 function velocity(samples) {
   if (samples.length < 2) return new THREE.Vector3();
-  const [t0, a] = samples[0], [t1, b] = samples[samples.length - 1];
+  const [t1, b] = samples[samples.length - 1];
+  const from = samples.find(([t]) => t1 - t <= 0.1) || samples[samples.length - 2];
+  const [t0, a] = from[0] < t1 ? from : samples[samples.length - 2];
   return t1 > t0 ? b.clone().sub(a).divideScalar(t1 - t0) : new THREE.Vector3();
+}
+// Its fastest over any 60 ms or so of the samples kept (a quarter of a second).
+function swing(samples) {
+  let best = new THREE.Vector3(), j = 0;
+  for (let i = 1; i < samples.length; i++) {
+    while (samples[i][0] - samples[j + 1]?.[0] >= 0.06 && j + 1 < i) j++;
+    const dt = samples[i][0] - samples[j][0];
+    if (dt < 0.03) continue;
+    const v = samples[i][1].clone().sub(samples[j][1]).divideScalar(dt);
+    if (v.lengthSq() > best.lengthSq()) best = v;
+  }
+  return best;
 }
 function inside(o, root) { for (let x = o; x; x = x.parent) if (x === root) return true; return false; }
 function seen(o) { for (let x = o; x; x = x.parent) if (!x.visible) return false; return true; }

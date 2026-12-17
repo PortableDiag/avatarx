@@ -15,7 +15,7 @@ import { ItemSounds } from './items.js';
 import { Game } from './game.js';
 import { WeaponFx } from './weaponfx.js';
 import { lighten, capTextures, textureBudget, loadStarted, loadHeld } from './lite.js';
-import { VR, floorAt, standAt } from './vr.js';
+import { VR, floorAt, standAt, lookOf } from './vr.js';
 import { faceShot } from './face.js';
 import { nebulaSky } from './nebula.js';
 import { drawWatch, hexA, liftCards, clearSockets } from './hud.js';
@@ -26,6 +26,9 @@ import { pick, pointingWords, marker } from './pick.js';
 import { Adventure } from './adventure.js';
 import { Film } from './film.js';
 import { Hands } from './hands.js';
+import { Bowling } from './bowling.js';
+import { Grenades } from './grenade.js';
+import { Optics } from './optics.js';
 import { Fx, muzzleOf, emitterOf, aimOf } from './fx.js';
 import { TOYS, makeToy } from './toys.js';
 import { torch, torchTick } from './torch.js';
@@ -536,9 +539,11 @@ function moveRoom(fn) {
   const rig = vr?.rig;
   if (!renderer.xr.isPresenting || !rig?.parent) return;
   rig.updateMatrixWorld(true);
-  const m = w.matrixWorld.clone().multiply(before.invert()).multiply(rig.matrixWorld);
+  const move = w.matrixWorld.clone().multiply(before.invert());
+  const m = move.clone().multiply(rig.matrixWorld);
   rig.parent.matrixWorld.clone().invert().multiply(m).decompose(rig.position, rig.quaternion, rig.scale);
   rig.updateMatrixWorld(true);
+  vr.carry(move);
 }
 function walkTo(x, z, faceRad, arrive, label) {
   const w = stageSet.world, clip = walkClip();
@@ -557,7 +562,7 @@ let npcDoc = null, npcHurt = null;
 const npcs = new Npcs({
   world: () => stageSet.world || npcHome,
   owner: npcHead,
-  ownerLook: () => (renderer.xr.isPresenting ? renderer.xr.getCamera() : camera).getWorldDirection(new THREE.Vector3()),
+  ownerLook: () => (renderer.xr.isPresenting ? lookOf(renderer.xr.getCamera()) : camera.getWorldDirection(new THREE.Vector3())),
   walk: (at, step, feet) => (stageSet.world ? stageSet.walk(at, step, feet) : step),
   warm: (o) => warmUp(o),
   report: (k, t) => vrNote(k, t),
@@ -839,7 +844,7 @@ function npcSpawnSomewhere(id, i = 0) {
   return npcSpawnAhead(id, 12 + i * 1.5);
 }
 function npcSpawnAhead(id, ahead = 12) {
-  const w = stageSet.world || npcHome, head = npcHead(), f = (renderer.xr.isPresenting ? renderer.xr.getCamera() : camera).getWorldDirection(new THREE.Vector3()); f.y = 0;
+  const w = stageSet.world || npcHome, head = npcHead(), f = renderer.xr.isPresenting ? lookOf(renderer.xr.getCamera()) : camera.getWorldDirection(new THREE.Vector3()); f.y = 0;
   if (f.lengthSq() < 1e-6) f.set(0, 0, -1);
   ahead = Math.max(1.5, Math.min(ahead, npcFree(head, f.normalize(), ahead + 0.6) - 0.6));   // short of a wall
   const atW = head.clone().addScaledVector(f, ahead); atW.y = vrm ? vrm.scene.getWorldPosition(new THREE.Vector3()).y : 0;   // on the agent's floor; the walk keeps it on the room's
@@ -958,7 +963,7 @@ function walkTick(dt) {
 // "Come here": to a metre in front of him, facing him (VR: where his head is).
 // Beside him (side: left, right, or the nearer one): 0.8 m to his side, facing the way he faces (#4784 588).
 // Returns what happened, for the agent's answer: { ok, note }.
-function walkToOwner(side) {
+function walkToOwner(side, atOnce = false) {
   const w = stageSet.world;
   if (!renderer.xr.isPresenting || !w) return { ok: false, note: 'he is not in VR on this page, so it does not know where he stands' };
   w.updateMatrixWorld(true);
@@ -966,7 +971,7 @@ function walkToOwner(side) {
   const p = new THREE.Vector2(-w.position.x, -w.position.z), h = new THREE.Vector2(head.x, head.z);
   let to, face;
   if (side) {
-    const look = cam.getWorldDirection(new THREE.Vector3()).transformDirection(new THREE.Matrix4().copy(w.matrixWorld).invert());
+    const look = lookOf(cam).transformDirection(new THREE.Matrix4().copy(w.matrixWorld).invert());
     const f = new THREE.Vector2(look.x, look.z); if (f.lengthSq() < 1e-6) f.set(0, -1); f.normalize();
     const right = new THREE.Vector2(-f.y, f.x);   // his right, on the floor
     const k = side === 'right' ? 1 : side === 'left' ? -1 : (p.clone().sub(h).dot(right) >= 0 ? 1 : -1);
@@ -979,7 +984,7 @@ function walkToOwner(side) {
   }
   if (roomUse) { roomUse = null; fillRoomUses(); window.__roomUse = null; }
   const label = side ? `his ${side === 'side' ? 'side' : side}` : 'him', far = to.distanceTo(p);
-  if (walkTo(to.x, to.y, face, () => { pickIdle(); }, label)) return { ok: true, note: `walking to ${label}, ${far.toFixed(1)} m` };
+  if (!atOnce && walkTo(to.x, to.y, face, () => { pickIdle(); }, label)) return { ok: true, note: `walking to ${label}, ${far.toFixed(1)} m` };
   // No walk (no walk clip, or very far): stood there at once, his place in the room kept.
   const doc = stageSet.doc, id = '@by-owner';
   doc.marks = doc.marks.filter((m) => m.id !== id);
@@ -987,6 +992,76 @@ function walkToOwner(side) {
   moveRoom(() => stageSet.standAt(id)); pickIdle();
   return { ok: true, note: `stood at ${label} (${far.toFixed(1)} m, no walk)` };
 }
+// Where he stands now, for the agent (#4784 756: after he moved, it still thought him where he came in): in VR, his
+// feet in the room's own metres, the way he faces, the nearest named place and how far the agent is. Told to the
+// server when he has moved, and every ten seconds while he is in VR.
+const placeSpots = { id: null, list: [] };
+function ownerAt() {
+  const w = stageSet.world, doc = stageSet.doc;
+  if (!renderer.xr.isPresenting) return { in_vr: false };
+  const cam = renderer.xr.getCamera(), headW = new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld);
+  if (!w || !doc) return { in_vr: true, set: state?.background || 'nebula', position: [headW.x, 0, headW.z].map((v) => +v.toFixed(2)), eye_height_m: +headW.y.toFixed(2) };
+  w.updateMatrixWorld(true);
+  const inv = new THREE.Matrix4().copy(w.matrixWorld).invert();
+  const head = headW.clone().applyMatrix4(inv), k = w.getWorldScale(new THREE.Vector3()).y || 1;
+  const eye = Math.min(2.5, Math.max(0, cam.position.y)) / k;   // his eyes above the floor he stands on (the headset's own height), in room metres
+  const look = lookOf(cam).transformDirection(inv);
+  const you = new THREE.Vector3(-w.position.x, -w.position.y, -w.position.z);
+  if (placeSpots.id !== doc.id + '|' + doc.sha256) {
+    // The room's marks and named things, once a room: where each is.
+    placeSpots.id = doc.id + '|' + doc.sha256;
+    placeSpots.list = [...doc.marks.filter((m) => m.uses?.label || (m.id && !m.id.startsWith('@') && m.id !== 'main')).map((m) => ({ label: m.uses?.label || m.id, at: new THREE.Vector3(...m.position) })),
+      ...Object.keys(doc.labels || {}).slice(0, 200).map((n) => { const c = stageSet.nodeCentre(n); return c && { label: doc.labels[n]?.label || n, at: c.applyMatrix4(inv) }; }).filter(Boolean)];
+  }
+  let near = null, nd = Infinity;
+  for (const s of placeSpots.list) { const d = Math.hypot(s.at.x - head.x, s.at.z - head.z); if (d < nd) { nd = d; near = s; } }
+  const toYou = Math.atan2(you.x - head.x, you.z - head.z) - Math.atan2(look.x, look.z);
+  return { in_vr: true, set: doc.id, position: [head.x, head.y - eye, head.z].map((v) => +v.toFixed(2)), eye_height_m: +eye.toFixed(2),
+    facing_deg: Math.round(((Math.atan2(look.x, look.z) / WALK_RAD) % 360 + 360) % 360),
+    ...(near && nd < 60 ? { near: near.label, near_m: +nd.toFixed(1) } : {}), ...(ownerSeat ? { seated: ownerSeat } : {}),
+    from_you_m: +Math.hypot(you.x - head.x, you.z - head.z).toFixed(1), you_at: [you.x, you.y, you.z].map((v) => +v.toFixed(2)),
+    you_are_at_deg: Math.round((((toYou / WALK_RAD) + 540) % 360) - 180) };   // 0 ahead of him, 90 to one side, 180 behind
+}
+window.__ownerAt = ownerAt;
+window.__pickRing = () => { const r = vr?.pickRing; return r ? { mode: r.userData.mode, shown: !!r.visible, at: r.position.toArray().map((v) => +v.toFixed(2)), scale: +r.scale.x.toFixed(2), picking: !!vr.picking } : { shown: false, picking: !!vr?.picking }; };
+// What a ray from his head meets in the room, for a place to stand (the spawn pick): yaw and pitch in degrees.
+window.__standProbe = (yaw, pitch, from) => {
+  const g = stageSet.group; if (!g) return null;
+  const o = from ? new THREE.Vector3(...from) : npcHead(), y = yaw * Math.PI / 180, p = pitch * Math.PI / 180;
+  const ray = new THREE.Raycaster(o, new THREE.Vector3(Math.sin(y) * Math.cos(p), Math.sin(p), -Math.cos(y) * Math.cos(p)));
+  const st = standAt(g, ray), seen = (ob) => { for (let q = ob; q; q = q.parent) if (!q.visible) return false; return true; };
+  ray.far = 3000;
+  const all = ray.intersectObject(g, true).slice(0, 6).map((h) => ({ d: +h.distance.toFixed(1), name: h.object.name || h.object.parent?.name || '', up: h.face ? +h.face.normal.clone().transformDirection(h.object.matrixWorld).y.toFixed(2) : null, seen: seen(h.object), ui: !!h.object.userData.ui, y: +h.point.y.toFixed(1) }));
+  return { stand: st && { d: +st.distance.toFixed(1), name: st.object.name || st.object.parent?.name || '', at: st.point.toArray().map((v) => +v.toFixed(1)), seen: seen(st.object) }, all };
+};
+// Where the menu and the side panels are, in the room's own metres (he stands still in the room while the agent walks).
+window.__panelsInRoom = () => { const w = stageSet.world; if (!w || !vr?.panel) return null; w.updateMatrixWorld(true); const f = (o) => w.worldToLocal(o.getWorldPosition(new THREE.Vector3())).toArray().map((x) => +x.toFixed(3)); return { panel: f(vr.panel), shown: !vr.panelHidden, sides: vr.sides.map((sd) => f(sd.mesh)) }; };
+window.__walkToOwner = (side, atOnce) => walkToOwner(side, atOnce);
+window.__agentPage = () => agentPage().map((x) => ({ label: x.label, on: x.on, caption: x.caption }));
+let ownerTold = null, ownerToldAt = 0, followAt = 0, followFrom = null;
+function ownerTick() {
+  const now = performance.now(), at = ownerAt();
+  const moved = !ownerTold || at.in_vr !== ownerTold.in_vr || at.set !== ownerTold.set || at.seated !== ownerTold.seated
+    || (at.in_vr && (Math.hypot(at.position[0] - ownerTold.position[0], at.position[2] - ownerTold.position[2]) > 0.25 || Math.abs((((at.facing_deg ?? 0) - (ownerTold.facing_deg ?? 0) + 540) % 360) - 180) > 20
+      || Math.abs((at.from_you_m ?? 0) - (ownerTold.from_you_m ?? 0)) > 0.3));
+  if (moved || (at.in_vr && now - ownerToldAt > 10000)) {
+    if (at.in_vr || ownerTold?.in_vr) api('POST', '/api/owner-at', at).catch(() => {});
+    ownerTold = at; ownerToldAt = now;
+  }
+  // Stay by my side (#4784 755): on until turned off. When he has got more than a step and a half from it (a walk, a
+  // teleport, a new room), or it stands on him, it comes to his side again. Not in a round of a game, where it fights.
+  if (state?.stay_by_side && at.in_vr && stageSet.world && !walking && !game.on && now - followAt > 900 && (at.from_you_m > 1.5 || at.from_you_m < 0.35)) {
+    followAt = now;
+    // A walk that got it no nearer (a wall between, a floor it cannot cross): it is stood at his side at once.
+    const stuck = followFrom != null && at.from_you_m > followFrom - 0.5;
+    followFrom = at.from_you_m;
+    const r = walkToOwner('side', stuck);
+    vrNote('follow', r.note);
+  } else if (!walking && at.in_vr && at.from_you_m <= 1.5) followFrom = null;
+  if (false) {
+  }
+}
+if (!RENDER) setInterval(ownerTick, 500);
 window.__walking = () => walking && { to: [walking.to.x, walking.to.y], clip: walking.clip, label: walking.label };
 window.__walkTo = (x, z, deg = 0) => walkTo(x, z, -deg * WALK_RAD, () => pickIdle(), 'a test spot');
 window.__agentAt = () => { const w = stageSet.world; return w ? [-w.position.x, -w.position.y, -w.position.z, w.parent.rotation.y] : null; };
@@ -1676,6 +1751,7 @@ function thingsAt(point, first) {
   return [...out.values()].sort((a, b) => a.d - b.d).slice(0, 4);
 }
 window.__setWorld = () => stageSet.world;
+window.__setGroup = () => stageSet.group;
 window.__Raycaster = THREE.Raycaster;
 window.__setDoc = () => stageSet.doc;
 window.__setFloor = () => stageSet.floor;
@@ -1863,12 +1939,16 @@ function showSet(doc) {
     orbited = false;
     if (vrm && RENDER) frameModel(); else placeCamera();
   };
+  bowling.clear(); grenades.clear(); optics.clear();
   if (!doc) { stageSet.clear(); settle(); return; }
   bg.name = '';
   adventure.start(null);
   bg.ready = stageSet.load(doc, () => ticket === setNow.ticket).then((on) => {
     if (!on) return;
     adventure.start(doc);  // an escape room starts in its start state
+    setSndLoad(doc);
+    bowling.load();
+    if (bowling.on) addMsg('note', 'Bowling: in VR pick a ball up and roll it down the lane. On a screen, double-click the lane where you aim.');
     if (film.el.src) filmChanged();  // a film playing goes on this room's screens
     picMat.clear(); showPictures();  // the owner's pictures in this room's frames
     setupMirrors(); mirrorKey = `${stageSet.doc?.id}|${mirrorPictured().join(',')}`;
@@ -2284,6 +2364,9 @@ function animate() {
   music_.beat = sound.beat;
   const head = vr?.update(dt) || null;
   hands.step(dt);
+  grenades.step(dt);
+  optics.step(dt);
+  bowling.update(dt);
   if (motion?.props && !motion.props.onFire) {
     // A flamethrower's fire clip holds its stream on (the owner, 2026-12-12: its sound only, never the flames), kept
     // lit while the clip's fire events keep coming; any other weapon a round each event.
@@ -2430,6 +2513,7 @@ function applyState() {
   if (stageSet.doc) fillRoomUses();  // a clip that came in makes its room prop usable
   $('zoom').value = state.zoom;
   $('look').checked = state.look_at_you;
+  if ($('stay')) $('stay').checked = !!state.stay_by_side;
   $('speak').checked = state.speak_replies;
   $('voice-model').value = state.voice_model || '';
   fillGestures();
@@ -3184,6 +3268,61 @@ setInterval(() => { const now = performance.now(); for (const [o, until] of clip
 window.__clipFlames = () => clipFlames.size;
 wfx.h.onShot = (o, wd, at, dir) => (wd.w.projectile?.kind !== 'rocket' && npcShot(o, wd, at, dir), game.on && !game.agentFiring && gameSerial(wd) ? game.shot(gameSerial(wd), at, dir, { ray: wd.w.projectile?.kind !== 'rocket', agent: onAgent(o) }) : null);
 wfx.h.onExplode = (at, rad, tok) => { npcs.blast(at, rad, 'rpg grenade'); if (tok) game.blast(tok, at, rad); };
+// A short made sound where the store sends none for it yet (a grenade's pin, its spoon, its blast).
+function madeSound(kind) {
+  const out = sound.sfx(), ctx = sound.ctx;
+  if (!out || !ctx) return;
+  const t = ctx.currentTime, g = ctx.createGain(); g.connect(out);
+  if (kind === 'boom') {
+    const n = ctx.createBufferSource(), buf = ctx.createBuffer(1, ctx.sampleRate * 1.4, ctx.sampleRate), d = buf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * 0.28));
+    const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.setValueAtTime(1800, t); lp.frequency.exponentialRampToValueAtTime(90, t + 1.1);
+    n.buffer = buf; n.connect(lp).connect(g); g.gain.setValueAtTime(0.9, t); n.start(t);
+    const o = ctx.createOscillator(); o.frequency.setValueAtTime(110, t); o.frequency.exponentialRampToValueAtTime(32, t + 0.6);
+    const og = ctx.createGain(); og.gain.setValueAtTime(0.8, t); og.gain.exponentialRampToValueAtTime(0.001, t + 0.8); o.connect(og).connect(out); o.start(t); o.stop(t + 0.85);
+  } else {
+    const o = ctx.createOscillator(); o.type = 'square'; o.frequency.setValueAtTime(kind === 'pin' ? 2600 : 1500, t); o.frequency.exponentialRampToValueAtTime(kind === 'pin' ? 900 : 500, t + 0.05);
+    g.gain.setValueAtTime(0.25, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.08); o.connect(g); o.start(t); o.stop(t + 0.09);
+  }
+}
+const grenadeSounds = { pin: ['pin_pull', 'pin'], spoon: ['spoon_release', 'spoon'], boom: ['explosion', 'explode'] };
+const grenades = new Grenades({
+  get hands() { return hands; },
+  room: () => stageSet.world || scene,
+  floorY: (p) => casingGround(p),
+  pulse: (i) => { if (i != null) vr?.buzz(i, 0.9, 80); },
+  note: (t) => vrNote('grenade', t),
+  // What the store says of it, when it does: item.explosive {fuse_s, blast_radius_m, fx, sound_action}.
+  block: (node, name) => { const it = (state?.props || []).find((q) => q.name === name)?.item; return it?.explosive || it?.weapon?.explosive || null; },
+  sound: (kind, at, name) => { if (!itemSounds.play(name, grenadeSounds[kind])) madeSound(kind); },
+  explode: (at, rad, block, node, name) => {
+    const had = itemSounds.play(name, grenadeSounds.boom);
+    wfx.explode({ w: { explosive: { ...(block || {}), blast_radius_m: rad, sound_action: had ? '-' : block?.sound_action } }, prop: name, root: node }, at);
+    if (!had && !itemSounds.itemOf?.(name)?.sounds?.[block?.sound_action || 'explosion']?.length) madeSound('boom');
+    hands.gone(node);
+  },
+});
+window.__grenades = () => grenades.snapshot();
+// Binoculars and the like (optics.js): the lens's picture before his eyes when one is raised.
+const optics = new Optics({
+  renderer, scene,
+  get hands() { return hands; },
+  head: () => (renderer.xr.isPresenting ? renderer.xr.getCamera() : null),
+  around: () => stageSet.group,
+  targets: () => {
+    const rod = (o, h, lift, name) => { const a = o.getWorldPosition(new THREE.Vector3()); a.y += lift; return { a, b: a.clone().setY(a.y + h), r: Math.max(0.22, h * 0.14), name }; };
+    const out = npcs.live.filter((n) => !n.dead).map((n) => rod(n.holder, +n.def.height_m || 1.8, n.body?.position.y || 0, n.def.title || n.def.id));
+    if (vrm) out.push(rod(vrm.scene, framing.top || 1.6, 0, status?.agent || 'the agent'));
+    return out;
+  },
+  uiShown: () => uiShown(),
+  viewFar: () => viewFar(),
+  block: (name) => (state?.props || []).find((q) => q.name === name)?.optics || null,
+  note: (t) => vrNote('optics', t),
+  buzz: (i) => { if (i != null) vr?.buzz(i, 0.4, 30); },
+  rayOf: (i) => (renderer.xr.isPresenting ? vr?.controllers?.[i] || null : null),
+});
+window.__optics = () => optics.snapshot();
 wfx.h.onReload = (o, wd) => { if (game.on && gameSerial(wd)) game.reload(gameSerial(wd), { agent: onAgent(o) }); };
 wfx.h.onFlame = (o, wd, at, dir) => {
   if (npcFight?.flaming === o) {   // the agent's: along its aim at the enemy, as far as the flame reaches
@@ -3275,9 +3414,58 @@ window.__fx = () => fx.snapshot();
 window.__fxLayer = fx;  // for the tests
 window.__fxMesh = THREE.Mesh;
 window.__fxFire = () => { let n = 0; for (const h of motion?.props?.held.values() || []) if (h.frame?.visible && fx.fire(h.obj)) n++; for (const x of hands.loose) if (fx.fire(x.node)) n++; return n; };
+// Bowling in a room with lanes (set.json bowling, #3910 9287): the balls are picked up like the room's other things;
+// one let go over a lane rolls, the pins fall, and they stand again after each throw.
+// A room's game sounds (bowling.sounds; the server keeps each under its key): played where they happen, quieter
+// with distance from his ears.
+const setSnd = { raw: new Map(), buf: new Map(), loops: new Map(), played: {}, id: '' };
+function setSndLoad(doc) {
+  for (const l of setSnd.loops.values()) { try { l.src?.stop(); } catch { /* not started */ } }
+  setSnd.raw.clear(); setSnd.buf.clear(); setSnd.loops.clear(); setSnd.id = doc?.id || '';
+  for (const k of Object.keys(doc?.bowling?.sounds_stored || {})) {
+    const id = setSnd.id;
+    fetch(`/api/sets/${encodeURIComponent(id)}/sound/${encodeURIComponent(k)}`).then((r) => (r.ok ? r.arrayBuffer() : null)).then((b) => { if (b && setSnd.id === id) setSnd.raw.set(k, b); }).catch(() => {});
+  }
+}
+async function setSndBuf(k) {
+  if (setSnd.buf.has(k)) return setSnd.buf.get(k);
+  const raw = setSnd.raw.get(k);
+  if (!raw || !sound.sfx()) return null;
+  const p = sound.ctx.decodeAudioData(raw.slice(0)).catch(() => null);
+  setSnd.buf.set(k, p);
+  return p;
+}
+const setSndNear = (at) => { if (!at) return 1; const ear = renderer.xr.isPresenting ? new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld) : camera.position; return 1 / (1 + at.distanceTo(ear) / 8); };
+function setSndPlay(k, at, gain = 1) {
+  setSnd.played[k] = (setSnd.played[k] || 0) + 1;
+  setSndBuf(k).then((buf) => {
+    if (!buf) return;
+    const src = sound.ctx.createBufferSource(), g = sound.ctx.createGain();
+    src.buffer = buf; g.gain.value = gain * setSndNear(at); src.connect(g).connect(sound.sfx()); src.start();
+  });
+}
+function setSndLoop(k, key, gain, at) {
+  const id = `${k}:${key}`, l = setSnd.loops.get(id);
+  if (gain <= 0) { if (l) { setSnd.loops.delete(id); l.g?.gain.setTargetAtTime(0, sound.ctx.currentTime, 0.08); setTimeout(() => { try { l.src?.stop(); } catch { /* not started */ } }, 400); } return; }
+  if (l) { l.g?.gain.setTargetAtTime(gain * setSndNear(at), sound.ctx.currentTime, 0.06); return; }
+  const mine = { src: null, g: null };
+  setSnd.loops.set(id, mine); setSnd.played[`${k}_loop`] = (setSnd.played[`${k}_loop`] || 0) + 1;
+  setSndBuf(k).then((buf) => {
+    if (!buf || setSnd.loops.get(id) !== mine) return;
+    mine.src = sound.ctx.createBufferSource(); mine.g = sound.ctx.createGain();
+    mine.src.buffer = buf; mine.src.loop = true; mine.g.gain.value = gain * setSndNear(at); mine.src.connect(mine.g).connect(sound.sfx()); mine.src.start();
+  });
+}
+window.__setSounds = () => ({ have: [...setSnd.raw.keys()].sort(), decoded: [...setSnd.buf.keys()].sort(), played: { ...setSnd.played }, loops: [...setSnd.loops.keys()] });
+const bowling = new Bowling({ set: stageSet, scene, goHome: (n) => hands.goHome(n), report: (k, n) => report(k, n), sound: (k, at, gain) => setSndPlay(k, at, gain), loop: (k, key, gain, at) => setSndLoop(k, key, gain, at) });
+window.__bowling = () => bowling.snapshot();
+window.__bowl = (lane, aim, speed) => bowling.bowl(lane, aim, speed);
+window.__camPut = (p, t) => { camera.position.set(...p); if (controls) { controls.target.set(...t); controls.update(); } else camera.lookAt(...t); orbited = true; };
 const hands = new Hands({
   set: stageSet,
   scene,
+  extra: () => bowling.grabbables(),
+  thrown: (node, p, v) => bowling.take(node, p, v),
   agentHand: (side = 'right') => vrm?.humanoid?.getNormalizedBoneNode(side === 'left' ? 'leftHand' : 'rightHand') || null,
   // A store prop handed over sits where its own data holds it in that hand (keep_on, else its clip's placement).
   agentPlace: (x, side) => {
@@ -3346,6 +3534,8 @@ const hands = new Hands({
   buzz: (i) => vr?.buzz?.(i, 0.4, 40),
   watch: (o) => { wfx.hold(o); return fx.watch(o); },
   trigger: (o, on) => wfx.trigger(o, on),
+  arm: (x, on, grip) => { const i = [0, 1].find((k) => vr?.gripOf(k) === grip); return grenades.use(x, on, i) || optics.use(x, on, i); },
+  inHand: (obj, i) => optics.inHand(obj, i),
   rayOf: (i) => (renderer.xr.isPresenting ? vr?.controllers?.[i] || null : null),
   fx: (o) => fx.fire(o) || fx.toggle(o),
 });
@@ -3621,7 +3811,7 @@ function usCamera() {
   const flat = (v) => { v.y = 0; return v.lengthSq() > 1e-6 ? v.normalize() : v; };
   const across = flat(b.clone().sub(a)); if (!across.lengthSq()) across.set(1, 0, 0);
   const n = new THREE.Vector3(-across.z, 0, across.x);
-  const facing = flat(eye.getWorldDirection(new THREE.Vector3())).add(flat(vrm.scene.getWorldDirection(new THREE.Vector3())));
+  const facing = flat(lookOf(eye)).add(flat(vrm.scene.getWorldDirection(new THREE.Vector3())));
   let side = facing.dot(n);
   if (Math.abs(side) < 0.3 && stageSet.group) {
     const mid = a.clone().lerp(b, 0.5), ray = new THREE.Raycaster(), free = (d) => { ray.set(mid, d); ray.far = 5; return ray.intersectObject(stageSet.group, true)[0]?.distance ?? 5; };
@@ -4114,6 +4304,8 @@ function agentPage() {
     { label: 'Body', icon: 'agent', caption: state?.avatars?.find((a) => a.id === state.active)?.name?.replace(/ — VRM Avatar$/, '') || '', fn: () => openMenu(bodiesMenu, 'Bodies') },
     agentSizeItem(),   // the agent's settings, not the room's (#4784 615)
     ...choiceItem('mood', 'Mood'), ...choiceItem('idle-pick', 'Standing'), ...switchItem('look', 'Look at me'),
+    // Stay by my side (#4784 755): it keeps to your side as you move, until turned off here or by word.
+    { label: 'Stay by my side', icon: 'agent', caption: state?.stay_by_side ? 'on: it follows you' : 'off: it walks freely', on: !!state?.stay_by_side, fn: () => { patch({ stay_by_side: !state?.stay_by_side }).then(() => { if (vr) vr.lastDrawn = ''; if (wr()?.wristMenu) showWrist(); }).catch((e) => report('follow', e.message)); } },
     ...choiceItem('voice-pick', 'Voice'), ...choiceItem('voice-model', 'Talking model'),
     { label: 'Nod', fn: () => playGesture('nod') },
   ];
@@ -4134,10 +4326,11 @@ window.__floorUnder = (x, z, from = 50) => {
   return h ? +h.point.y.toFixed(3) : null;
 };
 window.__walkStep = (head, step, feet) => stageSet.walk(new THREE.Vector3(...head), new THREE.Vector3(...step), feet).toArray().map((v) => +v.toFixed(4));
-window.__standAt = (from, to) => { const r = new THREE.Raycaster(new THREE.Vector3(...from), new THREE.Vector3(...to).sub(new THREE.Vector3(...from)).normalize()); const h = stageSet.world ? standAt(stageSet.world, r) : null; return h ? h.point.toArray().map((v) => +v.toFixed(2)) : null; };
+const standAtMark = window.__standAt;   // (id): stand at a mark; (from, to): what a pointed ray stands on
+window.__standAt = (from, to) => { if (typeof from === 'string') return standAtMark(from); const r = new THREE.Raycaster(new THREE.Vector3(...from), new THREE.Vector3(...to).sub(new THREE.Vector3(...from)).normalize()); const h = stageSet.world ? standAt(stageSet.world, r) : null; return h ? h.point.toArray().map((v) => +v.toFixed(2)) : null; };
 window.__floorAt = (from, to, feet) => {
   const o = new THREE.Vector3(...from), r = new THREE.Raycaster(o, new THREE.Vector3(...to).sub(o).normalize());
-  const h = stageSet.world ? floorAt(stageSet.world, r, feet) : null;
+  const h = stageSet.world ? floorAt(stageSet.world, r, feet, vr?.reach?.() || 15) : null;
   return h ? h.point.toArray().map((v) => +v.toFixed(3)) : null;
 };
 // Move is a switch (#4784: "a toggle so that I can turn it on and then click a few times"): on, each pull of the
@@ -4687,6 +4880,7 @@ $('zoom').addEventListener('change', () => patch({ zoom: +$('zoom').value }));
 $('background').addEventListener('change', () => patch({ background: $('background').value }));
 $('mood').addEventListener('change', () => patch({ mood: $('mood').value }));
 $('look').addEventListener('change', () => patch({ look_at_you: $('look').checked }));
+$('stay')?.addEventListener('change', () => patch({ stay_by_side: $('stay').checked }));
 $('idle-pick').addEventListener('change', () => patch({ idle: $('idle-pick').value }));
 for (const r of ['public', 'assistant']) $(`role-${r}`).addEventListener('change', () => patch({ roles: { [r]: $(`role-${r}`).value } }));
 $('voice-pick').addEventListener('change', () => { if ($('voice-pick').value) { speech.errored = false; $('voice-pick').classList.remove('wanted'); patch({ voice: $('voice-pick').value }); } });
@@ -5823,6 +6017,8 @@ vr = new VR({
   onNote: (k, t) => vrNote(k, t),
   doorstep: () => stageSet.doorstep(),
   around: () => stageSet.group,
+  // How far a jump may go: a room's 15 m, or as far as a big outdoor room is drawn.
+  reach: () => Math.max(15, +stageSet.doc?.view_distance_m || 0),
   // Standing or talking it turns; in a move, on a chair, the floor or the pole it stays as the clip has it.
   mayTurn: () => !walking && !meeting.on && !game.on && !!motion && !motion.clip && !motion.gesture && !/sit|seat|chair|floor|kneel|lie|lying|prone|pole/.test(`${motion.idleName || ''} ${motion.talking ? motion.talkName || '' : ''}`),
   body: () => {
@@ -6276,6 +6472,15 @@ window.__gamePunch = (instance) => !!game.punch(null, instance ? { instance } : 
     if (e.key === 'f' || e.key === 'F') game.punch(null);
   });
 }
+// Bowling on a screen: a double-click on a lane rolls the next ball from the foul line at that spot.
+canvas.addEventListener('dblclick', (e) => {
+  if (!bowling.on || game.on || renderer.xr.isPresenting || !stageSet.world) return;
+  const r = canvas.getBoundingClientRect(), ray = new THREE.Raycaster();
+  ray.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), camera);
+  const hit = ray.intersectObject(stageSet.world, true)[0];
+  const aim = hit && bowling.aimAt(hit.point);
+  if (aim) bowling.bowl(aim.lane, aim.aim, 7.5);
+});
 // Report a problem, in Settings: a line of your own, or one of the ready ones.
 $('problem-send')?.addEventListener('click', async () => { if (await reportProblem($('problem-text').value)) $('problem-text').value = ''; });
 $('problem-text')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('problem-send').click(); } });

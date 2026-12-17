@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@pixiv/three-vrm-animation": "^3.5.5",
+    "cannon-es": "0.20.0",
     "three-mesh-bvh": "0.10.1"
   }
 }

@@ -67,6 +67,8 @@ struct App {
     places: Mutex<serde_json::Map<String, Value>>,
     // What the page in VR made of a walk to the owner (#4784 597), by the ask's id, for the agent's answer.
     acks: Mutex<serde_json::Map<String, Value>>,
+    // Where the owner stands in VR right now (#4784 756), as the open page last said, and when.
+    owner_at: Mutex<Option<(Value, std::time::Instant)>>,
 }
 
 pub fn agent_key(data: &Path) -> Result<String, String> {
@@ -94,6 +96,7 @@ pub fn serve(cfg: Config) -> Result<(), String> {
         render_busy: Mutex::new(()),
         places: Mutex::new(serde_json::Map::new()),
         acks: Mutex::new(serde_json::Map::new()),
+        owner_at: Mutex::new(None),
         data,
         cfg,
     });
@@ -302,6 +305,7 @@ fn public_state(app: &App) -> Value {
     v["voices"] = json!(store::VOICES.iter().map(|(n, g)| json!({ "name": n, "sounds": g })).collect::<Vec<_>>());
     v.as_object_mut().map(|o| o.remove("chat_session"));
     v["places"] = app.places.lock().unwrap().get(&st.state.background).cloned().unwrap_or_else(|| json!([]));
+    v["owner_at"] = owner_at(app);
     let mut bgs: Vec<String> = store::BACKGROUNDS.iter().map(|b| b.to_string()).collect();
     let custom = store::custom_backgrounds(&app.data);
     bgs.extend(custom.iter().cloned());
@@ -559,6 +563,17 @@ fn handle(app: &App, req: tiny_http::Request) {
                         if acks.len() > 50 { acks.clear(); }
                         acks.insert(ask.to_string(), json!({ "ok": v["ok"].as_bool().unwrap_or(false), "note": v["note"].as_str().unwrap_or("").chars().take(200).collect::<String>() }));
                     }
+                    send(req, 200, json!({ "ok": true }))
+                }
+                Err(e) => err(req, 400, &e),
+            }
+        }
+        // Where he stands in VR, from the page, about once a second while he moves (#4784 756).
+        ("POST", "/api/owner-at") => {
+            let mut req = req;
+            match read_json(&mut req) {
+                Ok(v) => {
+                    *app.owner_at.lock().unwrap() = owner_at_clean(&v).map(|c| (c, std::time::Instant::now()));
                     send(req, 200, json!({ "ok": true }))
                 }
                 Err(e) => err(req, 400, &e),
@@ -1058,6 +1073,17 @@ fn handle(app: &App, req: tiny_http::Request) {
                 None => err(req, 404, "this set has no sound"),
             }
         }
+        ("GET", p) if p.starts_with("/api/sets/") && p.contains("/sound/") => {
+            let (n, key) = p.trim_start_matches("/api/sets/").split_once("/sound/").unwrap_or(("", ""));
+            match store::set_sound_file(&app.data, n, key).and_then(|p| std::fs::File::open(&p).ok().map(|f| (p, f))) {
+                Some((p, f)) => {
+                    let ct = match p.extension().and_then(|e| e.to_str()) { Some("ogg") => "audio/ogg", Some("mp3") => "audio/mpeg", Some("m4a") => "audio/mp4", _ => "audio/wav" };
+                    let r = with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", ct)).with_header(h("Cache-Control", "private, max-age=3600"));
+                    let _ = req.respond(r);
+                }
+                None => err(req, 404, "this set has no such sound"),
+            }
+        }
         ("GET", p) if p.starts_with("/api/sets/") && p.ends_with("/states") => {
             let n = p.trim_start_matches("/api/sets/").trim_end_matches("/states");
             match store::states_file(&app.data, n).and_then(|p| std::fs::File::open(p).ok()) {
@@ -1412,6 +1438,47 @@ fn change_password(app: &App, mut req: tiny_http::Request) {
             send_with(req, 200, json!({ "ok": true }), Some(c))
         }
         Err(e) => err(req, 500, &e),
+    }
+}
+
+/// What the page says of where the owner stands, kept to its known parts: numbers and short names only.
+fn owner_at_clean(v: &Value) -> Option<Value> {
+    if v["in_vr"] != json!(true) {
+        return None;
+    }
+    let num = |x: &Value| x.as_f64().filter(|f| f.is_finite() && f.abs() < 1e5).map(|f| (f * 100.0).round() / 100.0);
+    let pos: Vec<f64> = v["position"].as_array()?.iter().filter_map(num).collect();
+    if pos.len() != 3 {
+        return None;
+    }
+    let name = |x: &Value| x.as_str().map(|s| s.chars().filter(|c| !c.is_control()).take(80).collect::<String>()).filter(|s| !s.is_empty());
+    let mut o = json!({ "in_vr": true, "position": pos });
+    for k in ["set", "seated", "near"] {
+        if let Some(s) = name(&v[k]) {
+            o[k] = json!(s);
+        }
+    }
+    for k in ["facing_deg", "eye_height_m", "near_m", "from_you_m", "you_are_at_deg"] {
+        if let Some(n) = num(&v[k]) {
+            o[k] = json!(n);
+        }
+    }
+    if let Some(a) = v["you_at"].as_array().map(|a| a.iter().filter_map(num).collect::<Vec<_>>()).filter(|a| a.len() == 3) {
+        o["you_at"] = json!(a);
+    }
+    Some(o)
+}
+
+/// Where the owner stands now, for the agent: the page's last word if it is fresh, else that he is not in VR here.
+fn owner_at(app: &App) -> Value {
+    match &*app.owner_at.lock().unwrap() {
+        Some((v, t)) if t.elapsed().as_secs() < 30 => {
+            let mut v = v.clone();
+            v["age_s"] = json!(t.elapsed().as_secs());
+            v["note"] = json!("live: position is [x, y, z] of his feet in this room's own metres; read it again each time, never from memory");
+            v
+        }
+        _ => json!({ "in_vr": false, "note": "he is not in VR on an open page, so the page does not know where he stands" }),
     }
 }
 

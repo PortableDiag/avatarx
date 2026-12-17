@@ -103,6 +103,14 @@ def in_season(season, today: str = "") -> bool:
     return f <= t <= e if f <= e else (t >= f or t <= e)
 
 
+def _page_version() -> str:
+    """The AvatarX version the page runs now (its health answer), "" when it does not answer."""
+    try:
+        return str(json.loads(_call("GET", "/api/health")).get("version") or "")
+    except (ValueError, AttributeError):
+        return ""
+
+
 def avatar_state(args: dict, **kw) -> str:
     out = _call("GET", "/agent/v1/state")
     try:
@@ -111,6 +119,8 @@ def avatar_state(args: dict, **kw) -> str:
         return out
     if isinstance(state, dict) and "error" not in state:
         state["page"] = _page()
+        # The version to name in a bug or refinement report: read now, never one remembered from an earlier day.
+        state["page_version"] = _page_version()
         # What the agent chooses by; the rest (lights, marks, camera limits) is the page's.
         if isinstance(state.get("sets"), list):
             state["sets"] = [{**{k: s.get(k) for k in ("id", "title", "tags") if s.get(k)}, **({"moves": True} if s.get("loops") else {})}
@@ -195,7 +205,7 @@ def _qr_png(rows: list, name: str = "pair-lull.png") -> str:
 def avatar_set(args: dict, **kw) -> str:
     if not _owner_turn(kw.get("turn_id", "")):
         return REFUSED
-    patch = {k: args[k] for k in ("active", "background", "zoom", "look_at_you", "mood", "speak_replies", "voice", "idle", "roles") if k in args}
+    patch = {k: args[k] for k in ("active", "background", "zoom", "look_at_you", "stay_by_side", "mood", "speak_replies", "voice", "idle", "roles") if k in args}
     # A place inside the room you are in is walked to, not a map change (#4784 620: "you keep thinking that they're
     # other maps"): the living room, the basement, the office roof of the Farmhouse.
     inside = _inside_place(str(patch.get("background") or "")) if patch.get("background") else None
@@ -886,7 +896,7 @@ def avatar_video(args: dict, **kw) -> str:
 
 STATE = {
     "name": "avatar_state",
-    "description": "See your 3D body page: its address for the owner (page), which avatar you are showing, the avatars you can switch to, which avatar each audience sees (role_avatars: public for strangers and profile pictures, assistant when you act for the owner with others, personal for the owner and the page), background, zoom, mood, every animation you can do, and the props you own (each prop lists the clips that bring it into your hands: a mug comes with mug-sip-idle). Read it before you say you cannot do a move or have no prop: never answer that from memory or by reading code.",
+    "description": "See your 3D body page: its address for the owner (page), which avatar you are showing, the avatars you can switch to, which avatar each audience sees (role_avatars: public for strangers and profile pictures, assistant when you act for the owner with others, personal for the owner and the page), background, zoom, mood, every animation you can do, and the props you own (each prop lists the clips that bring it into your hands: a mug comes with mug-sip-idle). Read it before you say you cannot do a move or have no prop: never answer that from memory or by reading code. owner_at is where the owner stands RIGHT NOW in VR: the room (set), position [x, y, z] of his feet in that room's metres, the way he faces (facing_deg), the nearest named place (near, near_m), how far he is from you (from_you_m) and where you stand (you_at); it follows him as he walks, teleports or is moved. When he asks where he is, or you need his position, read it now: never use where he started or what you remember. in_vr false means he is not in VR on the page. stay_by_side says whether you are keeping to his side; page_version is the page's version, for a bug report.",
     "parameters": {"type": "object", "properties": {}},
 }
 SET = {
@@ -897,6 +907,7 @@ SET = {
         "background": {"type": "string", "description": "Only to change to ANOTHER map: one of avatar_state's backgrounds, or a 3D set by its id or title. A place inside the room you are in (a room of the house, a floor, the roof, the porch) is avatar_use thing=<it>; named here, you walk there and the room stays"},
         "zoom": {"type": "number", "description": "0.4 to 2.5, 1 is normal"},
         "look_at_you": {"type": "boolean"},
+        "stay_by_side": {"type": "boolean", "description": "true when the owner says 'stay by my side' (or 'follow me', 'stay with me'): in VR you keep to his side as he walks, teleports or changes room, until he says 'you can walk freely' (or 'stop following'), which is false. It stays on until turned off; he also has it on his watch (Agent)"},
         "mood": {"type": "string", "description": "One of avatar_state's moods; stays until changed"},
         "speak_replies": {"type": "boolean", "description": "Whether typed replies are spoken aloud"},
         "idle": {"type": "string", "description": "A clip from avatar_state's animations to loop while standing; empty for the built-in casual stance"},
@@ -1157,7 +1168,7 @@ def avatar_spot(args: dict, **kw) -> str:
         if len(words) < 80 and re.search(r"\b(go ahead|submit|file|send|report it|have it (refined|fixed)|do it)\b", words, re.I) and not re.search(r"\b(sloppy|wrong|broken|clip|flat|ugly|looks|should|missing|too|isn't|not)\b", words, re.I):
             return json.dumps({"error": "words: that is his go-ahead, not what is wrong. Put in what he said about this part (his description of the problem, verbatim), then refine again."})
         req = {k: spot.get(k) for k in ("set", "set_sha256", "set_title", "node", "node_path", "label", "material", "face", "point_set", "point_local", "normal", "eye", "distance", "on", "also")}
-        req.update({"spot": spot["id"], "words": words, "agent": _env("AVATARX_AGENT_NAME", "") or "", "page_version": ""})
+        req.update({"spot": spot["id"], "words": words, "agent": _env("AVATARX_AGENT_NAME", "") or "", "page_version": _page_version()})
         store_mod = sys.modules.get("hermes_plugins.store")
         got = None
         if store_mod is not None and hasattr(store_mod, "set_refine"):
