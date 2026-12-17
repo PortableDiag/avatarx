@@ -2520,6 +2520,7 @@ function animate() {
     motion.props.rounds = (o) => { const wd = wfx.of(o); return wd ? wfx.st(o, wd).rounds : null; };
     motion.props.onReload = (o) => { if (wfx.of(o)) wfx.reload(o); };
     motion.props.onReloaded = (o) => { if (wfx.of(o)) wfx.reloaded(o); };
+    motion.props.onShell = (o) => { if (wfx.of(o)) wfx.shell(o); };
     for (const h of motion.props.held.values()) if (h.obj) fx.watch(h.obj);
   }
   agentHeldFire(dt);
@@ -5826,7 +5827,7 @@ window.__lens = () => ({ wanted: lensWanted, found: !!lensCam() });
 
 const WEAPON_CLIP = /^(weapon-.+-(?:standing|crouching|prone|walking-aim))-[\w-]+$/;
 // Blunt and shield moves too (#4784 703: light_swing, heavy_swing, jab, attack, block-in/out/attack).
-const WEAPON_ONCE = /^weapon-.*-(fire|auto|reload|draw|holster|fire_start|fire_end|strike[\w-]*|slash[\w-]*|block|(?:light|heavy)_(?:swing|slash|strike)|jab|thrust|attack|block-attack|block-in|block-out)$/;
+const WEAPON_ONCE = /^weapon-.*-(fire|auto|reload|reload_start|reload_end|reload_empty|draw|holster|fire_start|fire_end|strike[\w-]*|slash[\w-]*|block|(?:light|heavy)_(?:swing|slash|strike)|jab|thrust|attack|block-attack|block-in|block-out)$/;
 
 // A video's whole sound, mixed here: its spoken line from the move's start (0.3 s in) and every item sound at its time,
 // through a limiter so a shot over the voice never clips; sent as a WAV the server lays under the video.

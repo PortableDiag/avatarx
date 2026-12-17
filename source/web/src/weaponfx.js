@@ -225,6 +225,20 @@ export class WeaponFx {
     s.rounds = wd.w.fuel ? num(wd.w.fuel.capacity_units, 100) : (this.h.magazine?.(wd) ?? capOf(wd));
   }
 
+  // A shell seated by a clip (props.js, the fitted reload_shell / reload_empty): its round and its sound now. A timed
+  // loading under way ends: the clip is doing it.
+  shell(obj) {
+    const wd = this.of(obj);
+    if (!wd || !tubeOf(wd)) return false;
+    const s = this.st(obj, wd), r = wd.w.reload, cap = this.h.magazine?.(wd) ?? capOf(wd), empty = s.rounds <= 0;
+    if (s.tube) { s.tube = false; s.reloading = 0; s.onReloaded = null; }
+    if (s.rounds >= cap) return false;
+    s.rounds = Math.min(cap, s.rounds + Math.max(1, Math.round(num(r.rounds_per_insert, 1)))); this.shells = (this.shells || 0) + 1;
+    this.h.items.play(wd.prop, [r.insert_sound || 'shell_insert', 'mag_in']);
+    if (empty) setTimeout(() => this.h.items.play(wd.prop, [r.empty_chamber_close_sound || 'bolt_release', 'charge']), 420);
+    return true;
+  }
+
   reload(obj) {
     const wd = this.of(obj);
     if (!wd) return false;

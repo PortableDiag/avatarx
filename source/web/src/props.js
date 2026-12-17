@@ -695,6 +695,12 @@ export class Props {
     // A reload clip played through: the magazine is full (a render measured the count staying at 0 after it: every later
     // shot then showed the slide locked back, the owner 2026-12-10).
     if (h.mechClip && /-reload$/.test(h.mechClip) && h.mechClip !== name) this.onReloaded?.(h.obj);
+    // A tube-fed gun's shell clips (#3910 9357): a round in as the hand seats each shell (`load_at`: reload_shell's
+    // seat, once a pass of its loop; reload_empty's shell into the chamber).
+    if (t !== null && Array.isArray(at.load_at) && /-reload_(shell|empty)$/.test(name)) {
+      const prev = h.mechClip === name && typeof h.mechT === 'number' ? h.mechT : -1;
+      for (const x of at.load_at) if (prev <= t ? prev < x && t >= x : prev < x || t >= x) this.onShell?.(h.obj);
+    }
     h.mechT = t; h.mechClip = name;
     // The weapon's own track on its placement's bone (the AKM's reload moves the rifle against the chest): the holder
     // follows it; the next placement puts it back (update() sets a new one when `at` changes).
