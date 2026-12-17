@@ -14,6 +14,17 @@ const axisOf = (s, d = '+z') => new THREE.Vector3(...(AXIS[String(s || d).toLowe
 const num = (x, d) => (typeof x === 'number' && Number.isFinite(x) ? x : d);
 // The store's effective stats (store 0.99: the weapon with its installed parts): a magazine, a range, else the weapon's.
 const magOf = (wd) => Math.max(1, Math.round(num(wd.item.stats?.magazine, num(wd.w.magazine, 30))));
+// A tube magazine fed a shell at a time (the store's Tactical Shotgun, #3910 9355: `reload.type` "tube"): what it
+// holds with one in the chamber (`ammo.max_loaded`: 7 in the tube + 1), else the magazine.
+const tubeOf = (wd) => wd.w.reload?.type === 'tube';
+const capOf = (wd) => (tubeOf(wd) && wd.w.ammo ? Math.max(1, Math.round(num(wd.w.ammo.max_loaded, num(wd.w.ammo.tube_capacity, magOf(wd)) + num(wd.w.ammo.chamber, 0)))) : magOf(wd));
+// A pellet's own way inside the pattern: `cone` is the pattern's whole angle.
+const spreadDir = (dir, cone) => {
+  if (!(cone > 0)) return dir.clone();
+  const u = Math.abs(dir.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0), x = new THREE.Vector3().crossVectors(dir, u).normalize(), y = new THREE.Vector3().crossVectors(dir, x);
+  const a = Math.random() * Math.PI * 2, r = Math.sqrt(Math.random()) * Math.tan(cone / 2);
+  return dir.clone().addScaledVector(x, Math.cos(a) * r).addScaledVector(y, Math.sin(a) * r).normalize();
+};
 const rangeOf = (wd, d) => num(wd.item.stats?.range_m, num(wd.w.range_m, d));
 
 // What a hit landed on, as the definition's surfaces name them: a body is flesh; else the hit mesh's and its
@@ -91,7 +102,7 @@ export class WeaponFx {
       const order = fc.selector?.order || fc.mode_order || [fc.default_mode || 'semi'];
       const fuel = wd.w.fuel;
       s = { mode: fc.selector?.default || fc.default_mode || order.find((m) => m !== 'safe') || 'semi', order,
-        rounds: fuel ? num(fuel.capacity_units, 100) : (this.h.magazine?.(wd) ?? magOf(wd)), reloading: 0, next: 0, n: 0, spin: 0, yaw: 1, held: false, pressed: false };
+        rounds: fuel ? num(fuel.capacity_units, 100) : (this.h.magazine?.(wd) ?? capOf(wd)), reloading: 0, next: 0, n: 0, spin: 0, yaw: 1, held: false, pressed: false };
       this.state.set(obj, s);
     }
     return s;
@@ -156,7 +167,8 @@ export class WeaponFx {
     }
     s.pressed = true;
     if (mode.trigger === 'blocked') { this.h.items.play(wd.prop, ['safety', 'dry_fire']); return true; }
-    if (s.reloading > 0) return true;
+    // A tube being fed fires what is in it: the pull ends the reload there. Any other reload is waited out.
+    if (s.reloading > 0) { if (s.tube && s.rounds > 0) { s.reloading = 0; s.onReloaded = null; s.tube = false; } else return true; }
     if (s.rounds <= 0) { this.h.items.play(wd.prop, ['dry_fire']); this.reload(obj); return true; }
     if (mode.trigger === 'hold' || wd.w.projectile?.kind === 'flame_stream') {
       s.held = true;
@@ -208,8 +220,9 @@ export class WeaponFx {
     const wd = this.of(obj);
     if (!wd) return;
     const s = this.st(obj, wd);
-    if (s.onReloaded) { s.reloading = 0; s.onReloaded(); s.onReloaded = null; return; }
-    s.rounds = wd.w.fuel ? num(wd.w.fuel.capacity_units, 100) : (this.h.magazine?.(wd) ?? magOf(wd));
+    if (s.tube) { s.tube = false; s.reloading = 0; s.onReloaded = null; s.rounds = this.h.magazine?.(wd) ?? capOf(wd); return; }   // its reload clip ended: full
+    if (s.onReloaded) { s.reloading = 0; const f = s.onReloaded; s.onReloaded = null; f(); return; }
+    s.rounds = wd.w.fuel ? num(wd.w.fuel.capacity_units, 100) : (this.h.magazine?.(wd) ?? capOf(wd));
   }
 
   reload(obj) {
@@ -223,11 +236,30 @@ export class WeaponFx {
     const fuel = wd.w.fuel;
     // In a game the store's reload time and magazine rule (a shot sooner would not count).
     s.reloading = this.h.reloadTime?.(wd) ?? (fuel ? num(fuel.reload_s, 4) : wd.w.projectile?.kind === 'rocket' ? 2.6 : 1.8);
+    // A tube (#3910 9355): a shell at a time, each with its insert sound and its round, until it is full; from empty
+    // the first goes in the chamber and the action closes on it. Not in a game: there the store's reload time rules.
+    if (tubeOf(wd) && !fuel && this.h.reloadTime?.(wd) == null) {
+      const cap = this.h.magazine?.(wd) ?? capOf(wd), r = wd.w.reload;
+      if (s.rounds >= cap) { s.reloading = 0; return true; }
+      const per = Math.max(0.15, num(r.insert_s, 0.55)), each = Math.max(1, Math.round(num(r.rounds_per_insert, 1))), empty = s.rounds <= 0;
+      if (s.held) { this.release(obj, wd, s); s.held = false; }
+      s.reloading = per; s.tube = true; let first = true;
+      this.h.onReload?.(obj, wd);
+      const shell = () => {
+        s.rounds = Math.min(cap, s.rounds + each); this.shells = (this.shells || 0) + 1;
+        this.h.items.play(wd.prop, [r.insert_sound || 'shell_insert', 'mag_in']);
+        if (first && empty) setTimeout(() => this.h.items.play(wd.prop, [r.empty_chamber_close_sound || 'bolt_release', 'charge']), 200);
+        first = false;
+        if (s.rounds < cap) { s.reloading = per; s.onReloaded = shell; } else s.tube = false;
+      };
+      s.onReloaded = shell;
+      return true;
+    }
     if (s.held) { this.release(obj, wd, s); s.held = false; }
     this.h.items.play(wd.prop, ['mag_out', 'reload']);
     this.h.onReload?.(obj, wd);
     s.onReloaded = () => {
-      s.rounds = fuel ? num(fuel.capacity_units, 100) : (this.h.magazine?.(wd) ?? magOf(wd));
+      s.rounds = fuel ? num(fuel.capacity_units, 100) : (this.h.magazine?.(wd) ?? capOf(wd));
       this.h.items.play(wd.prop, ['mag_in']);
       setTimeout(() => this.h.items.play(wd.prop, ['rack', 'charge', 'slide_release']), 250);
       const loaded = wd.w.projectile?.loaded_node && findNode(wd.root, new RegExp(wd.w.projectile.loaded_node, 'i'));
@@ -260,9 +292,20 @@ export class WeaponFx {
     if (p.kind === 'rocket') this.rocket(wd, s, at, dir, tok);
     else {
       const speed = Math.min(num(p.speed_mps, 300), 400);
-      const shot = this.h.fx.launch(obj, at, dir, { speed, life: Math.min(3, rangeOf(wd, 200) / speed), gravity: 0.3, onHit: (hit, d) => this.impact(wd, hit, d) });
+      // Buckshot (`damage.pellets`, `damage.spread_deg`): that many go out of one shell, each its own way in the
+      // pattern and each its own hit; one round, one flash, one casing.
+      const pellets = Math.max(1, Math.min(24, Math.round(num(w.damage?.pellets, 1)))), cone = THREE.MathUtils.degToRad(num(w.damage?.spread_deg, 0));
+      let shot = null;
+      for (let i = 0; i < pellets; i++) {
+        const d = pellets > 1 ? spreadDir(dir, cone) : dir;
+        const one = this.h.fx.launch(obj, at, d, { speed, life: Math.min(3, rangeOf(wd, 200) / speed), gravity: 0.3, onHit: (hit, dd) => this.impact(wd, hit, dd) });
+        shot ||= one;
+        if (pellets > 1) { this.pellets = (this.pellets || 0) + 1; this.h.onPellet?.(obj, wd, at, d, pellets); }
+      }
       const t = w.tracer;
-      if (t && (s.n - 1 - num(t.first_round, 0)) % Math.max(1, num(t.every_nth_round, 1)) === 0) this.tracer(wd, shot, t);
+      if (t && num(t.every_nth_round, 1) > 0 && (s.n - 1 - num(t.first_round, 0)) % Math.max(1, num(t.every_nth_round, 1)) === 0) this.tracer(wd, shot, t);
+      // Its action runs after each shell while there is another to feed.
+      if (tubeOf(wd) && s.rounds > 0) setTimeout(() => this.h.items.play(wd.prop, ['bolt_cycle']), 90);
     }
     this.flash(wd, muzzle, w.muzzle_flash);
     if (w.casing) this.casing(wd, w.casing);
@@ -498,7 +541,7 @@ export class WeaponFx {
     for (const obj of this.reloadingList()) {
       const s = this.state.get(obj);
       s.reloading -= dt;
-      if (s.reloading <= 0) { s.reloading = 0; s.onReloaded?.(); s.onReloaded = null; }
+      if (s.reloading <= 0) { s.reloading = 0; const f = s.onReloaded; s.onReloaded = null; f?.(); }   // (it may set the next shell's)
     }
     for (const x of this.live) {
       x.t += dt;
@@ -595,6 +638,6 @@ export class WeaponFx {
 
   snapshot() {
     return { shots: this.shots, tracers: this.tracers, impacts: this.impacts.slice(-10), decals: this.decals.length, casings: this.casings.length,
-      live: this.live.length, explosions: this.explosions, models: this.loaded || 0, flames: this.flames, firing: this.firing.size, lastShot: this.lastShot || null, kicks: this.kicks || 0, kickPeak: +(this.kickPeak || 0).toFixed(4) };
+      live: this.live.length, explosions: this.explosions, models: this.loaded || 0, flames: this.flames, firing: this.firing.size, lastShot: this.lastShot || null, kicks: this.kicks || 0, pellets: this.pellets || 0, shells: this.shells || 0, kickPeak: +(this.kickPeak || 0).toFixed(4) };
   }
 }

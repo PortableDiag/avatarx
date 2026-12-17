@@ -3373,7 +3373,7 @@ function propShot(at, dir, far = 200) {
 }
 window.__propSpring = (n) => motion?.props?.springView(n) || null;
 window.__propShot = (from, dir) => propShot(new THREE.Vector3(...from), new THREE.Vector3(...dir));
-function npcShot(o, wd, at, dir) {
+function npcShot(o, wd, at, dir, { scale = 1, pellet = false } = {}) {
   // The agent's held trigger (a minigun's spun-up stream): its rounds are the agent's, along its aim at the enemy.
   if (npcFight?.holding && npcFight.holding === o) {
     propShot(at, dir, 60);
@@ -3385,11 +3385,12 @@ function npcShot(o, wd, at, dir) {
   }
   if (!npcAgentShooting) propShot(at, dir);
   if (!npcs.live.length || npcAgentShooting) return;   // the agent's own round hits along its aim (npcAgentFight)
-  if (npcs.live.some((n) => !n.dead)) fightTally.owner.shots++;
+  if (npcs.live.some((n) => !n.dead) && !(pellet && npcShot.shell === wfx.shots)) fightTally.owner.shots++;
+  npcShot.shell = wfx.shots;
   const hit = wfx.h.fx.cast(at, dir.clone().normalize(), 200, o);
   let far = 200;
   if (hit) { let x = hit.object, isNpc = false; for (; x; x = x.parent) if (x.userData?.npc) { isNpc = true; break; } if (!isNpc) far = hit.distance; }
-  npcs.shot(at, dir, far, npcWeapon(wd));
+  npcs.shot(at, dir, far, npcWeapon(wd), scale, wd.w.damage?.pellets > 1 ? wd.w.damage.falloff : null);
 }
 let flameAt = 0;
 // The flame streams a clip turned on: off once its fire events stop (the clip ended or changed).
@@ -3398,7 +3399,10 @@ let lastClipFire = '';
 window.__lastClipFire = () => lastClipFire;
 setInterval(() => { const now = performance.now(); for (const [o, until] of clipFlames) if (now > until || !o.parent) { clipFlames.delete(o); if (npcFight?.holding !== o) wfx.trigger(o, false); } }, 100);
 window.__clipFlames = () => clipFlames.size;
-wfx.h.onShot = (o, wd, at, dir) => (wd.w.projectile?.kind !== 'rocket' && npcShot(o, wd, at, dir), game.on && !game.agentFiring && gameSerial(wd) ? game.shot(gameSerial(wd), at, dir, { ray: wd.w.projectile?.kind !== 'rocket', agent: onAgent(o) }) : null);
+// Buckshot: each pellet scores for itself (a third of a round's hit at the muzzle for nine, by the store's falloff
+// with distance), the shell counted as one shot.
+wfx.h.onPellet = (o, wd, at, dir, n) => npcShot(o, wd, at, dir, { scale: 3 / n, pellet: true });
+wfx.h.onShot = (o, wd, at, dir) => (wd.w.projectile?.kind !== 'rocket' && !(wd.w.damage?.pellets > 1) && npcShot(o, wd, at, dir), game.on && !game.agentFiring && gameSerial(wd) ? game.shot(gameSerial(wd), at, dir, { ray: wd.w.projectile?.kind !== 'rocket', agent: onAgent(o) }) : null);
 // The fireball is fx.radius_m; the hurt reaches blast_radius_m, by the store's falloff where it gives one (#3910 9307).
 wfx.h.onExplode = (at, rad, tok, e) => { npcs.blast(at, Math.max(rad, +e?.blast_radius_m || 0), 'rpg grenade', e?.falloff); if (tok) game.blast(tok, at, rad); };
 // A short made sound where the store sends none for it yet (a grenade's pin, its spoon, its blast).

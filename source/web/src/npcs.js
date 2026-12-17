@@ -107,7 +107,7 @@ export class Npcs {
 
   // A round from `from` along `dir` (world), by a weapon (class key for npc.json's health). The nearest hitbox met
   // within `far` takes it; true when an NPC was hit.
-  shot(from, dir, far, weapon) {
+  shot(from, dir, far, weapon, scale = 1, falloff = null) {
     const ray = new THREE.Ray(from, dir.clone().normalize()), c = new THREE.Vector3(), out = new THREE.Vector3();
     let best = null;
     for (const n of this.live) {
@@ -121,7 +121,15 @@ export class Npcs {
       }
     }
     if (!best) return false;
-    this.damage(best.n, weapon, best.b.mult, ray.direction);
+    // A pellet of a pattern: its share of a hit, less with distance by the store's own table (straight lines between
+    // its points); the head still counts double.
+    let k = scale;
+    if (falloff?.length) {
+      const f = [...falloff].sort((a, b) => a.distance_m - b.distance_m); let m = num(f[f.length - 1].multiplier, 1);
+      for (let i = 0; i < f.length; i++) if (best.d <= f[i].distance_m) { const p = f[i - 1]; m = p ? p.multiplier + (f[i].multiplier - p.multiplier) * (best.d - p.distance_m) / Math.max(1e-6, f[i].distance_m - p.distance_m) : f[i].multiplier; break; }
+      k *= m;
+    }
+    this.damage(best.n, weapon, best.b.mult * k, ray.direction, best.b.mult > 1.5);
     return true;
   }
 
@@ -146,7 +154,7 @@ export class Npcs {
     }
   }
 
-  damage(n, weapon, mult, dir) {
+  damage(n, weapon, mult, dir, head = mult > 1.5) {
     const hp = n.def.health || {}, key = Object.keys(hp).find((k) => k !== 'default' && String(weapon || '').toLowerCase().includes(k));
     const hits = Math.max(1, num(hp[key ?? 'default'], 5));
     n.hp -= mult / hits;
@@ -155,7 +163,7 @@ export class Npcs {
     const w = this.h.world(), local = dir.clone().transformDirection(new THREE.Matrix4().copy(w.matrixWorld).invert()).setY(0).normalize();
     const facing = new THREE.Vector3(Math.sin(n.holder.rotation.y), 0, Math.cos(n.holder.rotation.y));
     const front = facing.dot(local) < 0;   // the shot came at its face
-    if (n.hp <= 0) return this.die(n, front, local, weapon, mult > 1.5);
+    if (n.hp <= 0) return this.die(n, front, local, weapon, head);
     if (!this.play(n, front ? 'hit_front' : 'hit_back', true)) n.knock = { v: local, t: 0 };
     else n.hitT = (n.act.getClip().duration || 0.4);
   }
