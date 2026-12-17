@@ -15,7 +15,7 @@ import { ItemSounds } from './items.js';
 import { Game } from './game.js';
 import { WeaponFx } from './weaponfx.js';
 import { lighten, capTextures, textureBudget, loadStarted, loadHeld } from './lite.js';
-import { VR, floorAt, standAt, lookOf } from './vr.js';
+import { VR, floorAt, standAt, lookOf, forgetStops } from './vr.js';
 import { faceShot } from './face.js';
 import { nebulaSky } from './nebula.js';
 import { drawWatch, hexA, liftCards, clearSockets } from './hud.js';
@@ -1753,6 +1753,13 @@ function thingsAt(point, first) {
 }
 window.__setWorld = () => stageSet.world;
 window.__setGroup = () => stageSet.group;
+// Tests: a flat wall put in the room under a name (a window's glass, a blocker), to prove what a node of that name does.
+window.__roomWall = (name, min, max) => {
+  const w = stageSet.world; if (!w) return false;
+  const m = new THREE.Mesh(new THREE.BoxGeometry(Math.max(0.002, max[0] - min[0]), max[1] - min[1], Math.max(0.002, max[2] - min[2])), new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.15, side: THREE.DoubleSide }));
+  m.name = name; m.position.set((min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2);
+  w.add(m); m.updateMatrixWorld(true); forgetStops(w); return true;
+};
 window.__Raycaster = THREE.Raycaster;
 window.__setDoc = () => stageSet.doc;
 window.__setFloor = () => stageSet.floor;

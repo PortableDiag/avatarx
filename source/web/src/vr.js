@@ -29,11 +29,32 @@ export function lookOf(cam, out = new THREE.Vector3()) {
 // like we're confined just to this couple houses": the ground 16 m and 107 m off that he pointed at was refused by
 // the 15 m reach and the 4 m rise or drop). There, what he points through that is no surface (leaves, grass, glass)
 // is looked through, and the ground may be any height: a hillside, the valley below.
+// A room's own stop (#3910 9305: a window that is a real opening, with a street below it). Indoors a node named
+// pane or panes ends the jump there, whatever it is made of: before, the stair rule took the sill just behind the
+// glass for a tread. A node named blocker ends it anywhere, outdoors too (there glass is still looked through, so
+// he can point out of a house's window at the yard).
+const named = (o, re) => { for (let q = o; q; q = q.parent) if (re.test(q.name || '')) return true; return false; };
+const BLOCKER = /(^|[_ -])blocker([_ -]|\d|$)/i, PANES = /(^|[_ -])(panes?|blocker)([_ -]|\d|$)/i;
+// Rooms with such nodes: only there are the extra rays cast (forgetStops: a test has just added one).
+const stopRooms = new WeakMap();
+export const forgetStops = (room) => stopRooms.delete(room);
+const hasStops = (room, re) => {
+  let m = stopRooms.get(room);
+  const now = performance.now();
+  if (!m || now - m.at > 2000) {  // the room's group outlives a change of room: look again now and then (its nodes, not its triangles)
+    m = { at: now, panes: false, blocker: false };
+    room.traverse((o) => { const n = o.name || ''; if (PANES.test(n)) m.panes = true; if (BLOCKER.test(n)) m.blocker = true; });
+    stopRooms.set(room, m);
+  }
+  return re === BLOCKER ? m.blocker : m.panes;
+};
+const SIDES = [[1, 0], [-1, 0], [0, 1], [0, -1]];
 export function floorAt(room, ray, feet = 0, reach = 15) {
   const wide = reach > 15;
   if (wide) ray.far = reach;
-  const first = wide ? ray.intersectObject(room, true).find((h) => standable(h)) : ray.intersectObject(room, true)[0];
-  if (!first || first.distance >= reach || !first.face) return null;
+  const first = wide ? ray.intersectObject(room, true).find((h) => named(h.object, BLOCKER) || standable(h)) : ray.intersectObject(room, true)[0];
+  const re = wide ? BLOCKER : PANES;
+  if (!first || first.distance >= reach || !first.face || named(first.object, re)) return null;
   const up = (h) => h.face.normal.clone().transformDirection(h.object.matrixWorld).y;
   let hit = up(first) > 0.5 ? first : null;
   if (!hit && Math.abs(up(first)) < 0.35) {
@@ -42,10 +63,15 @@ export function floorAt(room, ray, feet = 0, reach = 15) {
     if (flat.lengthSq() > 1e-6) {
       const over = first.point.clone().addScaledVector(flat.normalize(), 0.06);
       const t = new THREE.Raycaster(over.clone().setY(first.point.y + 0.6), new THREE.Vector3(0, -1, 0), 0, 0.7).intersectObject(room, true)[0];
-      if (t?.face && up(t) > 0.5) hit = t;
+      if (t?.face && up(t) > 0.5 && !named(t.object, re)) hit = t;
     }
   }
   if (!hit || (!wide && Math.abs(hit.point.y - feet) > 4)) return null;
+  // No standing against the glass: a sill reached by its side edge is not a place, with the pane at his chest.
+  if (hasStops(room, re)) {
+    const chest = hit.point.clone().setY(hit.point.y + 1.0);
+    for (const [x, z] of SIDES) { const n = new THREE.Raycaster(chest, new THREE.Vector3(x, 0, z), 0, 0.3).intersectObject(room, true)[0]; if (n && named(n.object, re)) return null; }
+  }
   if (Math.abs(hit.point.y - feet) < 0.3) return hit;  // the floor you are on: as before
   const head = new THREE.Raycaster(hit.point.clone().setY(hit.point.y + 0.05), new THREE.Vector3(0, 1, 0), 0, 1.6).intersectObject(room, true)[0];
   return head ? null : hit;
