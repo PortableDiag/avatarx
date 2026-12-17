@@ -87,12 +87,15 @@ export function floorAt(room, ray, feet = 0, reach = 15) {
 // A room's photo backdrop (a node named dome, backdrop or panorama: Big Rock Lake's far shore is a picture 2.5 km off)
 // is no place either: an enemy or he himself was put on the picture.
 const skyish = (o) => { for (let q = o; q; q = q.parent) if (q.userData?.sky || /^(sky(box|dome)?|dome|backdrop|panorama)(_|\d|$)/i.test(q.name || '')) return true; return false; };
+// Nor a wood drawn as solid shapes (the cartoon Big Rock Lake's `forest`: its trees are opaque blobs, so the cut-out
+// rule does not see them): an enemy or he himself was put on the treetops.
+const treetop = (o) => { for (let q = o; q; q = q.parent) if (/(^|[_ -])(forest|trees?|treeline|canopy|foliage)([_ -]|\d|$)/i.test(q.name || '')) return true; return false; };
 export function standable(h) {
   if (!h.face || h.object.userData.ui) return false;
   for (let q = h.object; q; q = q.parent) if (!q.visible) return false;
   const m = Array.isArray(h.object.material) ? h.object.material[h.face.materialIndex ?? 0] : h.object.material;
   if (m && (m.transparent || m.alphaTest > 0 || m.depthWrite === false)) return false;
-  return !skyish(h.object);
+  return !skyish(h.object) && !treetop(h.object);
 }
 export function standAt(room, ray) {
   ray.far = 6000;

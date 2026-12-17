@@ -526,6 +526,10 @@ export class StageSet {
         if (!o.geometry.boundingSphere) o.geometry.computeBoundingSphere();
         const r = o.geometry.boundingSphere.radius * (o.getWorldScale(new THREE.Vector3()).x || 1);
         if (!(r >= 300)) return;
+        // Its own copy of the material first: a room that paints everything with one material (the cartoon Big Rock
+        // Lake: `room_unlit` on the sky, the land, the cliffs) lost its depth everywhere, drew in the wrong order and
+        // had no ground to point at.
+        o.material = Array.isArray(o.material) ? o.material.map((m) => m.clone()) : o.material.clone();
         for (const m of Array.isArray(o.material) ? o.material : [o.material]) { m.depthTest = false; m.depthWrite = false; m.fog = false; }
         o.renderOrder = -1000; o.frustumCulled = false;
         this.skies.push({ o, home: o.position.clone() });
