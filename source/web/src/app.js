@@ -41,6 +41,7 @@ import { popSound } from './propphys.js';
 import { ChatPad } from './chatpad.js';
 import { stowed as stowedOf, HairGuard } from './backpack.js';
 import { loadModel, Props, setFrameSpan } from './props.js';
+import { setPicks, partsOf, switchable, partOn, partClip, showParts } from './parts.js';
 import { Shooter } from './capture.js';
 import { Watch } from './watch.js';
 import { Npcs, OWNER_HEALTH } from './npcs.js';
@@ -2378,6 +2379,15 @@ async function loadAvatar(id) {
     setClipBody(state?.avatars?.find((a) => a.id === id)?.sha256);
     motion = new Motion(v);
     motion.props.setBody(state?.avatars?.find((a) => a.id === id));
+    // A part that is on plays its own hold's clip (parts.js), when this body's fit has it.
+    motion.alias = (name) => {
+      for (const p of motion.props.list) {
+        const fits = p.item?.weapon?.attachments && motion.props.hash && p.fits?.[motion.props.hash]?.clips;
+        const to = fits ? partClip(p.name, p.item, name, (c) => !!fits[c]) : name;
+        if (to !== name) return to;
+      }
+      return name;
+    };
     motion.upperOnly = (clip) => { const sat = postureOf(motion.idleName); return (sat === 'seated' || sat === 'floor' || sat === 'perch') && postureOf(clip) === 'standing' && !/(stand|get)[-_ ]?up/i.test(clip); };
     motion.props.handFull = (bone) => {
       try {
@@ -2637,7 +2647,20 @@ function animate() {
 }
 
 // --- state and settings --------------------------------------------------
+// A gun's switched parts (parts.js): taken from the state; when one changed, every copy of the gun shows or hides the
+// part, and the hold the agent is standing in is loaded again (the stock out is another clip and another gun file).
+let partsWas = '{}';
+function applyParts() {
+  const now = JSON.stringify(state.parts || {});
+  setPicks(state.parts);
+  if (now === partsWas) return;
+  partsWas = now;
+  scene.traverse((o) => { const n = o.userData?.prop; const it = n && itemSounds.itemOf(n); if (it?.weapon?.attachments) showParts(n, it, o); });
+  if (motion?.idleName?.startsWith('weapon-')) motion.useIdle(motion.idleName).catch(() => {});
+  if (motion?.talkName?.startsWith('weapon-')) motion.useTalk(motion.talkName).catch(() => {});
+}
 function applyState() {
+  applyParts();
   music_.tempo = state.tempo || {};
   npcs.setDefs(state.npcs);
   setBackground(state.background);
@@ -2965,6 +2988,7 @@ const itemSounds = new ItemSounds(sound, report);
 const wfx = new WeaponFx({ scene, fx, items: itemSounds, report, groundBelow: casingGround, buzz: (o) => { const i = [0, 1].find((k) => hands.held.get(vr?.gripOf(k))?.node === o); if (i !== undefined) vr?.buzz?.(i, 0.5, 25); } });
 window.__wfx = () => wfx.snapshot();
 window.__wfxObj = () => wfx;
+window.__parts = { partOn, partClip, picks: () => state?.parts || {} };
 { const fire0 = fx.fire.bind(fx); fx.fire = (o) => { if (wfx.of(o)) return wfx.shot(o); const ok = fire0(o); if (ok) itemSounds.fired(o); return ok; }; }
 
 // Store games (game.js; first, Scrapyard Holdout): the yard and its bots are drawn in the VR pivot's frame, beside you.
@@ -4448,6 +4472,12 @@ function weaponMenu(p) {
   const on = (state?.worn || []).includes(p.name), hand = loadoutHand(p);
   return [
     { label: 'In my hand', caption: hand === handIndex('left') ? 'left hand' : 'right hand', fn: () => { spawnProp(p, hand, vr.gripOf(hand)); watchMenuTo(null); } },
+    // Its parts that switch (#3910 9372: the MAC-10's stock out for the SMG hold, its suppressor off).
+    ...partsOf(p.item).filter(([, a]) => switchable(a)).map(([k, a]) => {
+      const is = partOn(p.name, p.item, k), label = k.replace(/[_-]+/g, ' ').replace(/^./, (c) => c.toUpperCase());
+      return { label, caption: a.clips_when_on ? (is ? 'out: held as an SMG' : 'folded: held as a pistol') : (is ? 'on' : 'off'), on: is,
+        fn: () => patch({ part: { prop: p.name, part: k, on: !is } }).then(() => { if (vr) vr.lastDrawn = ''; openMenu(() => weaponMenu(p), propLabel(p)); }).catch((e) => report('part', e.message)) };
+    }),
     { label: on ? 'Agent puts it away' : 'Agent holds it', fn: () => api('POST', '/api/wear', { prop: p.name, off: on }).then(() => { if (onWrist()) showWrist(); }).catch((e) => report('wear', e.message)) },
     { label: 'Back', fn: () => openMenu(loadoutPage, 'Loadout') },
   ];

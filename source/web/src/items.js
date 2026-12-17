@@ -4,6 +4,8 @@
 // away, fire and the casing for a shot, swing for a fast blade. Sounds go through the page's audio graph (sound.js),
 // so a video hears them too.
 
+import { partOn } from './parts.js';
+
 const SWING = { owner: 4.0, agent: 5.0, gap: 0.45 };   // tip speed (m/s) that makes a swing, and the least gap (s)
 
 export class ItemSounds {
@@ -42,16 +44,16 @@ export class ItemSounds {
   // The first of these actions the item has a sound for (holster, else sheathe...), one of its takes at random.
   // A part that is on the gun changes its sounds (the store's MAC-10, #3910 9359: `weapon.attachments.suppressor`
   // {default: true, sounds_when_on: {fire: "fire_suppressed", fire_loop: "fire_loop_suppressed"}}): the action named
-  // there, when the item has that sound.
-  worn(item, actions) {
-    const on = Object.values(item?.weapon?.attachments || {}).filter((x) => x && x.default !== false && x.sounds_when_on);
+  // there, when the item has that sound. On = its default, or what the owner switched it to (parts.js).
+  worn(prop, item, actions) {
+    const on = Object.entries(item?.weapon?.attachments || {}).filter(([k, x]) => x && x.sounds_when_on && partOn(prop, item, k)).map(([, x]) => x);
     if (!on.length) return [].concat(actions);
     return [].concat(actions).flatMap((a) => { const to = on.map((x) => x.sounds_when_on[a]).find((t) => t && item.sounds?.[t]?.length); return to ? [to, a] : [a]; });
   }
 
   play(prop, actions, delay = 0) {
     const item = this.itemOf(prop);
-    const action = this.worn(item, actions).find((a) => item?.sounds?.[a]?.length);
+    const action = this.worn(prop, item, actions).find((a) => item?.sounds?.[a]?.length);
     if (!action) return false;
     const takes = item.sounds[action];
     const take = takes[Math.floor(Math.random() * takes.length)];
@@ -99,7 +101,7 @@ export class ItemSounds {
   // or null when the thing has no such sound.
   loop(prop, actions) {
     const item = this.itemOf(prop);
-    const action = this.worn(item, actions).find((a) => item?.sounds?.[a]?.length);
+    const action = this.worn(prop, item, actions).find((a) => item?.sounds?.[a]?.length);
     if (!action || !this.sound.start()) return null;
     const take = item.sounds[action][0], ctx = this.sound.ctx;
     const h = { src: null, stopped: false, stop() { this.stopped = true; try { this.src?.stop(); } catch { /* ended */ } } };

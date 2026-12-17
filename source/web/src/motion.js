@@ -426,8 +426,10 @@ export class Motion {
   }
 
   // Bones only: the face stays with the mood, the blink and the voice.
+  // `alias`: the clip that plays for a name (a gun's part that is on names another hold's clip, parts.js); the name
+  // everything else goes by stays the one asked for.
   async boneClip(name) {
-    const c = await this.load(name);
+    const c = await this.load(this.alias?.(name) || name);
     if (c.fbx) return fitFbx(c.fbx, this.vrm);
     if (!c.vrma) throw new Error(`no animation in clip ${name}`);
     const raw = createVRMAnimationClip(c.vrma, this.vrm);

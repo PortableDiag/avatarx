@@ -105,6 +105,10 @@ pub struct State {
     pub look_at_you: bool,
     /// "Stay by my side" (#4784 755): in VR the agent keeps to the owner's side as he moves, until turned off.
     pub stay_by_side: bool,
+    /// A gun's parts the owner switched (#3910 9372: the MAC-10's stock out, its suppressor off): prop -> part -> on.
+    /// One not here is as its definition's `default` says.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parts: BTreeMap<String, BTreeMap<String, bool>>,
     pub mood: String,
     pub speak_replies: bool,
     /// The talking voice's model: one of VOICE_MODELS, or empty for the server's realtime_model.
@@ -163,6 +167,7 @@ impl Default for State {
             zoom: 1.0,
             look_at_you: true,
             stay_by_side: false,
+            parts: BTreeMap::new(),
             mood: "neutral".into(),
             speak_replies: true,
             voice_model: String::new(),
@@ -230,6 +235,15 @@ fn resolve_plain(name: &str, clips: &[String]) -> Option<String> {
 }
 
 /// A partial change. Unknown fields are refused rather than ignored.
+/// One part of one gun switched on or off (Patch.part).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartPick {
+    pub prop: String,
+    pub part: String,
+    pub on: bool,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Patch {
@@ -238,6 +252,8 @@ pub struct Patch {
     pub zoom: Option<f64>,
     pub look_at_you: Option<bool>,
     pub stay_by_side: Option<bool>,
+    /// One part of one gun, on or off: {"prop": "mac-10", "part": "stock", "on": true}.
+    pub part: Option<PartPick>,
     pub mood: Option<String>,
     pub speak_replies: Option<bool>,
     pub voice_model: Option<String>,
@@ -356,6 +372,20 @@ impl Store {
         }
         if let Some(f) = p.stay_by_side {
             self.state.stay_by_side = f;
+        }
+        if let Some(k) = p.part {
+            let name = |s: &str, most: usize| !s.is_empty() && s.len() <= most && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            if !name(&k.prop, 120) || !name(&k.part, 40) {
+                return Err("part: prop and part are names (letters, digits, - and _)".into());
+            }
+            if !self.state.parts.contains_key(&k.prop) && self.state.parts.len() >= 200 {
+                return Err("part: too many guns have switched parts".into());
+            }
+            let of = self.state.parts.entry(k.prop).or_default();
+            if !of.contains_key(&k.part) && of.len() >= 16 {
+                return Err("part: too many parts on one gun".into());
+            }
+            of.insert(k.part, k.on);
         }
         if let Some(m) = p.mood {
             if !MOODS.contains(&m.as_str()) {
@@ -1611,6 +1641,19 @@ fn placement(v: &serde_json::Value, base: Option<&serde_json::Map<String, serde_
         let t: Vec<f64> = a.iter().map(|x| x.as_f64().filter(|f| f.is_finite() && *f >= 0.0 && *f <= 3600.0)).collect::<Option<_>>().ok_or(format!("{what}: fire_at is seconds"))?;
         out["fire_at"] = serde_json::json!(t);
     }
+    // load_at: a tube-fed gun's shell clips (#3910 9357), when each shell goes in, seconds into the clip. (Left out
+    // here until 0.4.260: the page never got the times the plugin sent.)
+    if let Some(v) = o.get("load_at") {
+        let a = v.as_array().filter(|a| !a.is_empty() && a.len() <= 16).ok_or(format!("{what}: load_at lists 1 to 16 times"))?;
+        let t: Vec<f64> = a.iter().map(|x| x.as_f64().filter(|f| f.is_finite() && *f >= 0.0 && *f <= 3600.0)).collect::<Option<_>>().ok_or(format!("{what}: load_at is seconds"))?;
+        out["load_at"] = serde_json::json!(t);
+    }
+    // model: the clip's own fitted gun file, when it is not the body's (#3910 9372: the MAC-10's SMG hold, stock out).
+    if let Some(v) = o.get("model") {
+        let m = v.as_str().filter(|m| m.len() == 68 && m.ends_with(".glb") && m[..64].chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)))
+            .ok_or(format!("{what}: model is <sha256>.glb"))?;
+        out["model"] = serde_json::json!(m);
+    }
     // mech: a fitted weapon clip's mechanics (store 0.103: its moving nodes, the parts it hides, its magazines on their
     // tracks). The page reads only the numbers and names it knows; kept whole when small.
     if let Some(v) = o.get("mech") {
@@ -1688,6 +1731,10 @@ pub fn parse_attach(text: &str) -> Result<serde_json::Value, String> {
             // weapon: this body's fitted weapon (store 0.103): its model, the mesh parts a clip hides, its mechanisms.
             if let Some(w) = fit.get("weapon").filter(|w| !w.is_null()) {
                 entry["weapon"] = small_object(w, 128 * 1024).ok_or(format!("fits {}: weapon is an object of at most 128 KB", &h[..8]))?;
+            }
+            // models: the same for each other gun file its clips name (`model` on a clip): <sha256>.glb -> {regions, mechanisms}.
+            if let Some(m) = fit.get("models").filter(|m| !m.is_null()) {
+                entry["models"] = small_object(m, 256 * 1024).ok_or(format!("fits {}: models is an object of at most 256 KB", &h[..8]))?;
             }
             match fit.get("unsupported") {
                 None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => {}
@@ -2432,6 +2479,20 @@ mod tests {
         s.apply(Patch { zoom: Some(1.5), mood: Some("happy".into()), ..Default::default() }).unwrap();
         assert_eq!(s.state.zoom, 1.5);
         assert!(serde_json::from_str::<Patch>(r#"{"password":"x"}"#).is_err(), "unknown fields are refused");
+    }
+
+    #[test]
+    fn a_guns_part_is_switched_by_name() {
+        let mut s = Store::open(dir()).unwrap();
+        let pick = |prop: &str, part: &str, on: bool| Patch { part: Some(PartPick { prop: prop.into(), part: part.into(), on }), ..Default::default() };
+        s.apply(pick("mac-10", "stock", true)).unwrap();
+        s.apply(pick("mac-10", "suppressor", false)).unwrap();
+        s.apply(pick("mac-10", "stock", false)).unwrap();
+        assert_eq!(s.state.parts["mac-10"], BTreeMap::from([("stock".to_string(), false), ("suppressor".to_string(), false)]));
+        assert!(s.apply(pick("mac 10", "stock", true)).is_err() && s.apply(pick("mac-10", "", true)).is_err() && s.apply(pick("", "stock", true)).is_err());
+        assert!(serde_json::to_string(&State::default()).unwrap().find("\"parts\"").is_none(), "none switched: not in the state");
+        let p: Patch = serde_json::from_str(r#"{"part":{"prop":"mac-10","part":"stock","on":true}}"#).unwrap();
+        assert!(p.part.unwrap().on);
     }
 
     #[test]
@@ -3254,6 +3315,19 @@ mod fitted_weapon_tests {
         assert_eq!(f["weapon"]["mechanisms"]["slide"]["node"], "slide");
         assert_eq!(f["clips"]["weapon-g-standing-auto"]["fire_at"][1], 0.1667);
         assert_eq!(f["clips"]["weapon-g-standing-auto"]["mech"]["nodes"]["slide"]["keys"][1][1], 0.014);
+        // A shell clip's seats, and a clip with a gun file of its own beside the body's.
+        let m2 = "e".repeat(64);
+        let p = parse_attach(&format!(r#"{{"clips":{{"weapon-g-standing-idle":{{}}}},"fits":{{"{h}":{{
+            "weapon":{{"model":"{m}.glb"}},"models":{{"{m2}.glb":{{"regions":{{"magazine":{{"mesh":0,"primitive":1,"vertices":[1,2]}}}}}}}},
+            "clips":{{"weapon-g-standing-reload_shell":{{"bone":"rightHand","load_at":[0.6]}},"weapon-g-standing-aim_smg":{{"bone":"rightHand","model":"{m2}.glb"}}}}}}}}}}"#, m = "d".repeat(64))).map_err(|e| panic!("{e}")).unwrap();
+        let f = &p["fits"][&h];
+        assert_eq!(f["clips"]["weapon-g-standing-reload_shell"]["load_at"][0], 0.6);
+        assert_eq!(f["clips"]["weapon-g-standing-aim_smg"]["model"], format!("{m2}.glb"));
+        assert_eq!(f["models"][format!("{m2}.glb")]["regions"]["magazine"]["vertices"][1], 2);
+        assert!(f["clips"]["weapon-g-standing-reload_shell"].get("model").is_none());
+        for bad in [r#""model":"x.glb""#, r#""model":3"#, r#""load_at":[]"#, r#""load_at":["a"]"#] {
+            assert!(parse_attach(&format!(r#"{{"clips":{{"a":{{}}}},"fits":{{"{h}":{{"clips":{{"a":{{"bone":"rightHand",{bad}}}}}}}}}}}"#)).is_err(), "{bad}");
+        }
         for bad in [r#""fire_at":[]"#, r#""fire_at":["x"]"#, r#""mech":[1]"#] {
             assert!(parse_attach(&format!(r#"{{"clips":{{"a":{{{bad}}}}}}}"#)).is_err(), "{bad}");
         }

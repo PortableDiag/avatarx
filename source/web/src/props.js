@@ -7,6 +7,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { Spring, Breakable } from './propphys.js';
+import { partClip, showParts } from './parts.js';
 
 const DEG = Math.PI / 180;
 // A copy of a loaded model for one holder. A skinned one (the backpack flamethrower's hose) is copied with its
@@ -471,6 +472,9 @@ export class Props {
   // The prop's placement for a clip: the worn body's own fit, else its family's seat (hand size, hair: the
   // clip's own timing and animation stay), else the pack's. None where it does not fit this body.
   placementFor(p, clip) {
+    // A part that is on plays another hold's clip (the MAC-10's stock: <move>_smg), and the gun sits by that clip's fit.
+    const fits = this.hash && p.fits?.[this.hash]?.clips;
+    if (fits && p.item?.weapon?.attachments) clip = partClip(p.name, p.item, clip, (c) => !!fits[c]);
     if (this.unsupported(p, clip)) return null;
     const wt = weaponTalk(clip, p.name);
     for (const k of [...clipKeys(clip), ...(wt ? [...clipKeys(wt.idle), ...clipKeys(wt.idle.replace(/-idle$/, '-carry'))] : [])]) {
@@ -668,20 +672,28 @@ export class Props {
   // node of its own), and the clip's mechanics each frame: that node along its track (locked back on an empty
   // magazine), the loaded magazine shown or not, the spare and dropped magazines on their tracks.
   fitted(p, h, at, by) {
-    const fit = this.hash && p.fits?.[this.hash]?.weapon;
-    const want = fit?.model && p.item.fx_files?.includes(fit.model) ? fit.model : null;
+    // The body's fitted model, or the clip's own (the MAC-10's SMG hold, #3910 9372: stock out and a front strap, a
+    // gun file of its own with its own magazine region and mechanisms). Each is made once and kept: going between
+    // the holds swaps them at once.
+    const all = this.hash && p.fits?.[this.hash];
+    const own = at.model && p.item.fx_files?.includes(at.model) ? at.model : null;
+    const fit = own ? { model: own, ...(all?.models?.[own] || {}) } : all?.weapon;
+    const want = own || (fit?.model && p.item.fx_files?.includes(fit.model) ? fit.model : null);
     if (h.fitWant !== want) {
       h.fitWant = want;
       if (!h.baseKids) h.baseKids = [...h.obj.children];
-      const swap = (kids) => { for (const c of [...h.obj.children]) h.obj.remove(c); for (const c of kids) h.obj.add(c); };
-      if (!want) { swap(h.baseKids); h.fit = null; } else {
+      h.fitMade ||= new Map();
+      const swap = (kids) => { for (const c of [...h.obj.children]) h.obj.remove(c); for (const c of kids) h.obj.add(c); h.turned = new Set(); };
+      const use = (f) => { swap([f.root]); h.fit = f; showParts(p.name, p.item, f.root); };
+      if (!want) { swap(h.baseKids); h.fit = null; } else if (h.fitMade.has(want)) use(h.fitMade.get(want)); else {
         loadFx(p.name, want).then((root) => {
-          if (h.fitWant !== want || !h.obj) return;
+          if (!h.obj) return;
           const c = copyOf(root);
           c.userData.prop = p.name;
           if (looks.has(p.name)) dress(p.name, c, looks.get(p.name)).catch((e) => console.warn(`${p.name}: fitted parts or skin: ${e.message}`));
-          swap([c]);
-          h.fit = { root: c, rest: new Map(), cut: new Map() };
+          const f = { root: c, rest: new Map(), cut: new Map() };
+          h.fitMade.set(want, f);
+          if (h.fitWant === want) use(f);
         }).catch((e) => { h.fitWant = undefined; this.report('prop_failed', `${p.name} fitted model: ${e.message}`); });
       }
     }
