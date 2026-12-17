@@ -152,6 +152,13 @@ pub fn serve(cfg: Config) -> Result<(), String> {
         let app = app.clone();
         crate::rooms::keep(app.data.clone(), move || app.store.lock().unwrap().state.background.clone());
     }
+    // No video is being made as the server starts: whatever is in videos/ was left by one cut short.
+    {
+        let (n, bytes) = crate::render::sweep_videos(&app.data.join("videos"), std::time::Duration::ZERO);
+        if n > 0 || bytes > 0 {
+            log("videos swept", &format!("{n} left by unfinished videos, {} MB freed", bytes / 1_048_576));
+        }
+    }
     for req in server.incoming_requests() {
         let app = app.clone();
         std::thread::spawn(move || handle(&app, req));
@@ -1674,6 +1681,11 @@ fn video(app: &App, mut req: tiny_http::Request) {
     };
     let dir = app.data.join("videos");
     let _ = std::fs::create_dir_all(&dir);
+    // And before each video: what one left more than two hours ago (none takes that long).
+    let (swept, freed) = render::sweep_videos(&dir, std::time::Duration::from_secs(2 * 3600));
+    if swept > 0 {
+        log("videos swept", &format!("{swept} left by unfinished videos, {} MB freed", freed / 1_048_576));
+    }
     let (id, token) = match (random_hex(6), random_hex(24)) {
         (Ok(a), Ok(b)) => (a, b),
         _ => return err(req, 500, "no randomness"),

@@ -255,8 +255,74 @@ pub fn page_url(cfg: &Config, token: &str) -> String {
     format!("{scheme}://{host}:{port}/render/{token}")
 }
 
+/// What a video that never finished left in `videos/`: its browser's profile (about 100 MB of cache each), its
+/// frames' file, its line and its sound. A finished video removes its own; one cut short (the server restarted while
+/// it was drawn, the browser killed) removed nothing, and six of them held 583 MB of a 25 GB disk (2026-12-17).
+/// Everything there older than `older` goes, but the browser's log, which is cut to its last 256 KB over 2 MB.
+/// Returns (things removed, bytes freed).
+pub fn sweep_videos(dir: &std::path::Path, older: std::time::Duration) -> (usize, u64) {
+    fn size(p: &std::path::Path) -> u64 {
+        let Ok(m) = std::fs::symlink_metadata(p) else { return 0 };
+        if m.is_dir() {
+            std::fs::read_dir(p).map(|d| d.flatten().map(|e| size(&e.path())).sum()).unwrap_or(0)
+        } else {
+            m.len()
+        }
+    }
+    let (mut n, mut bytes) = (0, 0);
+    let Ok(list) = std::fs::read_dir(dir) else { return (0, 0) };
+    let now = std::time::SystemTime::now();
+    for e in list.flatten() {
+        let p = e.path();
+        let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
+        if e.file_name() == "browser.log" {
+            if m.len() > 2 * 1024 * 1024 {
+                if let Ok(b) = std::fs::read(&p) {
+                    let _ = std::fs::write(&p, &b[b.len() - 256 * 1024..]);
+                    bytes += m.len() - 256 * 1024;
+                }
+            }
+            continue;
+        }
+        let age = m.modified().ok().and_then(|t| now.duration_since(t).ok()).unwrap_or_default();
+        if age < older {
+            continue;
+        }
+        let sz = size(&p);
+        let gone = if m.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+        if gone.is_ok() {
+            n += 1;
+            bytes += sz;
+        }
+    }
+    (n, bytes)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn what_an_unfinished_video_left_is_swept() {
+        let d = std::env::temp_dir().join(format!("avatarx-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("profile-abc/Default/Cache")).unwrap();
+        std::fs::write(d.join("profile-abc/Default/Cache/x"), vec![0u8; 5000]).unwrap();
+        std::fs::write(d.join("abc.mp4"), vec![0u8; 300]).unwrap();
+        std::fs::write(d.join("abc.line.mp3"), vec![0u8; 20]).unwrap();
+        std::fs::write(d.join("browser.log"), b"log").unwrap();
+        // One being made now is younger than the limit: nothing goes.
+        assert_eq!(super::sweep_videos(&d, std::time::Duration::from_secs(7200)), (0, 0));
+        assert!(d.join("profile-abc/Default/Cache/x").exists());
+        // At the server's start nothing is being made: all of it goes, the log stays.
+        assert_eq!(super::sweep_videos(&d, std::time::Duration::ZERO), (3, 5320));
+        assert!(!d.join("profile-abc").exists() && !d.join("abc.mp4").exists() && d.join("browser.log").exists());
+        // A log grown past 2 MB is cut to its end.
+        std::fs::write(d.join("browser.log"), vec![b'a'; 3 * 1024 * 1024]).unwrap();
+        assert_eq!(super::sweep_videos(&d, std::time::Duration::ZERO).0, 0);
+        assert_eq!(std::fs::metadata(d.join("browser.log")).unwrap().len(), 256 * 1024);
+        assert_eq!(super::sweep_videos(&d.join("none"), std::time::Duration::ZERO), (0, 0));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn a_reload_comes_only_when_the_magazine_is_spent() {
         let g = |m: &str| {
