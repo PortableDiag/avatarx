@@ -84,7 +84,9 @@ export function floorAt(room, ray, feet = 0, reach = 15) {
 // between there and the air"): leaves, grass cards, glass and wire (cut-out or see-through materials) are no floor,
 // nor is the sky's shell or anything hidden, so a treetop on the way no longer takes the enemy; and a line of trees
 // used up the 12 surfaces it looked through, which left no ring at all past them.
-const skyish = (o) => { for (let q = o; q; q = q.parent) if (q.userData?.sky || /^sky(box|dome)?(_|$)/i.test(q.name || '')) return true; return false; };
+// A room's photo backdrop (a node named dome, backdrop or panorama: Big Rock Lake's far shore is a picture 2.5 km off)
+// is no place either: an enemy or he himself was put on the picture.
+const skyish = (o) => { for (let q = o; q; q = q.parent) if (q.userData?.sky || /^(sky(box|dome)?|dome|backdrop|panorama)(_|\d|$)/i.test(q.name || '')) return true; return false; };
 export function standable(h) {
   if (!h.face || h.object.userData.ui) return false;
   for (let q = h.object; q; q = q.parent) if (!q.visible) return false;
