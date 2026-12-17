@@ -773,6 +773,17 @@ fn check_set(v: &serde_json::Value) -> Result<(), String> {
     }
     // 1 to 16 ordinary marks, plus up to 64 viewer seats (use has both "sit" and "viewer"): a cinema's every seat
     // (Bots & Borgs set_check, #4784 129).
+    // The room's cleared ways (BnB #3910 9313): 1 to 32 paths of 2 to 2000 points [x, y, z], out to 5000 m.
+    if !v["paths"].is_null() {
+        let ok = v["paths"].as_array().is_some_and(|ps| (1..=32).contains(&ps.len()) && ps.iter().all(|p| {
+            p["id"].as_str().is_some_and(|i| (1..=64).contains(&i.len()))
+                && p["points"].as_array().is_some_and(|q| (2..=2000).contains(&q.len()) && q.iter().all(|x| x.as_array().is_some_and(|c| c.len() == 3 && c.iter().all(|n| num(n, -5000.0, 5000.0)))))
+                && (p["marks"].is_null() || p["marks"].as_array().is_some_and(|m| m.len() <= 80 && m.iter().all(|x| x.is_string())))
+        }));
+        if !ok {
+            return Err("set.json: paths is 1 to 32 of {id, points: 2 to 2000 of [x, y, z], marks?}".into());
+        }
+    }
     let marks = v["marks"].as_array().filter(|m| {
         let viewer = m.iter().filter(|k| k["use"].as_array().is_some_and(|u| u.iter().any(|x| x == "sit") && u.iter().any(|x| x == "viewer"))).count();
         let other = m.len() - viewer;

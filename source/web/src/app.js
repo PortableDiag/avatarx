@@ -16,6 +16,7 @@ import { Game } from './game.js';
 import { WeaponFx } from './weaponfx.js';
 import { lighten, capTextures, textureBudget, loadStarted, loadHeld } from './lite.js';
 import { VR, floorAt, standAt, lookOf, forgetStops } from './vr.js';
+import { routeOn } from './paths.js';
 import { faceShot } from './face.js';
 import { nebulaSky } from './nebula.js';
 import { drawWatch, hexA, liftCards, clearSockets } from './hud.js';
@@ -549,9 +550,18 @@ function walkTo(x, z, faceRad, arrive, label) {
   const w = stageSet.world, clip = walkClip();
   if (!clip || RENDER || !w || !vrm || stageSet.doc?.kind === 'equirect' || window.__walkOff) return false;  // __walkOff: tests, stood there at once
   const d = Math.hypot(x + w.position.x, z + w.position.z);
-  if (d > 80) return false;   // further than a walk: stood there at once (#4784 597: across the street it never came)
-  walking = { to: new THREE.Vector2(x, z), face: faceRad, arrive, clip, stuck: 0, label, doc: stageSet.doc };
-  vrNote('walk', `to ${label}, ${d.toFixed(1)} m`);
+  // By the room's own paths where it has them (#3910 9313): onto the nearest way, along it, off at the place. A way
+  // that is no shorter a detour than three times the straight line and 20 m is not taken; nor one for a step or two.
+  const route = d >= 3 ? routeOn(stageSet.doc?.paths, [-w.position.x, -w.position.z], [x, z]) : null;
+  const by = route && route.length <= d * 3 + 20 ? route : null;
+  const far = by ? by.length : d;
+  if (far > (by ? 120 : 80)) return false;   // further than a walk: stood there at once (#4784 597: across the street it never came)
+  const via = by ? by.points.map((q) => new THREE.Vector2(q[0], q[1])) : [];
+  // The step onto the way and the step off it are not places to stop at when they are where it stands or is going.
+  while (via.length && Math.hypot(via[0].x + w.position.x, via[0].y + w.position.z) < 0.35) via.shift();
+  while (via.length && via[via.length - 1].distanceTo(new THREE.Vector2(x, z)) < 0.35) via.pop();
+  walking = { to: new THREE.Vector2(x, z), face: faceRad, arrive, clip, stuck: 0, label, doc: stageSet.doc, via, passed: 0 };
+  vrNote('walk', by ? `to ${label}, ${far.toFixed(1)} m by the path (${via.length} points; ${d.toFixed(1)} m straight)` : `to ${label}, ${d.toFixed(1)} m`);
   pickIdle();
   return true;
 }
@@ -944,19 +954,29 @@ function walkTick(dt) {
   if (!k) return;
   if (!w || !turn || !vrm) { walking = null; k.arrive(false); return; }
   if (stageSet.doc !== k.doc) { walking = null; pickIdle(); return; }   // another room came up meanwhile
-  const dx = k.to.x + w.position.x, dz = k.to.y + w.position.z, dist = Math.hypot(dx, dz), there = dist < 0.06;
+  // Along the way first: each of its points is passed, not stopped at.
+  // A point is passed when it is reached, or when the agent is abreast of it or beyond on the way to the next (it
+  // slid round something that stands by the way: the point itself need not be touched).
+  const px = -w.position.x, pz = -w.position.z;
+  const passedIt = (v, next) => Math.hypot(v.x - px, v.y - pz) < 0.3 || (next && (px - v.x) * (next.x - v.x) + (pz - v.y) * (next.y - v.y) >= 0);
+  while (k.via?.length && passedIt(k.via[0], k.via[1] || k.to)) { k.via.shift(); k.passed++; }
+  const aim = k.via?.length ? k.via[0] : k.to, last = aim === k.to;
+  const dx = aim.x + w.position.x, dz = aim.y + w.position.z, dist = Math.hypot(dx, dz), there = last && dist < 0.06;
   const want = there ? k.face : -Math.atan2(dx, dz);
   const dr = Math.atan2(Math.sin(want - turn.rotation.y), Math.cos(want - turn.rotation.y));
   const rot = Math.sign(dr) * Math.min(Math.abs(dr), WALK_TURN * dt);
   if (Math.abs(rot) > 1e-5) moveRoom(() => { turn.rotation.y += rot; });
   if (there) { if (Math.abs(dr) < 0.03) { walking = null; k.arrive(true); } return; }
-  if (Math.abs(dr) > 0.25) return;   // turned to the way first (#4784 589: it set off still turned)
+  if (Math.abs(dr) > (k.passed && !last ? 0.9 : 0.25)) return;   // turned to the way first (#4784 589: it set off still turned); a bend of a path is taken in its stride
   const len = Math.min(WALK_SPEED * dt, dist);
   w.updateMatrixWorld(true);
   const at = vrm.scene.getWorldPosition(new THREE.Vector3());
   const step = new THREE.Vector3(dx, 0, dz).normalize().transformDirection(w.matrixWorld).multiplyScalar(len);
   const out = stageSet.walk(at, step, at.y);
   k.stuck = Math.hypot(out.x, out.z) < len * 0.3 ? k.stuck + dt : 0;
+  // Held up on the way to a point of a path: the next point is aimed at instead (three times at most), so a thing
+  // standing on the line between two points is slid round as on a straight walk.
+  if (k.stuck > 0.6 && k.via?.length && (k.skips || 0) < 3) { k.via.shift(); k.skips = (k.skips || 0) + 1; k.stuck = 0; return; }
   if (k.stuck > 1.2) { walking = null; vrNote('walk', `${k.label}: the way is blocked, went across`); k.arrive(false); return; }
   const local = out.clone().applyMatrix3(new THREE.Matrix3().setFromMatrix4(turn.matrixWorld.clone().invert()));
   moveRoom(() => { w.position.sub(local); });
@@ -1063,7 +1083,8 @@ function ownerTick() {
   }
 }
 if (!RENDER) setInterval(ownerTick, 500);
-window.__walking = () => walking && { to: [walking.to.x, walking.to.y], clip: walking.clip, label: walking.label };
+window.__walking = () => walking && { to: [walking.to.x, walking.to.y], clip: walking.clip, label: walking.label, via: walking.via?.length || 0, passed: walking.passed || 0 };
+window.__routeOn = (from, to) => routeOn(stageSet.doc?.paths, from, to);
 window.__walkTo = (x, z, deg = 0) => walkTo(x, z, -deg * WALK_RAD, () => pickIdle(), 'a test spot');
 window.__agentAt = () => { const w = stageSet.world; return w ? [-w.position.x, -w.position.y, -w.position.z, w.parent.rotation.y] : null; };
 // A place the room names but has no mark for (#4784 596): a mark made for it, in front of it on the floor and facing
