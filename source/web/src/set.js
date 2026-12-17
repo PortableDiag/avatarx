@@ -736,6 +736,30 @@ export class StageSet {
     };
   }
 
+  /** Room at its sides: how far to move something off a wall it walks along, so half its body is not in the wall
+   *  (the step test looks ahead only; an enemy slid along a wall with its middle 2 cm from it, #4784 767). `dir` is
+   *  the way it goes; the answer is a move across that, in the world, zero when both sides are clear or both shut. */
+  aside(at, dir, y, half) {
+    const out = new THREE.Vector3();
+    if (!this.group || this.doc.kind === 'equirect' || dir.lengthSq() < 1e-10) return out;
+    this.index();
+    const across = new THREE.Vector3(-dir.z, 0, dir.x).normalize();
+    const P = at.clone().applyMatrix4(this.world.matrixWorld.clone().invert()), R = (half + 1.2) / (this.world.getWorldScale(new THREE.Vector3()).x || 1);
+    const shown = this.solid.filter((o, i) => {
+      if (o.isSkinnedMesh) return false;
+      const b = this.solidBox?.[i];
+      if (b && !b.isEmpty() && b.distanceToPoint(P) > R) return false;
+      for (let q = o; q; q = q.parent) if (!q.visible || q.userData?.npc) return false;
+      return true;
+    });
+    const ray = new THREE.Raycaster(at.clone().setY(at.y + y), across, 0, half);
+    const gap = (sign) => { ray.ray.direction.copy(across).multiplyScalar(sign); const h = ray.intersectObjects(shown, false).find((q) => !this.leafy(q)); return h ? h.distance : null; };
+    const l = gap(1), r = gap(-1);
+    if (l != null && r == null) out.copy(across).multiplyScalar(-(half - l));
+    else if (r != null && l == null) out.copy(across).multiplyScalar(half - r);
+    return out;
+  }
+
   /** Is the air clear for a step (something that flies): rays at these heights over `at`, the body's width. */
   clearAir(at, step, heights, half = 0.3) {
     if (!this.group || this.doc.kind === 'equirect') return true;

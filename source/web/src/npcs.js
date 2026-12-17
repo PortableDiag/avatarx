@@ -301,6 +301,13 @@ export class Npcs {
         continue;
       }
       // Walking to him, running in the last 10 m; held up STUCK_S, it stops where it is.
+      // Getting nowhere (under 25 cm in 1.5 s of walking, whatever each step said): held up, as far as it matters.
+      n.gaugeT = (n.gaugeT || 0) + dt;
+      if (n.gaugeT > 1.5) {
+        const moved = n.gauge ? Math.hypot(H.position.x - n.gauge.x, H.position.z - n.gauge.z) : 9;
+        n.gauge = H.position.clone(); n.gaugeT = 0; n.stalled = moved < 0.25;
+        if (n.stalled) { n.stuck = Math.max(n.stuck, 0.6); n.via = null; n.noWay = false; }
+      }
       // Held up half a second: a way round is looked for (one enemy's search a frame, 2.5 ms of it), again at most
       // every 2.5 s, and 8 s after none was found.
       if (n.stuck > 0.5 && !n.def.flies && !n.plan && this.clock - (n.planAt ?? -9) > (n.noWay ? 8 : 2.5)) {
@@ -334,6 +341,10 @@ export class Npcs {
       } else {
         out = this.h.walk(atW, stepW, atW.y, size);
         n.stuck = Math.hypot(out.x, out.z) < stepW.length() * 0.3 ? n.stuck + dt : 0;
+        // Off a wall it goes along: its body's half width kept clear at its side, a little each frame, where there
+        // is floor to step to.
+        const off = this.h.aside?.(atW, stepW, size.heights[1], size.half);
+        if (off && off.lengthSq() > 1e-8 && !n.stalled) { off.clampLength(0, 1.5 * dt * sc); out.add(this.h.walk(atW.clone().add(out), off, atW.y, size).setY(0)); }
         if (n.via?.length && n.stuck > 0.6) n.via = null;   // the way found does not go: another
       }
       const local = out.clone().applyMatrix3(new THREE.Matrix3().setFromMatrix4(inv));

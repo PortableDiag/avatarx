@@ -18,6 +18,8 @@ import { lighten, capTextures, textureBudget, loadStarted, loadHeld } from './li
 import { VR, floorAt, standAt, lookOf, forgetStops } from './vr.js';
 import { routeOn } from './paths.js';
 import { Planner } from './nav.js';
+import { Radar } from './radar.js';
+import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { faceShot } from './face.js';
 import { nebulaSky } from './nebula.js';
 import { drawWatch, hexA, liftCards, clearSockets } from './hud.js';
@@ -607,6 +609,7 @@ const npcs = new Npcs({
   walk: (at, step, feet, body) => (stageSet.world ? stageSet.walk(at, step, feet, false, body) : step),
   stepper: (body) => (stageSet.world ? stageSet.stepper(body) : null),
   clearAir: (at, step, heights, half) => (stageSet.world ? stageSet.clearAir(at, step, heights, half) : true),
+  aside: (at, dir, y, half) => (stageSet.world ? stageSet.aside(at, dir, y, half) : null),
   warm: (o) => warmUp(o),
   report: (k, t) => vrNote(k, t),
   kill: (k) => { api('POST', '/api/npcs/kill', { ...k, at: Math.floor(Date.now() / 1000) }).catch(() => {}); fightTally[k.by]?.kills !== undefined && fightTally[k.by].kills++; fightNote('kill', k); if (onWrist()) showWrist(); },
@@ -851,6 +854,54 @@ function npcPick(why, then) {
 // beam up from it, numbered.
 const npcMarks = new THREE.Group(); scene.add(npcMarks);
 let npcMarksKey = '';
+// The radar over the watch (#4784 769): up while enemies are about or attack mode is on, unless he turned it off on the
+// Enemies page. Hidden while the menu is open over the watch (the menu is there); with the menu pinned elsewhere it stays.
+const radar = new Radar(scene);
+const radarOn = () => { try { return localStorage.getItem('avatarx.radar') !== '0'; } catch { return true; } };
+function radarTick(dt) {
+  const foes = npcs.live.filter((n) => !n.dead);
+  const on = !!vr && renderer.xr.isPresenting && radarOn() && !!vr.wristAnchor && (foes.length > 0 || !!npcs.attack) && !(vr.wpanel.visible && !vr.pinned);
+  if (!on) { radar.update(dt, { on: false }); return; }
+  const cam = renderer.xr.getCamera(), head = new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld);
+  const at = vr.wristAnchor.getWorldPosition(new THREE.Vector3()); at.y += 0.095;
+  const targets = foes.map((n) => { const p = n.holder.getWorldPosition(new THREE.Vector3()); if (n.def.flies) p.y += n.flyY || 0; return { p, kind: n.def.boss ? 'boss' : 'enemy' }; });
+  if (vrm?.scene.visible) targets.push({ p: vrm.scene.getWorldPosition(new THREE.Vector3()), kind: 'agent' });
+  radar.update(dt, { on, at, head, feet: vr.rig.getWorldPosition(new THREE.Vector3()).y, look: lookOf(cam), targets, scale: (stageSet.world || npcHome).getWorldScale(new THREE.Vector3()).x || 1, color: watch.settings?.color });
+}
+window.__radar = () => radar.view();
+// Holo on the page's own watch (#4784 770: "the 3D spinning model that's in the VR watch - have it also be able to do
+// that in this one too, so that I get the full-size model and then if I turn that on I get the one that's on my
+// wrist"): a small copy of the agent over the watch, turning, in the pose and face the full-size one has now. A copy
+// of the scene's nodes that shares its meshes and materials; every node's place and every mesh's face are read from
+// the real one each frame (so its clips, its hair's sway and what it holds show too). Off until turned on.
+let mini = null;
+const miniOn = () => { try { return localStorage.getItem('avatarx.holo') === '1'; } catch { return false; } };
+function miniTick(dt) {
+  const on = !!vr && renderer.xr.isPresenting && !HOLO && miniOn() && !!vrm?.scene && !!vr.wristAnchor && !(vr.wpanel.visible && !vr.pinned);
+  if (!on) { if (mini) mini.root.visible = false; return; }
+  let n = 0; vrm.scene.traverse(() => n++);
+  if (!mini || mini.src !== vrm.scene || mini.n !== n) {
+    mini?.root.removeFromParent();
+    const copy = cloneSkinned(vrm.scene), root = new THREE.Group(), a = [], b = [];
+    vrm.scene.traverse((o) => a.push(o)); copy.traverse((o) => b.push(o));
+    copy.position.set(0, 0, 0); copy.quaternion.identity(); copy.scale.setScalar(1);
+    for (let i = 0; i < b.length; i++) {
+      const o = b[i]; o.userData = { ...o.userData, ui: true }; o.raycast = () => {}; o.frustumCulled = false; o.castShadow = false;
+      if (o.isMesh && a[i]?.morphTargetInfluences) o.morphTargetInfluences = a[i].morphTargetInfluences;
+    }
+    root.add(copy); scene.add(root);
+    mini = { src: vrm.scene, n, root, pairs: a.map((x, i) => [x, b[i]]).slice(1).filter(([x, y]) => x && y), turn: mini?.turn || 0 };
+  }
+  for (const [x, y] of mini.pairs) { y.position.copy(x.position); y.quaternion.copy(x.quaternion); y.scale.copy(x.scale); y.visible = x.visible; }
+  const tall = (sizedRest?.v === vrm && sizedRest.h) || 1.5, at = vr.wristAnchor.getWorldPosition(new THREE.Vector3());
+  // Beside the radar when that is up too (to his right of it), else over the watch.
+  if (radar.group.visible) { const f = lookOf(renderer.xr.getCamera()); at.add(new THREE.Vector3(-f.z, 0, f.x).normalize().multiplyScalar(0.1)); }
+  at.y += 0.045;
+  mini.turn += dt * 0.7;
+  mini.root.visible = true; mini.root.position.copy(at); mini.root.rotation.y = mini.turn; mini.root.scale.setScalar(0.13 / tall);
+}
+window.__mini = () => (mini ? { shown: mini.root.visible, at: mini.root.position.toArray().map((v) => +v.toFixed(3)), scale: +mini.root.scale.x.toFixed(4), turn: +mini.turn.toFixed(2), nodes: mini.pairs.length,
+  tall_m: +(mini.root.scale.x * ((sizedRest?.v === vrm && sizedRest.h) || 1.5)).toFixed(3), head_up_m: +((mini.pairs.find(([x]) => /head/i.test(x.name))?.[1].getWorldPosition(new THREE.Vector3()).y ?? 0) - mini.root.position.y).toFixed(3) } : { shown: false });
 function npcMarksTick() {
   const show = !!vr && renderer.xr.isPresenting && (!!vr.picking || vr.sides?.some((sd) => sd.stack?.[0]?.title?.match?.(/^(Enemies|Spawn points)$/) || false) || vr.wristMenu?.title?.match?.(/^(Enemies|Spawn points)$/) || false || wristStack?.[wristStack.length - 1]?.title?.match?.(/^(Enemies|Spawn points)$/) || false);
   // His own (red, numbered) and, while they are in use, the map's (orange, lettered).
@@ -924,6 +975,8 @@ function npcMenu() {
     ...list.filter((d) => !d.pack?.id).map(npcRow),
     // Where they come from, on a page of its own (the owner, 2026-12-13: "the map spawns button doesn't do anything
     // ... idk what its purpose is"): the points show in the room while it is open.
+    { label: radarOn() ? 'Radar: on' : 'Radar', icon: 'holo', on: radarOn(), caption: radarOn() ? 'enemies show as pips over your watch; tap to hide' : 'enemies as pips over your watch',
+      fn: () => { try { localStorage.setItem('avatarx.radar', radarOn() ? '0' : '1'); } catch { /* private mode: on */ } vrNote('watch_hud', `radar ${radarOn() ? 'on' : 'off'}`); if (onWrist()) showWrist(); } },
     { label: 'Spawn points', icon: 'move', caption: `${npcOwnSpawns().length} yours · ${npcMapSpawnsOn() ? npcMapSpawns().length : 0} the map's`, fn: () => openMenu(spawnPage, 'Spawn points') },
   ];
 }
@@ -4080,6 +4133,8 @@ let watchTouch = false;
 let watchEnv = null;
 function stepWatch(dt) {
   npcMarksTick();
+  radarTick(dt || 0);
+  miniTick(dt || 0);
   if (!renderer.xr.isPresenting) { watch.hide(); if (vr?.wpanel) vr.wpanel.visible = false; return; }
   // The gauntlet's metal shows a studio's light (the rooms have no reflections of their own: bare metal reads black).
   for (const part of [watch.root, watch.gauntlet, watch.device, watch.partner]) {
@@ -4274,6 +4329,8 @@ function homeItems(where) {
     // One watch (the owner, 2026-12-12): the same home on the page's VR watch and the SteamVR watch. What only works
     // in the AvatarX room says so on the SteamVR watch instead of going missing (roomOnly).
     ...(HOLO ? [{ label: 'Holo', icon: 'holo', caption: holoShown ? 'on the watch' : 'off', on: holoShown, fn: () => { holoShown = !holoShown; holoDo(holoShown ? 'show' : 'hide'); if (holoShown) watchMenuTo(null); } }] : []),
+    ...(!HOLO && renderer.xr.isPresenting ? [{ label: 'Holo', icon: 'holo', on: miniOn(), caption: miniOn() ? 'the agent, small, over your watch; tap to hide' : 'the agent, small, over your watch',
+      fn: () => { try { localStorage.setItem('avatarx.holo', miniOn() ? '0' : '1'); } catch { /* private mode: off */ } report('watch_hud', `holo ${miniOn() ? 'on' : 'off'}`); if (miniOn()) watchMenuTo(null); else if (onWrist()) showWrist(); } }] : []),
     ...(where === 'wrist' ? [{ label: 'Style', icon: 'gear', caption: styleCaption(), fn: nextStyle }] : []),
     ...(where === 'wrist' ? [{ label: 'Alerts', icon: 'bell', caption: watch.unread ? `${watch.unread} new` : 'all read', badge: watch.unread ? 'new' : '', fn: HOLO ? () => { noticeOpen = null; noticePage = 0; showNotices(); } : toggleNotices }] : []),
     roomOnly({ label: 'Things', icon: 'hand', caption: 'into your hand', fn: () => openMenu(() => thingsMenu(0), 'Things') }),
