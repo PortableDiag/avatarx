@@ -806,20 +806,31 @@ function npcAgentFight(dt) {
   }
   if (npcFight.holding) { wfx.trigger(npcFight.holding, false); npcFight.holding = null; spinBody(null, false); }
   if (npcFight.next > 0 || !gun.obj) return;   // the gun shows once its aim clip plays (gameAimAt)
-  const it = itemSounds.itemOf((state?.worn || []).find((x) => itemSounds.itemOf(x)?.serial)) || {};
-  npcFight.next = 1 / Math.max(0.5, Math.min(8, +(it.stats?.rate || it.stats?.fire_rate || 2.5)));
-  // Its round: the muzzle flash and the sound from its gun, and the hit along its aim at the enemy's chest.
-  npcAgentShooting = true;
-  try { wfx.shot?.(gun.obj); } finally { npcAgentShooting = false; }
+  const it = itemSounds.itemOf(gun.name) || {};
+  // At its gun's own pace (#3910 9384, the owner: "you're not able to use full auto on the MAC-10": every gun fired
+  // 2.5 rounds a second, whatever it was). The mode the gun is in, else its default: a held trigger (auto) fires the
+  // mode's own rounds a second; a pressed one (semi) as fast as a hand presses, three a second at most.
+  const fc = wd?.w?.fire_control || {}, mode = fc.modes?.[wfx.st(gun.obj, wd)?.mode] || fc.modes?.[fc.default_mode] || null;
+  const rps = mode?.trigger === 'hold' ? Math.min(25, num0(mode.rounds_per_second, 8)) : mode ? Math.min(3, num0(mode.rounds_per_second, 2.5)) : Math.max(0.5, Math.min(8, +(it.stats?.rate || it.stats?.fire_rate || 2.5)));
+  npcFight.rps = rps;
   const from = vrm ? vrm.scene.getWorldPosition(new THREE.Vector3()).add(new THREE.Vector3(0, 1.4, 0)) : head;
-  const dir = chest.clone().sub(from).normalize().add(new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(0.06)).normalize();
-  fightTally.agent.shots++;
-  npcs.by = 'agent';
-  try { npcs.shot(from, dir, 60, `${(state?.worn || []).join(' ')} ${it.name || ''}`); } finally { npcs.by = 'owner'; }
-  propShot(from, dir, 60);
+  // Every round due since the last frame, a few at most (a slow frame still fires the gun's rate).
+  if (npcFight.next < -0.25) npcFight.next = 0;
+  for (let k = 0; k < 6 && npcFight.next <= 0; k++) {
+    npcFight.next += 1 / rps;
+    if (wd && wfx.st(gun.obj, wd).rounds <= 0) { npcFight.next = Math.max(npcFight.next, 0.2); break; }   // empty: the top-up reloads it
+    // Its round: the muzzle flash and the sound from its gun, and the hit along its aim at the enemy's chest.
+    npcAgentShooting = true;
+    try { wfx.shot?.(gun.obj); } finally { npcAgentShooting = false; }
+    const dir = chest.clone().sub(from).normalize().add(new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(0.06)).normalize();
+    fightTally.agent.shots++;
+    npcs.by = 'agent';
+    try { npcs.shot(from, dir, 60, `${(state?.worn || []).join(' ')} ${it.name || ''}`); } finally { npcs.by = 'owner'; }
+    propShot(from, dir, 60);
+  }
 }
 const num0 = (v, d) => (Number.isFinite(+v) && +v > 0 ? +v : d);
-window.__npcFight = () => ({ on: !!npcFight, aim: window.__gameAim?.(), holding: !!npcFight?.holding });
+window.__npcFight = () => ({ on: !!npcFight, aim: window.__gameAim?.(), holding: !!npcFight?.holding, rps: npcFight?.rps || 0, shots: fightTally.agent.shots });
 // Spawned 6 m in front of him, facing him.
 // Where enemies come from (the owner, 2026-12-12: "spawning them 5 feet away sucks"): a place he points at with the
 // trigger, his own spawn points kept per room, the map's own spawn points (on unless he turns them off); else far
@@ -858,15 +869,32 @@ function npcPick(why, then) {
 const npcMarks = new THREE.Group(); scene.add(npcMarks);
 let npcMarksKey = '';
 // The radar over the watch (#4784 769): up while enemies are about or attack mode is on, unless he turned it off on the
-// Enemies page. Hidden while the menu is open over the watch (the menu is there); with the menu pinned elsewhere it stays.
+// Enemies page. With the menu open over the watch it moves to the menu's left, up the arm, as does the small agent
+// (#4784 786, 787, the owner: "the radar is gone", "the holo and radar should move to the left when I open up the watch
+// instead of disappearing"): both were hidden whenever the menu was open there, and in a fight his menu is open.
 const radar = new Radar(scene);
+// Where a thing over the watch stands while the watch's menu is open there: to the menu's left (his left as he looks
+// at it), past a side page standing there, level with the watch; slot 0 nearest the menu, slot 1 beyond it.
+function asideOfMenu(at, slot) {
+  if (!vr?.wpanel.visible || vr.pinned) return false;
+  vr.wpanel.updateMatrixWorld(true);
+  const sc = vr.wpanel.getWorldScale(new THREE.Vector3()).x || 1, w = vr.wpanel.geometry.parameters.width * sc;
+  const left = new THREE.Vector3(-1, 0, 0).transformDirection(vr.wpanel.matrixWorld).setY(0);
+  if (left.lengthSq() < 1e-6) return false;
+  left.normalize();
+  const p = vr.wpanel.getWorldPosition(new THREE.Vector3());
+  const gap = w / 2 + 0.09 + (vr.sides.length >= 2 ? 0.3 * sc : 0) + slot * 0.12;
+  at.set(p.x + left.x * gap, at.y, p.z + left.z * gap);
+  return true;
+}
 const radarOn = () => { try { return localStorage.getItem('avatarx.radar') !== '0'; } catch { return true; } };
 function radarTick(dt) {
   const foes = npcs.live.filter((n) => !n.dead);
-  const on = !!vr && renderer.xr.isPresenting && radarOn() && !!vr.wristAnchor && (foes.length > 0 || !!npcs.attack) && !(vr.wpanel.visible && !vr.pinned);
+  const on = !!vr && renderer.xr.isPresenting && radarOn() && !!vr.wristAnchor && (foes.length > 0 || !!npcs.attack);
   if (!on) { radar.update(dt, { on: false }); return; }
   const cam = renderer.xr.getCamera(), head = new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld);
   const at = vr.wristAnchor.getWorldPosition(new THREE.Vector3()); at.y += 0.095;
+  asideOfMenu(at, 0);
   const targets = foes.map((n) => { const p = n.holder.getWorldPosition(new THREE.Vector3()); if (n.def.flies) p.y += n.flyY || 0; return { p, kind: n.def.boss ? 'boss' : 'enemy' }; });
   if (vrm?.scene.visible) targets.push({ p: vrm.scene.getWorldPosition(new THREE.Vector3()), kind: 'agent' });
   radar.update(dt, { on, at, head, feet: vr.rig.getWorldPosition(new THREE.Vector3()).y, look: lookOf(cam), targets, scale: (stageSet.world || npcHome).getWorldScale(new THREE.Vector3()).x || 1, color: watch.settings?.color });
@@ -880,7 +908,7 @@ window.__radar = () => radar.view();
 let mini = null;
 const miniOn = () => { try { return localStorage.getItem('avatarx.holo') === '1'; } catch { return false; } };
 function miniTick(dt) {
-  const on = !!vr && renderer.xr.isPresenting && !HOLO && miniOn() && !!vrm?.scene && !!vr.wristAnchor && !(vr.wpanel.visible && !vr.pinned);
+  const on = !!vr && renderer.xr.isPresenting && !HOLO && miniOn() && !!vrm?.scene && !!vr.wristAnchor;
   if (!on) { if (mini) mini.root.visible = false; return; }
   // Not the look-at proxy a clip puts in the scene (three-vrm-animation's VRMLookAtQuaternionProxy): a copy of it has
   // no body to turn the eyes of and throws when its turn is set, on every frame (the owner, 2026-12-17: "I hit the
@@ -906,7 +934,8 @@ function miniTick(dt) {
   for (const [x, y] of mini.pairs) { y.position.copy(x.position); y.quaternion.copy(x.quaternion); y.scale.copy(x.scale); y.visible = x.visible; }
   const tall = (sizedRest?.v === vrm && sizedRest.h) || 1.5, at = vr.wristAnchor.getWorldPosition(new THREE.Vector3());
   // Beside the radar when that is up too (to his right of it), else over the watch.
-  if (radar.group.visible) { const f = lookOf(renderer.xr.getCamera()); at.add(new THREE.Vector3(-f.z, 0, f.x).normalize().multiplyScalar(0.1)); }
+  if (asideOfMenu(at, radar.group.visible ? 1 : 0)) { /* to the menu's left, beyond the radar when that is up */ }
+  else if (radar.group.visible) { const f = lookOf(renderer.xr.getCamera()); at.add(new THREE.Vector3(-f.z, 0, f.x).normalize().multiplyScalar(0.1)); }
   at.y += 0.045;
   mini.turn += dt * 0.7;
   mini.root.visible = true; mini.root.position.copy(at); mini.root.rotation.y = mini.turn; mini.root.scale.setScalar(0.13 / tall);
