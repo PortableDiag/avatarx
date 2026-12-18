@@ -2074,6 +2074,16 @@ fn gesture(app: &App, mut req: tiny_http::Request) {
 /// Wear a prop until it is taken off (#4784 96): `{"prop": name}` puts it on, `{"prop": name, "off": true}`
 /// takes that one off, `{"prop": "none"}` takes everything off. The page plays the prop's put_on / take_off clip
 /// when the store gave one and this agent has it, and keeps the prop on its bone whatever plays meanwhile.
+/// The weapons (an item of kind weapon) kept in the same hand as `p`, by name; none when `p` is not a weapon.
+fn weapons_of_hand(list: &[Value], p: &Value) -> Vec<String> {
+    let weapon = |x: &Value| x["item"]["kind"].as_str() == Some("weapon");
+    let hand = |x: &Value| x["keep_on"]["slot"].as_str().unwrap_or("hand_right").to_string();
+    if !weapon(p) {
+        return Vec::new();
+    }
+    list.iter().filter(|x| weapon(x) && hand(x) == hand(p)).filter_map(|x| x["name"].as_str().map(String::from)).collect()
+}
+
 fn wear(app: &App, mut req: tiny_http::Request) {
     let v = match read_json(&mut req) {
         Ok(v) => v,
@@ -2097,8 +2107,16 @@ fn wear(app: &App, mut req: tiny_http::Request) {
         }
         if v["off"].as_bool() == Some(true) {
             worn.retain(|n| n != &name);
-        } else if !worn.contains(&name) {
-            worn.push(name);
+        } else {
+            // One weapon to a hand (#4784 789, the owner: "you can't seem to switch weapons when asked": a gun taken
+            // was added beside the one held, two guns worn and the old one still the one in the hand). A weapon taken
+            // puts away the other weapons of its hand; a shield, a helmet or a pack stays.
+            for other in weapons_of_hand(&list, p) {
+                if other != name { worn.retain(|n| n != &other); }
+            }
+            if !worn.contains(&name) {
+                worn.push(name);
+            }
         }
     }
     let r = app.store.lock().unwrap().apply(store::Patch { worn: Some(worn.clone()), ..Default::default() });
@@ -3652,6 +3670,15 @@ mod tests {
 
     #[test]
     fn talk_routes_mark_a_deploy_busy() {
+        // One weapon to a hand: a gun taken names the other weapons of its hand; a shield or a helmet names none.
+        let props = vec![
+            json!({ "name": "akm-rifle", "item": { "kind": "weapon" }, "keep_on": { "slot": "hand_right" } }),
+            json!({ "name": "rpg-7", "item": { "kind": "weapon" }, "keep_on": { "slot": "hand_right" } }),
+            json!({ "name": "shield", "item": { "kind": "prop", "class": "shield" }, "keep_on": { "slot": "hand_left" } }),
+            json!({ "name": "helmet" }),
+        ];
+        assert_eq!(weapons_of_hand(&props, &props[1]), vec!["akm-rifle".to_string(), "rpg-7".to_string()]);
+        assert!(weapons_of_hand(&props, &props[2]).is_empty() && weapons_of_hand(&props, &props[3]).is_empty());
         assert_eq!(talk_route("POST", "/api/ask"), Some(true));
         assert_eq!(talk_route("POST", "/api/chat"), Some(true));
         assert_eq!(talk_route("POST", "/api/meet/g/rex/ask"), Some(true));
