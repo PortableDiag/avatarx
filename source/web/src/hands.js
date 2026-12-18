@@ -373,6 +373,24 @@ export class Hands {
     return true;
   }
 
+  // The last floor under a flying thing: the room's own surface below it when there is one (looked for four times a
+  // second; the fall itself lands on it), else the lower of height zero and the owner's feet (a painted dome has no
+  // floor of its own).
+  baseUnder(f, p, room) {
+    if (f.baseAt != null && f.t - f.baseAt < 0.25) return f.base;
+    f.baseAt = f.t;
+    let y = null;
+    if (room) {
+      this.ray.set(new THREE.Vector3(p.x, p.y + 0.3, p.z), new THREE.Vector3(0, -1, 0));
+      this.ray.far = 2000;
+      const hit = this.ray.intersectObject(room, true).find((h) => !inside(h.object, f.node) && seen(h.object) && h.face && !h.object.userData.beam && !h.object.isSkinnedMesh);
+      if (hit) y = hit.point.y;
+    }
+    const feet = this.h.feet?.();
+    f.base = y != null ? Math.min(y, 0) : Math.min(0, Number.isFinite(feet) ? feet : 0);
+    return f.base;
+  }
+
   // Set down (#4784 181): let go slowly over a top (a table, a seat, a counter, the floor) within SET below it, and
   // it stands on that top under where it was, upright: a room's own thing as it stood at home, any other with only
   // its heading kept. It stays where it was put (no going home).
@@ -554,15 +572,18 @@ export class Hands {
           landed = (n.y > 0.6 && f.v.length() < 0.7) || (k.gravity < 0 && n.y < -0.6);  // a balloon rests on the ceiling
         } else p.add(step);
       } else p.add(step);
-      // Below the floor there is nothing: a room's own floor is the first catch, this the last.
-      if (p.y < f.r) { p.y = f.r; f.v.y = Math.abs(f.v.y) * k.bounce; f.v.x *= 0.7; f.v.z *= 0.7; landed = f.v.length() < 0.5; }
+      // Below the floor there is nothing: a room's own floor is the first catch, this the last. The last catch is the
+      // ground under the thing, not height zero: a room of hills has ground far below zero (Crestview: 16 m down), and a
+      // pistol let go there stopped at zero, way up in the air (the owner, 2026-12-17).
+      const base = this.baseUnder(f, p, room);
+      if (p.y < base + f.r) { p.y = base + f.r; f.v.y = Math.abs(f.v.y) * k.bounce; f.v.x *= 0.7; f.v.z *= 0.7; landed = f.v.length() < 0.5; }
       if (k.gravity < 0 && p.y > 6) landed = true;
       if (landed || f.t > (k.gravity < 0 ? 30 : 10)) { f.rest = 0.001; f.v.set(0, 0, 0); }
       f.node.position.copy(f.node.parent.worldToLocal(p));
       // The floor holds the thing's own bottom, not its origin: a store prop's model hangs below its origin, and in a
       // 360 room (a painted dome, no floor mesh) the boombox sank through the ground (#4784 336).
       f.node.updateMatrixWorld(true);
-      const low = new THREE.Box3().setFromObject(f.node).min.y;
+      const low = new THREE.Box3().setFromObject(f.node).min.y - base;
       if (low < 0 && k.gravity >= 0) {
         p.y -= low;
         f.node.position.copy(f.node.parent.worldToLocal(p));

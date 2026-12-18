@@ -1123,6 +1123,17 @@ function walkToOwner(side, atOnce = false) {
   moveRoom(() => stageSet.standAt(id)); pickIdle();
   return { ok: true, note: `stood at ${label} (${far.toFixed(1)} m, no walk)` };
 }
+// The voice's come_to_me: walk to him now (front, or his side), and keep to his side or stop when he asked for that.
+function comeToMe(where, stay) {
+  const side = where === 'left' || where === 'right' || where === 'side' ? where : (stay === true ? 'side' : null);
+  if (typeof stay === 'boolean' && !!state?.stay_by_side !== stay) patch({ stay_by_side: stay }).catch((e) => report('stay', e.message));
+  if (stay === false && !where) return 'You stopped following them and stay where you are.';
+  const r = walkToOwner(side);
+  report('come_to_me', `${where || 'front'}${typeof stay === 'boolean' ? ` stay=${stay}` : ''}: ${r.note}`);
+  if (!r.ok) return `You could not come: ${r.note}.`;
+  return `Done: ${r.note}.${stay === true ? ' You keep to their side as they move from now on.' : stay === false ? ' You no longer follow them.' : ''}`;
+}
+window.__comeToMe = (w, s) => comeToMe(w, s);
 // Where he stands now, for the agent (#4784 756: after he moved, it still thought him where he came in): in VR, his
 // feet in the room's own metres, the way he faces, the nearest named place and how far the agent is. Told to the
 // server when he has moved, and every ten seconds while he is in VR.
@@ -3636,6 +3647,7 @@ window.__camPut = (p, t) => { camera.position.set(...p); if (controls) { control
 const hands = new Hands({
   set: stageSet,
   scene,
+  feet: () => (renderer.xr.isPresenting && vr?.rig ? vr.rig.position.y : 0),
   extra: () => bowling.grabbables(),
   thrown: (node, p, v) => bowling.take(node, p, v),
   agentHand: (side = 'right') => vrm?.humanoid?.getNormalizedBoneNode(side === 'left' ? 'leftHand' : 'rightHand') || null,
@@ -5712,6 +5724,15 @@ async function onVoiceEvent(e) {
     try { room = JSON.parse(e.arguments || '{}').room || ''; } catch { /* no room */ }
     const out = goToRoom(room);
     if (call?.dc?.readyState === 'open') voiceSay(call, { type: 'function_call_output', call_id: e.call_id, output: out }, { type: 'response.create', response: { instructions: 'In a few words, say where you are now.' } });
+    return;
+  }
+  // Coming to him is the page's own as well (the owner, 2026-12-17: "come here" did nothing while the agent's turn was
+  // held up): the body walks at once, and staying at his side is switched here.
+  if (e.type === 'response.function_call_arguments.done' && e.name === 'come_to_me') {
+    let a = {};
+    try { a = JSON.parse(e.arguments || '{}') || {}; } catch { /* as asked plainly */ }
+    const out = comeToMe(a.where, a.stay);
+    if (call?.dc?.readyState === 'open') voiceSay(call, { type: 'function_call_output', call_id: e.call_id, output: out }, { type: 'response.create', response: { instructions: 'In a few words, say what you just did.' } });
     return;
   }
   if (e.type === 'response.function_call_arguments.done' && e.name === 'ask_agent') {

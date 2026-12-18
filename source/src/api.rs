@@ -3236,6 +3236,7 @@ fn voice_session_for(app: &App, req: tiny_http::Request, note: Option<String>) {
         moves_said(&store::animations(&app.data), s.state.active.as_ref().and_then(|id| s.state.avatars.iter().find(|a| &a.id == id)))
     };
     let mut body = voice_body(&app.cfg, &voice, &moves);
+    add_come_tool(&mut body);
     let guns: Vec<String> = weapon_mags(&app.data).into_iter().map(|(n, _)| n.replace('-', " ")).collect();
     add_game(&mut body, &guns);
     // The owner's pick in Settings › Voice model, else the server's realtime_model.
@@ -3466,6 +3467,29 @@ pub fn add_room_tool(body: &mut Value, rooms: &[String]) {
             "name": "go_to_room",
             "description": "Go to one of the rooms here, now. Returns when you are there.",
             "parameters": { "type": "object", "properties": { "room": { "type": "string", "enum": names, "description": "The room they asked for" } }, "required": ["room"] },
+        }));
+    }
+}
+
+/// Coming to the owner is the page's own too (the owner, 2026-12-17: "come here", "come to my side", "get over here"
+/// did nothing: each waited for the agent's turn, and the agent was seventeen minutes in three slow tools). The voice
+/// calls come_to_me and the page walks the body to him at once; staying at his side is switched the same way.
+pub fn add_come_tool(body: &mut Value) {
+    let i = body["session"]["instructions"].as_str().unwrap_or("").to_string();
+    body["session"]["instructions"] = json!(format!(
+        "{i}When they call you over or want you near them (come here, come to me, get over here, come to my side, stand \
+         next to me, follow me, stay with me, stop following me), call come_to_me at once (never ask_agent for that): \
+         your body walks to them immediately. "
+    ));
+    if let Some(t) = body["session"]["tools"].as_array_mut() {
+        t.push(json!({
+            "type": "function",
+            "name": "come_to_me",
+            "description": "Walk to your owner now, where they stand. Returns what your body did.",
+            "parameters": { "type": "object", "properties": {
+                "where": { "type": "string", "enum": ["front", "side", "left", "right"], "description": "front: a step in front of them, facing them (come here, get over here). side: at their side (come to my side, next to me). left or right: that side of them, when they name it" },
+                "stay": { "type": "boolean", "description": "true only when they ask you to keep following or stay with them as they move; false only when they tell you to stop following; left out otherwise" } },
+                "required": ["where"] },
         }));
     }
 }
@@ -3717,6 +3741,13 @@ mod tests {
         let mut v = voice_body(&Config::default(), "marin", "");
         add_room_tool(&mut v, &[]);
         assert_eq!(v["session"]["tools"].as_array().unwrap().len(), 1, "no rooms, no tool");
+        // Coming to the owner is a tool of its own, never the agent's turn.
+        let mut c = v.clone();
+        add_come_tool(&mut c);
+        let t = c["session"]["tools"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(t["name"], "come_to_me");
+        assert_eq!(t["parameters"]["required"][0], "where");
+        assert!(c["session"]["instructions"].as_str().unwrap().contains("come_to_me at once (never ask_agent"));
         add_room_tool(&mut v, &["Night Train".into(), "Board Room".into()]);
         let t = &v["session"]["tools"][1];
         assert_eq!((t["name"].as_str(), t["parameters"]["properties"]["room"]["enum"].as_array().unwrap().len()), (Some("go_to_room"), 3));

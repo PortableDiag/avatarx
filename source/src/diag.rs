@@ -159,7 +159,7 @@ impl Diag {
         let device = device(v["device"].as_str().unwrap_or(""));
         let mut c = serde_json::Map::new();
         for (k, x) in v["context"].as_object().into_iter().flatten().take(20) {
-            if k.is_empty() || k.len() > 40 || !k.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_') || matches!(k.as_str(), "app" | "version" | "device" | "log") {
+            if k.is_empty() || k.len() > 30 || !k.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_') || matches!(k.as_str(), "app" | "version" | "device" | "log") {
                 continue;
             }
             match x {
