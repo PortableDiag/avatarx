@@ -597,7 +597,11 @@ function walkTo(x, z, faceRad, arrive, label) {
   // The step onto the way and the step off it are not places to stop at when they are where it stands or is going.
   while (via.length && Math.hypot(via[0].x + w.position.x, via[0].y + w.position.z) < 0.35) via.shift();
   while (via.length && via[via.length - 1].distanceTo(new THREE.Vector2(x, z)) < 0.35) via.pop();
-  walking = { to: new THREE.Vector2(x, z), face: faceRad, arrive, clip, stuck: 0, label, doc: stageSet.doc, via, passed: 0 };
+  // A short walk is brisk (#4784 817, the owner: "it takes way too long for that sit down operation": 4 s for 2.9 m
+  // at a stroll, turning on the spot first and again at the seat): paced to take about a second and a half, at
+  // most twice a stroll, turning faster and setting off while still turning.
+  const pace = far < 10 ? Math.min(2.5, Math.max(1.6, far / 1.2)) : WALK_SPEED;
+  walking = { to: new THREE.Vector2(x, z), face: faceRad, arrive, clip, stuck: 0, label, doc: stageSet.doc, via, passed: 0, pace, t0: performance.now() };
   if (!by) planWalk(walking);   // no path of the room's serves: its own way, the straight line first
   vrNote('walk', by ? `to ${label}, ${far.toFixed(1)} m by the path (${via.length} points; ${d.toFixed(1)} m straight)` : `to ${label}, ${d.toFixed(1)} m`);
   pickIdle();
@@ -1132,12 +1136,13 @@ function walkTick(dt) {
   const dx = aim.x + w.position.x, dz = aim.y + w.position.z, dist = Math.hypot(dx, dz), there = last && dist < 0.06;
   const want = there ? k.face : -Math.atan2(dx, dz);
   const dr = Math.atan2(Math.sin(want - turn.rotation.y), Math.cos(want - turn.rotation.y));
-  const rot = Math.sign(dr) * Math.min(Math.abs(dr), WALK_TURN * dt);
+  const brisk = (k.pace || WALK_SPEED) > WALK_SPEED;
+  const rot = Math.sign(dr) * Math.min(Math.abs(dr), (brisk ? 8 : WALK_TURN) * dt);
   if (Math.abs(rot) > 1e-5) moveRoom(() => { turn.rotation.y += rot; });
   if (k.plan) { if (planTick(k, dt, w) || walking !== k) return; return; }   // it turns to the place while the way is worked out; the way is taken up next frame
-  if (there) { if (Math.abs(dr) < 0.03) { walking = null; k.arrive(true); } return; }
-  if (Math.abs(dr) > (k.passed && !last ? 0.9 : 0.25)) return;   // turned to the way first (#4784 589: it set off still turned); a bend of a path is taken in its stride
-  const len = Math.min(WALK_SPEED * dt, dist);
+  if (there) { if (Math.abs(dr) < 0.03) { walking = null; if (k.t0) vrNote('walk', `arrived at ${k.label || 'the place'} in ${((performance.now() - k.t0) / 1000).toFixed(1)} s`); k.arrive(true); } return; }
+  if (Math.abs(dr) > ((k.passed && !last) || brisk ? 0.9 : 0.25)) return;   // turned to the way first (#4784 589: it set off still turned); a bend of a path is taken in its stride
+  const len = Math.min((k.pace || WALK_SPEED) * dt, dist);
   w.updateMatrixWorld(true);
   const at = vrm.scene.getWorldPosition(new THREE.Vector3());
   const step = new THREE.Vector3(dx, 0, dz).normalize().transformDirection(w.matrixWorld).multiplyScalar(len);
@@ -5093,8 +5098,10 @@ function wearNow() {
   itemSounds.wornChanged(before, now);
   const has = (c) => c && (state.animations || []).find((a) => a === c || a === `bnb-${c}`);
   const keep = (n) => (state.props || []).find((p) => p.name === n)?.keep_on || {};
-  for (const n of now.filter((x) => !before.includes(x))) { const c = has(keep(n).put_on); if (c) playGesture(c); }
-  for (const n of before.filter((x) => !now.includes(x))) { const c = has(keep(n).take_off); if (c) playGesture(c); }
+  // The clip is that thing's alone while it plays (props.js clipFor): nine head props share the crown clips, and
+  // every one of them showed in the hand (#4784 816, the owner: "it shows like a whole stack of them").
+  for (const n of now.filter((x) => !before.includes(x))) { const c = has(keep(n).put_on); if (c) { motion.props?.clipFor(c, n); playGesture(c); } }
+  for (const n of before.filter((x) => !now.includes(x))) { const c = has(keep(n).take_off); if (c) { motion.props?.clipFor(c, n); playGesture(c); } }
 }
 window.__worn = () => ({ worn: motion?.props?.worn || [], shown: (window.__props?.() || []).filter((x) => x.visible).map((x) => x.name) });
 const movesForAnswer = [];

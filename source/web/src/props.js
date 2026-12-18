@@ -471,6 +471,24 @@ export class Props {
 
   // The prop's placement for a clip: the worn body's own fit, else its family's seat (hand size, hair: the
   // clip's own timing and animation stay), else the pack's. None where it does not fit this body.
+  // A clip several props have a placement for (the crown clips: every helmet, crown and fur hat) played for one of
+  // them: that one alone shows in it, for the next 20 s. Played for none (a gesture by name): the worn ones among
+  // them, else the first, never the lot.
+  clipFor(clip, name) { (this.clipOwners ||= []).push({ keys: clipKeys(clip), name, until: performance.now() + 20000 }); }
+  sharedOut(p, clip) {
+    if (p.item) return false;
+    const keys = clipKeys(clip), now = performance.now();
+    if (this.clipOwners?.length) this.clipOwners = this.clipOwners.filter((o) => o.until > now);
+    const own = (this.clipOwners || []).filter((o) => o.keys.some((k) => keys.includes(k)));
+    if (own.length) return !own.some((o) => o.name === p.name) && own.some((o) => this.shares(o.name, keys));
+    // Only wearables that share a put-on or take-off or hold clip of the same name are told apart this way.
+    if (!p.keep_on?.slot) return false;
+    const same = this.list.filter((q) => !q.item && q.keep_on?.slot === p.keep_on.slot && keys.some((k) => q.clips?.[k] || (this.hash && q.fits?.[this.hash]?.clips?.[k])));
+    if (same.length < 2) return false;
+    const worn = same.filter((q) => this.worn.includes(q.name));
+    return worn.length ? !worn.includes(p) : same[0] !== p;
+  }
+  shares(name, keys) { const q = this.list.find((x) => x.name === name); return !!q && keys.some((k) => q.clips?.[k] || (this.hash && q.fits?.[this.hash]?.clips?.[k])); }
   placementFor(p, clip) {
     // A part that is on plays another hold's clip (the MAC-10's stock: <move>_smg), and the gun sits by that clip's fit.
     const fits = this.hash && p.fits?.[this.hash]?.clips;
@@ -590,6 +608,7 @@ export class Props {
         // Shown from a quarter in and kept to a tenth out, so a weight hovering near one line never flickers.
         if (a.weight < (shown ? 0.1 : 0.25)) continue;
         at = this.placementFor(p, a.name);
+        if (at && this.sharedOut(p, a.name)) at = null;
         // A stand-in piece of furniture (the seated clip's chair) is for open ground: on a room's own seat it is
         // dropped (#4784 104: a red chair appeared through the Board Room's). stand_in from the store; "chair" until then.
         if (at && this.roomSeat && (p.stand_in === 'seat' || (!p.stand_in && /^(chair|stool|seat)$/.test(p.name)))) at = null;
