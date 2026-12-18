@@ -3565,11 +3565,27 @@ const optics = new Optics({
   uiShown: () => uiShown(),
   viewFar: () => viewFar(),
   block: (name) => (state?.props || []).find((q) => q.name === name)?.optics || null,
+  // A long gun's scope (#4784 799): a gun whose round goes 300 m or more and has a sight socket, never one that
+  // spins up (a minigun is not shouldered). The longer the reach, the stronger the glass.
+  gun: (x) => {
+    const wd = wfx.of?.(x.node);
+    if (!wd || wd.w?.fire_control?.spin) return null;
+    const sight = wfx.socket(wd, 'sight'), muzzle = wfx.socket(wd, 'muzzle') || muzzleOf(wd.root), reach = gunReach(wd, 0);
+    if (!sight || !muzzle || reach < 300) return null;
+    return { eye: sight, from: () => muzzle.getWorldPosition(new THREE.Vector3()), dir: () => aimOf(muzzle, wd.root).normalize(), zoom: reach >= 1000 ? [4, 8, 16] : [2, 4], range_m: reach };
+  },
+  stickY: (grip) => {
+    const i = [0, 1].find((k) => vr?.gripOf(k) === grip), hand = vr?.controllers?.[i]?.userData?.hand;
+    const a = [...(renderer.xr.getSession()?.inputSources || [])].find((q) => q.handedness === hand)?.gamepad?.axes;
+    return a ? (a.length >= 4 ? a[3] : a[1]) || 0 : 0;
+  },
   note: (t) => vrNote('optics', t),
   buzz: (i) => { if (i != null) vr?.buzz(i, 0.4, 30); },
   rayOf: (i) => (renderer.xr.isPresenting ? vr?.controllers?.[i] || null : null),
 });
 window.__optics = () => optics.snapshot();
+// A test's probe: the scope of the gun in hand i (where its sight is, the way its barrel looks), or null.
+window.__opticsGun = (i = 1) => { const x = hands?.held.get(vr?.gripOf(i)), o = x && optics.of(x); if (!o?.gun) return null; o.eye.updateWorldMatrix(true, false); return { eye: o.eye.getWorldPosition(new THREE.Vector3()).toArray(), dir: o.gun.dir().toArray(), zooms: o.zooms, range_m: o.range_m }; };
 wfx.h.onReload = (o, wd) => { if (game.on && gameSerial(wd)) game.reload(gameSerial(wd), { agent: onAgent(o) }); };
 wfx.h.onFlame = (o, wd, at, dir) => {
   if (npcFight?.flaming === o) {   // the agent's: along its aim at the enemy, as far as the flame reaches

@@ -5,11 +5,16 @@
 // Brought to his eyes (the eye node by his head, looking his way) the view is through them: a round picture of what
 // they point at, magnified, drawn before his eyes with the rest dark, a reticle on it, and the distance to what the
 // middle is on, the zoom, the bearing and the slope. The trigger steps the zoom. Taken down, it is his own view again.
+// A long gun is one too (#4784 799, the owner: "the sniper rifle scope actually works kinda like the rangefinder does
+// when you bring it up and same with the AK and any other scoped weapon"): its sight brought to his eye, the view is
+// down its barrel, magnified, with the range. Its trigger still fires; the stick of the hand that holds it steps the
+// zoom (h.gun(x) says which guns, h.stickY(grip) reads the stick).
 import * as THREE from 'three';
 
 const HALF = 33 * Math.PI / 180;   // the picture's half angle before his eyes
 const DIST = 1.5, PX = 1024, HUD = 768;
 const ON = 0.22, OFF = 0.3;        // the eye node from his head, metres: up at, down at
+const GUN_ON = 0.3, GUN_OFF = 0.42; // a gun's sight from his head
 const num = (v, d) => (Number.isFinite(+v) ? +v : d);
 
 export class Optics {
@@ -25,7 +30,15 @@ export class Optics {
     const b = this.h.block?.(x.prop) || null;
     const named = (n) => (n ? x.node.getObjectByName(n) : null);
     const eye = named(b?.eye_node) || named('eye'), ray = named(b?.ray_node) || named('laser') || named('objective');
-    if (!eye || !(b || ray)) { this.live.set(x.node, null); return null; }
+    if (!eye || !(b || ray)) {
+      const g = this.h.gun?.(x) || null;
+      if (!g) { this.live.set(x.node, null); return null; }
+      const zs = (Array.isArray(g.zoom) ? g.zoom : [4, 8]).map((z) => +z).filter((z) => z >= 1 && z <= 64);
+      const og = { node: x.node, name: x.prop, eye: g.eye, ray: g.eye, gun: g, zooms: zs.length ? zs : [4, 8], zi: 0, range_m: THREE.MathUtils.clamp(num(g.range_m, 600), 10, 20000),
+        up: false, range: null, on: '', q: null, hudAt: 0, drawn: '', stepped: false };
+      this.live.set(x.node, og);
+      return og;
+    }
     const zooms = (Array.isArray(b?.zoom) ? b.zoom : [4, 8, 16]).map((z) => +z).filter((z) => z >= 1 && z <= 64).slice(0, 8);
     const o = { node: x.node, name: x.prop, eye, ray: ray || eye, zooms: zooms.length ? zooms : [4, 8, 16], zi: 0, range_m: THREE.MathUtils.clamp(num(b?.range_m, 2000), 10, 20000),
       up: false, range: null, on: '', q: null, hudAt: 0, drawn: '' };
@@ -57,7 +70,7 @@ export class Optics {
   // The trigger with it in hand: the next zoom. True: it has optics.
   use(x, on, hand) {
     const o = this.of(x);
-    if (!o) return false;
+    if (!o || o.gun) return false;   // a gun's trigger fires it
     if (!on) return true;
     o.zi = (o.zi + 1) % o.zooms.length; o.drawn = ''; this.count.zooms++;
     this.h.buzz?.(hand);
@@ -95,6 +108,7 @@ export class Optics {
     const head = this.h.head?.();
     let shown = null;
     const held = new Map([...this.h.hands.held.values()].map((x) => [x.node, x]));
+    const gripOf = new Map([...this.h.hands.held.entries()].map(([grip, x]) => [x.node, grip]));
     for (const [node, o] of this.live) { if (!held.has(node)) { if (o?.up) o.up = false; if (!node.parent) this.live.delete(node); } }
     if (head && this.h.renderer.xr.isPresenting) {
       const hp = new THREE.Vector3().setFromMatrixPosition(head.matrixWorld), he = head.matrixWorld.elements, look = new THREE.Vector3(-he[8], -he[9], -he[10]).normalize();
@@ -102,9 +116,20 @@ export class Optics {
         const o = this.of(x);
         if (!o) continue;
         o.eye.updateWorldMatrix(true, false);
-        const ee = o.eye.matrixWorld.elements, at = new THREE.Vector3(ee[12], ee[13], ee[14]), aim = new THREE.Vector3(ee[8], ee[9], ee[10]).normalize();
-        const d = at.distanceTo(hp), ok = aim.dot(look) > 0.7;
-        const up = o.up ? d < OFF && aim.dot(look) > 0.5 : d < ON && ok;
+        const ee = o.eye.matrixWorld.elements, at = new THREE.Vector3(ee[12], ee[13], ee[14]), aim = o.gun ? o.gun.dir() : new THREE.Vector3(ee[8], ee[9], ee[10]).normalize();
+        // A gun's sight sits a hand or two before the eye, on its barrel's line: a little further off than a pair
+        // of binoculars pressed to the face, and looking closer to where he looks (a gun held at the chest is not up).
+        const d = at.distanceTo(hp), ok = aim.dot(look) > (o.gun ? 0.85 : 0.7);
+        const up = o.up ? d < (o.gun ? GUN_OFF : OFF) && aim.dot(look) > (o.gun ? 0.7 : 0.5) : d < (o.gun ? GUN_ON : ON) && ok;
+        // Its zoom, by the stick of the hand that holds it: pushed up the next one in, pulled down the next one out.
+        if (o.gun && up) {
+          const y = this.h.stickY?.(gripOf.get(x.node)) || 0;
+          if (Math.abs(y) > 0.7 && !o.stepped) {
+            const zi = THREE.MathUtils.clamp(o.zi + (y < 0 ? 1 : -1), 0, o.zooms.length - 1);
+            if (zi !== o.zi) { o.zi = zi; o.drawn = ''; this.count.zooms++; this.h.note?.(`${o.name}: ${o.zooms[o.zi]}x`); }
+            o.stepped = true;
+          } else if (Math.abs(y) < 0.3) o.stepped = false;
+        }
         if (up && !o.up) { this.count.raised++; o.q = null; this.h.note?.(`${o.name}: to his eyes, ${o.zooms[o.zi]}x`); }
         if (!up && o.up) this.h.note?.(`${o.name}: down`);
         o.up = up;
@@ -122,8 +147,12 @@ export class Optics {
     // The lens: where the thing's ray node is, the way it looks (+Z), steadied the more the higher the zoom (a hand's
     // tremble at 16x is the whole picture).
     o.ray.updateWorldMatrix(true, false);
-    const from = new THREE.Vector3().setFromMatrixPosition(o.ray.matrixWorld);
-    const want = new THREE.Quaternion().setFromRotationMatrix(o.ray.matrixWorld).multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI));
+    // (A gun: from its muzzle, down its barrel, upright as the gun is held.)
+    const gdir = o.gun ? o.gun.dir() : null;
+    const from = o.gun ? o.gun.from() : new THREE.Vector3().setFromMatrixPosition(o.ray.matrixWorld);
+    const want = o.gun
+      ? new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().lookAt(from, from.clone().add(gdir), Math.abs(gdir.y) > 0.98 ? new THREE.Vector3(0, 0, -1) : new THREE.Vector3(0, 1, 0)))
+      : new THREE.Quaternion().setFromRotationMatrix(o.ray.matrixWorld).multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI));
     o.q = o.q ? o.q.slerp(want, 1 - Math.exp(-dt * 40 / Math.sqrt(zoom))) : want.clone();
     const cam = w.cam;
     cam.position.copy(from); cam.quaternion.copy(o.q);
@@ -136,6 +165,7 @@ export class Optics {
       o.hudAt = now + 100;
       const r = this.range(o, from, dir);
       o.range = r ? r.m : null; o.on = r ? r.on : '';
+      this.hint = o.gun ? 'STICK: ZOOM' : 'TRIGGER: ZOOM';
       this.drawHud(o, zoom, dir);
     }
     // The picture, every other frame (the scene drawn once more through a narrow lens: most of it is culled).
@@ -156,7 +186,7 @@ export class Optics {
     const bearing = (Math.atan2(dir.x, -dir.z) * 180 / Math.PI + 360) % 360, slope = Math.asin(THREE.MathUtils.clamp(dir.y, -1, 1)) * 180 / Math.PI;
     const range = o.range == null ? '----' : o.range < 100 ? o.range.toFixed(1) : Math.round(o.range).toString();
     const sl = Math.round(slope) || 0;
-    const stamp = `${zoom}|${range}|${Math.round(bearing)}|${sl}`;
+    const stamp = `${zoom}|${range}|${Math.round(bearing)}|${sl}|${this.hint || ''}`;
     if (stamp === o.drawn) return;
     o.drawn = stamp;
     g.clearRect(0, 0, S, S);
@@ -179,7 +209,7 @@ export class Optics {
     box(c, c - 210, 130, 50); g.fillStyle = cy; g.font = '600 34px ui-monospace, monospace'; g.fillText(`${zoom}x`, c, c - 208);
     box(c - 215, c, 130, 46); g.fillStyle = cy; g.font = '500 28px ui-monospace, monospace'; g.fillText(`${String(Math.round(bearing) % 360).padStart(3, '0')}°`, c - 215, c + 2);
     box(c + 215, c, 130, 46); g.fillStyle = cy; g.fillText(`${sl > 0 ? '+' : ''}${sl}°`, c + 215, c + 2);
-    g.font = '500 18px ui-monospace, monospace'; g.fillStyle = 'rgba(61,242,255,0.7)'; g.fillText('TRIGGER: ZOOM', c, c + 250);
+    g.font = '500 18px ui-monospace, monospace'; g.fillStyle = 'rgba(61,242,255,0.7)'; g.fillText(this.hint || 'TRIGGER: ZOOM', c, c + 250);
     w.tex.needsUpdate = true;
   }
 
@@ -188,6 +218,7 @@ export class Optics {
   snapshot() {
     const o = this.shown;
     return { ...this.count, has: [...this.live.values()].filter(Boolean).map((q) => q.name), up: !!o, zoom: o ? o.zooms[o.zi] : null, zooms: o?.zooms || null, range: o?.range == null ? null : +o.range.toFixed(1), on: o?.on || '',
+gun: !!o?.gun,
       fov: o && this.v ? +this.v.cam.fov.toFixed(2) : null, shown: !!this.v?.g.visible };
   }
 }
