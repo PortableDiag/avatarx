@@ -526,9 +526,11 @@ export class VR {
           else { list.page = Math.max(0, (list.page || 0) + d); list.drawn = ''; }
           this.pagedByStick = (this.pagedByStick || 0) + 1;
         } else if (Math.abs(y) < 0.3) con.userData.stickPaged = false;
-        continue;
-      }
-      if (con) con.userData.stickPaged = false;
+        // The right stick pushed sideways still turns him (#4784 790, the owner: "the right hand joystick should let
+        // me turn when I push it left and right"): with panels open by the watch his aiming hand's ray crossed one
+        // most of the time, and every push went to the list. Up and down page the list; sideways is the turn.
+        if (!(src.handedness === 'right' && Math.abs(x) > Math.abs(y))) continue;
+      } else if (con) con.userData.stickPaged = false;
       // Holding the menu: a stick pushes it out or pulls it in along your hand (#4784 411: it went only as far
       // as an arm reaches), 0.25 to 3 m; it does not walk or turn you meanwhile.
       if (this.panelHeld) {
@@ -551,7 +553,7 @@ export class VR {
         this.rig.position.add(to.applyAxisAngle(new THREE.Vector3(0, 1, 0), -this.pivot.rotation.y));
       }
       if (src.handedness === 'right') {
-        if (Math.abs(x) > 0.6 && !this.turned) { this.rig.rotation.y -= Math.sign(x) * Math.PI / 6; this.turned = true; }
+        if (Math.abs(x) > 0.6 && !this.turned) { this.rig.rotation.y -= Math.sign(x) * Math.PI / 6; this.turned = true; this.turns = (this.turns || 0) + 1; }
         if (Math.abs(x) < 0.3) this.turned = false;
       }
     }
