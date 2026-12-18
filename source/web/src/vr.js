@@ -55,15 +55,15 @@ export function floorAt(room, ray, feet = 0, reach = 15) {
   const first = wide ? ray.intersectObject(room, true).find((h) => named(h.object, BLOCKER) || standable(h)) : ray.intersectObject(room, true)[0];
   const re = wide ? BLOCKER : PANES;
   if (!first || first.distance >= reach || !first.face || named(first.object, re)) return null;
-  const up = (h) => h.face.normal.clone().transformDirection(h.object.matrixWorld).y;
-  let hit = up(first) > 0.5 ? first : null;
+  const up = (h, dir) => { const n = h.face.normal.clone().transformDirection(h.object.matrixWorld); return dir && n.dot(dir) > 0 ? -n.y : n.y; };
+  let hit = up(first, ray.ray.direction) > 0.5 ? first : null;
   if (!hit && Math.abs(up(first)) < 0.35) {
     // A riser: the tread is just past it and a little higher.
     const flat = ray.ray.direction.clone().setY(0);
     if (flat.lengthSq() > 1e-6) {
       const over = first.point.clone().addScaledVector(flat.normalize(), 0.06);
       const t = new THREE.Raycaster(over.clone().setY(first.point.y + 0.6), new THREE.Vector3(0, -1, 0), 0, 0.7).intersectObject(room, true)[0];
-      if (t?.face && up(t) > 0.5 && !named(t.object, re)) hit = t;
+      if (t?.face && up(t, DOWN) > 0.5 && !named(t.object, re)) hit = t;
     }
   }
   if (!hit || (!wide && Math.abs(hit.point.y - feet) > 4)) return null;
@@ -97,10 +97,58 @@ export function standable(h) {
   if (m && (m.transparent || m.alphaTest > 0 || m.depthWrite === false)) return false;
   return !skyish(h.object) && !treetop(h.object);
 }
-export function standAt(room, ray) {
+// Water drawn as a solid sheet (the cartoon Big Rock Lake's `water` and `lake_far`: opaque, flat, 200 m under the
+// ledge) is no place to stand: aimed at the island's steep side the ray went on through it to the lake, and the
+// enemy came in on the water "somewhere between here and the island" (#4784 810, the owner, three times).
+const DOWN = new THREE.Vector3(0, -1, 0);
+const WATER = /^(water|lake|sea|ocean|river|pond|lagoon)([_ -]|\d|$)/i;
+const watery = (o) => { for (let q = o; q; q = q.parent) if (WATER.test(q.name || '')) return true; return false; };
+// How far up the face met looks, as seen from the ray's side: a two-sided sheet wound the other way round (the
+// cartoon island's top, read as a ceiling at -0.98 and so "not level", #4784 810) is the floor it looks like.
+const upOf = (h, dir = DOWN) => { const n = h.face.normal.clone().transformDirection(h.object.matrixWorld); return n.dot(dir) > 0 ? -n.y : n.y; };
+// The level ground nearest a point, within r of it: looked for straight down from above, on rings around the point.
+// What is found is the top of whatever is there (a rock's top, not the lake bed under it), never water.
+export function levelNear(room, at, r) {
+  let best = null;
+  const probe = (x, z) => {
+    const h = new THREE.Raycaster(new THREE.Vector3(x, at.y + 2 * r + 10, z), DOWN, 0, 4 * r + 20).intersectObject(room, true).find(standable);
+    if (!h || watery(h.object) || upOf(h) <= 0.5) return;
+    const off = h.point.distanceTo(at);
+    if (off > r || (best && off >= best.off)) return;
+    // Room to stand, not a level chip on a cliff's face: level and about as high a pace away on every side.
+    for (const [dx, dz] of [[0.7, 0], [-0.7, 0], [0, 0.7], [0, -0.7]]) {
+      const n = new THREE.Raycaster(new THREE.Vector3(x + dx, h.point.y + 3, z + dz), DOWN, 0, 6).intersectObject(room, true).find(standable);
+      if (!n || watery(n.object) || upOf(n) <= 0.5 || Math.abs(n.point.y - h.point.y) > 0.6) return;
+    }
+    best = { hit: h, off };
+  };
+  probe(at.x, at.z);
+  for (let ring = 1.5; ring <= r; ring *= 1.6) {
+    if (best && best.off < ring * 0.7) break;
+    const n = ring < 10 ? 12 : 20;
+    for (let i = 0; i < n; i++) probe(at.x + Math.cos(i / n * 2 * Math.PI) * ring, at.z + Math.sin(i / n * 2 * Math.PI) * ring);
+  }
+  return best;
+}
+// why (optional): { note } says what was done when the place is not the very point the ray met.
+export function standAt(room, ray, why) {
   ray.far = 6000;
-  const up = (h) => h.face.normal.clone().transformDirection(h.object.matrixWorld).y;
-  return ray.intersectObject(room, true).find((h) => standable(h) && up(h) > 0.5) || null;
+  const hits = ray.intersectObject(room, true);
+  const i = hits.findIndex(standable);
+  if (i < 0) { if (why) why.note = 'nothing solid that way'; return null; }
+  const first = hits[i], nm = first.object.name || first.object.parent?.name || first.object.type;
+  if (watery(first.object)) { if (why) why.note = `water there (${nm} at ${first.distance.toFixed(0)} m): no place to stand`; return null; }
+  const dir = ray.ray.direction;
+  if (upOf(first, dir) > 0.5) return first;
+  // A wall or a ceiling met first is looked past (a floor inside a building, from below): as far as 15 m past it.
+  const past = hits.slice(i + 1).find((h) => standable(h) && (h.distance - first.distance > 15 || watery(h.object) || upOf(h, dir) > 0.5));
+  if (past && past.distance - first.distance <= 15 && !watery(past.object)) return past;
+  // A steep side (a cliff, the island's flank): the level ground nearest where he pointed, its top as a rule.
+  const r = Math.min(120, Math.max(10, first.distance * 0.3)), near = levelNear(room, first.point, r);
+  if (!near) { if (why) why.note = `too steep there (${nm} at ${first.distance.toFixed(0)} m) and no level ground within ${r.toFixed(0)} m of it`; return null; }
+  const h = near.hit;
+  if (why) why.note = `too steep where pointed (${nm} at ${first.distance.toFixed(0)} m): the level ground ${near.off.toFixed(1)} m from it`;
+  return { ...h, distance: h.point.distanceTo(ray.ray.origin), moved: near.off };
 }
 
 export class VR {
@@ -351,10 +399,11 @@ export class VR {
     // Move armed (the panel's Move): the trigger on a floor takes you there (#4784 233).
     // A place being picked (where enemies come from): the floor the ray meets, to whoever asked.
     if (this.picking) {
-      const cb = this.picking, room = this.around?.(), hit = room && (this.pickFar ? standAt(room, this.raycaster) : floorAt(room, this.raycaster, this.rig.getWorldPosition(new THREE.Vector3()).y));
+      const why = {}, cb = this.picking, room = this.around?.(), hit = room && (this.pickFar ? standAt(room, this.raycaster, why) : floorAt(room, this.raycaster, this.rig.getWorldPosition(new THREE.Vector3()).y));
       this.picking = null; this.lastDrawn = '';
-      this.onNote?.('pick_ring', hit ? `picked ${hit.distance.toFixed(1)} m off on ${hit.object.name || hit.object.parent?.name || hit.object.type}` : 'picked: no place');
-      cb(hit ? hit.point.clone() : null);
+      const xyz = (v) => v.toArray().map((n) => n.toFixed(1)).join(', ');
+      this.onNote?.('pick_ring', hit ? `picked ${hit.distance.toFixed(1)} m off on ${hit.object.name || hit.object.parent?.name || hit.object.type} at ${xyz(hit.point)}${why.note ? ` (${why.note})` : ''}` : `picked: no place${why.note ? ` (${why.note})` : ''}`);
+      cb(hit ? hit.point.clone() : null, why.note || '');
       return;
     }
     // Move stays on until he turns it off on the watch: point and go, as often as he likes.
@@ -867,7 +916,7 @@ export class VR {
       if (hit) this.onNote?.('pick_ring', `ring ${hit.distance.toFixed(1)} m off on ${nm(hit.object)}, hand aimed ${down} deg down`);
       else {
         ray.far = 6000;
-        const met = ray.intersectObject(room, true).slice(0, 4).map((h) => `${nm(h.object)} at ${h.distance.toFixed(1)} m (${!standable(h) ? 'no floor' : 'not level'})`);
+        const met = ray.intersectObject(room, true).slice(0, 4).map((h) => `${nm(h.object)} at ${h.distance.toFixed(1)} m (${!standable(h) ? 'no floor' : watery(h.object) ? 'water' : upOf(h, ray.ray.direction) > 0.5 ? 'level' : 'not level'})`);
         this.onNote?.('pick_ring', `no ring, hand aimed ${down} deg down: ${met.join(', ') || 'nothing that way'}`);
       }
     }

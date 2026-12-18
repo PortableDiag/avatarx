@@ -700,6 +700,14 @@ export class Motion {
       this.add('neck', [this.headPitch * lookLife * 0.2, this.headYaw * lookLife * 0.2, 0]);
     }
 
+    // 6b. Aiming up or down at a target (look.aim: its elevation, radians): the upper body leans by it, no more than
+    // 40 degrees, the spine and chest sharing it; the arms and the gun are the aim clip's own, carried with the chest.
+    this.aimPitch = (this.aimPitch || 0) + ((typeof look.aim === 'number' ? THREE.MathUtils.clamp(look.aim, -0.7, 0.7) : 0) - (this.aimPitch || 0)) * Math.min(1, dt * 4);
+    if (Math.abs(this.aimPitch) > 0.005) {
+      this.add('spine', [-this.aimPitch * 0.45, 0, 0]);
+      this.add('chest', [-this.aimPitch * 0.55, 0, 0]);
+    }
+
     // A small unprompted movement now and then, unless something else is going on.
     if (!this.fidget && !this.gesture && !this.clip && !this.idleOn && !this.thinkingOn && level < 0.02) {
       this.nextFidget -= dt;

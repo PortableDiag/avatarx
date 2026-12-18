@@ -81,7 +81,13 @@ export class Optics {
   // How it sits in his hand: looking along his pointing ray, the eyepieces to him, upright.
   inHand(obj, i) {
     if (!obj.getObjectByName('eye') || !(obj.getObjectByName('objective') || obj.getObjectByName('laser'))) return false;
-    obj.userData.rayR = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI);
+    // A quarter turn from the pointing ray (#4784 811, the owner: "have the rangefinder sit at 90 degrees in your hand,
+    // because right now it's really hard to put it up to your face"): it looked along the ray like a pistol, so it
+    // came to his eyes only with the controller held out in front of his face, pointing ahead. Now it is held as
+    // binoculars are: the hand raised beside his face, fingers up (the ray pointing up), and it looks out past the
+    // little-finger side of the fist, its eyepieces back to him and its top to the ray's way.
+    // Its own frame: +Z the way it looks, +Y its top. In the ray's: looking along -Y, its top along -Z.
+    obj.userData.rayR = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(new THREE.Vector3(-1, 0, 0), new THREE.Vector3(0, 0, -1), new THREE.Vector3(0, -1, 0)));
     obj.userData.aimRay = this.h.rayOf?.(i) || null;
     return true;
   }

@@ -16,7 +16,7 @@ import { Game } from './game.js';
 import { WeaponFx } from './weaponfx.js';
 import { lighten, capTextures, textureBudget, loadStarted, loadHeld, loadLeft } from './lite.js';
 if (typeof addEventListener === 'function') addEventListener('pagehide', () => loadLeft());
-import { VR, floorAt, standAt, lookOf, forgetStops } from './vr.js';
+import { VR, floorAt, standAt, levelNear, lookOf, forgetStops } from './vr.js';
 import { routeOn } from './paths.js';
 import { Planner } from './nav.js';
 import { Radar } from './radar.js';
@@ -782,7 +782,13 @@ function npcAgentFight(dt) {
   for (const n of live) { n.holder.getWorldPosition(c); const d = c.distanceTo(head); if ((d < 40 || c.distanceTo(mine) < reach) && (!best || d < best.d)) best = { n, d, at: c.clone() }; }
   if (!best) return;
   npcFight.target = best.n;
+  // At its body: the biggest of its own hit spheres, where that is now. The point was its feet's place plus 60% of
+  // its height, which for a flyer (the Patrol Bot, one small sphere well above its place) is empty air: 21 rounds
+  // in a row with no hit (#4784 812, the owner: "you can't seem to hit anything").
   const chest = best.at.clone(); chest.y += num0(best.n.def.height_m, 1.8) * 0.6 * (w.getWorldScale(new THREE.Vector3()).x || 1);
+  const box = (best.n.hit || []).reduce((a, b) => (!a || b.r > a.r ? b : a), null);
+  if (box) { box.o.getWorldPosition(chest); if (box.up) chest.y += box.up; }
+  npcFight.aim = chest;
   gameAimAt(chest);
   if (gun.obj) wfx.aimAt?.(gun.obj, chest);
   npcFight.next -= dt;
@@ -860,6 +866,8 @@ function npcSpawnPoints() { return [...npcOwnSpawns().map((p) => ({ position: p,
 function npcSpawnAtWorld(id, atW) {
   const w = stageSet.world || npcHome; w.updateMatrixWorld(true);
   const at = w.worldToLocal(atW.clone()), me = w.worldToLocal(npcHead());
+  // Where it came in, beside where he is (#4784 810: the log held the ring's point, never the enemy's).
+  vrNote('npc', `spawn ${id} at ${atW.toArray().map((n) => n.toFixed(1)).join(', ')}, ${atW.distanceTo(npcHead()).toFixed(1)} m from him`);
   return npcs.spawn(id, at, Math.atan2(me.x - at.x, me.z - at.z)).catch((e) => { vrNote('npc', e.message); return null; });
 }
 // Picked with the ray: the trigger on a floor. Off VR (no ray): far in front of him.
@@ -869,8 +877,10 @@ function npcSpawnAtWorld(id, atW) {
 function npcPick(why, then) {
   if (!vr || !renderer.xr.isPresenting) { then(null); return; }
   vr.pickFar = true;   // anywhere on the map you can point at, any floor of a building
-  vr.picking = (p) => {
+  vr.picking = (p, said) => {
     vr.pickHint = null; vr.pickFar = false;
+    // Refused with its reason (#4784 810): water, or a steep side with no level ground near it.
+    if (!p && said) { vrNote('npc', `${said}: nothing spawned`); watchNotice('alert', `${said[0].toUpperCase()}${said.slice(1)}. Nothing spawned, try again`); openMenu(npcMenu, 'Enemies'); return; }
     // No floor where he pointed: nothing comes (it came anyway, in front of him at his own height: off a ledge, in
     // the air). The menu is back for another try.
     if (!p) { vrNote('npc', 'no floor where pointed: nothing spawned'); watchNotice('alert', 'No floor where you pointed: nothing spawned, try again'); openMenu(npcMenu, 'Enemies'); return; }
@@ -2657,6 +2667,9 @@ function animate() {
       let side = Math.atan2(d.x, d.z) - Math.atan2(fwd.x, fwd.z);
       side = Math.atan2(Math.sin(side), Math.cos(side));
       look = { x: Math.atan2(d.x, d.z) * 1.6, y: Math.atan2(d.y, Math.hypot(d.x, d.z)) * 2, yaw: lookOn && Math.abs(side) < 2.2 ? side : 0 };
+      // On its sights: the body is turned to the target, and the head stays with the gun, not wrung round after him
+      // on top of that turn (#4784 815, the owner: "your sniper head is twisted too far").
+      if (gameAim) look = { x: 0, y: 0, yaw: 0 };
     } else {
       // Follow the pointer while it moves, gently, then settle back to looking ahead.
       const fresh = THREE.MathUtils.clamp(1 - (now - lastPointer - 2500) / 1500, 0, 1);
@@ -2672,6 +2685,7 @@ function animate() {
       lookTarget.position.copy(camera.position).addScaledVector(right, look.x * 0.5);
       lookTarget.position.y += look.y;
     }
+    if (gameAim) look.aim = gameAim.pitch || 0;
     const em = vrm.expressionManager;
     // The voice's level, or a soft flutter while text arrives without speech.
     let level = voiceLevel();
@@ -3473,8 +3487,18 @@ function gameAimAt(at, done) {
     pickTalk(c || motion.idleName);   // talking as the round starts: the face only, the gun stays up
   }
   gameAim.yaw = yaw;
+  // Up or down at it too (#4784 813, the owner: "shows you shooting at different elevations"): the angle from its
+  // chest to the target, for the upper body to lean by (motion.js: no more than 40 degrees).
+  const chestAt = vrm.humanoid?.getNormalizedBoneNode('chest')?.getWorldPosition(new THREE.Vector3()) || me.clone().setY(me.y + 1.3);
+  gameAim.pitch = Math.atan2(at.y - chestAt.y, Math.hypot(at.x - chestAt.x, at.z - chestAt.z));
+  const deg = Math.round(gameAim.pitch * 180 / Math.PI), now = performance.now();
+  if (gameAim.told === undefined || (Math.abs(deg - gameAim.told) >= 8 && now - gameAim.toldAt > 2000)) {
+    gameAim.told = deg; gameAim.toldAt = now;
+    vrNote('game_aim', `aim at ${at.toArray().map((n) => n.toFixed(1)).join(', ')}: ${deg} deg ${deg < 0 ? 'down' : 'up'}, body leans ${Math.round(Math.max(-40, Math.min(40, deg)))}`);
+  }
   faceTo(yaw);
 }
+window.__gameAimLean = () => gameAim && { yaw: gameAim.yaw, pitch: gameAim.pitch, clip: gameAim.clip || null, lean: motion?.aimPitch || 0, headYaw: motion?.headYaw || 0, at: npcFight?.aim?.toArray() || null };
 // Turn the body toward a yaw, eased (a new aim retargets it).
 function faceTo(want) {
   const v = vrm?.scene; if (!v) return;
@@ -4674,6 +4698,10 @@ window.__floorUnder = (x, z, from = 50) => {
 };
 window.__walkStep = (head, step, feet) => stageSet.walk(new THREE.Vector3(...head), new THREE.Vector3(...step), feet).toArray().map((v) => +v.toFixed(4));
 const standAtMark = window.__standAt;   // (id): stand at a mark; (from, to): what a pointed ray stands on
+// tests: what a pointed ray stands on with what was said about it, and a room node's box in the world
+window.__standWhy = (from, to) => { const r = new THREE.Raycaster(new THREE.Vector3(...from), new THREE.Vector3(...to).sub(new THREE.Vector3(...from)).normalize()); const why = {}; const h = stageSet.world ? standAt(stageSet.world, r, why) : null; return { at: h ? h.point.toArray().map((v) => +v.toFixed(2)) : null, on: h ? h.object.name || h.object.parent?.name || '' : '', note: why.note || '' }; };
+window.__levelNear = (at, r) => { const n = stageSet.world ? levelNear(stageSet.world, new THREE.Vector3(...at), r) : null; return n ? { at: n.hit.point.toArray().map((v) => +v.toFixed(1)), off: +n.off.toFixed(1), on: n.hit.object.name } : null; };
+window.__nodeWorldBox = (name) => { stageSet.world?.updateMatrixWorld(true); const o = stageSet.world?.getObjectByName(name); if (!o) return null; const b = new THREE.Box3().setFromObject(o); return { min: b.min.toArray(), max: b.max.toArray() }; };
 window.__standAt = (from, to) => { if (typeof from === 'string') return standAtMark(from); const r = new THREE.Raycaster(new THREE.Vector3(...from), new THREE.Vector3(...to).sub(new THREE.Vector3(...from)).normalize()); const h = stageSet.world ? standAt(stageSet.world, r) : null; return h ? h.point.toArray().map((v) => +v.toFixed(2)) : null; };
 window.__floorAt = (from, to, feet) => {
   const o = new THREE.Vector3(...from), r = new THREE.Raycaster(o, new THREE.Vector3(...to).sub(o).normalize());
