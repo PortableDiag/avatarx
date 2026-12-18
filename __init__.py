@@ -1349,8 +1349,15 @@ def avatar_enemies(args: dict, **kw) -> str:
         # How the fight went (AvatarX 0.4.182): shots, hits and kills on each side, the enemies still up, the last lines.
         f = json.loads(_call("GET", "/agent/v1/npcs/fight?after=0") or "{}")
         ev = f.get("events") or []
+        # The furthest kill on record, overall and per gun (AvatarX 0.4.275: each kill carries distance_m, who shot,
+        # the room and both positions). An older page answers without it.
+        try:
+            far = (json.loads(_call("GET", "/agent/v1/npcs/kills?after=999999999") or "{}") or {}).get("longest")
+        except Exception:
+            far = None
         return json.dumps({"tally": f.get("tally"), "alive": f.get("live") or [], "owner_health": f.get("health"),
                            "attack": f.get("attack"), "recent": ev[-25:],
+                           **({"longest_kill": far} if far else {}),
                            **({} if ev else {"note": "no fight on the page yet"})})
     if not _owner_turn(kw.get("turn_id", "")):
         return REFUSED
@@ -1378,7 +1385,7 @@ ENEMIES = {"name": "avatar_enemies",
                           "when the owner asks to spawn some, bring on a zombie, fight something, turn attack mode on or off, or for "
                           "help (\"help me\", \"shoot them\", \"cover me\", \"combat mode\"): action=fight arms you with one of your "
                           "guns and you shoot the enemies beside them, by yourself, on the page (spawn and attack_on arm you too). "
-                          "action=report tells how the fight went: shots, hits and kills for you and for them, the enemies "
+                          "action=report tells how the fight went: shots, hits and kills for you and for them, the furthest kill on record (longest_kill: metres, by whom, with which gun, overall and per gun), the enemies "
                           "still standing, their health, the last spawns, hits, kills (use it before saying how it went); "
                           "action=list says which are on the page; action=spawn puts `count` (1-8) of `enemy` (its name, e.g. "
                           "\"zombie\", \"spider\") 6 m in front of them, coming for them; action=attack_on sends them in waves "

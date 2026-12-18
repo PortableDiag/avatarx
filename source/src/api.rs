@@ -938,7 +938,7 @@ fn handle(app: &App, req: tiny_http::Request) {
         }
         ("GET", "/agent/v1/npcs/kills") => {
             let after = query_param(&url, "after").and_then(|a| a.parse().ok()).unwrap_or(0);
-            send(req, 200, json!({ "kills": store::npc_kills(&app.data, after) }))
+            send(req, 200, json!({ "kills": store::npc_kills(&app.data, after), "longest": store::npc_longest(&app.data) }))
         }
         ("POST", "/api/tts") => tts(app, req),
         ("POST", "/api/client-log") => client_log(req),

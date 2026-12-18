@@ -129,7 +129,12 @@ export class Npcs {
       for (let i = 0; i < f.length; i++) if (best.d <= f[i].distance_m) { const p = f[i - 1]; m = p ? p.multiplier + (f[i].multiplier - p.multiplier) * (best.d - p.distance_m) / Math.max(1e-6, f[i].distance_m - p.distance_m) : f[i].multiplier; break; }
       k *= m;
     }
-    this.damage(best.n, weapon, best.b.mult * k, ray.direction, best.b.mult > 1.5);
+    // How far the round went, for the kill's record if this is one (BnB #3910 9418): from where it was shot to the
+    // part it met, in the world's metres.
+    best.b.o.getWorldPosition(c); if (best.b.up) c.y += best.b.up;
+    const r2 = (v) => v.toArray().map((x) => +x.toFixed(2));
+    this.hitInfo = { distance_m: +best.d.toFixed(1), shooter_pos: r2(from), target_pos: r2(c) };
+    try { this.damage(best.n, weapon, best.b.mult * k, ray.direction, best.b.mult > 1.5); } finally { this.hitInfo = null; }
     return true;
   }
 
@@ -150,7 +155,13 @@ export class Npcs {
       n.holder.getWorldPosition(c);
       const d = c.distanceTo(at);
       const m = d < rad ? by(d) : 0;
-      if (m > 0) { this.lastBlast.push({ d: +d.toFixed(2), mult: +m.toFixed(3) }); this.damage(n, weapon, m, c.clone().sub(at).setY(0).normalize()); }
+      if (m > 0) {
+        this.lastBlast.push({ d: +d.toFixed(2), mult: +m.toFixed(3) });
+        // A blast's kill: from where the round was fired (blastFrom, when the caller knows) to the one it took.
+        const f = this.blastFrom;
+        this.hitInfo = f ? { distance_m: +f.distanceTo(c).toFixed(1), shooter_pos: f.toArray().map((x) => +x.toFixed(2)), target_pos: c.toArray().map((x) => +x.toFixed(2)) } : null;
+        try { this.damage(n, weapon, m, c.clone().sub(at).setY(0).normalize()); } finally { this.hitInfo = null; }
+      }
     }
   }
 
@@ -179,7 +190,7 @@ export class Npcs {
       n.fall = { axis, t: 0, q0: n.body.quaternion.clone() };
     }
     this.kills++;
-    this.h.kill?.({ by: this.by || 'owner', npc: n.def.id, weapon: String(weapon || ''), headshot: !!headshot });
+    this.h.kill?.({ by: this.by || 'owner', npc: n.def.id, weapon: String(weapon || ''), headshot: !!headshot, ...(this.hitInfo || {}) });
     if (this.attack) this.attack.dead++;
   }
 

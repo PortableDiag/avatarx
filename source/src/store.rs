@@ -2374,6 +2374,30 @@ pub fn clip_seconds(path: &std::path::Path) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_kill_keeps_its_distance_and_the_longest_is_found() {
+        let d = std::env::temp_dir().join(format!("avx-kills-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let _ = std::fs::remove_file(d.join("npc-kills.json"));
+        super::add_npc_kill(&d, &serde_json::json!({ "npc": "zombie", "weapon": "akm", "at": 1, "by": "agent", "distance_m": 41.26, "shooter_pos": [0, 1.4, 0], "target_pos": [41.2, 1.0, 0], "room": "woods" })).unwrap();
+        super::add_npc_kill(&d, &serde_json::json!({ "npc": "orc", "weapon": "barrett", "at": 2, "by": "owner", "distance_m": 638.04 })).unwrap();
+        super::add_npc_kill(&d, &serde_json::json!({ "npc": "old", "weapon": "akm", "at": 3 })).unwrap();
+        super::add_npc_kill(&d, &serde_json::json!({ "npc": "bad", "weapon": "akm", "at": 4, "distance_m": -3.0, "shooter_pos": [1, 2], "by": "npc" })).unwrap();
+        let all = super::npc_kills(&d, 0);
+        assert_eq!(all[0]["distance_m"], 41.3);
+        assert_eq!(all[0]["by"], "agent");
+        assert_eq!(all[0]["room"], "woods");
+        assert_eq!(all[0]["target_pos"][0], 41.2);
+        assert!(all[2].get("distance_m").is_none());
+        assert!(all[3].get("distance_m").is_none() && all[3].get("shooter_pos").is_none() && all[3].get("by").is_none());
+        let far = super::npc_longest(&d);
+        assert_eq!(far["longest"]["npc"], "orc");
+        assert_eq!(far["longest"]["distance_m"], 638.0);
+        assert_eq!(far["by_weapon"]["akm"]["distance_m"], 41.3);
+        assert_eq!(far["kills_with_distance"], 2);
+        assert_eq!(far["kills"], 4);
+        let _ = std::fs::remove_dir_all(&d);
+    }
     use super::*;
 
     fn dir() -> PathBuf {
@@ -3481,7 +3505,18 @@ pub fn add_npc_kill(dir: &std::path::Path, v: &serde_json::Value) -> Result<u64,
     let mut all: Vec<serde_json::Value> = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let seq = all.last().and_then(|x| x["seq"].as_u64()).unwrap_or(0) + 1;
     let s = |k: &str| v[k].as_str().map(|x| x.chars().filter(|c| !c.is_control()).take(80).collect::<String>());
-    let k = serde_json::json!({ "seq": seq, "kind": "npc", "npc": s("npc"), "weapon": s("weapon"), "at": v["at"].as_u64().unwrap_or(0), "headshot": v["headshot"].as_bool().unwrap_or(false) });
+    let mut k = serde_json::json!({ "seq": seq, "kind": "npc", "npc": s("npc"), "weapon": s("weapon"), "at": v["at"].as_u64().unwrap_or(0), "headshot": v["headshot"].as_bool().unwrap_or(false) });
+    // How far off it was (BnB #3910 9418, the owner: "store the distance in the records for kills, so you can answer
+    // questions like what was the furthest kill"): metres from the shooter to the hit, both places in the room's own
+    // metres so it can be worked out again, who shot, and the room.
+    if let Some(b) = s("by").filter(|b| ["owner", "agent"].contains(&b.as_str())) { k["by"] = b.into(); }
+    if let Some(r) = s("room") { k["room"] = r.into(); }
+    if let Some(d) = v["distance_m"].as_f64().filter(|d| d.is_finite() && (0.0..100_000.0).contains(d)) { k["distance_m"] = ((d * 10.0).round() / 10.0).into(); }
+    for key in ["shooter_pos", "target_pos"] {
+        if let Some(p) = v[key].as_array().filter(|a| a.len() == 3 && a.iter().all(|x| x.as_f64().is_some_and(f64::is_finite))) {
+            k[key] = p.iter().map(|x| (x.as_f64().unwrap_or(0.0) * 100.0).round() / 100.0).collect::<Vec<f64>>().into();
+        }
+    }
     all.push(k);
     let n = all.len().saturating_sub(500);
     all.drain(..n);
@@ -3522,6 +3557,20 @@ pub fn npc_fight(dir: &std::path::Path, after: u64) -> serde_json::Value {
         "tally": now["tally"].clone(), "live": now.get("live").cloned().unwrap_or_else(|| serde_json::json!([])),
         "health": now["health"].clone(), "attack": now["attack"].clone(), "as_of": now["at"].clone(),
     })
+}
+
+/// The furthest kill on record, overall and for each gun: the kill rows that carry a distance.
+pub fn npc_longest(dir: &std::path::Path) -> serde_json::Value {
+    let all = npc_kills(dir, 0);
+    let far = |rows: &[&serde_json::Value]| rows.iter().copied().max_by(|a, b| a["distance_m"].as_f64().unwrap_or(0.0).total_cmp(&b["distance_m"].as_f64().unwrap_or(0.0))).cloned();
+    let with: Vec<&serde_json::Value> = all.iter().filter(|k| k["distance_m"].is_number()).collect();
+    let mut guns: Vec<String> = with.iter().filter_map(|k| k["weapon"].as_str().map(str::to_string)).collect();
+    guns.sort(); guns.dedup();
+    let by_gun: serde_json::Map<String, serde_json::Value> = guns.into_iter().filter_map(|g| {
+        let rows: Vec<&serde_json::Value> = with.iter().copied().filter(|k| k["weapon"].as_str() == Some(g.as_str())).collect();
+        far(&rows).map(|k| (g, k))
+    }).collect();
+    serde_json::json!({ "kills_with_distance": with.len(), "kills": all.len(), "longest": far(&with), "by_weapon": by_gun })
 }
 
 pub fn npc_kills(dir: &std::path::Path, after: u64) -> Vec<serde_json::Value> {

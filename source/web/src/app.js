@@ -617,7 +617,7 @@ const npcs = new Npcs({
   cast: (from, dir, far) => (stageSet.world ? stageSet.cast(from, dir, far) : null),
   warm: (o) => warmUp(o),
   report: (k, t) => vrNote(k, t),
-  kill: (k) => { api('POST', '/api/npcs/kill', { ...k, at: Math.floor(Date.now() / 1000) }).catch(() => {}); fightTally[k.by]?.kills !== undefined && fightTally[k.by].kills++; fightNote('kill', k); if (onWrist()) showWrist(); },
+  kill: (k) => { api('POST', '/api/npcs/kill', { ...k, room: stageSet.doc?.id || '', at: Math.floor(Date.now() / 1000) }).catch(() => {}); fightTally[k.by]?.kills !== undefined && fightTally[k.by].kills++; fightNote('kill', k); if (onWrist()) showWrist(); },
   hit: (k) => { if (fightTally[k.by]) fightTally[k.by].hits++; fightNote('hit', k); },
   spawned: (n) => fightNote('spawn', { by: 'npc', npc: n.def.id }),
   // Hit: a red flash round his eyes, stronger the harder.
@@ -870,7 +870,9 @@ function npcPick(why, then) {
   vr.pickFar = true;   // anywhere on the map you can point at, any floor of a building
   vr.picking = (p) => {
     vr.pickHint = null; vr.pickFar = false;
-    if (!p) { vrNote('npc', 'no floor where pointed'); watchNotice('alert', 'No floor where you pointed: try again'); }
+    // No floor where he pointed: nothing comes (it came anyway, in front of him at his own height: off a ledge, in
+    // the air). The menu is back for another try.
+    if (!p) { vrNote('npc', 'no floor where pointed: nothing spawned'); watchNotice('alert', 'No floor where you pointed: nothing spawned, try again'); openMenu(npcMenu, 'Enemies'); return; }
     then(p);
     openMenu(npcMenu, 'Enemies');
   };
@@ -999,7 +1001,16 @@ function npcSpawnAhead(id, ahead = 12) {
   const w = stageSet.world || npcHome, head = npcHead(), f = renderer.xr.isPresenting ? lookOf(renderer.xr.getCamera()) : camera.getWorldDirection(new THREE.Vector3()); f.y = 0;
   if (f.lengthSq() < 1e-6) f.set(0, 0, -1);
   ahead = Math.max(1.5, Math.min(ahead, npcFree(head, f.normalize(), ahead + 0.6) - 0.6));   // short of a wall
-  const atW = head.clone().addScaledVector(f, ahead); atW.y = vrm ? vrm.scene.getWorldPosition(new THREE.Vector3()).y : 0;   // on the agent's floor; the walk keeps it on the room's
+  const floor = vrm ? vrm.scene.getWorldPosition(new THREE.Vector3()).y : 0;
+  let atW = head.clone().addScaledVector(f, ahead); atW.y = floor;   // on the agent's floor; the walk keeps it on the room's
+  // On ground, never in the air (#3910 9416, the owner on a ledge 118 m over a lake: "it just spawns in the air above
+  // the water"): the floor under that point, within 3 m of his own; none there, nearer to him until there is.
+  if (stageSet.world && stageSet.doc) {
+    for (const d of [ahead, ahead * 0.75, ahead * 0.5, 4, 2.5, 1.5].filter((x, i) => i === 0 || x < ahead)) {
+      const p = head.clone().addScaledVector(f, d), hit = groundHit(p.clone().setY(floor + 1.2), floor);
+      if (hit && hit.point.y > floor - 3) { atW = p.setY(hit.point.y); if (d !== ahead) vrNote('npc', `no ground ${ahead.toFixed(0)} m ahead: put ${d.toFixed(1)} m ahead`); break; }
+    }
+  }
   w.updateMatrixWorld(true);
   const at = w.worldToLocal(atW.clone()), me = w.worldToLocal(head.clone());
   return npcs.spawn(id, at, Math.atan2(me.x - at.x, me.z - at.z)).catch((e) => { vrNote('npc', e.message); return null; });
@@ -2870,6 +2881,8 @@ window.__youMenu = () => youMenu().map((x) => x.label);
 window.__problemMenu = () => problemMenu().map((x) => x.label);
 window.__homeLabels = (where) => homeItems(where).map((x) => x.label);
 window.__openThings = () => openMenu(() => thingsMenu(0), 'Things');
+window.__watchMenuClose = () => { watchMenuTo(null); showSides(); };
+window.__sideLabels = (title) => vr?.sides.find((x) => x.stack[0]?.title === title)?.menu?.items.map((x) => x.label) || null;
 window.__ownerWear = () => ownerProps && [...ownerProps.held].map(([n, h]) => ({ name: n, shown: !!h.frame?.visible, bone: h.frame?.parent?.name || null, at: h.holder ? h.holder.getWorldPosition(new THREE.Vector3()).toArray().map((x) => +x.toFixed(3)) : null }));
 window.__ownerHead = () => ownerBody.vrm?.humanoid?.getNormalizedBoneNode('head')?.getWorldPosition(new THREE.Vector3()).toArray().map((x) => +x.toFixed(3)) || null;
 function bodiesMenu() {
@@ -3448,7 +3461,12 @@ function gameAimAt(at, done) {
     // Its own stance: aim, else (a flamethrower has none) its firing loop (the owner: "make sure it's using the right
     // attack animation for that weapon").
     const h = p?.item?.handling || {}, flame = p?.item?.weapon?.projectile?.kind === 'flame_stream';
-    const c = (flame ? h['standing-fire'] || h['standing-sweep'] : h['standing-aim'] || h['standing-fire'])?.clip;
+    // A gun whose definition names no clips of its own (the Barrett: its clips come fitted, by name) has no handling
+    // table: its clips by their names then. Without that it fired from its idle hold (#4784 804, the owner: "you're
+    // not actually lifting your rifle to shoot, it's just like an idle position").
+    const named = (k) => { const n = `weapon-${worn}-standing-${k}`; return worn && (state?.animations || []).includes(n) ? n : null; };
+    const c = (flame ? h['standing-fire'] || h['standing-sweep'] : h['standing-aim'] || h['standing-fire'])?.clip
+      || (flame ? named('fire') || named('sweep') : named('aim') || named('fire'));
     if (c && (state?.animations || []).includes(c) && !refused(c)) { gameAim.clip = c; motion.useIdle(c).catch((e) => report('game_aim', e.message)); }
     pickTalk(c || motion.idleName);   // talking as the round starts: the face only, the gun stays up
   }
@@ -4389,10 +4407,17 @@ function openSide(title, build) {
   showSide(sd);
   return sd;
 }
+// A page being made for one of the watch's panels (they page themselves, like the watch): its builder is told so.
+// The watch's own menu closed with a panel left open, a builder asking "am I on the watch?" heard no, and Things made
+// the floating panel's short page with a More button: the panel's own paging then ran over a list that changed under
+// it (#4784 803, the owner: "once you start scrolling around with pagination it stops working ... a bunch are missing").
+let sideBuild = 0;
+const forSide = (build) => { sideBuild++; try { return build(); } finally { sideBuild--; } };
+const onWatchList = () => sideBuild > 0 || !!sideCtx || onWrist();
 function showSide(sd) {
   if (!vr?.sides.includes(sd)) return;
   const top = sd.stack[sd.stack.length - 1];
-  const items = top.build().filter((x) => x.label !== 'Back' && x.label !== 'Cancel').map((it) => ({ ...it, icon: it.icon || (it.image ? null : iconFor(it.label)), fn: () => {
+  const items = forSide(top.build).filter((x) => x.label !== 'Back' && x.label !== 'Cancel').map((it) => ({ ...it, icon: it.icon || (it.image ? null : iconFor(it.label)), fn: () => {
     sideCtx = sd; lastSide = sd; lastSideAt = performance.now();
     try { it.fn(); } finally { sideCtx = null; }
     setTimeout(() => showSide(sd), 150);   // a switch flipped: its new state
@@ -4408,8 +4433,8 @@ function showSides() { for (const sd of vr?.sides || []) showSide(sd); }
 function openMenu(items, title = '') {
   const sd = vr ? sideFor() : null;
   if (sd) {
-    const build = asBuild(items), head = firstLabel(build());
-    const at = sd.stack.findIndex((pg) => firstLabel(pg.build()) === head);
+    const build = asBuild(items), head = firstLabel(forSide(build));
+    const at = sd.stack.findIndex((pg) => firstLabel(forSide(pg.build)) === head);
     if (at >= 0) sd.stack.length = at;
     sd.stack.push({ title: title || sd.stack[sd.stack.length - 1]?.title || '', build }); sd.page = 0;
     return showSide(sd);
@@ -4880,14 +4905,14 @@ window.__heldNode = (i = 1) => hands.held.get(vr.gripOf(i))?.node || null;
 // The Things menu in VR: the page's toys and every store prop this agent has, into the hand that pressed.
 function thingsMenu(page = 0) {
   const props = (state?.props || []).filter((p) => p.name !== 'chair' && p.name !== 'desk');
-  const per = onWrist() ? 999 : 8, pages = Math.max(1, Math.ceil(props.length / per));
+  const per = onWatchList() ? 999 : 8, pages = Math.max(1, Math.ceil(props.length / per));
   const into = (fn) => () => fn(vr.lastHand ?? 1, vr.gripOf(vr.lastHand ?? 1));
   const items = [
     ...(page === 0 ? TOYS.map((t) => ({ label: t.label, fn: into((i, grip) => { const toy = makeToy(t.id, toyCtx); if (toy) hands.spawn(i, grip, toy.obj, toy.label, toy); }) })) : []),
     ...props.slice(page * per, page * per + per).map((p) => ({ label: propLabel(p), fn: into((i, grip) => spawnProp(p, i, grip)) })),
     ...(page === 0 ? [{ label: 'You', fn: () => openMenu(youMenu, 'Me') }] : []),
     ...(page === 0 ? [{ label: 'Photos', fn: () => openMenu(() => capturesMenu('things'), 'Photos') }, { label: 'Bodies', fn: () => openMenu(bodiesMenu, 'Bodies') }] : []),
-    ...(pages > 1 && !onWrist() ? [{ label: 'More', fn: () => openMenu(() => thingsMenu((page + 1) % pages), 'Things') }] : []),
+    ...(pages > 1 && !onWatchList() ? [{ label: 'More', fn: () => openMenu(() => thingsMenu((page + 1) % pages), 'Things') }] : []),
     // Put away: everything brought out, in any room and either of you holding it, and what the agent wears (#4784 175).
     ...(hands.loose.length || state?.worn?.length ? [{ label: 'Put away', fn: () => { hands.putAway(); clearInk(); hushThings(); if (state?.worn?.length) api('POST', '/api/wear', { prop: 'none' }).catch(() => {}); } }] : []),
   ];

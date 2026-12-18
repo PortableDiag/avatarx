@@ -14,7 +14,7 @@ import * as THREE from 'three';
 const HALF = 33 * Math.PI / 180;   // the picture's half angle before his eyes
 const DIST = 1.5, PX = 1024, HUD = 768;
 const ON = 0.22, OFF = 0.3;        // the eye node from his head, metres: up at, down at
-const GUN_ON = 0.3, GUN_OFF = 0.42; // a gun's sight from his head
+const GUN_ON = 0.16, GUN_OFF = 0.24; // his eye from the line of a gun's sight: up at, down at
 const num = (v, d) => (Number.isFinite(+v) ? +v : d);
 
 export class Optics {
@@ -119,8 +119,16 @@ export class Optics {
         const ee = o.eye.matrixWorld.elements, at = new THREE.Vector3(ee[12], ee[13], ee[14]), aim = o.gun ? o.gun.dir() : new THREE.Vector3(ee[8], ee[9], ee[10]).normalize();
         // A gun's sight sits a hand or two before the eye, on its barrel's line: a little further off than a pair
         // of binoculars pressed to the face, and looking closer to where he looks (a gun held at the chest is not up).
-        const d = at.distanceTo(hp), ok = aim.dot(look) > (o.gun ? 0.85 : 0.7);
-        const up = o.up ? d < (o.gun ? GUN_OFF : OFF) && aim.dot(look) > (o.gun ? 0.7 : 0.5) : d < (o.gun ? GUN_ON : ON) && ok;
+        const d = at.distanceTo(hp), ok = aim.dot(look) > 0.7;
+        let up = o.up ? d < OFF && aim.dot(look) > 0.5 : d < ON && ok;
+        if (o.gun) {
+          // A natural shooting pose, not the scope pushed into his face (#4784 805/807, the owner: "I shouldn't have
+          // to pull it all the way up ... it should be like a natural shooting pose"): his eye near the line of the
+          // sight (the line through it along the barrel), the sight anywhere from at his eye to an arm ahead of it,
+          // the barrel looking about where he looks.
+          const to = at.clone().sub(hp), along = to.dot(aim), off = to.addScaledVector(aim, -along).length(), same = aim.dot(look);
+          up = o.up ? off < GUN_OFF && along > -0.15 && along < 0.9 && same > 0.6 : off < GUN_ON && along > -0.08 && along < 0.75 && same > 0.8;
+        }
         // Its zoom, by the stick of the hand that holds it: pushed up the next one in, pulled down the next one out.
         if (o.gun && up) {
           const y = this.h.stickY?.(gripOf.get(x.node)) || 0;
