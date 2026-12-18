@@ -14,7 +14,8 @@ import { Sound, Music } from './sound.js';
 import { ItemSounds } from './items.js';
 import { Game } from './game.js';
 import { WeaponFx } from './weaponfx.js';
-import { lighten, capTextures, textureBudget, loadStarted, loadHeld } from './lite.js';
+import { lighten, capTextures, textureBudget, loadStarted, loadHeld, loadLeft } from './lite.js';
+if (typeof addEventListener === 'function') addEventListener('pagehide', () => loadLeft());
 import { VR, floorAt, standAt, lookOf, forgetStops } from './vr.js';
 import { routeOn } from './paths.js';
 import { Planner } from './nav.js';
@@ -4269,7 +4270,7 @@ function stepWatch(dt) {
   // Its HUD rides the watch while the menu shows the watch's own functions.
   if (vr && !vr.wristTitle) vr.wristTitle = () => watch.timeText?.() || '';
   if (vr && !vr.watchButton) vr.watchButton = { label: '\u231a watch', fn: () => clickWatch('ray') };
-  if (vr) { vr.watchTarget = watch.target; vr.watchRoot = watch.root; vr.onWristPress ||= (l) => report('watch_hud', `pressed ${l}`); vr.onSurface ||= (w) => { menuSurface = w; }; vr.onUiScale ||= (s) => setUiScale(s); vr.uiScale = uiScale(); }
+  if (vr) { vr.watchTarget = watch.target; vr.watchRoot = watch.root; vr.watchSide = side; vr.onWristPress ||= (l) => report('watch_hud', `pressed ${l}`); vr.onSurface ||= (w) => { menuSurface = w; }; vr.onUiScale ||= (s) => setUiScale(s); vr.uiScale = uiScale(); }
   watch.aimed = vr?.hover === vr?.watchButton;
   if (vr) { vr.wristColor = watch.settings.color; vr.wristStyle = watchStyle(); vr.wristAgent = wristAgent(); vr.wristAnchor = watch.root.visible ? watch.root : null; vr.stepWrist(); }  // its HUD, after the watch moved this frame
   // Your other hand on it: its menu, once a touch.
@@ -4695,7 +4696,17 @@ window.__notices = () => vr?.projection && { title: vr.projection.title, open: v
 window.__projButtonAt = (label) => { const p = vr?.ppanel, b = vr?.pbuttons.find((x) => x.label.startsWith(label)); if (!p || !b || !p.visible) return null; const W = p.geometry.parameters.width, H = p.geometry.parameters.height, c = p.material.map.image; p.updateMatrixWorld(true); return p.localToWorld(new THREE.Vector3(((b.x + b.w / 2) / c.width - 0.5) * W, (0.5 - (b.y + b.h / 2) / c.height) * H, 0)).toArray(); };
 window.__projImage = () => vr?.pctx && vr.pctx.canvas.toDataURL('image/png');
 // A click on the watch: its HUD, or, open, closed. Each step is in the page's log, so a report of a fault has them.
-function clickWatch(how) { const open = !!wr()?.wristMenu; if (open) watchMenuTo(null); else openWatchMenu(); report('watch_hud', `${open ? 'closed' : 'opened'} (${how})`); }
+// A menu pinned in the room and left behind (he moved on, it is out of reach): the watch brings it back over itself
+// rather than closing a menu he cannot see (#4784 795: pinned, then 300 m away with Move on).
+function clickWatch(how) {
+  const open = !!wr()?.wristMenu;
+  if (open && !HOLO && vr?.pinned && renderer.xr.isPresenting) {
+    const head = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
+    if (vr.wpanel.getWorldPosition(new THREE.Vector3()).distanceTo(head) > 2.5) { vr.togglePin(); report('watch_hud', `brought back from its pin (${how})`); return; }
+  }
+  if (open) watchMenuTo(null); else openWatchMenu();
+  report('watch_hud', `${open ? 'closed' : 'opened'} (${how})`);
+}
 function openWatchMenu() { menuSurface = 'wrist'; watchMenuTo(() => homeItems('wrist')); }
 // The agent's XP and its weapons (Bots & Borgs Items and XP v1), on the watch.
 function itemTiles() { return loadoutPage(); }

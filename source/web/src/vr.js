@@ -454,7 +454,12 @@ export class VR {
       return along > 0 && along < 1.2 && r.distanceToPoint(c) < 0.09;
     };
     if (this.watchTarget?.parent && this.wristAnchor && onWatch()) {
-      const own = this.wristAnchor.getWorldPosition(new THREE.Vector3()).distanceTo(this.raycaster.ray.origin) < 0.2;
+      // Not from the hand that wears it. By which hand it is, where that is known: the old test, "the ray starts within
+      // 20 cm of the watch", also threw out the other hand brought up close to press it, and with Move on that pull
+      // went to the floor behind the watch, time after time (#4784 795: "every time I try to open the watch it just
+      // moves me to whatever I'm pointing at behind the watch").
+      const hand = con.userData?.hand, side = this.watchSide;
+      const own = hand && side ? hand === side : this.wristAnchor.getWorldPosition(new THREE.Vector3()).distanceTo(this.raycaster.ray.origin) < 0.2;
       if (!own) return this.watchButton;
     }
     if (this.panelHidden) return null;

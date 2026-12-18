@@ -254,10 +254,17 @@ const KEY = 'avatarx-loading';
 export function loadStarted(id) {
   try {
     const was = JSON.parse(localStorage.getItem(KEY) || 'null');
-    const failed = was && was.id === id && Date.now() - was.at < 6 * 3600e3 ? Math.min(3, (was.failed || 0) + 1) : 0;
+    // A page he left himself (a reload, another address: loadLeft) did not crash: what it counted before stands.
+    const failed = was && was.id === id && Date.now() - was.at < 6 * 3600e3 ? (was.left ? was.failed || 0 : Math.min(3, (was.failed || 0) + 1)) : 0;
     localStorage.setItem(KEY, JSON.stringify({ id, at: Date.now(), failed }));
     return failed;
   } catch { return 0; }
+}
+/** The page is being left on purpose (pagehide: a reload, a restart of the server, the tab closed) while a load is
+ * still counted as under way: not a crash (the owner, 2026-12-17: two reloads inside half a minute read "lightened 2x
+ * after a crash", a body at a quarter of its textures on a desktop that had never failed). A killed app says nothing. */
+export function loadLeft() {
+  try { const was = JSON.parse(localStorage.getItem(KEY) || 'null'); if (was && !was.left) localStorage.setItem(KEY, JSON.stringify({ ...was, left: true })); } catch { /* private window */ }
 }
 /** It held: what failed before stays in mind (the halved budget is what worked). */
 export function loadHeld(id, failed) {
