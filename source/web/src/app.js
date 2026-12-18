@@ -771,8 +771,13 @@ function npcAgentFight(dt) {
   if (!gun) { if (npcFight) { if (npcFight.flaming) wfx.trigger(npcFight.flaming, false); if (npcFight.holding) wfx.trigger(npcFight.holding, false); npcFight = null; spinBody(null, false); gameAimAt(null, true); } else if (spinWas) spinBody(null, false); return; }
   npcFight ||= { next: 0 };
   const head = npcHead(), w = stageSet.world || npcHome, c = new THREE.Vector3();
+  // As far as its gun reaches (#4784 797, the owner: "you can't shoot at long-range targets with the sniper rifle"):
+  // it took on nothing past 40 m and its rounds ended at 60 m, whatever it held, so a Barrett (1800 m in its own
+  // definition) never fired at a Destroyer 623 m out. The nearest enemy to him still comes first.
+  const wd0 = gun.obj ? wfx.of?.(gun.obj) : null, reach = gunReach(wd0, 40);
+  const mine = vrm ? vrm.scene.getWorldPosition(new THREE.Vector3()) : head;
   let best = null;
-  for (const n of live) { n.holder.getWorldPosition(c); const d = c.distanceTo(head); if (d < 40 && (!best || d < best.d)) best = { n, d, at: c.clone() }; }
+  for (const n of live) { n.holder.getWorldPosition(c); const d = c.distanceTo(head); if ((d < 40 || c.distanceTo(mine) < reach) && (!best || d < best.d)) best = { n, d, at: c.clone() }; }
   if (!best) return;
   npcFight.target = best.n;
   const chest = best.at.clone(); chest.y += num0(best.n.def.height_m, 1.8) * 0.6 * (w.getWorldScale(new THREE.Vector3()).x || 1);
@@ -781,7 +786,7 @@ function npcAgentFight(dt) {
   npcFight.next -= dt;
   // A flamethrower is held on, not fired round by round (the owner, 2026-12-12: no flames, only its sound, and too
   // loud): the trigger down while the nearest enemy is in the flame's reach, the stream from its nozzle, up when not.
-  const wd = gun.obj ? wfx.of?.(gun.obj) : null;
+  const wd = wd0;
   if (wd?.w?.projectile?.kind === 'flame_stream') {
     const from = vrm ? vrm.scene.getWorldPosition(new THREE.Vector3()).add(new THREE.Vector3(0, 1.4, 0)) : head;
     const reach = num0(wd.w.range_m ?? wd.w.projectile?.range_m, 8);
@@ -823,14 +828,21 @@ function npcAgentFight(dt) {
     // Its round: the muzzle flash and the sound from its gun, and the hit along its aim at the enemy's chest.
     npcAgentShooting = true;
     try { wfx.shot?.(gun.obj); } finally { npcAgentShooting = false; }
-    const dir = chest.clone().sub(from).normalize().add(new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(0.06)).normalize();
+    // Its aim is off by a hand at close range and by no more than a couple of metres far out (a long gun, built for
+    // the distance, by less): the same 3 degrees at 600 m was 18 m wide of the mark.
+    const dist = chest.distanceTo(from), off = Math.min(0.06, (reach >= 1000 ? 0.7 : 2.4) / Math.max(1, dist));
+    const dir = chest.clone().sub(from).normalize().add(new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(off)).normalize();
     fightTally.agent.shots++;
     npcs.by = 'agent';
-    try { npcs.shot(from, dir, 60, `${(state?.worn || []).join(' ')} ${it.name || ''}`); } finally { npcs.by = 'owner'; }
-    propShot(from, dir, 60);
+    const far = Math.max(60, reach);
+    try { npcs.shot(from, dir, far, `${(state?.worn || []).join(' ')} ${it.name || ''}`); } finally { npcs.by = 'owner'; }
+    propShot(from, dir, far);
   }
 }
 const num0 = (v, d) => (Number.isFinite(+v) && +v > 0 ? +v : d);
+// How far a gun's round goes: its own definition's range (the store's range_m), never less than d.
+function gunReach(wd, d) { return Math.max(d, num0(wd?.w?.range_m ?? wd?.w?.projectile?.range_m, d)); }
+window.__npcSpawnAt = (id, x, y, z) => npcSpawnAtWorld(id, new THREE.Vector3(x, y, z)).then((n) => !!n);
 window.__npcFight = () => ({ on: !!npcFight, aim: window.__gameAim?.(), holding: !!npcFight?.holding, rps: npcFight?.rps || 0, shots: fightTally.agent.shots });
 // Spawned 6 m in front of him, facing him.
 // Where enemies come from (the owner, 2026-12-12: "spawning them 5 feet away sucks"): a place he points at with the
@@ -3472,19 +3484,21 @@ window.__propShot = (from, dir) => propShot(new THREE.Vector3(...from), new THRE
 function npcShot(o, wd, at, dir, { scale = 1, pellet = false } = {}) {
   // The agent's held trigger (a minigun's spun-up stream): its rounds are the agent's, along its aim at the enemy.
   if (npcFight?.holding && npcFight.holding === o) {
-    propShot(at, dir, 60);
+    const far = gunReach(wd, 60);
+    propShot(at, dir, far);
     if (!npcs.live.some((n) => !n.dead)) return;
     fightTally.agent.shots++;
     npcs.by = 'agent';
-    try { npcs.shot(at, dir, 60, `${(state?.worn || []).join(' ')} ${itemSounds.itemOf(wd.prop)?.name || ''}`); } finally { npcs.by = 'owner'; }
+    try { npcs.shot(at, dir, far, `${(state?.worn || []).join(' ')} ${itemSounds.itemOf(wd.prop)?.name || ''}`); } finally { npcs.by = 'owner'; }
     return;
   }
-  if (!npcAgentShooting) propShot(at, dir);
+  const reach = gunReach(wd, 200);   // his own rounds too: 200 m at least, as far as the gun's definition says
+  if (!npcAgentShooting) propShot(at, dir, reach);
   if (!npcs.live.length || npcAgentShooting) return;   // the agent's own round hits along its aim (npcAgentFight)
   if (npcs.live.some((n) => !n.dead) && !(pellet && npcShot.shell === wfx.shots)) fightTally.owner.shots++;
   npcShot.shell = wfx.shots;
-  const hit = wfx.h.fx.cast(at, dir.clone().normalize(), 200, o);
-  let far = 200;
+  const hit = wfx.h.fx.cast(at, dir.clone().normalize(), reach, o);
+  let far = reach;
   if (hit) { let x = hit.object, isNpc = false; for (; x; x = x.parent) if (x.userData?.npc) { isNpc = true; break; } if (!isNpc) far = hit.distance; }
   npcs.shot(at, dir, far, npcWeapon(wd), scale, wd.w.damage?.pellets > 1 ? wd.w.damage.falloff : null);
 }
