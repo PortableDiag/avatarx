@@ -565,7 +565,7 @@ export class VR {
     // told him nothing); the rest are the usual buttons below.
     const tiles = all.filter((a) => a.image), acts = all.filter((a) => !a.image);
     const lines = tiles.length ? [] : this.lines();
-    const stamp = JSON.stringify([all.map((a) => [a.label, !!a.image?.complete || !!a.image?.width]), lines, this.hover?.label, this.face?.()?.dataset?.id ?? null]);
+    const stamp = JSON.stringify([all.map((a) => [a.label, !!a.image?.complete || !!a.image?.width]), lines, this.hover?.label, this.face?.()?.dataset?.id ?? null, this.face?.()?.dataset?.n ?? null]);
     if (stamp === this.lastDrawn) return;
     this.lastDrawn = stamp;
     const g = this.ctx;

@@ -2438,7 +2438,7 @@ async function loadAvatar(id) {
     if (!RENDER) setTimeout(() => { if (vrmId === id) loadHeld(id, failed); }, 30000);
     wirePuppet(id);
     // Its face for the panel beside its words (#4784 738), taken once it stands in its own pose.
-    agentFace = null; faceDue = { id, at: performance.now() + 1500 };
+    agentFace = null; faceDue = { id, at: performance.now() + 1500 }; faceAgain = [8000, 25000].map((ms) => performance.now() + ms); faceSig = null;
     // Which file this body drew (the owner, 2026-12-11: the detail body seemed not to be used), in the page's log.
     if (!RENDER) report('avatar_loaded', `${id}: ${vrmDetail ? 'detail' : detailWanted(id) ? 'plain (the detail file was refused)' : state?.adult_view ? 'plain (this body has no detail file)' : 'plain'}${failed ? `, lightened ${failed}x after a crash` : ''}`);
     window.__avatar = { ready: true, id, presets: [...presets], lookAt: !!v.lookAt, look: { colors: wornLook.colors, morphs: wornLook.morphs, pieces: wornLook.pieces, hidden: wornLook.hidden } };
@@ -2658,9 +2658,21 @@ function animate() {
   }
   if (controls && !renderer.xr.isPresenting) controls.update();
   // In the frame, before it is drawn, with the camera's layers (in the headset a picture taken between frames was black).
+  // Taken again when what it wears changes, and twice more after a load (the owner, 2026-12-17: the picture was the
+  // body as it first stood, a default look, not as it is dressed: clothes and worn things arrive after the first one).
+  if (vrm && !faceDue && !RENDER) {
+    const now = performance.now();
+    if (faceAgain.length && now > faceAgain[0]) { faceAgain.shift(); faceDue = { id: vrmId, at: now }; }
+    else if (now - faceSigAt > 2000) {
+      faceSigAt = now;
+      const sig = JSON.stringify([state?.worn || [], state?.avatars?.find((a) => a.id === vrmId)?.look || null, state?.adult_view || false]);
+      if (faceSig != null && sig !== faceSig) faceDue = { id: vrmId, at: now + 1500 };
+      faceSig = sig;
+    }
+  }
   if (faceDue && performance.now() > faceDue.at && vrm) {
     const id = faceDue.id; faceDue = null;
-    if (vrmId === id) try { agentFace = faceShot(renderer, scene, vrm, 128, camera.layers.mask); if (agentFace) agentFace.dataset.id = id; } catch (e) { report('face_failed', e.message); }
+    if (vrmId === id) try { agentFace = faceShot(renderer, scene, vrm, 128, camera.layers.mask); if (agentFace) { agentFace.dataset.id = id; agentFace.dataset.n = String(++faceN); } } catch (e) { report('face_failed', e.message); }
   }
   if (HOLO_3D) holoEyes();
   else if (!skipDraw) renderer.render(scene, lensCam() || camera);
@@ -6408,7 +6420,9 @@ const VR_SIZES = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 let vrSize = Number(localStorage.getItem('avatarx.vrSize')) || 1;
 const ownShadow = makeShadow();
 scene.add(ownShadow);
-let agentFace = null, faceDue = null;
+let agentFace = null, faceDue = null, faceAgain = [], faceSig = null, faceSigAt = 0, faceN = 0;
+window.__faceAgain = () => { faceDue = { id: vrmId, at: performance.now() }; };
+window.__faceN = () => faceN;
 let viewerEyes = 0, sizedRest = null, eyeSamples = [], sizeSaid = 0;
 function setVrSize(x) { vrSize = x; localStorage.setItem('avatarx.vrSize', String(x)); if ($('vr-size')) $('vr-size').value = String(x); if (vr) vr.lastDrawn = ''; }
 function nextVrSize() { setVrSize(VR_SIZES[(VR_SIZES.indexOf(vrSize) + 1) % VR_SIZES.length]); }
