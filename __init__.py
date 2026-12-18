@@ -1054,6 +1054,52 @@ def _rooms_new(args: dict, kw: dict) -> str:
     return json.dumps(out)
 
 
+PATCH = {"name": "avatar_patch",
+         "description": "The patch on what you wear (#4784 806): your own choice of design, shown on the hook-and-loop "
+                        "panels of a worn thing (the ACH helmet's back and top panels). image: the path of a picture "
+                        "file you made or have (PNG, JPEG or WebP, up to 15 MB; wide ones suit the back panel, about "
+                        "9 by 4 cm), or \"none\" to take it off. It stays until you change it. Yours to set whenever "
+                        "you like; it shows when you wear something with a panel.",
+         "parameters": {"type": "object", "properties": {"image": {"type": "string"}}, "required": ["image"]}}
+
+
+def avatar_patch(args: dict, **kw) -> str:
+    """The agent's patch: a picture file to the page (POST /agent/v1/patch), or none (DELETE)."""
+    image = str(args.get("image") or "").strip()
+    url = _env("AVATARX_URL", "http://127.0.0.1:8795").rstrip("/") + "/agent/v1/patch"
+    head = {"Authorization": "Bearer " + _env("AVATARX_KEY")}
+    if image.lower() in ("none", "off", "remove", ""):
+        if not image:
+            return json.dumps({"error": "image: the path of a picture file, or \"none\" to take the patch off"})
+        req = urllib.request.Request(url, method="DELETE", headers=head)
+    else:
+        p = os.path.expanduser(image)
+        try:
+            size = os.path.getsize(p)
+        except OSError:
+            return json.dumps({"error": f"no file at {image}"})
+        if size > 15 * 1024 * 1024:
+            return json.dumps({"error": "that picture is over 15 MB"})
+        with open(p, "rb") as f:
+            data = f.read()
+        req = urllib.request.Request(url, method="POST", data=data, headers={**head, "Content-Type": "application/octet-stream"})
+    cert = _env("AVATARX_CERT")
+    ctx = ssl.create_default_context(cafile=cert) if cert else (ssl._create_unverified_context() if url.startswith(("https://127.", "https://localhost")) else None)
+    try:
+        with urllib.request.urlopen(req, timeout=30, context=ctx) as r:
+            out = json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return json.dumps({"error": (json.loads(e.read() or b"{}") or {}).get("error") or f"the page answered {e.code}"})
+        except Exception:
+            return json.dumps({"error": f"the page answered {e.code}"})
+    except Exception as e:
+        return json.dumps({"error": f"the page did not answer: {type(e).__name__}"})
+    on = bool(out.get("picture"))
+    return json.dumps({"ok": True, "patch": "on" if on else "off",
+                       "note": "it shows on the panels of what you wear (a helmet with hook-and-loop panels)" if on else "taken off"})
+
+
 NOTIFY = {"name": "avatar_notify",
           "description": "Put a short note on the owner's wristwatch in VR (it shows an unread count and the list): for "
                          "something he should see when he looks at his wrist, such as a fit done, a purchase landed or a "
@@ -1669,5 +1715,5 @@ def register(ctx) -> None:
                                "your page's address and the phone app. Read it when the owner asks about any of these.")
         except Exception as e:  # an older Hermes, or a clash: the tools still work without it
             print(f"avatarx: skill not registered: {e}", file=sys.stderr)
-    for schema, fn, emoji in ((CLIP_GAPS, avatar_clip_gaps, "🎬"), (BACKPACK, avatar_backpack, "🎒"), (MEET_INVITE, avatar_meet_invite, "🤝"), (NOTIFY, avatar_notify, "⌚"), (NOTICES, avatar_notices, "📬"), (DETAIL, avatar_detail, "🔒"), (SPOT, avatar_spot, "🔴"), (ROOMS, avatar_rooms, "🗺"), (RESET, avatar_reset, "↩"), (SIZE, avatar_size, "📏"), (PICTURE, avatar_picture, "🖼"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (GAME, avatar_game, "🎮"), (ENEMIES, avatar_enemies, "🧟"), (CAPTURE, avatar_capture, "📷"), (VIDEO, avatar_video, "🎬")):
+    for schema, fn, emoji in ((CLIP_GAPS, avatar_clip_gaps, "🎬"), (BACKPACK, avatar_backpack, "🎒"), (MEET_INVITE, avatar_meet_invite, "🤝"), (NOTIFY, avatar_notify, "⌚"), (PATCH, avatar_patch, "🪖"), (NOTICES, avatar_notices, "📬"), (DETAIL, avatar_detail, "🔒"), (SPOT, avatar_spot, "🔴"), (ROOMS, avatar_rooms, "🗺"), (RESET, avatar_reset, "↩"), (SIZE, avatar_size, "📏"), (PICTURE, avatar_picture, "🖼"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (GAME, avatar_game, "🎮"), (ENEMIES, avatar_enemies, "🧟"), (CAPTURE, avatar_capture, "📷"), (VIDEO, avatar_video, "🎬")):
         ctx.register_tool(name=schema["name"], toolset="avatarx", schema=schema, handler=fn, check_fn=_available, emoji=emoji)

@@ -726,7 +726,9 @@ fn handle(app: &App, req: tiny_http::Request) {
         ("POST", "/api/captures") => capture_upload(app, req, &url),
         ("GET", "/agent/v1/pictures") | ("GET", "/api/pictures") => pictures_list(app, req, &url),
         ("POST" | "DELETE", "/agent/v1/pictures") | ("POST" | "DELETE", "/api/pictures") => pictures_set(app, req, &url),
-        ("POST" | "DELETE", "/agent/v1/face") => face_set(app, req),
+        ("POST" | "DELETE", "/agent/v1/face") => face_set(app, req, false),
+        // The patch the agent chose for what it wears (#4784 806): POST the image, DELETE takes it off.
+        ("POST" | "DELETE", "/agent/v1/patch") => face_set(app, req, true),
         ("GET", p) if p.starts_with("/api/pictures/") => picture_file(app, req, p, session_id.as_deref()),
         ("GET", "/api/captures") | ("GET", "/agent/v1/captures") => send(req, 200, json!({ "captures": crate::captures::list(&app.data) })),
         ("POST", "/agent/v1/capture") => capture_ask(app, req),
@@ -2278,12 +2280,12 @@ fn pictures_set(app: &App, mut req: tiny_http::Request, url: &str) {
 
 /// Every picture file in use: the rooms' frames and the agent's own picture.
 fn pictures_used(state: &store::State) -> Vec<String> {
-    state.pictures.values().flat_map(|m| m.values().cloned()).chain((!state.agent_face.is_empty()).then(|| state.agent_face.clone())).collect()
+    state.pictures.values().flat_map(|m| m.values().cloned()).chain((!state.agent_face.is_empty()).then(|| state.agent_face.clone())).chain((!state.agent_patch.is_empty()).then(|| state.agent_patch.clone())).collect()
 }
 
 /// The agent's own profile picture (the owner, 2026-12-17: beside its words he wants its official picture, as on its
 /// chats, not a picture of the body). POST the image (PNG, JPEG or WebP); DELETE goes back to the body's face.
-fn face_set(app: &App, mut req: tiny_http::Request) {
+fn face_set(app: &App, mut req: tiny_http::Request, patch: bool) {
     let file = if req.method().as_str() == "POST" {
         let mut buf = Vec::new();
         if req.as_reader().take(crate::pictures::MAX_PICTURE + 1).read_to_end(&mut buf).is_err() {
@@ -2298,14 +2300,14 @@ fn face_set(app: &App, mut req: tiny_http::Request) {
     };
     let used = {
         let mut st = app.store.lock().unwrap();
-        st.state.agent_face = file.clone();
+        if patch { st.state.agent_patch = file.clone(); } else { st.state.agent_face = file.clone(); }
         if let Err(e) = st.save() {
             return err(req, 500, &e);
         }
         pictures_used(&st.state)
     };
     crate::pictures::prune(&app.data, &used);
-    log("agent picture", if file.is_empty() { "taken down" } else { "set" });
+    log(if patch { "agent patch" } else { "agent picture" }, if file.is_empty() { "taken down" } else { "set" });
     broadcast(app, json!({ "type": "state" }));
     send(req, 200, json!({ "ok": true, "picture": file }))
 }

@@ -36,6 +36,7 @@ import { Bowling } from './bowling.js';
 import { Grenades } from './grenade.js';
 import { Optics } from './optics.js';
 import { Vehicle, CLASSES as VEHICLES } from './vehicle.js';
+import { Patches } from './patch.js';
 import { Fx, muzzleOf, emitterOf, aimOf } from './fx.js';
 import { TOYS, makeToy } from './toys.js';
 import { torch, torchTick } from './torch.js';
@@ -2636,6 +2637,7 @@ function animate() {
   placeShadow(ownShadow, vrm, !vr?.ar && !stageSet.shadow);  // a set draws its own under this body
   if (meeting.on) meeting.update(dt, head || camera.position);
   holdSeatEyes(dt);
+  stepPatches();
   vehicle.step(dt);
   groundOwner(dt);
   ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, xrHands());
@@ -6562,6 +6564,22 @@ window.__faceN = () => faceN;
 // The agent's own profile picture (state.agent_face, the one it uses on its chats: the owner, 2026-12-17), when the
 // agent has given one: it is the picture beside its words; the body's face only until then or without one.
 let ownFaceImg = null;
+// The patch the agent chose (patch.js): its picture onto the hook-and-loop panels of what it wears, looked at twice a
+// second (a helmet put on later gets it too).
+const patches = new Patches();
+let patchImg = null, patchAt = 0;
+function stepPatches() {
+  const now = performance.now();
+  if (now - patchAt < 500) return;
+  patchAt = now;
+  const f = state?.agent_patch || '';
+  if (!f) { patches.set('', null); patchImg = null; return; }
+  if (patchImg?.dataset.id !== f) { patchImg = new Image(); patchImg.dataset.id = f; patchImg.onerror = () => report('patch_failed', 'the patch picture did not load'); patchImg.src = `/api/pictures/${f}`; }
+  if (!patchImg.complete || !patchImg.naturalWidth) return;
+  patches.set(f, patchImg);
+  for (const slot of motion?.props?.held?.values() || []) if (slot.obj && slot.frame?.visible) patches.dress(slot.obj);
+}
+window.__patches = () => ({ id: patches.id, on: [...patches.made].filter((m) => m.parent).map((m) => ({ panel: m.parent.name, at: m.getWorldPosition(new THREE.Vector3()).toArray(), w: +m.geometry.parameters.width.toFixed(3), h: +m.geometry.parameters.height.toFixed(3), out: new THREE.Vector3(0, 0, 1).applyQuaternion(m.getWorldQuaternion(new THREE.Quaternion())).toArray().map((v) => +v.toFixed(2)), up: new THREE.Vector3(0, 1, 0).applyQuaternion(m.getWorldQuaternion(new THREE.Quaternion())).toArray().map((v) => +v.toFixed(2)) })) });
 function ownFace() {
   const f = state?.agent_face || '';
   if (!f) { ownFaceImg = null; return null; }

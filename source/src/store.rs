@@ -134,6 +134,10 @@ pub struct State {
     /// beside its words on the page. Empty: a picture of the body's face is used.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub agent_face: String,
+    /// The patch the agent chose for what it wears (#4784 806), a file of src/pictures.rs: drawn on the hook-and-loop
+    /// panels of a worn thing (a helmet's). Empty: none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_patch: String,
     /// Pictures put in a room's frames (src/pictures.rs): room id → frame node → picture file (sha256.ext).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pictures: BTreeMap<String, BTreeMap<String, String>>,
@@ -183,6 +187,7 @@ impl Default for State {
             puppet: BTreeMap::new(),
             pictures: BTreeMap::new(),
             agent_face: String::new(),
+            agent_patch: String::new(),
             worn: vec![],
             held: vec![],
             backpack: vec![],
