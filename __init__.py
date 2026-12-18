@@ -12,6 +12,7 @@ import os
 import re
 import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -1602,8 +1603,48 @@ CLIP_GAPS = {
     "parameters": {"type": "object", "properties": {"prop": {"type": "string", "description": "A prop name; default: everything worn"}}},
 }
 
+def _face_file() -> str:
+    return os.path.join(os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes"), "assets", "avatar.png")
+
+
+def face_send(sent: dict) -> str:
+    """The agent's own profile picture (<HERMES_HOME>/assets/avatar.png, the one on its chats) to the page, which shows
+    it beside the agent's words. Sent when the file is new or has changed; `sent` holds what went last."""
+    p = _face_file()
+    try:
+        st = os.stat(p)
+    except OSError:
+        return "none"
+    mark = (st.st_mtime_ns, st.st_size)
+    if sent.get("mark") == mark:
+        return "same"
+    with open(p, "rb") as f:
+        data = f.read()
+    url = _env("AVATARX_URL", "http://127.0.0.1:8795").rstrip("/") + "/agent/v1/face"
+    req = urllib.request.Request(url, method="POST", data=data, headers={"Authorization": "Bearer " + _env("AVATARX_KEY"), "Content-Type": "application/octet-stream"})
+    cert = _env("AVATARX_CERT")
+    ctx = ssl.create_default_context(cafile=cert) if cert else (ssl._create_unverified_context() if url.startswith(("https://127.", "https://localhost")) else None)
+    with urllib.request.urlopen(req, timeout=30, context=ctx) as r:
+        r.read()
+    sent["mark"] = mark
+    return "sent"
+
+
+def _face_loop() -> None:
+    sent: dict = {}
+    time.sleep(45)
+    while True:
+        try:
+            face_send(sent)
+        except (OSError, ValueError):
+            pass  # the page is not up yet, or an older page: tried again
+        time.sleep(300)
+
+
 def register(ctx) -> None:
     _prune_videos()
+    if "gateway" in sys.argv:
+        threading.Thread(target=_face_loop, daemon=True, name="avatarx-face").start()
     from . import cli as _cli
     if hasattr(ctx, "register_cli_command"):
         ctx.register_cli_command(name="avatarx", help="Set up and check the agent's 3D page (AvatarX)",

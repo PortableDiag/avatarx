@@ -586,7 +586,8 @@ export class VR {
       if (y < 16) break;
       if (pic) {
         g.save(); g.beginPath(); g.arc(24 + 28, y + 28, 28, 0, Math.PI * 2); g.clip();
-        try { g.drawImage(face, 24, y, 56, 56); } catch { /* not drawable */ }
+        // Its middle square (an own picture may be any shape).
+        try { const fw = face.naturalWidth || face.width, fh = face.naturalHeight || face.height, q = Math.min(fw, fh); g.drawImage(face, (fw - q) / 2, (fh - q) / 2, q, q, 24, y, 56, 56); } catch { /* not drawable */ }
         g.restore();
         g.strokeStyle = '#22D3EE'; g.lineWidth = 2; g.beginPath(); g.arc(24 + 28, y + 28, 28, 0, Math.PI * 2); g.stroke();
       }

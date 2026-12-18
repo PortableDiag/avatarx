@@ -726,6 +726,7 @@ fn handle(app: &App, req: tiny_http::Request) {
         ("POST", "/api/captures") => capture_upload(app, req, &url),
         ("GET", "/agent/v1/pictures") | ("GET", "/api/pictures") => pictures_list(app, req, &url),
         ("POST" | "DELETE", "/agent/v1/pictures") | ("POST" | "DELETE", "/api/pictures") => pictures_set(app, req, &url),
+        ("POST" | "DELETE", "/agent/v1/face") => face_set(app, req),
         ("GET", p) if p.starts_with("/api/pictures/") => picture_file(app, req, p, session_id.as_deref()),
         ("GET", "/api/captures") | ("GET", "/agent/v1/captures") => send(req, 200, json!({ "captures": crate::captures::list(&app.data) })),
         ("POST", "/agent/v1/capture") => capture_ask(app, req),
@@ -2249,12 +2250,46 @@ fn pictures_set(app: &App, mut req: tiny_http::Request, url: &str) {
         if let Err(e) = st.save() {
             return err(req, 500, &e);
         }
-        st.state.pictures.values().flat_map(|m| m.values().cloned()).collect::<Vec<_>>()
+        pictures_used(&st.state)
     };
     crate::pictures::prune(&app.data, &used);
     log(if file.is_some() { "picture put up" } else { "picture taken down" }, &format!("{room} {}", nodes.join(",")));
     broadcast(app, json!({ "type": "state" }));
     send(req, 200, json!({ "ok": true, "room": room, "frames": nodes, "picture": file }))
+}
+
+/// Every picture file in use: the rooms' frames and the agent's own picture.
+fn pictures_used(state: &store::State) -> Vec<String> {
+    state.pictures.values().flat_map(|m| m.values().cloned()).chain((!state.agent_face.is_empty()).then(|| state.agent_face.clone())).collect()
+}
+
+/// The agent's own profile picture (the owner, 2026-12-17: beside its words he wants its official picture, as on its
+/// chats, not a picture of the body). POST the image (PNG, JPEG or WebP); DELETE goes back to the body's face.
+fn face_set(app: &App, mut req: tiny_http::Request) {
+    let file = if req.method().as_str() == "POST" {
+        let mut buf = Vec::new();
+        if req.as_reader().take(crate::pictures::MAX_PICTURE + 1).read_to_end(&mut buf).is_err() {
+            return err(req, 400, "the picture did not arrive");
+        }
+        match crate::pictures::save(&app.data, &buf) {
+            Ok(f) => f,
+            Err(e) => return err(req, 400, &e),
+        }
+    } else {
+        String::new()
+    };
+    let used = {
+        let mut st = app.store.lock().unwrap();
+        st.state.agent_face = file.clone();
+        if let Err(e) = st.save() {
+            return err(req, 500, &e);
+        }
+        pictures_used(&st.state)
+    };
+    crate::pictures::prune(&app.data, &used);
+    log("agent picture", if file.is_empty() { "taken down" } else { "set" });
+    broadcast(app, json!({ "type": "state" }));
+    send(req, 200, json!({ "ok": true, "picture": file }))
 }
 
 /// The owner's own pages only: a video or still made for others shows the room's own paintings (the owner's selfie

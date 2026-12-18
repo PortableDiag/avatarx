@@ -130,6 +130,10 @@ pub struct State {
     /// it ({ws, token, rig, vrm_sha256, expires, id}). The page shows that avatar moving as the agent streams.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub puppet: BTreeMap<String, serde_json::Value>,
+    /// The agent's own profile picture (the one it uses on its chats), a file of src/pictures.rs (sha256.ext): shown
+    /// beside its words on the page. Empty: a picture of the body's face is used.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent_face: String,
     /// Pictures put in a room's frames (src/pictures.rs): room id → frame node → picture file (sha256.ext).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pictures: BTreeMap<String, BTreeMap<String, String>>,
@@ -178,6 +182,7 @@ impl Default for State {
             roles: BTreeMap::new(),
             puppet: BTreeMap::new(),
             pictures: BTreeMap::new(),
+            agent_face: String::new(),
             worn: vec![],
             held: vec![],
             backpack: vec![],

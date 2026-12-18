@@ -6271,7 +6271,7 @@ vr = new VR({
     const own = (state?.animations || []).filter((n) => /(^|[-_])wave([-_]|$)/.test(n) && !/-(in|out|once)$/.test(n)).sort((a, b) => a.length - b.length)[0];
     playGesture(own || 'nod');
   },
-  face: () => agentFace,
+  face: () => ownFace() || agentFace,
   lines: () => {
     // While anyone is still on the way (or did not make it), they head the panel.
     const coming = meetStatus.filter((g) => STATUS_KIND(g.status) !== 'on').map((g) => ({ role: g.status === 'failed' ? 'msg error' : 'msg note', text: `${g.agent}: ${g.status}${g.why ? ` (${g.why})` : ''}` }));
@@ -6423,6 +6423,21 @@ scene.add(ownShadow);
 let agentFace = null, faceDue = null, faceAgain = [], faceSig = null, faceSigAt = 0, faceN = 0;
 window.__faceAgain = () => { faceDue = { id: vrmId, at: performance.now() }; };
 window.__faceN = () => faceN;
+// The agent's own profile picture (state.agent_face, the one it uses on its chats: the owner, 2026-12-17), when the
+// agent has given one: it is the picture beside its words; the body's face only until then or without one.
+let ownFaceImg = null;
+function ownFace() {
+  const f = state?.agent_face || '';
+  if (!f) { ownFaceImg = null; return null; }
+  if (ownFaceImg?.dataset.id !== f) {
+    ownFaceImg = new Image(); ownFaceImg.dataset.id = f; ownFaceImg.dataset.n = '0';
+    ownFaceImg.onload = () => { ownFaceImg.dataset.n = '1'; };
+    ownFaceImg.onerror = () => report('face_failed', 'the agent picture did not load');
+    ownFaceImg.src = `/api/pictures/${f}`;
+  }
+  return ownFaceImg.complete && ownFaceImg.naturalWidth ? ownFaceImg : null;
+}
+window.__ownFace = () => { const f = ownFace(); return f ? { id: f.dataset.id, w: f.naturalWidth, h: f.naturalHeight } : null; };
 let viewerEyes = 0, sizedRest = null, eyeSamples = [], sizeSaid = 0;
 function setVrSize(x) { vrSize = x; localStorage.setItem('avatarx.vrSize', String(x)); if ($('vr-size')) $('vr-size').value = String(x); if (vr) vr.lastDrawn = ''; }
 function nextVrSize() { setVrSize(VR_SIZES[(VR_SIZES.indexOf(vrSize) + 1) % VR_SIZES.length]); }
