@@ -867,6 +867,22 @@ function npcMapSpawnsOn() { try { return localStorage.getItem(npcMapKey()) !== '
 function npcMapSpawns() { return (stageSet.doc?.spawns || []).filter((s) => !s.tags || s.tags.includes('enemy')); }
 // Every spawn point in use, as the room's own {position} (his first, then the map's when on).
 function npcSpawnPoints() { return [...npcOwnSpawns().map((p) => ({ position: p, own: true })), ...(npcMapSpawnsOn() ? npcMapSpawns() : [])]; }
+function npcSpawnNear(p, said, why) {
+  if (!said || !why?.at || !stageSet.world) return [p, said];
+  const w = stageSet.world; w.updateMatrixWorld(true);
+  const r = Math.min(150, Math.max(15, (why.far || 0) * 0.35));
+  let best = null;
+  for (const sp of npcMapSpawns()) {
+    if (!Array.isArray(sp.position)) continue;
+    const at = w.localToWorld(new THREE.Vector3(...sp.position)), d = at.distanceTo(why.at);
+    if (d <= r && (!best || d < best.d)) best = { at, d, id: sp.id || '' };
+  }
+  if (!best) return [p, said];
+  vrNote('npc', `${said}: the room's spawn point ${best.id} ${best.d.toFixed(1)} m from it, at ${best.at.toArray().map((n) => n.toFixed(1)).join(', ')}`);
+  return [best.at, ''];
+}
+window.__setSpawns = (a) => { if (stageSet.doc) stageSet.doc.spawns = a; return npcMapSpawns().length; };
+window.__npcSpawnNear = (at, far, said) => { const [p, s2] = npcSpawnNear(null, said, { at: new THREE.Vector3(...at), far }); return { at: p ? p.toArray().map((n) => +n.toFixed(2)) : null, said: s2 }; };
 function npcSpawnAtWorld(id, atW) {
   const w = stageSet.world || npcHome; w.updateMatrixWorld(true);
   const at = w.worldToLocal(atW.clone()), me = w.worldToLocal(npcHead());
@@ -881,8 +897,11 @@ function npcSpawnAtWorld(id, atW) {
 function npcPick(why, then) {
   if (!vr || !renderer.xr.isPresenting) { then(null); return; }
   vr.pickFar = true;   // anywhere on the map you can point at, any floor of a building
-  vr.picking = (p, said) => {
+  vr.picking = (p0, said0, why) => {
     vr.pickHint = null; vr.pickFar = false;
+    // Where he pointed is no place itself (a steep side, water): the room's own spawn point nearest it, when one
+    // is near (#3910 9431: "pointing at the island picks an island spawn"), before any ground found by looking.
+    const [p, said] = npcSpawnNear(p0, said0, why);
     // Refused with its reason (#4784 810): water, or a steep side with no level ground near it.
     if (!p && said) { vrNote('npc', `${said}: nothing spawned`); watchNotice('alert', `${said[0].toUpperCase()}${said.slice(1)}. Nothing spawned, try again`); openMenu(npcMenu, 'Enemies'); return; }
     // No floor where he pointed: nothing comes (it came anyway, in front of him at his own height: off a ledge, in

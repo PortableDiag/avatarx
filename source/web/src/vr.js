@@ -137,6 +137,7 @@ export function standAt(room, ray, why) {
   const i = hits.findIndex(standable);
   if (i < 0) { if (why) why.note = 'nothing solid that way'; return null; }
   const first = hits[i], nm = first.object.name || first.object.parent?.name || first.object.type;
+  if (why) { why.at = first.point.clone(); why.far = first.distance; }
   if (watery(first.object)) { if (why) why.note = `water there (${nm} at ${first.distance.toFixed(0)} m): no place to stand`; return null; }
   const dir = ray.ray.direction;
   if (upOf(first, dir) > 0.5) return first;
@@ -403,7 +404,7 @@ export class VR {
       this.picking = null; this.lastDrawn = '';
       const xyz = (v) => v.toArray().map((n) => n.toFixed(1)).join(', ');
       this.onNote?.('pick_ring', hit ? `picked ${hit.distance.toFixed(1)} m off on ${hit.object.name || hit.object.parent?.name || hit.object.type} at ${xyz(hit.point)}${why.note ? ` (${why.note})` : ''}` : `picked: no place${why.note ? ` (${why.note})` : ''}`);
-      cb(hit ? hit.point.clone() : null, why.note || '');
+      cb(hit ? hit.point.clone() : null, why.note || '', why);
       return;
     }
     // Move stays on until he turns it off on the watch: point and go, as often as he likes.
