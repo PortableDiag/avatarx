@@ -882,11 +882,19 @@ const miniOn = () => { try { return localStorage.getItem('avatarx.holo') === '1'
 function miniTick(dt) {
   const on = !!vr && renderer.xr.isPresenting && !HOLO && miniOn() && !!vrm?.scene && !!vr.wristAnchor && !(vr.wpanel.visible && !vr.pinned);
   if (!on) { if (mini) mini.root.visible = false; return; }
-  let n = 0; vrm.scene.traverse(() => n++);
+  // Not the look-at proxy a clip puts in the scene (three-vrm-animation's VRMLookAtQuaternionProxy): a copy of it has
+  // no body to turn the eyes of and throws when its turn is set, on every frame (the owner, 2026-12-17: "I hit the
+  // Holo button on the watch and everything crashed", black after a reload too, Holo being kept on). It is taken out
+  // of the scene while the copy is made, and never counted.
+  const proxy = (o) => o.type === 'VRMLookAtQuaternionProxy' || 'vrmLookAt' in o;
+  let n = 0; vrm.scene.traverse((o) => { if (!proxy(o)) n++; });
   if (!mini || mini.src !== vrm.scene || mini.n !== n) {
     mini?.root.removeFromParent();
-    const copy = cloneSkinned(vrm.scene), root = new THREE.Group(), a = [], b = [];
-    vrm.scene.traverse((o) => a.push(o)); copy.traverse((o) => b.push(o));
+    const out = []; vrm.scene.traverse((o) => { if (proxy(o) && o.parent) out.push([o, o.parent]); });
+    for (const [o] of out) o.removeFromParent();
+    let copy; const root = new THREE.Group(), a = [], b = [];
+    try { copy = cloneSkinned(vrm.scene); vrm.scene.traverse((o) => a.push(o)); } finally { for (const [o, par] of out) par.add(o); }
+    copy.traverse((o) => b.push(o));
     copy.position.set(0, 0, 0); copy.quaternion.identity(); copy.scale.setScalar(1);
     for (let i = 0; i < b.length; i++) {
       const o = b[i]; o.userData = { ...o.userData, ui: true }; o.raycast = () => {}; o.frustumCulled = false; o.castShadow = false;
@@ -903,6 +911,8 @@ function miniTick(dt) {
   mini.turn += dt * 0.7;
   mini.root.visible = true; mini.root.position.copy(at); mini.root.rotation.y = mini.turn; mini.root.scale.setScalar(0.13 / tall);
 }
+// Tests: a clip made for this body (a VRM animation puts its look-at proxy in the scene), and how many proxies it has.
+window.__boneClip = (n) => motion.boneClip(n).then(() => { let k = 0; vrm.scene.traverse((o) => { if (o.type === 'VRMLookAtQuaternionProxy') k++; }); return k; });
 window.__mini = () => (mini ? { shown: mini.root.visible, at: mini.root.position.toArray().map((v) => +v.toFixed(3)), scale: +mini.root.scale.x.toFixed(4), turn: +mini.turn.toFixed(2), nodes: mini.pairs.length,
   tall_m: +(mini.root.scale.x * ((sizedRest?.v === vrm && sizedRest.h) || 1.5)).toFixed(3), head_up_m: +((mini.pairs.find(([x]) => /head/i.test(x.name))?.[1].getWorldPosition(new THREE.Vector3()).y ?? 0) - mini.root.position.y).toFixed(3) } : { shown: false });
 function npcMarksTick() {
@@ -4176,7 +4186,13 @@ function stepWatch(dt) {
   npcMarksTick();
   placedTick();
   radarTick(dt || 0);
-  miniTick(dt || 0);
+  // A fault in the small copy turns it off and says so: it never stops the frame (and so the whole picture) again.
+  try { miniTick(dt || 0); } catch (e) {
+    try { localStorage.setItem('avatarx.holo', '0'); } catch { /* private mode */ }
+    mini?.root.removeFromParent(); mini = null;
+    report('holo_failed', `the small agent over the watch was turned off: ${e.message}`);
+    watchNotice('alert', 'Holo had a fault and was turned off. It has been reported.');
+  }
   if (!renderer.xr.isPresenting) { watch.hide(); if (vr?.wpanel) vr.wpanel.visible = false; return; }
   // The gauntlet's metal shows a studio's light (the rooms have no reflections of their own: bare metal reads black).
   for (const part of [watch.root, watch.gauntlet, watch.device, watch.partner]) {

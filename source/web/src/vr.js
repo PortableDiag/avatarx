@@ -185,6 +185,17 @@ export class VR {
     bar.userData.ui = true;
     this.panel.add(bar);
     this.handle = bar;
+    // A tack of its own at this menu's top right corner (#4784 779: "the pin icon and functionality that is on the
+    // watch should also be on the main UI, the one that floats around with the handlebar ... that way I can pin it as
+    // well, separately"): on, this menu stays where it is in the room, whatever the watch's menu and its tack do.
+    const ptack = document.createElement('canvas'); ptack.width = ptack.height = 128;
+    this.panelPinTex = new THREE.CanvasTexture(ptack); this.panelPinTex.colorSpace = THREE.SRGBColorSpace;
+    this.panelPinBtn = new THREE.Mesh(new THREE.PlaneGeometry(0.06, 0.06), new THREE.MeshBasicMaterial({ map: this.panelPinTex, transparent: true, side: THREE.DoubleSide, depthTest: false }));
+    this.panelPinBtn.position.set(PANEL_W / 2 - 0.03, PANEL_H / 2 + 0.038, 0.005);
+    this.panelPinBtn.renderOrder = 7; this.panelPinBtn.userData.ui = true;
+    this.panel.add(this.panelPinBtn);
+    this.panelPin = null; this.panelPinKey = { label: 'pin', fn: () => this.togglePanelPin() };
+    this.drawTack(this.panelPinTex, false, false);
     this.world.add(this.panel);
     // The watch's HUD (the owner, 2026-12-06): a panel of its own, apart from the room's menu, pinned over the watch.
     const wc = document.createElement('canvas');
@@ -447,6 +458,7 @@ export class VR {
       if (!own) return this.watchButton;
     }
     if (this.panelHidden) return null;
+    if (this.raycaster.intersectObject(this.panelPinBtn, false).length) return this.panelPinKey;
     const h = this.raycaster.intersectObject(this.panel)[0];
     if (!h?.uv) return null;
     const x = h.uv.x * PX, y = (1 - h.uv.y) * PY;
@@ -464,7 +476,7 @@ export class VR {
       if (f) { const d = at.sub(f.base); held.offset = [d.dot(f.right), d.y, d.dot(f.flat)]; }
       return;
     }
-    if (this.panelHeld?.con === con) { this.panelHeld.home.attach(this.panel); this.panelHeld = null; this.panelMoved = true; this.keepPanelDist(); return; }
+    if (this.panelHeld?.con === con) { this.panelHeld.home.attach(this.panel); this.panelHeld = null; this.panelMoved = true; if (this.panelPin) this.setPanelPin(); else this.keepPanelDist(); return; }
     this.onRelease?.(i, this.gripOf(i));
   }
 
@@ -869,7 +881,11 @@ export class VR {
   }
   // The tack: grey with the menu over the watch, lit and upright with it pinned in the room.
   drawPin(hover = false) {
-    const c = this.pinTex.image, g = c.getContext('2d'), on = !!this.pinned, col = this.wristColor || '#7fe3ff';
+    this.drawTack(this.pinTex, !!this.pinned, hover);
+    this.pinDrawn = `${!!this.pinned}${hover}${this.wristColor || '#7fe3ff'}`;
+  }
+  drawTack(tex, on, hover) {
+    const c = tex.image, g = c.getContext('2d'), col = this.wristColor || '#7fe3ff';
     g.clearRect(0, 0, 128, 128);
     g.fillStyle = on ? col : 'rgba(8,10,16,0.85)'; g.strokeStyle = hover ? '#ffffff' : col; g.lineWidth = hover ? 8 : 5;
     g.beginPath(); g.arc(64, 64, 56, 0, Math.PI * 2); g.fill(); g.stroke();
@@ -880,7 +896,19 @@ export class VR {
     g.beginPath(); g.roundRect(-26, -2, 52, 9, 4); g.fill();                                      // the collar
     g.beginPath(); g.moveTo(0, 7); g.lineTo(0, 40); g.stroke();                                   // the needle
     g.restore();
-    this.pinTex.needsUpdate = true; this.pinDrawn = `${on}${hover}${col}`;
+    tex.needsUpdate = true;
+  }
+  // The floating menu's own tack. Pinned: where the menu is now, in the room's own frame, until he pulls the tack
+  // again or changes room; he can still take it by its handle and set it down somewhere else, where it stays.
+  togglePanelPin() {
+    if (this.panelPin) { this.panelPin = null; this.panelForce = true; this.panelGo = null; } else this.setPanelPin();   // unpinned: it comes to him at once
+    this.onNote?.('menu', this.panelPin ? 'menu pinned where it is' : 'menu unpinned: it follows you again');
+  }
+  setPanelPin() {
+    const room = this.around?.() || this.scene; room.updateMatrixWorld(true); this.panel.updateMatrixWorld(true);
+    this.panelGo = null;
+    this.panelPin = { room, at: room.worldToLocal(this.panel.getWorldPosition(new THREE.Vector3())),
+      turn: room.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(this.panel.getWorldQuaternion(new THREE.Quaternion())) };
   }
   // Pinned: where the menu is now, kept in the room's own frame (the room moves round the agent as it walks: the menu
   // stays on its wall). Unpinned: over the watch again on the next frame.
@@ -1099,7 +1127,19 @@ export class VR {
   }
 
   followPanel(dt) {
+    const pk = `${!!this.panelPin}${this.hover === this.panelPinKey}${this.wristColor || '#7fe3ff'}`;
+    if (this.panelPinDrawn !== pk) { this.drawTack(this.panelPinTex, !!this.panelPin, this.hover === this.panelPinKey); this.panelPinDrawn = pk; }
     if (this.panelHeld) return;  // in your hand
+    if (this.panelPin) {
+      // Another room: the pin is let go. Else where it was pinned in the room (which moves round the agent as it walks).
+      const pr = this.panelPin.room;
+      if ((this.around?.() || this.scene) !== pr) { this.panelPin = null; return; }
+      pr.updateMatrixWorld(true); this.panel.parent.updateMatrixWorld(true);
+      this.panel.position.copy(this.panel.parent.worldToLocal(pr.localToWorld(this.panelPin.at.clone())));
+      this.panel.quaternion.copy(this.panel.parent.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(pr.getWorldQuaternion(new THREE.Quaternion())).multiply(this.panelPin.turn));
+      this.panel.updateMatrixWorld(true);
+      return;
+    }
     const cam = this.renderer.xr.getCamera();
     const eye = new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld);
     const at = this.panel.getWorldPosition(new THREE.Vector3());

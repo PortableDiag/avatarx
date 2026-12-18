@@ -27,7 +27,17 @@ const TAKE_EVERY_S: u64 = 60;
 const REPORTS_MAX: usize = 5;
 /// A report's body: its picture as base64 JPEG, and a little text.
 pub const REPORT_BODY_MAX: u64 = 4 * 1024 * 1024;
-const CONTEXT_MAX: usize = 16 * 1024;
+/// The store takes 16 KB of context, measured its own way. A report with 40 long fault lines, 16 KB as written here,
+/// came back "context too long" (the owner, 2026-12-17): kept to 12 KB, counted as the widest way to write it (a
+/// space after every comma and colon, each non-ASCII character as an escape).
+const CONTEXT_MAX: usize = 12 * 1024;
+
+/// How long a context is at its widest: its JSON with a space after each separator and \uXXXX for what is not ASCII.
+fn wide_len(c: &serde_json::Map<String, Value>) -> usize {
+    let items = c.len() + c.get("log").and_then(|l| l.as_array()).map(|l| l.len()).unwrap_or(0);
+    let text = Value::Object(c.clone()).to_string();
+    text.len() + 2 * items + 5 * text.chars().filter(|ch| !ch.is_ascii()).count()
+}
 /// The agent's store plugin asks for reports every few seconds; silent this long, there is none to carry one.
 const CARRIER_S: u64 = 45;
 
@@ -162,10 +172,23 @@ impl Diag {
         c.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
         c.insert("device".into(), json!(device));
         // The page's last lines, newest last; older ones go first if the whole would pass the store's 16 KB.
-        let mut log: Vec<&String> = self.log.iter().collect();
+        // A line said many times over (a fault on every frame) is one line with its count, so the lines before it stay.
+        let mut log: Vec<String> = vec![];
+        let mut times = 0;
+        for l in self.log.iter() {
+            if log.last().map(|p: &String| p.strip_suffix(&format!(" (x{times})")).unwrap_or(p) == l).unwrap_or(false) {
+                let p = log.pop().unwrap();
+                let plain = p.strip_suffix(&format!(" (x{times})")).unwrap_or(&p).to_string();
+                times += 1;
+                log.push(format!("{plain} (x{times})"));
+            } else {
+                times = 1;
+                log.push(l.clone());
+            }
+        }
         loop {
             c.insert("log".into(), json!(log));
-            if Value::Object(c.clone()).to_string().len() <= CONTEXT_MAX || log.is_empty() {
+            if wide_len(&c) <= CONTEXT_MAX || log.is_empty() {
                 break;
             }
             log.remove(0);
@@ -283,8 +306,26 @@ mod tests {
         d.reports();
         d.add_report(&json!({ "summary": "it looked wrong" })).unwrap();
         let c = &d.reports()["reports"][0]["context"];
-        assert!(c.to_string().len() <= CONTEXT_MAX);
+        assert!(wide_len(c.as_object().unwrap()) <= CONTEXT_MAX && c.to_string().len() <= CONTEXT_MAX);
         let log = c["log"].as_array().unwrap();
         assert!(!log.is_empty() && log.len() < 100 && log.last().unwrap().as_str().unwrap().starts_with("watch: 99 "));
+    }
+
+    #[test]
+    fn a_fault_said_on_every_frame_is_one_line_with_its_count() {
+        let mut d = Diag::default();
+        d.note("vr", "watch_hud", "pressed Holo");
+        for _ in 0..40 {
+            d.note("vr", "script_error", &format!("Uncaught TypeError: é {}", "y".repeat(270)));
+        }
+        d.note("vr", "holo", "game: none");
+        d.note("vr", "holo", "game: none");
+        d.reports();
+        d.add_report(&json!({ "summary": "everything went black" })).unwrap();
+        let c = &d.reports()["reports"][0]["context"];
+        let log: Vec<&str> = c["log"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+        assert_eq!(log.len(), 3, "{log:?}");
+        assert!(log[0] == "watch_hud: pressed Holo" && log[1].starts_with("script_error: Uncaught TypeError") && log[1].ends_with(" (x40)") && log[2] == "holo: game: none (x2)", "{log:?}");
+        assert!(wide_len(c.as_object().unwrap()) < 2048);
     }
 }
