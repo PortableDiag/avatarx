@@ -1123,7 +1123,7 @@ function walkTick(dt) {
 // "Come here": to a metre in front of him, facing him (VR: where his head is).
 // Beside him (side: left, right, or the nearer one): 0.8 m to his side, facing the way he faces (#4784 588).
 // Returns what happened, for the agent's answer: { ok, note }.
-function walkToOwner(side, atOnce = false) {
+function walkToOwner(side, atOnce = false, ahead = false) {
   const w = stageSet.world;
   if (!renderer.xr.isPresenting || !w) return { ok: false, note: 'he is not in VR on this page, so it does not know where he stands' };
   w.updateMatrixWorld(true);
@@ -1138,8 +1138,15 @@ function walkToOwner(side, atOnce = false) {
     to = h.clone().add(right.multiplyScalar(0.8 * k));
     face = -Math.atan2(f.x, f.y);
   } else {
-    const away = p.clone().sub(h); if (away.lengthSq() < 1e-6) away.set(0, 1);
-    to = h.clone().add(away.normalize().multiplyScalar(1.0));
+    // In front of him, the way he looks, when asked so (he took a place for himself) or when it stands on his spot
+    // (#4784 792, the owner: "I can't stand at a location facing you": sent to the mark the agent stood on, "toward
+    // the agent" had no direction, and it stepped off any way, often behind him); else the near side of him.
+    const away = p.clone().sub(h);
+    if (ahead || away.length() < 0.6) {
+      const look = lookOf(cam).transformDirection(new THREE.Matrix4().copy(w.matrixWorld).invert());
+      away.set(look.x, look.z); if (away.lengthSq() < 1e-6) away.set(0, -1);
+    }
+    to = h.clone().add(away.normalize().multiplyScalar(ahead ? 1.4 : 1.0));
     face = -Math.atan2(h.x - to.x, h.y - to.y);
   }
   if (roomUse) { roomUse = null; fillRoomUses(); window.__roomUse = null; }
@@ -1207,7 +1214,8 @@ window.__standProbe = (yaw, pitch, from) => {
 };
 // Where the menu and the side panels are, in the room's own metres (he stands still in the room while the agent walks).
 window.__panelsInRoom = () => { const w = stageSet.world; if (!w || !vr?.panel) return null; w.updateMatrixWorld(true); const f = (o) => w.worldToLocal(o.getWorldPosition(new THREE.Vector3())).toArray().map((x) => +x.toFixed(3)); return { panel: f(vr.panel), shown: !vr.panelHidden, sides: vr.sides.map((sd) => f(sd.mesh)) }; };
-window.__walkToOwner = (side, atOnce) => walkToOwner(side, atOnce);
+window.__walkToOwner = (side, atOnce, ahead) => walkToOwner(side, atOnce, ahead);
+window.__goPlace = (m) => goPlace(m);
 window.__agentPage = () => agentPage().map((x) => ({ label: x.label, on: x.on, caption: x.caption }));
 let ownerTold = null, ownerToldAt = 0, followAt = 0, followFrom = null;
 function ownerTick() {
@@ -4612,7 +4620,7 @@ function ownerPlaces() {
 function goPlace(mark) {
   if (roomUse?.mark === mark && roomUse.seat != null) useRoom('none');
   takeSeat(mark); vrNote('seat', `you: ${mark} (watch)`);
-  setTimeout(() => { if (renderer.xr.isPresenting) { const r = walkToOwner(); vrNote('walk', r.note); } }, 700);
+  setTimeout(() => { if (renderer.xr.isPresenting) { const r = walkToOwner(null, false, true); vrNote('walk', r.note); } }, 700);
 }
 function placesPage() {
   return ownerPlaces().map((p) => ({ label: p.label, on: ownerSeat === p.mark, fn: () => goPlace(p.mark) }));

@@ -553,7 +553,19 @@ export class VR {
         this.rig.position.add(to.applyAxisAngle(new THREE.Vector3(0, 1, 0), -this.pivot.rotation.y));
       }
       if (src.handedness === 'right') {
-        if (Math.abs(x) > 0.6 && !this.turned) { this.rig.rotation.y -= Math.sign(x) * Math.PI / 6; this.turned = true; this.turns = (this.turns || 0) + 1; }
+        if (Math.abs(x) > 0.6 && !this.turned) {
+          // About his own head, not the middle of his real room (#4784 793, the owner: "when I try to turn, it moves
+          // me to a different location instead"): the rig turns about its origin, and he seldom stands on it, so a
+          // turn swung him a step or more aside. His head stays where it is; only the way he faces changes.
+          const par = this.rig.parent, cam = this.renderer.xr.getCamera();
+          par?.updateMatrixWorld(true); this.rig.updateMatrixWorld(true);
+          const inRig = this.rig.worldToLocal(new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld)).multiply(this.rig.scale); inRig.y = 0;
+          const before = inRig.clone().applyEuler(this.rig.rotation);
+          this.rig.rotation.y -= Math.sign(x) * Math.PI / 6;
+          const after = inRig.clone().applyEuler(this.rig.rotation);
+          this.rig.position.add(before.sub(after));
+          this.turned = true; this.turns = (this.turns || 0) + 1; this.onTurn?.();
+        }
         if (Math.abs(x) < 0.3) this.turned = false;
       }
     }
