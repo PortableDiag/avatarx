@@ -2380,6 +2380,17 @@ pub fn clip_seconds(path: &std::path::Path) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn npc_event_carries_range() {
+        let d = std::env::temp_dir().join(format!("avx-ev-{}", std::process::id())); std::fs::create_dir_all(&d).unwrap();
+        super::add_npc_event(&d, &serde_json::json!({ "kind": "kill", "by": "owner", "npc": "werewolf", "distance_m": 176.74 })).unwrap();
+        super::add_npc_event(&d, &serde_json::json!({ "kind": "hit", "by": "agent", "npc": "orc", "distance_m": -4 })).unwrap();
+        let ev = super::npc_fight(&d, 0)["events"].clone();
+        assert_eq!(ev[0]["distance_m"], 176.7);
+        assert!(ev[1]["distance_m"].is_null());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
     fn a_kill_keeps_its_distance_and_the_longest_is_found() {
         let d = std::env::temp_dir().join(format!("avx-kills-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
@@ -3543,7 +3554,9 @@ pub fn add_npc_event(dir: &std::path::Path, v: &serde_json::Value) -> Result<u64
     // as the state only, not a line of the fight.
     let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     if kind != "now" {
-        all.push(serde_json::json!({ "seq": seq, "kind": kind, "by": by, "npc": s("npc"), "weapon": s("weapon"), "hp": v["hp"].as_f64(), "n": v["n"].as_u64(), "headshot": v["headshot"].as_bool(), "at": at }));
+        // Its range on a hit or a kill (#4784 830, the owner: "kills should have range associated with them"), metres.
+        let dist = v["distance_m"].as_f64().filter(|d| d.is_finite() && *d >= 0.0 && *d <= 100_000.0).map(|d| (d * 10.0).round() / 10.0);
+        all.push(serde_json::json!({ "seq": seq, "kind": kind, "by": by, "npc": s("npc"), "weapon": s("weapon"), "hp": v["hp"].as_f64(), "n": v["n"].as_u64(), "headshot": v["headshot"].as_bool(), "distance_m": dist, "at": at }));
         let n = all.len().saturating_sub(500);
         all.drain(..n);
         std::fs::write(&p, serde_json::to_vec(&all).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;

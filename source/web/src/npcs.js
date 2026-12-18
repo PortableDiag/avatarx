@@ -77,7 +77,10 @@ export class Npcs {
       box.setFromObject(body, true);
       if (box.min.y < -0.05 || box.min.y > 0.3) body.position.y = -box.min.y;
     }
-    this.h.report?.('npc_bounds', `${id}: model ${box.min.y.toFixed(2)} to ${box.max.y.toFixed(2)} m tall ${(box.max.y - box.min.y).toFixed(2)}, feet at ${(box.min.y + body.position.y).toFixed(2)} on the ground`);
+    // Where it was put too (#4784 829: "it went under the map" provable from the log): the room's point and what is under it.
+    const g = this.h.cast?.(world.localToWorld(p.clone().setY(p.y + 60)), new THREE.Vector3(0, -1, 0), 400);
+    const gy = g ? world.worldToLocal(g.point.clone()).y : null;
+    this.h.report?.('npc_bounds', `${id}: model ${box.min.y.toFixed(2)} to ${box.max.y.toFixed(2)} m tall ${(box.max.y - box.min.y).toFixed(2)}, placed at y ${p.y.toFixed(2)} (ground there ${gy == null ? 'none' : gy.toFixed(2)}), ${def.flies ? 'flying, lowest point' : 'feet'} ${(box.min.y + body.position.y).toFixed(2)} over that`);
     // Faces +Z unless npc.json says otherwise.
     const ax = String(def.forward_axis || '+Z').toUpperCase();
     body.rotation.y = { '+Z': 0, '-Z': Math.PI, '+X': -Math.PI / 2, '-X': Math.PI / 2 }[ax] ?? 0;
@@ -181,7 +184,7 @@ export class Npcs {
     const hits = Math.max(1, num(hp[key ?? 'default'], 5));
     n.hp -= mult / hits;
     n.flash = 0.18;
-    if (n.hp > 0) this.h.hit?.({ by: this.by || 'owner', npc: n.def.id, weapon: String(weapon || ''), hp: +Math.max(0, n.hp).toFixed(2) });
+    if (n.hp > 0) this.h.hit?.({ by: this.by || 'owner', npc: n.def.id, weapon: String(weapon || ''), hp: +Math.max(0, n.hp).toFixed(2), distance_m: this.hitInfo?.distance_m });
     const w = this.h.world(), local = dir.clone().transformDirection(new THREE.Matrix4().copy(w.matrixWorld).invert()).setY(0).normalize();
     const facing = new THREE.Vector3(Math.sin(n.holder.rotation.y), 0, Math.cos(n.holder.rotation.y));
     const front = facing.dot(local) < 0;   // the shot came at its face
@@ -371,7 +374,19 @@ export class Npcs {
           out = new THREE.Vector3();
           if (H.position.y < n.baseY + 30 && this.h.clearAir(atW, new THREE.Vector3(0, 0.3 * sc, 0), [fy + tall], 0)) { H.position.y += 1.5 * dt; n.rose = true; }
         }
-        n.stuck = out.lengthSq() || n.rose ? 0 : n.stuck + dt; n.rose = false;
+        const rose = n.rose; n.stuck = out.lengthSq() || n.rose ? 0 : n.stuck + dt; n.rose = false;
+        // Its height (#4784 829, the owner in the lake room: "the shrimp drone goes under the map"): it had kept its
+        // spawn's height for good, 95 m under him by the lake, and went into a slope rising under it. Now toward his
+        // head's height (its body a little over his eyes), never nearer the ground (or water) under it than its own
+        // height over its holder allows, 3 m/s up or down.
+        const under = this.h.cast(atW.clone().add(stepW).setY(Math.max(atW.y, head.y) + 60 * sc), new THREE.Vector3(0, -1, 0), 400 * sc);
+        const floorL = under ? under.point.clone().applyMatrix4(inv).y + 0.3 : -Infinity;
+        const want = Math.max(me.y - n.flyY + 0.6, floorL);
+        n.baseY += THREE.MathUtils.clamp(want - n.baseY, -3 * dt, 3 * dt);
+        if (H.position.y < n.baseY) H.position.y = Math.min(n.baseY, H.position.y + 3 * dt);   // the floor came up: with it
+        if (under && H.position.y < floorL) H.position.y = floorL;   // never in the ground
+        // Over something it rose for: down again only where the way ahead is clear lower (above); else down to it.
+        if (H.position.y > n.baseY && !rose && out.lengthSq() && this.h.clearAir(atW, stepW.clone().multiplyScalar(6), [n.flyY - 0.5, n.flyY + 0.2], size.half)) H.position.y = Math.max(n.baseY, H.position.y - 3 * dt);
       } else {
         out = this.h.walk(atW, stepW, atW.y, size);
         n.stuck = Math.hypot(out.x, out.z) < stepW.length() * 0.3 ? n.stuck + dt : 0;

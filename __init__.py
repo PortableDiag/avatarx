@@ -1397,13 +1397,18 @@ def avatar_enemies(args: dict, **kw) -> str:
         ev = f.get("events") or []
         # The furthest kill on record, overall and per gun (AvatarX 0.4.275: each kill carries distance_m, who shot,
         # the room and both positions). An older page answers without it.
+        # And the last kills with their range (AvatarX 0.4.284, #4784 830: "kills should have range associated with
+        # them"): each row's distance_m; every hit and kill line in `recent` carries it too.
         try:
-            far = (json.loads(_call("GET", "/agent/v1/npcs/kills?after=999999999") or "{}") or {}).get("longest")
+            kr = json.loads(_call("GET", "/agent/v1/npcs/kills?after=0") or "{}") or {}
+            far = kr.get("longest")
+            last_kills = [{k: x.get(k) for k in ("seq", "npc", "by", "weapon", "distance_m", "headshot", "room") if x.get(k) is not None} for x in (kr.get("kills") or [])[-15:]]
         except Exception:
-            far = None
+            far, last_kills = None, []
         return json.dumps({"tally": f.get("tally"), "alive": f.get("live") or [], "owner_health": f.get("health"),
                            "attack": f.get("attack"), "recent": ev[-25:],
                            **({"longest_kill": far} if far else {}),
+                           **({"kills": last_kills} if last_kills else {}),
                            **({} if ev else {"note": "no fight on the page yet"})})
     if not _owner_turn(kw.get("turn_id", "")):
         return REFUSED
@@ -1431,7 +1436,7 @@ ENEMIES = {"name": "avatar_enemies",
                           "when the owner asks to spawn some, bring on a zombie, fight something, turn attack mode on or off, or for "
                           "help (\"help me\", \"shoot them\", \"cover me\", \"combat mode\"): action=fight arms you with one of your "
                           "guns and you shoot the enemies beside them, by yourself, on the page (spawn and attack_on arm you too). "
-                          "action=report tells how the fight went: shots, hits and kills for you and for them, the furthest kill on record (longest_kill: metres, by whom, with which gun, overall and per gun), the enemies "
+                          "action=report tells how the fight went: shots, hits and kills for you and for them, the furthest kill on record (longest_kill: metres, by whom, with which gun, overall and per gun), the last kills each with its range (kills[].distance_m; hit and kill lines in recent carry distance_m too: always give the range when asked, never say not recorded when it is there), the enemies "
                           "still standing, their health, the last spawns, hits, kills (use it before saying how it went); "
                           "action=list says which are on the page; action=spawn puts `count` (1-8) of `enemy` (its name, e.g. "
                           "\"zombie\", \"spider\") 6 m in front of them, coming for them; action=attack_on sends them in waves "

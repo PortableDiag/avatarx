@@ -131,6 +131,29 @@ export class Vehicle {
     this.h = h; this.g = null; this.cls = 'craft'; this.driving = false; this.speed = 0; this.vy = 0; this.in = { go: 0, steer: 0, rise: 0 };
     this.anchor = null; this.groundAt = 0; this.wantY = null; this.seatObj = null; this.mode = 'drive'; this.t = { wheels: 1, pods: 0 };
     this.depth = 0; this.clock = 0;
+    // Held (#4784 836): it stays as it is, the sticks do nothing to it, his hands are free; the left stick pushed all
+    // the way for 0.4 s takes it again. Head steering (#4784 835): off unless he turns it on, kept on this device.
+    this.hold = false; this.holdPush = 0;
+    try { this.headSteer = localStorage.getItem('avatarx.vehicle.headSteer') === '1'; } catch { this.headSteer = false; }
+  }
+
+  setHold(on) {
+    this.hold = !!on; this.holdPush = 0; this.speed = 0; this.vy = 0; this.in.go = 0; this.in.steer = 0; this.in.rise = 0;
+    this.h.note?.(`${this.c.title}: ${this.hold ? 'held where it is (hands free)' : 'his to drive again'}`);
+    return this.hold;
+  }
+  setHeadSteer(on) {
+    this.headSteer = !!on;
+    try { localStorage.setItem('avatarx.vehicle.headSteer', this.headSteer ? '1' : '0'); } catch { /* private window */ }
+    this.h.note?.(`${this.c.title}: head steering ${this.headSteer ? 'on' : 'off'}`);
+    return this.headSteer;
+  }
+  // Seat i's cushion in the world (0 front left: his; 1 front right; 2, 3 behind) and its front's yaw.
+  seatAt(i) {
+    if (!this.g) return null;
+    this.g.updateMatrixWorld(true);
+    const [x, z] = this.c.seats[i] || this.c.seats[0], e = this.g.matrixWorld.elements;
+    return { pos: this.g.localToWorld(new THREE.Vector3(x, (this.c.deck || 0) + this.c.seat, z)), fwd: new THREE.Vector3(-e[8], 0, -e[10]).normalize() };
   }
 
   get c() { return CLASSES[this.cls] || CLASSES.craft; }
@@ -202,6 +225,7 @@ export class Vehicle {
     return { ok: true, mode: m };
   }
   nextMode() {
+    if (this.hold) return null;
     if (!this.craft) return null;
     const order = this.c.modes;
     for (let k = 1; k < order.length; k++) {
@@ -277,6 +301,11 @@ export class Vehicle {
   // climbs and dives in the air and dives and comes up in the water. True while he drives.
   stick(hand, x, y) {
     if (!this.driving) return false;
+    if (this.hold) {
+      // Held: nothing reaches it but the left stick pushed all the way, kept there 0.4 s.
+      if (hand === 'left') { this.holdPush = Math.hypot(x, y) > 0.9 ? this.holdPush + (this.dtLast || 0.016) : 0; if (this.holdPush > 0.4) this.setHold(false); }
+      return true;
+    }
     if (hand === 'left') { this.in.go = Math.abs(y) > 0.15 ? -y : 0; if (Math.abs(x) > 0.25) this.in.steer = x; }
     if (hand === 'right') { if (Math.abs(x) > 0.2) this.in.steer = x; if (Math.abs(y) > 0.3) this.in.rise = -y; }
     return true;
@@ -321,12 +350,25 @@ export class Vehicle {
       if (Math.hypot(inRig.x - this.anchor.x, inRig.z - this.anchor.z) > 0.9) { this.leave('walked'); return; }
     }
     const c = this.c, mode = this.craft ? this.mode : 'drive';
+    this.dtLast = dt;
+    if (this.hold) { this.in.go = 0; this.in.steer = 0; this.in.rise = 0; this.speed = 0; }
+    // Head steering, when he has turned it on: his look off its front turns it, his look up or down climbs or dives.
+    else if (this.headSteer && cam) {
+      const e = cam.matrixWorld.elements, look = new THREE.Vector3(-e[8], -e[9], -e[10]), f = this.seatAt(0).fwd;
+      const off = Math.atan2(f.x * look.z - f.z * look.x, f.x * look.x + f.z * look.z);
+      if (Math.abs(off) > 0.25 && !this.in.steer) this.in.steer = THREE.MathUtils.clamp((Math.abs(off) - 0.25) * Math.sign(off) * 1.6, -1, 1);
+      const up = Math.asin(THREE.MathUtils.clamp(look.y, -1, 1));
+      if (mode !== 'drive' && Math.abs(up) > 0.3 && !this.in.rise) this.in.rise = THREE.MathUtils.clamp((Math.abs(up) - 0.3) * Math.sign(up) * 2, -1, 1);
+    }
     const max = mode === 'fly' ? c.fly.max : mode === 'water' ? c.water.max : c.max;
     const want = this.in.go >= 0 ? this.in.go * max : this.in.go * c.reverse;
     const rate = Math.abs(want) < Math.abs(this.speed) || Math.sign(want) !== Math.sign(this.speed) ? c.brake : c.accel * (mode === 'fly' ? 1.5 : 1);
     this.speed += THREE.MathUtils.clamp(want - this.speed, -rate * dt, rate * dt);
     if (Math.abs(this.speed) < 0.01 && !want) this.speed = 0;
-    this.g.rotation.y -= this.in.steer * c.turn * dt * (this.speed < -0.2 ? -1 : 1);
+    // The saucer on its wheels steers like a car: by how fast it goes (a slow pivot when nearly still); in the air and
+    // the water, and the cube always, it turns on the spot.
+    const grip = mode === 'drive' && this.craft ? Math.max(0.3, Math.min(1, Math.abs(this.speed) / 4)) : 1;
+    this.g.rotation.y -= this.in.steer * c.turn * grip * dt * (this.speed < -0.2 ? -1 : 1);
     if (mode === 'drive') this.drive(dt); else if (mode === 'fly') this.fly(dt); else this.swim(dt);
     this.lastSteer = this.in.steer;
     this.in.go = 0; this.in.steer = 0; this.in.rise = 0;
@@ -389,18 +431,40 @@ export class Vehicle {
       else { const p = sp.worldToLocal(to); this.g.position.x = p.x; this.g.position.z = p.z; }
     }
     if (this.wantY != null) this.g.position.y += (this.wantY - this.g.position.y) * Math.min(1, dt * 10);
+    this.unsink();
+  }
+
+  // Never in the ground (#4784 832, the owner: "the vehicle fell through the map"): solid ground just over its wheels'
+  // reach (it sank on a rise the probe missed), and it is back on top of it.
+  unsink() {
+    if (!this.craft || this.mode !== 'drive') return;
+    const sp = this.g.parent, c = this.c, w = sp.localToWorld(this.g.position.clone()), base = w.y - c.ride;
+    const hit = this.h.cast?.(w.clone().setY(base + 1.4), new THREE.Vector3(0, -1, 0), 1.45);
+    if (hit && hit.point.y > base + 0.04 && hit.normal.y > 0.6) {
+      this.g.position.y = sp.worldToLocal(w.setY(hit.point.y + c.ride)).y; this.vy = 0; this.wantY = null;
+      if (!this.unsunk || performance.now() - this.unsunk > 3000) { this.unsunk = performance.now(); this.h.note?.(`${c.title}: back up onto the ground (it had sunk ${(hit.point.y - base).toFixed(2)} m)`); }
+    }
   }
 
   fly(dt) {
     this.dt = dt;
     const sp = this.g.parent, c = this.c, F = c.fly;
-    this.vy += ((this.in.rise || 0) * F.climb - this.vy) * Math.min(1, dt * 3);
-    if (this.speed) { const { to } = this.stepTo('ray'); const p = sp.worldToLocal(to); this.g.position.x = p.x; this.g.position.z = p.z; }
+    // Its sticks only, and smooth (#4784 833, the owner: "make the flying less blocky"): what is under it is solid
+    // ground, a roof or a rock, never a tree's leaves (it hopped up and down over each pine), and when that comes up
+    // it eases up over it rather than jumping; something ahead in the air, it climbs over it, still going.
+    let climb = (this.in.rise || 0) * F.climb, blocked = false;
+    if (this.speed) {
+      const { to, ok } = this.stepTo('ray'); blocked = ok.lengthSq() < 1e-12;
+      if (!blocked) { const p = sp.worldToLocal(to); this.g.position.x = p.x; this.g.position.z = p.z; }
+    }
     const w = sp.localToWorld(this.g.position.clone());
-    const gy = this.h.ground?.(w.clone().setY(w.y + 0.5), w.y), wy = this.h.water?.(w, w.y);
-    const floor = Math.max(gy ?? -1e9, wy ?? -1e9);
+    const under = this.h.cast?.(w.clone().setY(w.y + 0.3), new THREE.Vector3(0, -1, 0), F.ceiling + 50), wy = this.h.water?.(w, w.y);
+    const gy = under ? under.point.y : null, floor = Math.max(gy ?? -1e9, wy ?? -1e9);
+    if (blocked) climb = Math.max(climb, F.climb);
+    if (floor > -1e8 && w.y < floor + F.floor) climb = Math.max(climb, Math.min(F.climb * 1.5, (floor + F.floor - w.y) * 8));
+    this.vy += (climb - this.vy) * Math.min(1, dt * 4);
     let y = w.y + this.vy * dt;
-    if (floor > -1e8) { y = Math.max(y, floor + F.floor); y = Math.min(y, floor + F.ceiling); }
+    if (floor > -1e8) { y = Math.max(y, floor + 0.25); y = Math.min(y, Math.max(w.y, floor + F.ceiling)); }
     // A ceiling over it (a cave, a roof): no higher than under it.
     if (this.vy > 0) { const up = this.h.cast?.(w.clone().setY(w.y + c.size[1] - 0.2), new THREE.Vector3(0, 1, 0), this.vy * dt + 0.3); if (up) { y = w.y; this.vy = 0; } }
     this.g.position.y = sp.worldToLocal(w.setY(y)).y;
@@ -439,6 +503,7 @@ export class Vehicle {
         this.vy = w.y > gy + c.ride ? this.vy - 9.8 * dt : 0;
         this.g.position.y = sp.worldToLocal(w.setY(Math.max(gy + c.ride, w.y + this.vy * dt))).y;
       }
+      this.unsink();
     } else if (this.mode === 'water') { this.in.rise = 0; this.dt = dt; this.swim(dt); }
   }
 
@@ -501,6 +566,6 @@ export class Vehicle {
     const wheelsDown = P.wheels.map((x) => +x.userData.comp.toFixed(3));
     return { ...out, mode: this.mode, seats: this.c.seats.length, wheels: +this.t.wheels.toFixed(2), pods: +this.t.pods.toFixed(2), depth: +this.depth.toFixed(2),
       above_ground: gy == null ? null : +(w.y - gy).toFixed(2), water_top: wy == null ? null : +wy.toFixed(2),
-      lights: { head: P.headL.visible, fly: P.flyL.visible, pods: P.podLight.visible }, tilt: [+P.body.rotation.x.toFixed(3), +P.body.rotation.z.toFixed(3)], springs: wheelsDown, space: !!sp };
+      lights: { head: P.headL.visible, fly: P.flyL.visible, pods: P.podLight.visible }, tilt: [+P.body.rotation.x.toFixed(3), +P.body.rotation.z.toFixed(3)], springs: wheelsDown, space: !!sp, hold: this.hold, head_steer: this.headSteer };
   }
 }

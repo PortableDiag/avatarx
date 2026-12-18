@@ -518,6 +518,9 @@ const pointRay = new THREE.Raycaster();
 // stand). Using it moves the room so that mark is where the body stands, and its clip plays as the idle until "Stand
 // up". Only uses whose clip the agent has are offered: nothing is faked.
 let roomUse = null;
+// The agent riding in the vehicle beside him (#4784 834): seat 1 (front right). Its body stays where it always is (the
+// room moves round it): the room, the vehicle and his rig move together each frame so the seat comes to it.
+let riding = null;
 function roomClip(clip) {
   const a = state?.animations || [];
   const n = a.includes(clip) ? clip : a.includes(`bnb-${clip}`) ? `bnb-${clip}` : '';
@@ -584,6 +587,7 @@ function planTick(k, dt, w) {
   return false;
 }
 function walkTo(x, z, faceRad, arrive, label) {
+  if (riding) unride('sent to walk');
   const w = stageSet.world, clip = walkClip();
   if (!clip || RENDER || !w || !vrm || stageSet.doc?.kind === 'equirect' || window.__walkOff) return false;  // __walkOff: tests, stood there at once
   const d = Math.hypot(x + w.position.x, z + w.position.z);
@@ -622,7 +626,7 @@ const npcs = new Npcs({
   cast: (from, dir, far) => (stageSet.world ? stageSet.cast(from, dir, far) : null),
   warm: (o) => warmUp(o),
   report: (k, t) => vrNote(k, t),
-  kill: (k) => { api('POST', '/api/npcs/kill', { ...k, room: stageSet.doc?.id || '', at: Math.floor(Date.now() / 1000) }).catch(() => {}); fightTally[k.by]?.kills !== undefined && fightTally[k.by].kills++; fightNote('kill', k); if (onWrist()) showWrist(); },
+  kill: (k) => { api('POST', '/api/npcs/kill', { ...k, room: stageSet.doc?.id || '', at: Math.floor(Date.now() / 1000) }).then((r) => { if (r?.longest) farKill = r.longest; }).catch(() => {}); fightTally[k.by]?.kills !== undefined && fightTally[k.by].kills++; fightNote('kill', k); if (onWrist()) showWrist(); },
   hit: (k) => { if (fightTally[k.by]) fightTally[k.by].hits++; fightNote('hit', k); },
   spawned: (n) => fightNote('spawn', { by: 'npc', npc: n.def.id }),
   // Hit: a red flash round his eyes, stronger the harder.
@@ -638,6 +642,10 @@ const npcs = new Npcs({
 });
 // The fight, for the agent (#4784 590): each spawn, hit, kill and going down, with the tally on each side (shots,
 // hits, kills) and the enemies alive, to the page's fight log (GET /agent/v1/npcs/fight). Hits go at most 4 a second.
+// The farthest kill on record (#4784 830): on the watch's Enemies page; from the page's kill log.
+let farKill = null;
+api('GET', '/api/npcs/longest').then((r) => { farKill = r?.longest || null; }).catch(() => {});
+const farText = (k) => (k ? `${Math.round(k.distance_m)} m, ${npcTitle(k.npc)}${k.weapon ? `, ${k.weapon}` : ''}${k.by === 'agent' ? ' (the agent)' : ''}` : 'none yet');
 const fightTally = { owner: { shots: 0, hits: 0, kills: 0 }, agent: { shots: 0, hits: 0, kills: 0 } };
 let fightHitAt = 0;
 // What just happened in the fight, by name and time, for the agent's next turn (the owner, 2026-12-13: "it was
@@ -681,10 +689,10 @@ function fightNote(kind, k = {}) {
   const now = performance.now();
   if (['hit', 'kill', 'down'].includes(kind)) { fightRecent.push({ kind, by: k.by, npc: k.npc, headshot: !!k.headshot, t: now }); if (fightRecent.length > 200) fightRecent.splice(0, fightRecent.length - 200); }
   // A talk going on: the voice hears each kill as it happens (no reply asked), so "what did you just kill?" has an answer.
-  if (kind === 'kill' && call?.dc?.readyState === 'open') voiceSay(call, { type: 'message', role: 'system', content: [{ type: 'input_text', text: `Fight: ${k.by === 'agent' ? 'you' : 'the owner'} just killed ${npcTitle(k.npc)}${k.headshot ? ' with a headshot' : ''}.` }] });
+  if (kind === 'kill' && call?.dc?.readyState === 'open') voiceSay(call, { type: 'message', role: 'system', content: [{ type: 'input_text', text: `Fight: ${k.by === 'agent' ? 'you' : 'the owner'} just killed ${npcTitle(k.npc)}${k.headshot ? ' with a headshot' : ''}${k.distance_m != null ? ` at ${Math.round(k.distance_m)} m` : ''}.` }] });
   if (kind === 'hit') { if (now - fightHitAt < 250) return; fightHitAt = now; }
   const live = npcs.live.filter((n) => !n.dead).map((n) => ({ id: n.def.id, title: n.def.title || n.def.id, hp: +Math.max(0, n.hp).toFixed(2), at: n.holder.position.toArray().map((x) => +x.toFixed(1)) }));
-  api('POST', '/api/npcs/event', { kind, by: k.by, npc: k.npc, weapon: k.weapon, hp: k.hp, headshot: k.headshot, tally: fightTally, live, health: npcs.health, attack: npcs.attack ? { wave: npcs.attack.wave, made: npcs.attack.made } : null }).catch(() => {});
+  api('POST', '/api/npcs/event', { kind, by: k.by, npc: k.npc, weapon: k.weapon, hp: k.hp, headshot: k.headshot, distance_m: k.distance_m, tally: fightTally, live, health: npcs.health, attack: npcs.attack ? { wave: npcs.attack.wave, made: npcs.attack.made } : null }).catch(() => {});
 }
 window.__fightTally = () => fightTally;
 // How far the room is open from here this way (walls, the tank's glass), at waist height; NPCs and the agent left out.
@@ -696,6 +704,16 @@ function npcFree(from, dir, far) {
   return hit.distance;
 }
 window.__npcs = () => npcs.view();
+// Tests: each live one's lowest drawn point against the ground (or water) under it, world metres.
+window.__npcSink = () => npcs.live.filter((n) => !n.dead).map((n) => {
+  n.body.updateMatrixWorld(true); const b = new THREE.Box3().setFromObject(n.body, true), c = b.getCenter(new THREE.Vector3());
+  const npcOf = (o) => { for (let x = o; x; x = x.parent) if (x.userData?.npc || x.userData?.vehicle || x.userData?.ui) return true; return false; };
+  waterRay.set(new THREE.Vector3(c.x, b.max.y + 50, c.z), new THREE.Vector3(0, -1, 0)); waterRay.far = 1300;
+  const gh = waterRay.intersectObject(stageSet.world, true).find((q) => q.object.visible && !q.object.isSkinnedMesh && !npcOf(q.object) && !watery(q.object));
+  const g = gh ? gh.point.y : null, w = waterTop(c, b.max.y);
+  const under = Math.max(g ?? -1e9, w ?? -1e9);
+  return { id: n.def.id, low: +b.min.y.toFixed(2), top: +b.max.y.toFixed(2), holder: +n.holder.getWorldPosition(new THREE.Vector3()).y.toFixed(2), ground: g == null ? null : +g.toFixed(2), water: w == null ? null : +w.toFixed(2), clear: under < -1e8 ? null : +(b.min.y - under).toFixed(2) };
+});
 window.__npcFeet = () => npcs.live.map((n) => { const b = new THREE.Box3().setFromObject(n.holder, true), p = n.holder.getWorldPosition(new THREE.Vector3()); return { id: n.def.id, feet: +(b.min.y - p.y).toFixed(2), top: +(b.max.y - p.y).toFixed(2) }; });
 window.__setObj = stageSet;
 window.__npcsObj = npcs;
@@ -1082,9 +1100,11 @@ function npcAttack(on, quiet, by = 'owner') {
   return true;
 }
 const npcRow = (d) => ({ icon: 'sword', image: npcThumb(d), label: d.title || d.id, caption: d.boss ? 'boss' : d.kind === 'target' ? 'target' : '', fn: () => npcPick(`${d.title || d.id} comes from`, (p) => (p ? npcSpawnAtWorld(d.id, p) : npcSpawnSomewhere(d.id))) });
+window.__npcMenu = () => npcMenu().map((x) => ({ label: x.label, caption: x.caption }));
 function npcMenu() {
   const list = [...npcs.defs.values()];
   return [
+    { label: 'Farthest kill', icon: 'sword', caption: farText(farKill), fn: () => { watchNotice('alert', `Farthest kill: ${farText(farKill)}`); } },
     // Actions named for what they do (#4784 601: "Attack: on" read as a state, not a stop).
     npcs.attack
       ? { label: 'Stop attack', icon: 'close', on: true, caption: `no more come, all cleared · wave ${npcs.attack.wave}`, fn: () => { npcAttack(false); if (onWrist()) showWrist(); } }
@@ -2704,6 +2724,7 @@ function animate() {
   holdSeatEyes(dt);
   stepPatches();
   vehicle.step(dt);
+  carryAgent();
   groundOwner(dt);
   ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, xrHands());
   npcTick(dt);  // the enemies, with or without the agent's body
@@ -3124,7 +3145,8 @@ window.__carryIdle = carryIdle;
 function pickIdle() {
   // A spun gun's trigger down: its firing loop holds over the carry (spinBody).
   // In a fight, its gun's aim (or firing) clip stays over the carry: a worn shield's pair carry had taken it back.
-  const idle = spinWas?.looping ? `${spinWas.base}fire_loop` : gameAim?.clip ? gameAim.clip : walking ? walking.clip : roomUse?.play ? roomUse.play : carryIdle() || (refused(state?.idle || '') ? '' : state?.idle || '');
+  const sitClip = riding && ['seated-idle-loop', 'sitting-idle'].find((n) => (state?.animations || []).includes(n));
+  const idle = sitClip ? sitClip : spinWas?.looping ? `${spinWas.base}fire_loop` : gameAim?.clip ? gameAim.clip : walking ? walking.clip : roomUse?.play ? roomUse.play : carryIdle() || (refused(state?.idle || '') ? '' : state?.idle || '');
   pickTalk(idle);
   if (!motion || motion.idleName === idle) return;
   motion.useIdle(idle).catch((err) => addMsg('error', `That idle did not play: ${err.message}`));
@@ -3538,7 +3560,10 @@ function gameAimAt(at, done) {
     // table: its clips by their names then. Without that it fired from its idle hold (#4784 804, the owner: "you're
     // not actually lifting your rifle to shoot, it's just like an idle position").
     const named = (k) => { const n = `weapon-${worn}-standing-${k}`; return worn && (state?.animations || []).includes(n) ? n : null; };
-    const c = (flame ? h['standing-fire'] || h['standing-sweep'] : h['standing-aim'] || h['standing-fire'])?.clip
+    // With a shield worn too: the pair's own aim (gun one-handed, the shield kept up, BnB #3910 9517), first.
+    const shield = (state?.worn || []).find((n) => n !== worn && (/shield/.test(n) || state?.props?.find((x) => x.name === n)?.item?.class === 'shield'));
+    const paired = shield && !flame ? ['aim', 'fire'].map((k) => `weapon-${worn}-with-${shield}-standing-${k}`).find((n) => (state?.animations || []).includes(n) && !refused(n)) : null;
+    const c = paired || (flame ? h['standing-fire'] || h['standing-sweep'] : h['standing-aim'] || h['standing-fire'])?.clip
       || (flame ? named('fire') || named('sweep') : named('aim') || named('fire'));
     if (c && (state?.animations || []).includes(c) && !refused(c)) { gameAim.clip = c; motion.useIdle(c).catch((e) => report('game_aim', e.message)); }
     pickTalk(c || motion.idleName);   // talking as the round starts: the face only, the gun stays up
@@ -3558,7 +3583,7 @@ function gameAimAt(at, done) {
 window.__gameAimLean = () => gameAim && { yaw: gameAim.yaw, pitch: gameAim.pitch, clip: gameAim.clip || null, lean: motion?.aimPitch || 0, headYaw: motion?.headYaw || 0, at: npcFight?.aim?.toArray() || null };
 // Turn the body toward a yaw, eased (a new aim retargets it).
 function faceTo(want) {
-  const v = vrm?.scene; if (!v) return;
+  const v = vrm?.scene; if (!v || riding) return;
   const from = v.rotation.y, d = Math.atan2(Math.sin(want - from), Math.cos(want - from));
   if (Math.abs(d) < 0.02) return;
   v.rotation.y = from + d * 0.12;  // a frame's share: about a quarter second to come round
@@ -3706,12 +3731,53 @@ const vehicle = new Vehicle({
 });
 window.__vehicle = () => vehicle.snapshot();
 window.__vehicleDo = (what, a) => (what === 'spawn' ? vehicle.spawn(a || 'craft') : what === 'board' ? vehicle.board() : what === 'leave' ? vehicle.leave() : what === 'away' ? (vehicle.away(), true)
-  : what === 'mode' ? vehicle.setMode(a) : what === 'next' ? vehicle.nextMode() : false);
+  : what === 'mode' ? vehicle.setMode(a) : what === 'next' ? vehicle.nextMode() : what === 'hold' ? vehicle.setHold(a !== false) : what === 'headsteer' ? vehicle.setHeadSteer(a !== false)
+  : what === 'agent' ? rideAlong(a !== false) : false);
+window.__agentSeatGap = () => { if (!riding || !vrm) return null; const p = vehicle.seatAt(riding.seat).pos; return +Math.hypot(p.x - vrm.scene.position.x, p.y - 0.45 - vrm.scene.position.y, p.z - vrm.scene.position.z).toFixed(3); };
+window.__roomAt = () => (stageSet.group ? stageSet.group.position.toArray().map((v) => +v.toFixed(3)) : null);
 window.__waterTop = (at, y) => waterTop(new THREE.Vector3(...at), y);
 window.__vehicleObj = () => vehicle;
 window.__vehicleTo = (at, yaw) => vehicle.putAt(new THREE.Vector3(...at), yaw);
 window.__groundAt = (at, y) => (stageSet.world ? groundHit(new THREE.Vector3(...at), y, true)?.point.y ?? null : null);
 // Its mode, said on the wrist (a refusal says why).
+function carryAgent() {
+  if (!riding) return;
+  if (!vehicle.shown || !renderer.xr.isPresenting || !vrm) { unride('the vehicle is gone'); return; }
+  const s = vehicle.seatAt(riding.seat);
+  if (!s) return;
+  // The body faces the vehicle's front (nothing else turns it while it rides: faceTo waits), and the room, the vehicle
+  // and his rig move so the cushion is under its hips (a seated clip's chair is 0.45 m).
+  const room = stageSet.group;
+  vrm.scene.rotation.y = Math.atan2(s.fwd.x, s.fwd.z);
+  const p = s.pos, at = vrm.scene.position, off = new THREE.Vector3(p.x - at.x, p.y - 0.45 - at.y, p.z - at.z);
+  if (off.lengthSq() > 1e-10) { vr.pivot.position.sub(off); vr.pivot.updateMatrixWorld(true); if (room) { room.position.sub(off); room.updateMatrixWorld(true); } }
+  if (!riding.sat) { riding.sat = true; pickIdle(); }
+}
+function rideAlong(on) {
+  if (!on) { unride('he asked'); return { ok: true }; }
+  if (!vehicle.shown || !vehicle.craft) return { ok: false, why: 'no vehicle out' };
+  if (!renderer.xr.isPresenting) return { ok: false, why: 'in VR only' };
+  if (walking) return { ok: false, why: 'it is on its way somewhere: ask again when it gets there' };
+  if (roomUse) { roomUse = null; window.__roomUse = null; }
+  riding = { seat: 1, sat: false };
+  vrNote('vehicle', `${vehicle.c.title}: the agent rides in the front right seat`);
+  return { ok: true };
+}
+function unride(why) {
+  if (!riding) return;
+  riding = null;
+  // Out beside the vehicle, on the ground there: the room stays where it is, its body a step to the seat's side.
+  const s = vehicle.shown ? vehicle.seatAt(1) : null;
+  if (s) {
+    const side = new THREE.Vector3(-s.fwd.z, 0, s.fwd.x).multiplyScalar(-2.4), at = s.pos.clone().add(side);
+    const g = groundHit(at.clone().setY(at.y + 2), at.y + 1, true)?.point.y ?? vrm.scene.position.y;
+    const off = new THREE.Vector3(at.x - vrm.scene.position.x, g - vrm.scene.position.y, at.z - vrm.scene.position.z);
+    vr.pivot.position.sub(off); vr.pivot.updateMatrixWorld(true); stageSet.group?.position.sub(off); stageSet.group?.updateMatrixWorld(true);
+  }
+  vrNote('vehicle', `the agent got out (${why})`);
+  pickIdle();
+}
+window.__riding = () => (riding ? { seat: riding.seat, idle: motion?.idleName || null } : null);
 function vehicleMode(m) {
   const r = m ? vehicle.setMode(m) : { ok: !!vehicle.nextMode() };
   if (r.ok) watchNotice('alert', `${VEHICLE_MODES[vehicle.mode]} mode`); else watchNotice('alert', r.why ? `${r.why[0].toUpperCase()}${r.why.slice(1)}` : 'No other mode here');
@@ -3726,8 +3792,12 @@ function vehiclePage() {
       : { label: 'Get in', icon: 'move', caption: how, fn: () => { vehicle.board(); again(); } },
     // Drive, Fly, Water (the saucer): the one it is in lit; B on a controller steps to the next while he drives.
     ...(vehicle.craft ? Object.entries(VEHICLE_MODES).map(([m, label]) => ({ label, icon: 'move', on: vehicle.mode === m, caption: vehicle.mode === m ? `on: ${how}` : { drive: 'wheels out, headlights', fly: 'flying lights, wheels away', water: 'four pods out, floats and dives' }[m], fn: () => { vehicleMode(m); again(); } })) : []),
+    ...(vehicle.craft ? [riding ? { label: 'Agent out', icon: 'exit', caption: 'it gets out beside the vehicle', fn: () => { rideAlong(false); again(); } }
+      : { label: 'Bring agent', icon: 'move', caption: 'it rides in the seat beside you', fn: () => { const r = rideAlong(true); if (!r.ok) watchNotice('alert', r.why); again(); } }] : []),
+    ...(vehicle.driving ? [{ label: vehicle.hold ? 'Go' : 'Hold', icon: 'move', on: vehicle.hold, caption: vehicle.hold ? 'held: the sticks are free; this, or the left stick pushed all the way, takes it again' : 'it stays right here, your hands free', fn: () => { vehicle.setHold(!vehicle.hold); again(); } }] : []),
+    { label: 'Head steer', icon: 'move', on: vehicle.headSteer, caption: vehicle.headSteer ? 'on: where you look turns it' : 'off: the sticks only', fn: () => { vehicle.setHeadSteer(!vehicle.headSteer); again(); } },
     ...(vehicle.driving ? [] : [{ label: 'Bring it here', caption: 'in front of me', fn: () => { vehicle.spawn(vehicle.cls); again(); } }]),
-    { label: 'Put it away', fn: () => { vehicle.away(); again(); } },
+    { label: 'Put it away', fn: () => { unride('the vehicle was put away'); vehicle.away(); again(); } },
   ];
 }
 // A test's probe: the scope of the gun in hand i (where its sight is, the way its barrel looks), or null.
@@ -6506,7 +6576,9 @@ vr = new VR({
   // How far a jump may go: a room's 15 m, or as far as a big outdoor room is drawn.
   reach: () => Math.max(15, +stageSet.doc?.view_distance_m || 0),
   // Standing or talking it turns; in a move, on a chair, the floor or the pole it stays as the clip has it.
-  mayTurn: () => !walking && !meeting.on && !game.on && !!motion && !motion.clip && !motion.gesture && !/sit|seat|chair|floor|kneel|lie|lying|prone|pole/.test(`${motion.idleName || ''} ${motion.talking ? motion.talkName || '' : ''}`),
+  // Never with a vehicle out (#4784 831/833, the owner: "the vehicle moves just by looking around"): turning her to
+  // him swings the whole room round her, and the vehicle and his seat in it with the room.
+  mayTurn: () => !vehicle.shown && !walking && !meeting.on && !game.on && !!motion && !motion.clip && !motion.gesture && !/sit|seat|chair|floor|kneel|lie|lying|prone|pole/.test(`${motion.idleName || ''} ${motion.talking ? motion.talkName || '' : ''}`),
   body: () => {
     const n = vrm?.humanoid?.getNormalizedBoneNode('head');
     if (!n) return null;

@@ -937,10 +937,12 @@ fn handle(app: &App, req: tiny_http::Request) {
             let mut req = req;
             let v = read_json(&mut req).unwrap_or_default();
             match store::add_npc_kill(&app.data, &v) {
-                Ok(seq) => send(req, 200, json!({ "seq": seq })),
+                // The farthest on record with it, for the watch (#4784 830).
+                Ok(seq) => send(req, 200, json!({ "seq": seq, "longest": store::npc_longest(&app.data)["longest"] })),
                 Err(e) => err(req, 500, &e),
             }
         }
+        ("GET", "/api/npcs/longest") => send(req, 200, store::npc_longest(&app.data)),
         ("POST", "/api/npcs/event") => {
             let mut req = req;
             let v = read_json(&mut req).unwrap_or_default();
