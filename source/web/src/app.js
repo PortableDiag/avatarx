@@ -35,6 +35,7 @@ import { Hands } from './hands.js';
 import { Bowling } from './bowling.js';
 import { Grenades } from './grenade.js';
 import { Optics } from './optics.js';
+import { Vehicle, CLASSES as VEHICLES } from './vehicle.js';
 import { Fx, muzzleOf, emitterOf, aimOf } from './fx.js';
 import { TOYS, makeToy } from './toys.js';
 import { torch, torchTick } from './torch.js';
@@ -1553,7 +1554,7 @@ function groundHit(head, feet) {
     && q.face.normal.clone().transformDirection(q.object.matrixWorld).y > 0.7 && q.point.y <= feet + 0.5);
 }
 function groundOwner(dt) {
-  if (!renderer.xr.isPresenting || !vr?.rig || !stageSet.world || !stageSet.doc || (ownerSeat && seatEyes != null)) return;
+  if (!renderer.xr.isPresenting || !vr?.rig || !stageSet.world || !stageSet.doc || (ownerSeat && seatEyes != null) || vehicle.driving) return;
   if (performance.now() - roomMovedAt < 600 || performance.now() - groundAt < 200) return;
   groundAt = performance.now();
   const head = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
@@ -1855,6 +1856,8 @@ function laserRay() {
   return null;
 }
 function ownerPoint(ray0) {
+    // The trigger on the vehicle from outside it: he gets in (out: the watch's Vehicle, or stepping out of it).
+    if (ray0 && !vehicle.driving && vehicle.hitBy(ray0)) { vehicle.board(); return; }
     if (watch.root?.visible && ray0 && ray0.intersectObject(watch.root, true).length) { clickWatch('point'); return; }
     // With a lit laser in your hand, the point is where its beam lands, not the controller's own ray: they part by
     // the prop's angle in the hand, and the caption said floor while the spot said the wall (#4784 345).
@@ -2143,7 +2146,7 @@ function showSet(doc) {
     orbited = false;
     if (vrm && RENDER) frameModel(); else placeCamera();
   };
-  bowling.clear(); grenades.clear(); optics.clear();
+  bowling.clear(); grenades.clear(); optics.clear(); vehicle.clear();
   if (!doc) { stageSet.clear(); settle(); return; }
   bg.name = '';
   adventure.start(null);
@@ -2622,6 +2625,7 @@ function animate() {
   placeShadow(ownShadow, vrm, !vr?.ar && !stageSet.shadow);  // a set draws its own under this body
   if (meeting.on) meeting.update(dt, head || camera.position);
   holdSeatEyes(dt);
+  vehicle.step(dt);
   groundOwner(dt);
   ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, xrHands());
   npcTick(dt);  // the enemies, with or without the agent's body
@@ -3584,6 +3588,30 @@ const optics = new Optics({
   rayOf: (i) => (renderer.xr.isPresenting ? vr?.controllers?.[i] || null : null),
 });
 window.__optics = () => optics.snapshot();
+// The first vehicle (vehicle.js, #4784 796): a clear cube with a chair, driven with the sticks.
+const vehicle = new Vehicle({
+  space: () => (renderer.xr.isPresenting ? vr?.pivot || null : null),
+  rig: () => vr.rig,
+  head: () => (renderer.xr.isPresenting ? renderer.xr.getCamera() : null),
+  headLocal: () => (camera.parent === vr?.rig ? camera.position : null),
+  walk: (at, step, feet) => (stageSet.world ? stageSet.walk(at, step, feet, false, null) : step),
+  ground: (at, feet) => (stageSet.world ? groundHit(at, feet)?.point.y ?? null : null),
+  body: (seat) => { if (seat && ownerSeat) takeSeat(null); ownerBody.sit(seat); },
+  put: (y) => { groundTrust = y; groundAt = performance.now() + 400; },
+  note: (t) => vrNote('vehicle', t),
+});
+window.__vehicle = () => vehicle.snapshot();
+window.__vehicleDo = (what, a) => (what === 'spawn' ? vehicle.spawn(a || 'cube') : what === 'board' ? vehicle.board() : what === 'leave' ? vehicle.leave() : what === 'away' ? (vehicle.away(), true) : false);
+function vehiclePage() {
+  const c = VEHICLES[vehicle.cls] || VEHICLES.cube, again = () => { if (onWrist()) showWrist(); };
+  if (!vehicle.shown) return [{ label: c.title, icon: 'move', caption: 'put it in front of me', fn: () => { vehicle.spawn('cube'); again(); } }];
+  return [
+    vehicle.driving ? { label: 'Get out', icon: 'exit', caption: 'it stays where it is', fn: () => { vehicle.leave(); again(); } }
+      : { label: 'Get in', icon: 'move', caption: 'left stick drives, either stick steers', fn: () => { vehicle.board(); again(); } },
+    ...(vehicle.driving ? [] : [{ label: 'Bring it here', caption: 'in front of me', fn: () => { vehicle.spawn(vehicle.cls); again(); } }]),
+    { label: 'Put it away', fn: () => { vehicle.away(); again(); } },
+  ];
+}
 // A test's probe: the scope of the gun in hand i (where its sight is, the way its barrel looks), or null.
 window.__opticsGun = (i = 1) => { const x = hands?.held.get(vr?.gripOf(i)), o = x && optics.of(x); if (!o?.gun) return null; o.eye.updateWorldMatrix(true, false); return { eye: o.eye.getWorldPosition(new THREE.Vector3()).toArray(), dir: o.gun.dir().toArray(), zooms: o.zooms, range_m: o.range_m }; };
 wfx.h.onReload = (o, wd) => { if (game.on && gameSerial(wd)) game.reload(gameSerial(wd), { agent: onAgent(o) }); };
@@ -4501,6 +4529,7 @@ function homeItems(where) {
     ...(vr ? [{ label: 'Chat', icon: 'talk', caption: 'messages; type to the agent', fn: () => openChatPad() }] : []),
     ...(where === 'wrist' ? [{ label: 'Quick photo', icon: 'shutter', caption: 'what you see', fn: HOLO ? () => { headsetShot({ by: 'owner' }).then(() => watchNotice('alert', 'Photo saved to your captures')).catch((e) => report('capture_failed', e.message)); } : quickPhoto }] : []),
     ...(HOLO ? [roomOnly({ label: 'Move', icon: 'move', caption: 'jump to a spot', fn: () => {} })] : [moveItem(),
+    { label: 'Vehicle', icon: 'move', caption: vehicle.driving ? 'driving: get out' : vehicle.shown ? 'get in, bring it, put it away' : 'a clear cube to drive', fn: () => openMenu(vehiclePage, 'Vehicle') },
     ...(where === 'panel' ? [{ label: 'Hide panel', fn: () => setPanel(false) }] : []),
     { label: 'Exit VR', icon: 'exit', caption: 'back to the page', fn: () => vr.exit() }]),
   ];
@@ -6323,7 +6352,10 @@ vr = new VR({
     placeCamera(); resize();
   },
   actions: () => vrMenu ? [...vrMenu.items.map((c) => ({ ...c, fn: () => { vrMenu = null; c.fn(); } })), { label: 'Cancel', fn: () => { vrMenu = null; } }] : homeItems('panel'),
-  walk: (at, step) => stageSet.walk(at, step),
+  // With where his feet are: left out, the room took them to be at 0 m, and on ground below that each step of a walk
+  // went down by the difference (11 cm a frame on a bank 0.2 m down), under the ground in a quarter second, and the
+  // look for a floor under him then found only the one 900 m down (the Woods, 2026-12-17; "down 898 m" in the log).
+  walk: (at, step, feet) => stageSet.walk(at, step, feet),
   onNote: (k, t) => vrNote(k, t),
   doorstep: () => stageSet.doorstep(),
   around: () => stageSet.group,
@@ -6356,6 +6388,7 @@ vr = new VR({
     return [...coming, ...[...document.querySelectorAll('#log .msg')].slice(-5).map((m) => ({ role: m.className, text: m.textContent }))].slice(0, 6);
   },
 });
+vr.drive = (hand, x, y) => vehicle.stick(hand, x, y);
 window.__vr = vr;  // for the tests
 window.__addMsg = (role, text) => addMsg(role, text);  // for the tests
 window.__agentFace = () => agentFace ? agentFace.toDataURL('image/png') : null;

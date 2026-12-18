@@ -545,6 +545,8 @@ export class VR {
         }
         continue;
       }
+      // In a vehicle the sticks drive it (vehicle.js): no walk, no snap turn.
+      if (this.drive?.(src.handedness, x, y)) continue;
       if (src.handedness === 'left' && Math.hypot(x, y) > 0.2) {
         // From the matrix itself: getWorldDirection works it out again without the rig's and the room's turn.
         const e = this.renderer.xr.getCamera().matrixWorld.elements;
