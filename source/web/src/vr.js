@@ -548,11 +548,12 @@ export class VR {
       else con.userData.gripUp = 0;
     }
     for (const src of session.inputSources) {
-      // The face buttons (xr-standard 4: A/X, 5: B/Y), on press: a weapon's reload and fire selector (onButton).
+      // The face buttons (xr-standard 4: A/X, 5: B/Y) and the thumbstick pressed (3), on press (onButton): A parks what
+      // the hand holds, B reloads a weapon, the stick turns its fire selector.
       const bs = src.gamepad?.buttons;
       if (bs && this.onButton) {
         const i = this.controllers.findIndex((c) => c.userData.hand === src.handedness);
-        for (const [k, name] of [[4, 'a'], [5, 'b']]) {
+        for (const [k, name] of [[4, 'a'], [5, 'b'], [3, 'stick']]) {
           const down = !!bs[k]?.pressed, key = `${src.handedness}${k}`;
           this.btn ||= {};
           if (down && !this.btn[key] && i >= 0) this.onButton(i, name);
@@ -634,9 +635,20 @@ export class VR {
     const all = this.actions();
     // Buttons with a picture (a photo, a video's frame) are tiles in a grid at the top, 3 to a row (#4784 216: names
     // told him nothing); the rest are the usual buttons below.
-    const tiles = all.filter((a) => a.image), acts = all.filter((a) => !a.image);
+    const allTiles = all.filter((a) => a.image), acts = all.filter((a) => !a.image);
+    // Six tiles a page, with page keys among the buttons (the owner, 2026-12-18: the Enemies page has to list all of
+    // them; it drew the first six and no way to the rest). A new list starts at its first page.
+    const tkey = allTiles.map((a) => a.label).join('\n');
+    if (tkey !== this.tileKey) { this.tileKey = tkey; this.tilePage = 0; }
+    const tpages = Math.max(1, Math.ceil(allTiles.length / 6));
+    this.tilePage = Math.min(Math.max(0, this.tilePage || 0), tpages - 1);
+    const tiles = allTiles.slice(this.tilePage * 6, this.tilePage * 6 + 6);
+    if (tpages > 1) {
+      const turn = (d) => () => { this.tilePage = (this.tilePage + d + tpages) % tpages; this.lastDrawn = ''; };
+      acts.unshift({ label: '◀ page', fn: turn(-1) }, { label: `page ${this.tilePage + 1} / ${tpages} ▶`, fn: turn(1) });
+    }
     const lines = tiles.length ? [] : this.lines();
-    const stamp = JSON.stringify([all.map((a) => [a.label, !!a.image?.complete || !!a.image?.width]), lines, this.hover?.label, this.face?.()?.dataset?.id ?? null, this.face?.()?.dataset?.n ?? null]);
+    const stamp = JSON.stringify([this.tilePage, all.map((a) => [a.label, !!a.image?.complete || !!a.image?.width]), lines, this.hover?.label, this.face?.()?.dataset?.id ?? null, this.face?.()?.dataset?.n ?? null]);
     if (stamp === this.lastDrawn) return;
     this.lastDrawn = stamp;
     const g = this.ctx;
@@ -667,7 +679,7 @@ export class VR {
     }
     this.buttons = [];
     const TW = (PX - 48 - 2 * 12) / 3, TH = Math.round(TW * 0.75);
-    for (const [k, a] of tiles.slice(0, 6).entries()) {
+    for (const [k, a] of tiles.entries()) {
       const b = { x: 24 + (k % 3) * (TW + 12), y: 24 + Math.floor(k / 3) * (TH + 40), w: TW, h: TH + 30, label: a.label, fn: a.fn };
       this.buttons.push(b);
       g.fillStyle = this.hover?.label === a.label ? '#22D3EE' : '#1E2942';

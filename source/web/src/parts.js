@@ -30,12 +30,20 @@ export function partClip(prop, item, name, has) {
   return name;
 }
 // A removable part's node shown or hidden on a gun's model (any copy of it: the plain one, a body's fitted one).
+// A folding part (the MAC-10's wire stock, kind folding-stock) is not removable, but off it is folded (#4784 824, the
+// owner: "the MAC-10 idle grip has the stock fully extended so it clips through the arm; it needs to have the stock
+// collapsed"): its <node>_folded shown in its place when the model has one, else the extended one hidden.
 export function showParts(prop, item, root) {
   if (!root) return;
   for (const [k, a] of partsOf(item)) {
-    if (a.removable !== true || typeof a.node !== 'string') continue;
+    if (typeof a.node !== 'string') continue;
+    const folds = a.removable !== true && /fold/i.test(String(a.kind || ''));
+    if (a.removable !== true && !folds) continue;
     const on = partOn(prop, item, k);
-    root.traverse((o) => { if (o.name === a.node && o.visible !== on) o.visible = on; });
+    root.traverse((o) => {
+      if (o.name === a.node && o.visible !== on) o.visible = on;
+      if (folds && o.name === `${a.node}_folded` && o.visible !== !on) o.visible = !on;
+    });
   }
 }
 // The muzzle socket's name: a part taken off may name the bare one.

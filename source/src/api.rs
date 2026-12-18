@@ -112,6 +112,26 @@ pub fn serve(cfg: Config) -> Result<(), String> {
     .map_err(|e| format!("{}: {e}", app.cfg.bind))?;
     let scheme = if app.cfg.tls { "https" } else { "http" };
     println!("avatarx {VERSION} on {scheme}://{}", app.cfg.bind);
+    // The owner's own certificate on a second LAN address (lan_cert_bind): his name opens with no warning.
+    if app.cfg.tls && !app.cfg.lan_cert_bind.is_empty() {
+        let (c, k) = (app.data.join("lan-cert.pem"), app.data.join("lan-key.pem"));
+        match (std::fs::read(&c), std::fs::read(&k)) {
+            (Ok(certificate), Ok(private_key)) => match tiny_http::Server::https(&app.cfg.lan_cert_bind, tiny_http::SslConfig { certificate, private_key }) {
+                Ok(s) => {
+                    log("own certificate", &format!("served on {}", app.cfg.lan_cert_bind));
+                    let app = app.clone();
+                    std::thread::spawn(move || {
+                        for req in s.incoming_requests() {
+                            let app = app.clone();
+                            std::thread::spawn(move || handle(&app, req));
+                        }
+                    });
+                }
+                Err(e) => log("own certificate unusable", &e.to_string()),
+            },
+            _ => log("own certificate missing", "lan-cert.pem and lan-key.pem in the data directory"),
+        }
+    }
     if !app.cfg.relay.is_empty() {
         if !app.cfg.tls {
             return Err("relay needs tls = true".into());

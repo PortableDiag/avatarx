@@ -137,6 +137,25 @@ function longAxis(obj) {
   return new THREE.Vector3(ax[0] === 'x' ? 1 : 0, ax[0] === 'y' ? 1 : 0, ax[0] === 'z' ? 1 : 0);
 }
 
+// A gun's own frame for holding it upright: its barrel (the muzzle's aim) and its up (from its grip to its sight,
+// square to the barrel), in its own space; null for a thing without both (it keeps the barrel-only turn).
+function gunFrame(node, aimer) {
+  if (node.userData.gunFrame !== undefined) return node.userData.gunFrame;
+  const sight = node.getObjectByName('sight'), g = node.getObjectByName('grip_main');
+  node.userData.gunFrame = null;
+  if (!sight || !g) return null;
+  node.updateMatrixWorld(true);
+  const inv = node.getWorldQuaternion(new THREE.Quaternion()).invert();
+  const aim = aimOf(aimer, node).applyQuaternion(inv).normalize();
+  const up = sight.getWorldPosition(new THREE.Vector3()).sub(g.getWorldPosition(new THREE.Vector3())).applyQuaternion(inv);
+  up.addScaledVector(aim, -up.dot(aim));
+  if (up.lengthSq() < 1e-8) return null;
+  up.normalize();
+  const from = new THREE.Matrix4().makeBasis(aim, up, new THREE.Vector3().crossVectors(aim, up));
+  node.userData.gunFrame = { inv: from.invert(), grip: g, aim, up };
+  return node.userData.gunFrame;
+}
+
 export class Hands {
   // h: { set, agentNode(name) -> its node while the agent holds it, fromAgent(name), toAgent(name), agentAt() -> world
   //      position of the agent's chest or null, took(name), buzz(i), extra() -> more [{g, node}] to pick up,
@@ -515,6 +534,21 @@ export class Hands {
       if (ray && (x.node.userData.lensR || x.node.userData.rayR) && x.node.parent === grip) {
         const world = ray.getWorldQuaternion(new THREE.Quaternion()).multiply(x.node.userData.lensR || x.node.userData.rayR);
         x.node.quaternion.copy(grip.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(world));
+      } else if (ray && aimer && x.node.parent === grip && gunFrame(x.node, aimer)) {
+        // A gun with a sight and a grip (#4784 820, the owner: "every time you grab one they sit at a weird angle or
+        // upside down; they need to sit so the sights are straight up and down with the grip"): turning only its
+        // barrel onto the ray left its roll to however the store's hold had it. Its barrel along the ray, its sight
+        // to the ray's up (the controller's top), and its grip in the palm.
+        const f = x.node.userData.gunFrame, rq = ray.getWorldQuaternion(new THREE.Quaternion());
+        const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(rq), up = new THREE.Vector3(0, 1, 0).applyQuaternion(rq);
+        const to = new THREE.Matrix4().makeBasis(fwd, up, new THREE.Vector3().crossVectors(fwd, up));
+        const world = new THREE.Quaternion().setFromRotationMatrix(to.multiply(f.inv));
+        const gq = grip.getWorldQuaternion(new THREE.Quaternion());
+        x.node.quaternion.copy(gq.clone().invert().multiply(world));
+        x.node.position.set(0, 0, 0);
+        x.node.updateMatrixWorld(true);
+        const off = grip.worldToLocal(f.grip.getWorldPosition(new THREE.Vector3()));
+        x.node.position.sub(off);
       } else if (ray && aimer && x.node.parent === grip) {
         x.node.updateMatrixWorld(true);
         const want = new THREE.Vector3(0, 0, -1).applyQuaternion(ray.getWorldQuaternion(new THREE.Quaternion()));

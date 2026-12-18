@@ -129,12 +129,19 @@ export function isTalk(name) { return clipKeys(name).some((k) => TALK_LOOP.test(
 // A weapon's own talk loop (weapon-<id>-<stance>-talk-loop[-n]): the gun stays in the hand while it talks (the owner,
 // 2026-12-13: "while the grip was there the gun disappears when it talks"). Its pack places the gun for the stance's
 // idle, the same grip; the talk loop is placed as that.
-const WEAPON_TALK = /^(?:bnb-)?weapon-(.+)-(standing|crouching|prone|walking-aim|walking)-talk[-_]loop(?:[-_]\d+)?$/;
+// Its aim-, fire- and auto-talk loops (weapon-<id>-<stance>-aim-talk-loop, -fire-, -auto-) are placed as its aim, fire, auto
+// (#4784 823, the owner: "speak while shooting action for the AKM makes the gun disappear"): their names fell outside
+// this, so no placement was found and the gun left the hands for as long as the line lasted.
+const WEAPON_TALK = /^(?:bnb-)?weapon-(.+?)-(standing|crouching|prone|walking-aim|walking)(?:-(aim|fire|auto))?-talk[-_]loop(?:[-_]\d+)?$/;
 export function weaponTalk(name, prop) {
   const m = WEAPON_TALK.exec(name || '');
   // A pair's talk loop (weapon-<gun>-with-<shield>-...) keeps both: the gun and the shield (#4784 661).
   const mine = m && (!prop || m[1] === prop || m[1].startsWith(`${prop}-with-`) || m[1].endsWith(`-with-${prop}`));
-  return mine ? { prop: m[1], idle: `weapon-${m[1]}-${m[2]}-idle` } : null;
+  if (!mine) return null;
+  const base = `weapon-${m[1]}-${m[2]}`;
+  // Held up: its aim (else its fire), then the stance's idle; plain: the idle.
+  const up = m[3] === 'auto' ? [`${base}-auto`, `${base}-fire`, `${base}-aim`] : m[3] === 'fire' ? [`${base}-fire`, `${base}-auto`, `${base}-aim`] : m[3] === 'aim' ? [`${base}-aim`, `${base}-fire`] : [];
+  return { prop: m[1], idle: `${base}-idle`, up };
 }
 export function clipKeys(name) {
   if (!name) return [];
@@ -495,7 +502,7 @@ export class Props {
     if (fits && p.item?.weapon?.attachments) clip = partClip(p.name, p.item, clip, (c) => !!fits[c]);
     if (this.unsupported(p, clip)) return null;
     const wt = weaponTalk(clip, p.name);
-    for (const k of [...clipKeys(clip), ...(wt ? [...clipKeys(wt.idle), ...clipKeys(wt.idle.replace(/-idle$/, '-carry'))] : [])]) {
+    for (const k of [...clipKeys(clip), ...(wt ? [...wt.up.flatMap(clipKeys), ...clipKeys(wt.idle), ...clipKeys(wt.idle.replace(/-idle$/, '-carry'))] : [])]) {
       const fit = this.hash && p.fits?.[this.hash]?.clips?.[k];
       if (fit) return fit;
       const at = p.clips?.[k];

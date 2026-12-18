@@ -35,7 +35,7 @@ import { Hands } from './hands.js';
 import { Bowling } from './bowling.js';
 import { Grenades } from './grenade.js';
 import { Optics } from './optics.js';
-import { Vehicle, CLASSES as VEHICLES } from './vehicle.js';
+import { Vehicle, CLASSES as VEHICLES, MODES as VEHICLE_MODES } from './vehicle.js';
 import { Patches } from './patch.js';
 import { Fx, muzzleOf, emitterOf, aimOf } from './fx.js';
 import { TOYS, makeToy } from './toys.js';
@@ -43,7 +43,7 @@ import { torch, torchTick } from './torch.js';
 import { popSound } from './propphys.js';
 import { ChatPad } from './chatpad.js';
 import { stowed as stowedOf, HairGuard } from './backpack.js';
-import { loadModel, Props, setFrameSpan } from './props.js';
+import { loadModel, Props, setFrameSpan, weaponTalk as propWeaponTalk } from './props.js';
 import { setPicks, partsOf, switchable, partOn, partClip, showParts } from './parts.js';
 import { Shooter } from './capture.js';
 import { Watch } from './watch.js';
@@ -696,6 +696,7 @@ function npcFree(from, dir, far) {
   return hit.distance;
 }
 window.__npcs = () => npcs.view();
+window.__npcFeet = () => npcs.live.map((n) => { const b = new THREE.Box3().setFromObject(n.holder, true), p = n.holder.getWorldPosition(new THREE.Vector3()); return { id: n.def.id, feet: +(b.min.y - p.y).toFixed(2), top: +(b.max.y - p.y).toFixed(2) }; });
 window.__setObj = stageSet;
 window.__npcsObj = npcs;
 window.__npcClear = () => npcs.clear();
@@ -747,6 +748,24 @@ function hushThings() {
 }
 window.__hushThings = hushThings;
 window.__liveSounds = () => itemSounds.live?.size || 0;
+// The hands on a worn gun (tests): each palm from the gun's own grip sockets (grip_main, grip_off), and how far each
+// elbow and wrist bends (0: straight).
+window.__gripCheck = (n) => {
+  const o = motion?.props?.held.get(n)?.obj, hum = vrm?.humanoid;
+  if (!o || !hum) return null;
+  const P = (b) => hum.getRawBoneNode(b)?.getWorldPosition(new THREE.Vector3());
+  const bend = (a, b, c) => (a && b && c ? Math.round(b.clone().sub(a).angleTo(c.clone().sub(b)) * 180 / Math.PI) : null);
+  const sock = (k) => o.getObjectByName(k)?.getWorldPosition(new THREE.Vector3());
+  const side = (s, k) => {
+    const ua = P(`${s}UpperArm`), la = P(`${s}LowerArm`), ha = P(`${s}Hand`), mf = P(`${s}MiddleProximal`), g = sock(k);
+    const palm = ha && mf ? ha.clone().lerp(mf, 0.5) : ha;
+    return { elbow: bend(ua, la, ha), wrist: bend(la, ha, mf), to_grip_cm: g && palm ? Math.round(palm.distanceTo(g) * 100) : null };
+  };
+  return { clip: motion.clip?.name || (motion.talkW > 0.5 ? motion.talkName : motion.idleName), right: side('right', 'grip_main'), left: side('left', 'grip_off') };
+};
+// Tests: the camera beside the body, looking at its chest from the side it faces right of (a gun seen side on).
+window.__camSide = (m = 1.6) => { const v = vrm?.scene; if (!v) return false; const c = v.getWorldPosition(new THREE.Vector3()).add(new THREE.Vector3(0, 1.3, 0)); const right = new THREE.Vector3(-1, 0, 0).applyQuaternion(v.getWorldQuaternion(new THREE.Quaternion())); camera.position.copy(c).addScaledVector(right, m); camera.lookAt(c); if (typeof controls !== 'undefined' && controls?.target) { controls.target.copy(c); controls.update?.(); } return true; };
+window.__gunShown = (n) => !!motion?.props?.held.get(n)?.frame?.visible;
 window.__itemsPlayed = () => itemSounds.played.map((p) => `${p.prop}:${p.action}`);
 // The agent's gun run dry is reloaded, in a fight or after it (#4784 676: "you often leave your gun in the discharged
 // and empty position"): the slide locks back on the last round as the real one does, and the reload (its sound, its
@@ -1594,10 +1613,22 @@ let groundAt = 0;
 let groundTrust = null;
 window.__groundTrust = (y) => { groundTrust = y; };
 const groundRay = new THREE.Raycaster();
-function groundHit(head, feet) {
+function groundHit(head, feet, solid = false) {
   groundRay.set(new THREE.Vector3(head.x, Math.max(head.y, feet + 1.2), head.z), new THREE.Vector3(0, -1, 0)); groundRay.far = 1200;
   return groundRay.intersectObject(stageSet.world, true).find((q) => q.face && !q.object.isSkinnedMesh && q.object.visible
-    && q.face.normal.clone().transformDirection(q.object.matrixWorld).y > 0.7 && q.point.y <= feet + 0.5);
+    && q.face.normal.clone().transformDirection(q.object.matrixWorld).y > 0.7 && q.point.y <= feet + 0.5 && !(solid && watery(q.object)));
+}
+// Water in a room: a mesh named for it (water, lake, sea, ocean, river, pond, lagoon), or under one so named.
+const WATER_NAME = /^(water|lake|sea|ocean|river|pond|lagoon)([_ -]|\d|$)/i;
+function watery(o) { for (let q = o; q; q = q.parent) if (WATER_NAME.test(q.name || '')) return true; return false; }
+// The top of the water at a world point, looked for from 60 m over y down (so from under it too), or null. Only water
+// that is the first thing seen from above: a sheet under the ground (the lake room keeps one 200 m down) is no water.
+const waterRay = new THREE.Raycaster();
+function waterTop(at, y) {
+  if (!stageSet.world) return null;
+  waterRay.set(new THREE.Vector3(at.x, y + 60, at.z), new THREE.Vector3(0, -1, 0)); waterRay.far = 1300;
+  const h = waterRay.intersectObject(stageSet.world, true).find((q) => q.object.visible && !q.object.isSkinnedMesh && !q.object.userData?.ui && !q.object.userData?.vehicle);
+  return h && watery(h.object) ? h.point.y : null;
 }
 function groundOwner(dt) {
   if (!renderer.xr.isPresenting || !vr?.rig || !stageSet.world || !stageSet.doc || (ownerSeat && seatEyes != null) || vehicle.driving) return;
@@ -3044,8 +3075,10 @@ function pickTalk(idle = motion?.idleName) {
 function gunUpTalk(clip) {
   const m = /^(?:bnb-)?(weapon-.+)-(aim|fire|auto|fire_start|fire_loop|fire_end)$/.exec(clip || '');
   if (!m) return '';
-  const want = `${m[1]}-${m[2] === 'aim' ? 'aim' : 'fire'}-talk-loop`;
-  return (state?.weapon_talk_clips || []).includes(want) && !refused(want) ? want : '';
+  // Full auto has its own on some guns (the MAC-10's auto-talk-loop), else the fire one.
+  const ok = (c) => (state?.weapon_talk_clips || []).includes(c) && !refused(c);
+  const want = [m[2] === 'aim' ? 'aim' : m[2] === 'auto' ? 'auto' : 'fire', 'fire'].map((k) => `${m[1]}-${k}-talk-loop`);
+  return want.find(ok) || '';
 }
 window.__gunUpTalk = (c) => gunUpTalk(c);
 window.__pickTalkFor = (idle) => { pickTalk(idle); return window.__talkPick; };
@@ -3663,19 +3696,36 @@ const vehicle = new Vehicle({
   head: () => (renderer.xr.isPresenting ? renderer.xr.getCamera() : null),
   headLocal: () => (camera.parent === vr?.rig ? camera.position : null),
   walk: (at, step, feet) => (stageSet.world ? stageSet.walk(at, step, feet, false, null) : step),
-  ground: (at, feet) => (stageSet.world ? groundHit(at, feet)?.point.y ?? null : null),
+  // Solid ground only: a lake's sheet is not ground for its wheels (Water mode floats it).
+  ground: (at, feet) => (stageSet.world ? groundHit(at, feet, true)?.point.y ?? null : null),
+  water: (at, y) => waterTop(at, y),
+  cast: (from, dir, far) => (stageSet.world ? stageSet.cast(from, dir, far) : null),
   body: (seat) => { if (seat && ownerSeat) takeSeat(null); ownerBody.sit(seat); },
   put: (y) => { groundTrust = y; groundAt = performance.now() + 400; },
   note: (t) => vrNote('vehicle', t),
 });
 window.__vehicle = () => vehicle.snapshot();
-window.__vehicleDo = (what, a) => (what === 'spawn' ? vehicle.spawn(a || 'cube') : what === 'board' ? vehicle.board() : what === 'leave' ? vehicle.leave() : what === 'away' ? (vehicle.away(), true) : false);
+window.__vehicleDo = (what, a) => (what === 'spawn' ? vehicle.spawn(a || 'craft') : what === 'board' ? vehicle.board() : what === 'leave' ? vehicle.leave() : what === 'away' ? (vehicle.away(), true)
+  : what === 'mode' ? vehicle.setMode(a) : what === 'next' ? vehicle.nextMode() : false);
+window.__waterTop = (at, y) => waterTop(new THREE.Vector3(...at), y);
+window.__vehicleObj = () => vehicle;
+window.__vehicleTo = (at, yaw) => vehicle.putAt(new THREE.Vector3(...at), yaw);
+window.__groundAt = (at, y) => (stageSet.world ? groundHit(new THREE.Vector3(...at), y, true)?.point.y ?? null : null);
+// Its mode, said on the wrist (a refusal says why).
+function vehicleMode(m) {
+  const r = m ? vehicle.setMode(m) : { ok: !!vehicle.nextMode() };
+  if (r.ok) watchNotice('alert', `${VEHICLE_MODES[vehicle.mode]} mode`); else watchNotice('alert', r.why ? `${r.why[0].toUpperCase()}${r.why.slice(1)}` : 'No other mode here');
+  return r;
+}
 function vehiclePage() {
-  const c = VEHICLES[vehicle.cls] || VEHICLES.cube, again = () => { if (onWrist()) showWrist(); };
-  if (!vehicle.shown) return [{ label: c.title, icon: 'move', caption: 'put it in front of me', fn: () => { vehicle.spawn('cube'); again(); } }];
+  const c = VEHICLES[vehicle.cls] || VEHICLES.craft, again = () => { if (onWrist()) showWrist(); };
+  if (!vehicle.shown) return [{ label: VEHICLES.craft.title, icon: 'move', caption: 'drives, flies and swims; put it in front of me', fn: () => { vehicle.spawn('craft'); again(); } }];
+  const how = { drive: 'left stick drives, either stick steers', fly: 'left stick flies, right stick up and down climbs and dives', water: 'left stick goes, right stick up and down dives and comes up' }[vehicle.mode] || 'left stick drives, either stick steers';
   return [
     vehicle.driving ? { label: 'Get out', icon: 'exit', caption: 'it stays where it is', fn: () => { vehicle.leave(); again(); } }
-      : { label: 'Get in', icon: 'move', caption: 'left stick drives, either stick steers', fn: () => { vehicle.board(); again(); } },
+      : { label: 'Get in', icon: 'move', caption: how, fn: () => { vehicle.board(); again(); } },
+    // Drive, Fly, Water (the saucer): the one it is in lit; B on a controller steps to the next while he drives.
+    ...(vehicle.craft ? Object.entries(VEHICLE_MODES).map(([m, label]) => ({ label, icon: 'move', on: vehicle.mode === m, caption: vehicle.mode === m ? `on: ${how}` : { drive: 'wheels out, headlights', fly: 'flying lights, wheels away', water: 'four pods out, floats and dives' }[m], fn: () => { vehicleMode(m); again(); } })) : []),
     ...(vehicle.driving ? [] : [{ label: 'Bring it here', caption: 'in front of me', fn: () => { vehicle.spawn(vehicle.cls); again(); } }]),
     { label: 'Put it away', fn: () => { vehicle.away(); again(); } },
   ];
@@ -4604,7 +4654,7 @@ function homeItems(where) {
     ...(vr ? [{ label: 'Chat', icon: 'talk', caption: 'messages; type to the agent', fn: () => openChatPad() }] : []),
     ...(where === 'wrist' ? [{ label: 'Quick photo', icon: 'shutter', caption: 'what you see', fn: HOLO ? () => { headsetShot({ by: 'owner' }).then(() => watchNotice('alert', 'Photo saved to your captures')).catch((e) => report('capture_failed', e.message)); } : quickPhoto }] : []),
     ...(HOLO ? [roomOnly({ label: 'Move', icon: 'move', caption: 'jump to a spot', fn: () => {} })] : [moveItem(),
-    { label: 'Vehicle', icon: 'move', caption: vehicle.driving ? 'driving: get out' : vehicle.shown ? 'get in, bring it, put it away' : 'a clear cube to drive', fn: () => openMenu(vehiclePage, 'Vehicle') },
+    { label: 'Vehicle', icon: 'move', caption: vehicle.driving ? `${VEHICLE_MODES[vehicle.mode]?.toLowerCase() || 'driving'}: modes, get out` : vehicle.shown ? 'get in, modes, bring it, put it away' : 'drives, flies and swims', fn: () => openMenu(vehiclePage, 'Vehicle') },
     ...(where === 'panel' ? [{ label: 'Hide panel', fn: () => setPanel(false) }] : []),
     { label: 'Exit VR', icon: 'exit', caption: 'back to the page', fn: () => vr.exit() }]),
   ];
@@ -4951,6 +5001,16 @@ const toyCtx = {
 let photos = 0;
 window.__photos = () => photos;
 // For the tests: a page toy into your hand i, and your trigger on it.
+window.__weaponTalkOf = (clip, prop) => propWeaponTalk(clip, prop);
+// The gun in his hand: how its barrel and its sight line up with his pointing ray, its stock state, where its grip is.
+window.__heldGun = (i = 1) => {
+  const g = vr.gripOf(i), o = hands.held.get(g)?.node, ray = vr.rayOf?.(i) || o?.userData.aimRay, f = o?.userData.gunFrame;
+  if (!o || !f || !ray) return null;
+  const q = o.getWorldQuaternion(new THREE.Quaternion()), rq = ray.getWorldQuaternion(new THREE.Quaternion());
+  const aim = f.aim.clone().applyQuaternion(q), up = f.up.clone().applyQuaternion(q);
+  const st = o.getObjectByName('stock');
+  return { along: aim.dot(new THREE.Vector3(0, 0, -1).applyQuaternion(rq)), up: up.dot(new THREE.Vector3(0, 1, 0).applyQuaternion(rq)), grip_off_m: f.grip.getWorldPosition(new THREE.Vector3()).distanceTo(g.getWorldPosition(new THREE.Vector3())), stock: st ? st.visible : null };
+};
 window.__propInHand = (name, i = 1) => { const p = (state?.props || []).find((q) => q.name === name); if (!p) return false; spawnProp(p, i, vr.gripOf(i)); return true; };
 window.__toyInHand = (id, i = 1) => { const toy = makeToy(id, toyCtx); return !!(toy && hands.spawn(i, vr.gripOf(i), toy.obj, toy.label, toy)); };
 window.__trigger = (i = 1, on = true) => hands.use(vr.gripOf(i), on);
@@ -5017,7 +5077,7 @@ function clearInk() { const dead = []; hands.room().traverse((o) => { if (o.user
 window.__vrMenuClear = () => { vrMenu = null; if (vr) vr.lastDrawn = ""; };
 window.__things = (page = 0) => thingsMenu(page).map((x) => x.label);
 window.__thing = (label) => { const x = [0, 1, 2, 3, 4, 5].flatMap((pg) => thingsMenu(pg)).find((t) => t.label === label); if (x) x.fn(); return !!x; };
-window.__vrOpen = (label) => { if (label === 'Photos') { menuSurface = 'panel'; openMenu(() => capturesMenu(), 'Photos'); return true; } return false; };
+window.__vrOpen = (label) => { if (label === 'Photos') { menuSurface = 'panel'; openMenu(() => capturesMenu(), 'Photos'); return true; } if (label === 'Enemies') { menuSurface = 'panel'; openMenu(npcMenu, 'Enemies'); return true; } return false; };
 
 // Things the agent picks up from the room (set.json grabbables): in its hand at the set's grip until put down; its
 // use_clip plays when it has it (the mug: mug-sip-idle). none puts everything down. A room change drops them.
@@ -6409,14 +6469,17 @@ vr = new VR({
   onRelease: (i, grip) => hands.release(grip),
   onMoved: (p) => { groundTrust = p.y; },
   onUse: (i, grip, on) => hands.use(grip, on),
-  // A store weapon in that hand: A/X reloads it, B/Y turns its fire selector (safe, auto, semi), told on the wrist;
-  // anything else, A/X leaves it hanging in the air where it is.
+  // A/X leaves what that hand holds hanging in the air where it is, a weapon too (#4784 821, the owner: "change reload
+  // to B and make A stick in place like everything else, for weapons"); B/Y reloads a store weapon, and pressing the
+  // thumbstick turns its fire selector (safe, auto, semi), told on the wrist.
   onButton: (i, b) => {
     const o = hands.held.get(vr.gripOf(i))?.node;
-    if (o && !wfx.of(o) && b === 'a') { if (hands.park(vr.gripOf(i))) { vrNote('hands', 'parked in the air'); vr.buzz?.(i, 0.3, 20); postHeld?.(); } return; }
+    // Driving with that hand empty: B steps the saucer to its next mode (drive, fly, water).
+    if (!o && b === 'b' && vehicle.driving && vehicle.craft) { vehicleMode(null); vr.buzz?.(i, 0.3, 20); return; }
+    if (o && b === 'a') { if (wfx.of(o)) wfx.trigger(o, false); if (hands.park(vr.gripOf(i))) { vrNote('hands', 'parked in the air'); vr.buzz?.(i, 0.3, 20); postHeld?.(); } return; }
     if (!o || !wfx.of(o)) return;
-    if (b === 'a') { wfx.reload(o); vrNote('weapon', 'reload'); }
-    else { const m = wfx.cycleMode(o); if (m) { vrNote('weapon', `mode ${m}`); vr.buzz?.(i, 0.3, 20); } }
+    if (b === 'b') { wfx.reload(o); vrNote('weapon', 'reload'); }
+    else if (b === 'stick') { const m = wfx.cycleMode(o); if (m) { vrNote('weapon', `mode ${m}`); vr.buzz?.(i, 0.3, 20); } }
   },
   onPoint: (ray0) => ownerPoint(ray0),
   onEnter: () => {

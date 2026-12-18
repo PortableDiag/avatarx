@@ -58,6 +58,11 @@ pub struct Config {
     pub relay_acme: String,
     /// The ACME CA. Empty: Let's Encrypt.
     pub acme_directory: String,
+    /// A second address on the LAN that serves a certificate of the owner's own (lan-cert.pem and lan-key.pem in
+    /// the data directory: a real one for a name of his, got by DNS-01 elsewhere), so a browser opens the page by
+    /// that name with no warning. The main address keeps its self-signed certificate, which the app and invites pin.
+    /// Empty: none.
+    pub lan_cert_bind: String,
     /// Videos of a move: a headless Chrome or Chromium. Empty: the first one found (render.rs).
     pub browser: String,
     pub ffmpeg: String,
@@ -96,6 +101,7 @@ impl Default for Config {
             relay_secret_file: String::new(),
             relay_acme: String::new(),
             acme_directory: String::new(),
+            lan_cert_bind: String::new(),
             browser: String::new(),
             ffmpeg: "ffmpeg".into(),
             render_gate: String::new(),

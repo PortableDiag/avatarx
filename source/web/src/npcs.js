@@ -67,6 +67,17 @@ export class Npcs {
     // own height when it has one, else 2.7 m.
     const box = new THREE.Box3().setFromObject(body), holder = new THREE.Group();
     if (def.flies && box.min.y < 0.5) body.position.y = 2.7 - Math.max(0, box.min.y);
+    // One that walks stands on the ground: a model whose mesh hangs below its own origin (#4784 825, the Orc Brute:
+    // "it starts below the ground and never lands on the ground, only its head pokes above") is lifted by that much.
+    // Its first frame's pose, not its bind pose: an imported rig's mesh can sit anywhere until its bones move it.
+    else if (!def.flies) {
+      const clip0 = gltf.animations.find((c) => c.name === (def.clips?.idle || def.idle)) || gltf.animations[0];
+      if (clip0) { const m0 = new THREE.AnimationMixer(body); m0.clipAction(clip0).play(); m0.update(0); body.updateMatrixWorld(true); m0.stopAllAction(); m0.uncacheRoot(body); }
+      body.traverse((o) => { if (o.isSkinnedMesh) { o.skeleton.update(); o.computeBoundingBox?.(); } });
+      box.setFromObject(body, true);
+      if (box.min.y < -0.05 || box.min.y > 0.3) body.position.y = -box.min.y;
+    }
+    this.h.report?.('npc_bounds', `${id}: model ${box.min.y.toFixed(2)} to ${box.max.y.toFixed(2)} m tall ${(box.max.y - box.min.y).toFixed(2)}, feet at ${(box.min.y + body.position.y).toFixed(2)} on the ground`);
     // Faces +Z unless npc.json says otherwise.
     const ax = String(def.forward_axis || '+Z').toUpperCase();
     body.rotation.y = { '+Z': 0, '-Z': Math.PI, '+X': -Math.PI / 2, '-X': Math.PI / 2 }[ax] ?? 0;
