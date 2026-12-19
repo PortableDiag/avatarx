@@ -1566,6 +1566,30 @@ fn parse_item(v: &serde_json::Value) -> Result<serde_json::Value, String> {
             .filter_map(|(k, x)| Some((clean_name(k)?, serde_json::json!(x.as_str().filter(|t| t.len() <= 64 && t.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)))?))))
             .collect();
         out["sockets"] = serde_json::json!(sk);
+        // Its mounts (store weapon mods, #3910 9566): a socket with no node of its own is a place in the gun's glTF
+        // frame, {position, rotation (x, y, z, w), mount, length_m, follows, visible_with}: an installed part goes there.
+        // Kept as `mounts` once read, so read again from there too (the stored file is read through here).
+        let kept = o.get("mounts").and_then(|x| x.as_object()).cloned().unwrap_or_default();
+        let mounts: serde_json::Map<String, serde_json::Value> = m.iter().chain(kept.iter()).take(48)
+            .filter_map(|(k, x)| {
+                let o = x.as_object()?;
+                let nums = |key: &str, n: usize, max: f64| -> Option<Vec<f64>> {
+                    let a = o.get(key)?.as_array()?;
+                    let v: Vec<f64> = a.iter().filter_map(|f| f.as_f64().filter(|f| f.is_finite() && f.abs() <= max)).collect();
+                    (a.len() == n && v.len() == n).then_some(v)
+                };
+                let word = |key: &str| o.get(key).and_then(|t| t.as_str()).filter(|t| t.len() <= 64 && t.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)));
+                let mut one = serde_json::json!({ "position": nums("position", 3, 10.0)?, "rotation": nums("rotation", 4, 1.0001).unwrap_or(vec![0.0, 0.0, 0.0, 1.0]) });
+                for key in ["mount", "follows", "visible_with", "node"] {
+                    if let Some(t) = word(key) { one[key] = serde_json::json!(t); }
+                }
+                if let Some(l) = o.get("length_m").and_then(|f| f.as_f64()).filter(|f| f.is_finite() && (0.0..=2.0).contains(f)) { one["length_m"] = serde_json::json!(l); }
+                Some((clean_name(k)?, one))
+            })
+            .collect();
+        if !mounts.is_empty() {
+            out["mounts"] = serde_json::json!(mounts);
+        }
     }
     Ok(out)
 }

@@ -5,6 +5,7 @@
 // so a video hears them too.
 
 import { partOn } from './parts.js';
+import { modSounds } from './mods.js';
 
 const SWING = { owner: 4.0, agent: 5.0, gap: 0.45 };   // tip speed (m/s) that makes a swing, and the least gap (s)
 
@@ -46,7 +47,9 @@ export class ItemSounds {
   // {default: true, sounds_when_on: {fire: "fire_suppressed", fire_loop: "fire_loop_suppressed"}}): the action named
   // there, when the item has that sound. On = its default, or what the owner switched it to (parts.js).
   worn(prop, item, actions) {
-    const on = Object.entries(item?.weapon?.attachments || {}).filter(([k, x]) => x && x.sounds_when_on && partOn(prop, item, k)).map(([, x]) => x);
+    // An installed suppressor (#3910 9566, attachments[].effects.muzzle.sounds_when_on) swaps them too.
+    const on = [...Object.entries(item?.weapon?.attachments || {}).filter(([k, x]) => x && x.sounds_when_on && partOn(prop, item, k)).map(([, x]) => x),
+      ...modSounds(item).map((s) => ({ sounds_when_on: s }))];
     if (!on.length) return [].concat(actions);
     return [].concat(actions).flatMap((a) => { const to = on.map((x) => x.sounds_when_on[a]).find((t) => t && item.sounds?.[t]?.length); return to ? [to, a] : [a]; });
   }

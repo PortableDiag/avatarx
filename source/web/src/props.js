@@ -73,13 +73,31 @@ const ROLES = {
   emissive: (m, t) => { t.colorSpace = THREE.SRGBColorSpace; m.emissiveMap = t; m.emissive?.set(0xffffff); },
   occlusion: (m, t) => { m.aoMap = t; },
 };
+// A socket with no node (store weapon mods, #3910 9566: the Glock v11's optic, rail_under, mag_base) is a place in the
+// gun's glTF frame: a node made there, once, under the gun's scene root; one that `follows` a moving part (the optic on
+// the slide) is put under that part, where it was.
+function mountAt(root, item, socket) {
+  const m = socket && item.mounts?.[socket];
+  if (!m || !Array.isArray(m.position)) return null;
+  const tag = `mount_${socket}`;
+  const have = root.getObjectByName(tag);
+  if (have) return have;
+  const n = new THREE.Object3D();
+  n.name = tag;
+  n.position.fromArray(m.position);
+  if (Array.isArray(m.rotation) && m.rotation.length === 4) n.quaternion.fromArray(m.rotation).normalize();
+  root.add(n);
+  const f = m.follows && (root.getObjectByName(THREE.PropertyBinding.sanitizeNodeName(m.follows)) || root.getObjectByName(m.follows));
+  if (f) { root.updateMatrixWorld(true); f.attach(n); }
+  return n;
+}
 async function dress(name, root, item) {
   const jobs = [];
   for (const a of Array.isArray(item.attachments) ? item.attachments : []) {
-    if (!a?.glb || !item.fx_files?.includes(a.glb) || !a.mount_node) continue;
-    const want = THREE.PropertyBinding.sanitizeNodeName(String(a.mount_node));
-    const node = root.getObjectByName(want) || root.getObjectByName(String(a.mount_node));
-    if (!node) { console.warn(`${name}: no mount node ${a.mount_node} for its ${a.def || 'part'}`); continue; }
+    if (!a?.glb || !item.fx_files?.includes(a.glb) || !(a.mount_node || a.socket)) continue;
+    const want = a.mount_node ? THREE.PropertyBinding.sanitizeNodeName(String(a.mount_node)) : '';
+    const node = (a.mount_node && (root.getObjectByName(want) || root.getObjectByName(String(a.mount_node)))) || mountAt(root, item, a.socket);
+    if (!node) { console.warn(`${name}: no mount node ${a.mount_node || a.socket} for its ${a.def || 'part'}`); continue; }
     jobs.push(loadFx(name, a.glb).then((part) => {
       const c = part.clone(true);
       c.userData.part = a.socket || a.mount_node;

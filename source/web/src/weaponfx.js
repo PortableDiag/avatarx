@@ -8,6 +8,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { muzzleOf, aimOf, findNode } from './fx.js';
 import { muzzleName, flashScale, showParts } from './parts.js';
+import { modMuzzle, flashHidden } from './mods.js';
 
 const MAX_DECALS = 80, MAX_CASINGS = 60, GRAVITY = 9.8;
 const AXIS = { '+x': [1, 0, 0], '-x': [-1, 0, 0], '+y': [0, 1, 0], '-y': [0, -1, 0], '+z': [0, 0, 1], '-z': [0, 0, -1] };
@@ -153,6 +154,8 @@ export class WeaponFx {
 
   socket(wd, name, re) {
     // A part taken off may name another muzzle (the MAC-10 without its suppressor: muzzle_bare).
+    // An installed muzzle part (a suppressor, #3910 9566): the round leaves from its own muzzle node.
+    if (name === 'muzzle') { const m = modMuzzle(wd.root, wd.item); if (m) return m; }
     if (name === 'muzzle') { const bare = muzzleName(wd.prop, wd.item); if (bare !== 'muzzle') { const b = findNode(wd.root, new RegExp(`(^|[_\\-.\\s])${bare}$`, 'i')); if (b) return b; } }
     const n = wd.item.sockets?.[name] || name;
     return findNode(wd.root, new RegExp(`(^|[_\\-.\\s])${n}$`, 'i')) || (re ? findNode(wd.root, re) : null);
@@ -338,6 +341,7 @@ export class WeaponFx {
   }
 
   flash(wd, muzzle, f) {
+    if (flashHidden(wd.item)) return;   // a suppressor's: no flash
     const g = this.spawn(wd, f?.glb, () => this.ball(0xfff0b0, 0.035, 0.9, true), num(f?.scale, 1) * flashScale(wd.prop, wd.item));
     muzzle.getWorldPosition(g.position);
     g.quaternion.copy(muzzle.getWorldQuaternion(new THREE.Quaternion()));

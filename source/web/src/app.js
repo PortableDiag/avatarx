@@ -35,6 +35,7 @@ import { Hands } from './hands.js';
 import { Bowling } from './bowling.js';
 import { Grenades } from './grenade.js';
 import { Optics } from './optics.js';
+import { Mods, modsOf, modOn, modKey, modLabel, modOptic } from './mods.js';
 import { Vehicle, CLASSES as VEHICLES, MODES as VEHICLE_MODES } from './vehicle.js';
 import { Patches } from './patch.js';
 import { Fx, muzzleOf, emitterOf, aimOf } from './fx.js';
@@ -2243,7 +2244,7 @@ function showSet(doc) {
     orbited = false;
     if (vrm && RENDER) frameModel(); else placeCamera();
   };
-  bowling.clear(); grenades.clear(); optics.clear(); vehicle.clear();
+  bowling.clear(); grenades.clear(); optics.clear(); vehicle.clear(); mods.clear();
   if (!doc) { stageSet.clear(); settle(); return; }
   bg.name = '';
   adventure.start(null);
@@ -2679,6 +2680,7 @@ function animate() {
   hands.step(dt);
   grenades.step(dt);
   optics.step(dt);
+  mods.step(heldGuns());
   bowling.update(dt);
   if (motion?.props && !motion.props.onFire) {
     // A flamethrower's fire clip holds its stream on (the owner, 2026-12-12: its sound only, never the flames), kept
@@ -3183,6 +3185,24 @@ const itemSounds = new ItemSounds(sound, report);
 // owner's trigger in VR, and the agent's clip's fire events, both come here.
 const wfx = new WeaponFx({ scene, fx, items: itemSounds, report, groundBelow: casingGround, buzz: (o) => { const i = [0, 1].find((k) => hands.held.get(vr?.gripOf(k))?.node === o); if (i !== undefined) vr?.buzz?.(i, 0.5, 25); } });
 window.__wfx = () => wfx.snapshot();
+// A gun's lights and lasers (mods.js), on the guns in his hands and the agent's.
+const mods = new Mods({ wfx, scene, room: () => stageSet.group || null, picks: () => state?.parts || {} });
+window.__mods = () => mods.snapshot();
+// Tests: the agent's held gun's mods at work: its muzzle (in a part or the gun's own), flash, sounds and sight.
+window.__modsOf = (name) => {
+  const o = motion?.props?.held.get(name)?.obj, wd = o && wfx.of(o);
+  if (!wd) return null;
+  const m = wfx.socket(wd, 'muzzle'), g = optics.h.gun({ node: o, prop: name });
+  let inPart = false; for (let x = m; x && x !== wd.root; x = x.parent) if (x.userData?.part) inPart = true;
+  const parts = []; wd.root.traverse((x) => { if (x.userData?.part) parts.push({ socket: x.userData.part, under: x.parent?.name || '' }); });
+  return { muzzle: m?.name || null, muzzleInPart: inPart, parts, sounds: itemSounds.worn(name, wd.item, ['fire']), sight: g ? { eye: g.eye?.name, zoom: g.zoom, mod: g.mod || null } : null };
+};
+function heldGuns() {
+  const out = [];
+  try { for (const x of hands.held.values()) if (x?.node) out.push(x.node); } catch { /* before the hands are made */ }
+  for (const h of motion?.props?.held?.values?.() || []) if (h?.obj && h.frame?.visible !== false) out.push(h.obj);
+  return out;
+}
 window.__wfxObj = () => wfx;
 window.__parts = { partOn, partClip, picks: () => state?.parts || {} };
 { const fire0 = fx.fire.bind(fx); fx.fire = (o) => { if (wfx.of(o)) return wfx.shot(o); const ok = fire0(o); if (ok) itemSounds.fired(o); return ok; }; }
@@ -3702,6 +3722,9 @@ const optics = new Optics({
     const wd = wfx.of?.(x.node);
     if (!wd || wd.w?.fire_control?.spin) return null;
     const sight = wfx.socket(wd, 'sight'), muzzle = wfx.socket(wd, 'muzzle') || muzzleOf(wd.root), reach = gunReach(wd, 0);
+    // An installed scope (#3910 9566: mod-scope-4x on the AKM): its eye is the sight, at its own zoom, on any gun.
+    const mo = muzzle && modOptic(wd.root, wd.item);
+    if (mo) return { eye: mo.eye, from: () => muzzle.getWorldPosition(new THREE.Vector3()), dir: () => aimOf(muzzle, wd.root).normalize(), zoom: [mo.zoom], range_m: Math.max(reach, 100), mod: mo.def };
     if (!sight || !muzzle || reach < 300) return null;
     return { eye: sight, from: () => muzzle.getWorldPosition(new THREE.Vector3()), dir: () => aimOf(muzzle, wd.root).normalize(), zoom: reach >= 1000 ? [4, 8, 16] : [2, 4], range_m: reach };
   },
@@ -4848,6 +4871,12 @@ function weaponMenu(p) {
       return { label, caption: a.clips_when_on ? (is ? 'out: held as an SMG' : 'folded: held as a pistol') : (is ? 'on' : 'off'), on: is,
         fn: () => patch({ part: { prop: p.name, part: k, on: !is } }).then(() => { if (vr) vr.lastDrawn = ''; openMenu(() => weaponMenu(p), propLabel(p)); }).catch((e) => report('part', e.message)) };
     }),
+    // Its installed light and laser (#3910 9566): on by the part's default until switched here.
+    ...modsOf(p.item).flatMap((a) => ['light', 'laser'].filter((k) => a.effects[k]).map((k) => {
+      const is = modOn(state?.parts, p.name, a, k);
+      return { label: modLabel(a, k), caption: is ? 'on' : 'off', on: is,
+        fn: () => patch({ part: { prop: p.name, part: modKey(a, k), on: !is } }).then(() => { if (vr) vr.lastDrawn = ''; openMenu(() => weaponMenu(p), propLabel(p)); }).catch((e) => report('part', e.message)) };
+    })),
     { label: on ? 'Agent puts it away' : 'Agent holds it', fn: () => api('POST', '/api/wear', { prop: p.name, off: on }).then(() => { if (onWrist()) showWrist(); }).catch((e) => report('wear', e.message)) },
     { label: 'Back', fn: () => openMenu(loadoutPage, 'Loadout') },
   ];
