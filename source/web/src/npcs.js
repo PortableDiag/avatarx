@@ -192,6 +192,7 @@ export class Npcs {
   }
 
   damage(n, weapon, mult, dir, head = mult > 1.5) {
+    if (n) n.hurtBy = weapon || 'hit';
     const hp = n.def.health || {}, key = Object.keys(hp).find((k) => k !== 'default' && String(weapon || '').toLowerCase().includes(k));
     const hits = Math.max(1, num(hp[key ?? 'default'], 5));
     n.hp -= mult / hits;
@@ -331,6 +332,13 @@ export class Npcs {
       if (n.cl || n.fl) { const sc = w.getWorldScale(new THREE.Vector3()).x || 1; if (n.cl) this.climbTick(n, dt, w, inv, head, sc); else this.fallTick(n, dt, w, inv, head, sc); continue; }
       const att = n.def.attack || {}, range = num(att.range_m, 1.2), ranged = att.kind === 'ranged';
       const to = new THREE.Vector3(me.x - H.position.x, 0, me.z - H.position.z), dist = to.length();
+      // Standing guard (a dungeon's, waiting in its room): idle until he comes within its distance, it is hit, or one
+      // near it wakes; then it comes like any other.
+      if (n.guard) {
+        const near = dist < n.guard && Math.abs(me.y - H.position.y) < 3, woke = this.live.some((o) => o !== n && !o.dead && !o.guard && o.wokeAt && o.holder.position.distanceTo(H.position) < 8);
+        if (near || n.hurtBy || woke) { n.guard = 0; n.wokeAt = this.clock; this.h.report('npc', `${n.def.id} wakes (${near ? 'he came near' : n.hurtBy ? 'hit' : 'one near it woke'})`); }
+        else { n.state = 'idle'; this.play(n, 'idle'); continue; }
+      }
       // Its own size in the room: half its width (0.2 to 0.45 m) and two heights on its body, not a person's chest.
       const tall = num(n.def.height_m, 1.8), low = Math.max(0.45, Math.min(0.9, tall * 0.5));
       const size = n.size ||= { half: Math.min(0.45, Math.max(0.2, num(n.def.footprint_m, 0.6) * 0.35)), heights: [Math.max(low + 0.15, Math.min(1.35, tall * 0.85)), low] };

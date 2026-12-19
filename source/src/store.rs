@@ -101,6 +101,9 @@ pub const VOICE_MODELS: &[&str] = &["gpt-realtime-2.1", "gpt-realtime-2.1-mini"]
 pub struct State {
     pub active: Option<String>,
     pub background: String,
+    /// The generated dungeon's seed (the owner, 2026-12-18): a new one each time the dungeon is put up, so each
+    /// playthrough is a new dungeon; the page builds it from the seed.
+    pub dungeon_seed: u32,
     pub zoom: f64,
     pub look_at_you: bool,
     /// "Stay by my side" (#4784 755): in VR the agent keeps to the owner's side as he moves, until turned off.
@@ -172,6 +175,7 @@ impl Default for State {
         State {
             active: None,
             background: "nebula".into(),
+            dungeon_seed: 1,
             zoom: 1.0,
             look_at_you: true,
             stay_by_side: false,
@@ -367,8 +371,12 @@ impl Store {
             let Some(b) = background_name(&self.dir, &b) else {
                 // Say first which side it failed on (#4784 557: an owned set never put on the page read the same as a
                 // wrong name): this page does not hold it; owned in the store or not is the store's to say.
-                return Err(format!("{b:?} is not on this page: no set, built-in or uploaded background by that name here. If it is a set the agent owns, the store has not put it on the page yet (store_use on its set.json puts it up). On this page: built-in {BACKGROUNDS:?}, uploaded {:?}, sets {:?}", custom_backgrounds(&self.dir), set_ids(&self.dir)));
+                return Err(format!("{b:?} is not on this page: no set, built-in or uploaded background by that name here. If it is a set the agent owns, the store has not put it on the page yet (store_use on its set.json puts it up). On this page: built-in {BACKGROUNDS:?}, uploaded {:?}, generated {GENERATED:?} (a new one each time), sets {:?}", custom_backgrounds(&self.dir), set_ids(&self.dir)));
             };
+            // Into the dungeon from elsewhere, or asked again: a new dungeon.
+            if b == "dungeon" {
+                self.state.dungeon_seed = new_seed(self.state.dungeon_seed);
+            }
             self.state.background = b;
         }
         if let Some(z) = p.zoom {
@@ -1321,7 +1329,24 @@ pub fn remove_set(dir: &std::path::Path, id: &str) -> bool {
 }
 
 /// A background by the name it goes by: a built-in, an uploaded picture, or a set by its id or its title.
+/// A seed unlike the last: the clock's nanoseconds, mixed.
+pub fn new_seed(last: u32) -> u32 {
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
+    let mut x = n ^ (u64::from(last) << 17) ^ 0x9e37_79b9_7f4a_7c15;
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    let v = (x as u32) | 1;
+    if v == last { v.wrapping_add(2) } else { v }
+}
+
+/// Rooms the page makes itself (the dungeon, from its seed).
+pub const GENERATED: &[&str] = &["dungeon"];
+
 pub fn background_name(dir: &std::path::Path, asked: &str) -> Option<String> {
+    if asked.eq_ignore_ascii_case("dungeon") || asked.eq_ignore_ascii_case("a dungeon") || asked.eq_ignore_ascii_case("the dungeon") {
+        return Some("dungeon".into());
+    }
     if BACKGROUNDS.contains(&asked) || background_path(dir, asked).is_some() || set_json(dir, asked).is_some() {
         return Some(asked.to_string());
     }

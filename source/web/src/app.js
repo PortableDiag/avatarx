@@ -49,6 +49,7 @@ import { setPicks, partsOf, switchable, partOn, partClip, showParts } from './pa
 import { Shooter } from './capture.js';
 import { Watch } from './watch.js';
 import { Npcs, OWNER_HEALTH } from './npcs.js';
+import { cast as dungeonCast, doc as dungeonDoc } from './dungeon.js';
 import { wearLook, closeOpenShells } from './look.js';
 import { Fps, fpsWanted, installFps, setFps } from './fps.js';
 // First person on the screen (fps.js): the headset emulator goes in before anything asks the browser for VR.
@@ -2296,6 +2297,7 @@ function showSet(doc) {
   bg.ready = stageSet.load(doc, () => ticket === setNow.ticket).then((on) => {
     if (!on) return;
     adventure.start(doc);  // an escape room starts in its start state
+    if (doc.kind === 'dungeon') setTimeout(() => { if (stageSet.doc === doc) fillDungeon(doc).catch((e) => report('dungeon', e.message)); }, 1500);
     setSndLoad(doc);
     bowling.load();
     if (bowling.on) addMsg('note', 'Bowling: in VR pick a ball up and roll it down the lane. On a screen, double-click the lane where you aim.');
@@ -2355,7 +2357,7 @@ function setBackground(name) {
   if (HOLO) { showSet(null); scene.background = null; scene.fog = null; return; }  // the game behind is the room
   // A video can ask for its own background; the page's setting stays as it is.
   if (RENDER && renderJob?.background) name = renderJob.background;
-  const set = (state.sets || []).find((x) => x.id === name);
+  const set = name === 'dungeon' ? dungeonSet() : (state.sets || []).find((x) => x.id === name);
   if (stageSet.doc?.id !== set?.id) hands?.clear();
   if (grabs.size && stageSet.doc?.id !== set?.id) { for (const h of grabs.values()) h.frame.parent?.remove(h.frame); grabs.clear(); postHeld(); }  // the old room's things go with it
   showSet(set);
@@ -5066,14 +5068,51 @@ function moveItem() {
   return { label: vr?.moving ? 'Move: on' : 'Move', icon: 'move', on: !!vr?.moving, caption: vr?.moving ? 'point at a floor and pull the trigger; tap to stop' : 'jump to spots you point at',
     fn: () => { vr.moving = !vr.moving; vr.lastDrawn = ''; vrNote('vr_move', vr.moving ? 'move on' : 'move off'); } };
 }
+// The dungeon of this playthrough: its seed from the page's state (a new one each time it is put up).
+let dungeonMade = null;
+function dungeonSet() {
+  const seed = state?.dungeon_seed || 1;
+  if (dungeonMade?.seed !== seed) dungeonMade = dungeonDoc(seed);
+  return dungeonMade;
+}
+// Its enemies, waiting in its rooms (a crawl, not waves): one at each of its spots, up to 14, of this run's three to
+// five kinds; the boss room's boss. Each stands guard until he comes within 12 m (the boss 16 m) or it is hit.
+async function fillDungeon(doc) {
+  if (doc?.kind !== 'dungeon' || !npcs) return;
+  await npcs.ready?.();
+  const all = [...npcs.defs.values()].filter((d) => d.kind !== 'target' && !d.flies);
+  const kinds = dungeonCast(doc.seed, all.filter((d) => !d.boss).map((d) => d.id));
+  if (!kinds.length) { report('dungeon', 'no enemies on this page to fill it'); return; }
+  npcs.clear();
+  const w = stageSet.world, r = (k) => ((doc.seed * 2654435761 + k * 40503) >>> 0) % 1000 / 1000;
+  const spots = doc.spawns.slice(0, 14);
+  let made = 0;
+  for (const [k, s] of spots.entries()) {
+    if (stageSet.doc !== doc) return;
+    const id = kinds[Math.floor(r(k) * kinds.length)];
+    try { const n = await npcs.spawn(id, new THREE.Vector3(...s.position), r(k + 99) * Math.PI * 2); if (n) { n.guard = 12; made++; } } catch (e) { report('dungeon', `${id}: ${e.message}`); }
+  }
+  const bossDef = all.find((d) => d.boss && r(7) < 2) && all.filter((d) => d.boss)[Math.floor(r(8) * all.filter((d) => d.boss).length)];
+  const bs = doc.boss_spawns?.[0];
+  if (bs) {
+    const id = bossDef?.id || kinds[0];
+    try { const n = await npcs.spawn(id, new THREE.Vector3(...bs.position), 0); if (n) { n.guard = 16; n.dungeonBoss = true; } } catch (e) { report('dungeon', `boss ${id}: ${e.message}`); }
+  }
+  dungeonRun = { seed: doc.seed, kinds, made, boss: bossDef?.id || kinds[0], pieces: doc.pieces };
+  report('dungeon', `seed ${doc.seed}: ${doc.pieces} pieces, ${made} enemies of ${kinds.join(', ')}, boss ${dungeonRun.boss}`);
+  watchNotice?.('info', `A new dungeon: ${made} enemies waiting, a ${dungeonRun.boss.replace(/-/g, ' ')} at the end`);
+}
+let dungeonRun = null;
+window.__dungeon = () => ({ run: dungeonRun, doc: stageSet.doc?.kind === 'dungeon' ? { seed: stageSet.doc.seed, pieces: stageSet.doc.pieces, spawns: stageSet.doc.spawns.length, boss: stageSet.doc.boss_spawns } : null });
 function roomTitle(id = state?.background) {
-  return id === 'nebula' ? 'Nebula' : (state?.sets || []).find((x) => x.id === id)?.title || stageSet.doc?.title || id || 'none';
+  return id === 'dungeon' ? 'Dungeon (new each time)' : id === 'nebula' ? 'Nebula' : (state?.sets || []).find((x) => x.id === id)?.title || stageSet.doc?.title || id || 'none';
 }
 // Every room, the one he is in first.
 function roomsPage() {
-  const ids = [...(state?.sets || []).map((x) => x.id), 'nebula'], here = state?.background;
-  return [here, ...ids.filter((x) => x !== here)].filter(Boolean).map((id) => ({ label: roomTitle(id), icon: 'room', on: id === here,
-    caption: id === here ? 'you are here' : '', fn: () => { if (id !== state.background) { vrNote('room_by_watch', `${roomTitle(id)} -> ${id}`); patch({ background: id }).catch((e) => addMsg('error', e.message)); } } }));
+  const ids = [...(state?.sets || []).map((x) => x.id), 'dungeon', 'nebula'], here = state?.background;
+  return [here, ...ids.filter((x) => x !== here)].filter(Boolean).map((id) => ({ label: id === here && id === 'dungeon' ? 'New dungeon' : roomTitle(id), icon: 'room', on: id === here,
+    // In the dungeon, pressing it again makes a new one.
+    caption: id === here ? (id === 'dungeon' ? 'you are here; press for a new one' : 'you are here') : '', fn: () => { if (id !== state.background || id === 'dungeon') { vrNote('room_by_watch', `${roomTitle(id)} -> ${id}`); patch({ background: id }).catch((e) => addMsg('error', e.message)); } } }));
 }
 // The places in this room to go to: every mark with a name (a seat, a deck, a lobby, a floor), by its label.
 function ownerPlaces() {

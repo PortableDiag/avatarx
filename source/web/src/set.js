@@ -209,6 +209,8 @@ export function audioGain(audio, bands) {
   return g;
 }
 
+import { build as buildDungeon, layout as dungeonLayout } from './dungeon.js';
+
 export class StageSet {
   constructor(scene, pageLights, maxTexture) {
     Object.assign(this, { scene, pageLights, maxTexture, doc: null, group: null, limits: null, shadow: null });
@@ -220,7 +222,10 @@ export class StageSet {
     doc = withFloors(doc);
     const url = `/api/sets/${encodeURIComponent(doc.id)}/file?v=${doc.sha256.slice(0, 12)}`;
     const mark = mainMark(doc), group = new THREE.Group(), world = new THREE.Group(), hide = [], loops = [], shaders = [], shaderNotes = [], turnNodes = [];
-    if (doc.kind === 'equirect') {
+    if (doc.kind === 'dungeon') {
+      // Made here from its seed (dungeon.js): the same seed, the same dungeon.
+      world.add(buildDungeon(dungeonLayout(doc.seed)));
+    } else if (doc.kind === 'equirect') {
       const tex = await new THREE.TextureLoader().loadAsync(url);
       tex.colorSpace = THREE.SRGBColorSpace;
       tex.anisotropy = 4;  // the ground is seen at a slant
