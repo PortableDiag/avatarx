@@ -2725,6 +2725,7 @@ function animate() {
   stepPatches();
   vehicle.step(dt);
   carryAgent();
+  comfortRing(dt);
   groundOwner(dt);
   ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, xrHands());
   npcTick(dt);  // the enemies, with or without the agent's body
@@ -3734,12 +3735,47 @@ window.__vehicleDo = (what, a) => (what === 'spawn' ? vehicle.spawn(a || 'craft'
   : what === 'mode' ? vehicle.setMode(a) : what === 'next' ? vehicle.nextMode() : what === 'hold' ? vehicle.setHold(a !== false) : what === 'headsteer' ? vehicle.setHeadSteer(a !== false)
   : what === 'agent' ? rideAlong(a !== false) : false);
 window.__agentSeatGap = () => { if (!riding || !vrm) return null; const p = vehicle.seatAt(riding.seat).pos; return +Math.hypot(p.x - vrm.scene.position.x, p.y - 0.45 - vrm.scene.position.y, p.z - vrm.scene.position.z).toFixed(3); };
+window.__toRoom = (at) => (stageSet.world ? stageSet.world.worldToLocal(new THREE.Vector3(...at)).toArray() : at);
+window.__fromRoom = (at) => (stageSet.world ? stageSet.world.localToWorld(new THREE.Vector3(...at)).toArray() : at);
 window.__roomAt = () => (stageSet.group ? stageSet.group.position.toArray().map((v) => +v.toFixed(3)) : null);
 window.__waterTop = (at, y) => waterTop(new THREE.Vector3(...at), y);
 window.__vehicleObj = () => vehicle;
 window.__vehicleTo = (at, yaw) => vehicle.putAt(new THREE.Vector3(...at), yaw);
 window.__groundAt = (at, y) => (stageSet.world ? groundHit(new THREE.Vector3(...at), y, true)?.point.y ?? null : null);
 // Its mode, said on the wrist (a refusal says why).
+// The comfort ring (#4784 838/840, the owner: "it's nauseating", "I feel seasick now"): in a vehicle, while it turns,
+// speeds up or slows, climbs or dives, the edges of his view go dark, closing in with how hard it moves; steady, they
+// open again. A soft-edged hole in a dark sheet just before his eyes. Off on the Vehicle page if he would rather.
+let ring = null, ringOn = (() => { try { return localStorage.getItem('avatarx.vehicle.comfort') !== '0'; } catch { return true; } })(), ringAt = 0;
+function comfortRing(dt) {
+  const want = renderer.xr.isPresenting && vehicle.driving && ringOn ? vehicle.motion : 0;
+  ringAt += (want - ringAt) * Math.min(1, dt * 6);
+  if (!ring && ringAt < 0.02) return;
+  if (!ring) {
+    const c = document.createElement('canvas'); c.width = c.height = 256;
+    const g = c.getContext('2d'), grad = g.createRadialGradient(128, 128, 20, 128, 128, 128);
+    grad.addColorStop(0, 'rgba(0,0,0,0)'); grad.addColorStop(0.55, 'rgba(0,0,0,0)'); grad.addColorStop(0.85, 'rgba(0,0,0,0.92)'); grad.addColorStop(1, 'rgba(0,0,0,1)');
+    g.fillStyle = grad; g.fillRect(0, 0, 256, 256);
+    const m = new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthTest: false, depthWrite: false, fog: false });
+    ring = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), m); ring.renderOrder = 9999; ring.frustumCulled = false; ring.userData.ui = true;
+    // Outside its sheet, all dark too, as the hole narrows: a frame of four dark quads round it.
+    const edge = new THREE.MeshBasicMaterial({ color: 0x000000, depthTest: false, depthWrite: false, fog: false, transparent: true });
+    for (const [x, y, w, h] of [[0, 1, 3, 1], [0, -1, 3, 1], [1, 0, 1, 1], [-1, 0, 1, 1]]) { const q = new THREE.Mesh(new THREE.PlaneGeometry(w, h), edge); q.position.set(x, y, 0); q.renderOrder = 9999; q.frustumCulled = false; ring.add(q); }
+    ring.userData.edge = edge;
+    scene.add(ring);
+  }
+  ring.visible = ringAt > 0.02;
+  if (!ring.visible) return;
+  const cam = renderer.xr.getCamera(), e = cam.matrixWorld.elements;
+  const eye = new THREE.Vector3(e[12], e[13], e[14]), fwd = new THREE.Vector3(-e[8], -e[9], -e[10]).normalize();
+  // Its hole: wide open (past the edges of his view) at rest, to about 55 degrees across at the hardest.
+  const d = 0.2, open = THREE.MathUtils.lerp(1.6, 0.42, Math.min(1, ringAt));
+  ring.position.copy(eye).addScaledVector(fwd, d); ring.quaternion.setFromRotationMatrix(cam.matrixWorld);
+  ring.scale.setScalar(open * d * 2.2);
+  ring.material.opacity = Math.min(1, ringAt * 2.5); ring.userData.edge.opacity = ring.material.opacity;
+}
+window.__comfortRing = () => ({ on: ringOn, at: +ringAt.toFixed(2), shown: !!ring?.visible });
+function setComfortRing(on) { ringOn = !!on; try { localStorage.setItem('avatarx.vehicle.comfort', ringOn ? '1' : '0'); } catch { /* private window */ } vrNote('vehicle', `comfort ring ${ringOn ? 'on' : 'off'}`); return ringOn; }
 function carryAgent() {
   if (!riding) return;
   if (!vehicle.shown || !renderer.xr.isPresenting || !vrm) { unride('the vehicle is gone'); return; }
@@ -3795,6 +3831,7 @@ function vehiclePage() {
     ...(vehicle.craft ? [riding ? { label: 'Agent out', icon: 'exit', caption: 'it gets out beside the vehicle', fn: () => { rideAlong(false); again(); } }
       : { label: 'Bring agent', icon: 'move', caption: 'it rides in the seat beside you', fn: () => { const r = rideAlong(true); if (!r.ok) watchNotice('alert', r.why); again(); } }] : []),
     ...(vehicle.driving ? [{ label: vehicle.hold ? 'Go' : 'Hold', icon: 'move', on: vehicle.hold, caption: vehicle.hold ? 'held: the sticks are free; this, or the left stick pushed all the way, takes it again' : 'it stays right here, your hands free', fn: () => { vehicle.setHold(!vehicle.hold); again(); } }] : []),
+    { label: 'Comfort ring', icon: 'gear', on: ringOn, caption: ringOn ? 'on: your view narrows while it turns and speeds up' : 'off', fn: () => { setComfortRing(!ringOn); again(); } },
     { label: 'Head steer', icon: 'move', on: vehicle.headSteer, caption: vehicle.headSteer ? 'on: where you look turns it' : 'off: the sticks only', fn: () => { vehicle.setHeadSteer(!vehicle.headSteer); again(); } },
     ...(vehicle.driving ? [] : [{ label: 'Bring it here', caption: 'in front of me', fn: () => { vehicle.spawn(vehicle.cls); again(); } }]),
     { label: 'Put it away', fn: () => { unride('the vehicle was put away'); vehicle.away(); again(); } },

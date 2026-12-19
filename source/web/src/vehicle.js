@@ -134,6 +134,8 @@ export class Vehicle {
     // Held (#4784 836): it stays as it is, the sticks do nothing to it, his hands are free; the left stick pushed all
     // the way for 0.4 s takes it again. Head steering (#4784 835): off unless he turns it on, kept on this device.
     this.hold = false; this.holdPush = 0;
+    // How much it is turning, speeding up or slowing, climbing or diving now (0-1): the comfort ring closes with it.
+    this.motion = 0; this.lastYaw = 0; this.lastSpeed = 0; this.lastY = 0;
     try { this.headSteer = localStorage.getItem('avatarx.vehicle.headSteer') === '1'; } catch { this.headSteer = false; }
   }
 
@@ -336,6 +338,10 @@ export class Vehicle {
 
   step(dt) {
     if (!this.shown) return;
+    // A long frame is a short step (#4784 838/839: the lake room runs at 20-25 fps in his headset with frames up to
+    // 7 s; each was one step, so a turn spun it round and round and a stride went into the hill). It goes slower
+    // through a hitch, never further.
+    dt = Math.min(dt, 0.05);
     this.clock += dt;
     this.animate(dt);
     if (!this.driving) {
@@ -368,9 +374,18 @@ export class Vehicle {
     // The saucer on its wheels steers like a car: by how fast it goes (a slow pivot when nearly still); in the air and
     // the water, and the cube always, it turns on the spot.
     const grip = mode === 'drive' && this.craft ? Math.max(0.3, Math.min(1, Math.abs(this.speed) / 4)) : 1;
-    this.g.rotation.y -= this.in.steer * c.turn * grip * dt * (this.speed < -0.2 ? -1 : 1);
+    // The turn eases in and out (a quarter second), never a snap to full lock: a sudden spin is what makes him sick.
+    this.steerNow = (this.steerNow || 0) + ((this.in.steer || 0) - (this.steerNow || 0)) * Math.min(1, dt * (this.craft ? 5 : 60));
+    this.g.rotation.y -= this.steerNow * c.turn * grip * dt * (this.speed < -0.2 ? -1 : 1);
     if (mode === 'drive') this.drive(dt); else if (mode === 'fly') this.fly(dt); else this.swim(dt);
     this.lastSteer = this.in.steer;
+    {
+      const yawRate = Math.abs(Math.atan2(Math.sin(this.g.rotation.y - this.lastYaw), Math.cos(this.g.rotation.y - this.lastYaw))) / dt;
+      const accel = Math.abs(this.speed - this.lastSpeed) / dt, climb = Math.abs(this.g.position.y - this.lastY) / dt;
+      const want = Math.min(1, yawRate / 0.9 + accel / 8 + climb / 5);
+      this.motion += (want - this.motion) * Math.min(1, dt * (want > this.motion ? 8 : 3));
+      this.lastYaw = this.g.rotation.y; this.lastSpeed = this.speed; this.lastY = this.g.position.y;
+    }
     this.in.go = 0; this.in.steer = 0; this.in.rise = 0;
     this.place();
     this.seatWorld();
@@ -397,53 +412,72 @@ export class Vehicle {
     return { a, to: a.clone().add(ok), ok };
   }
 
+  // The ground under a world point, solid (a tree's leaves and the agents are not), looked for from `from` down
+  // `far` metres: its height, or null. Water is not ground for its wheels.
+  groundUnder(at, from, far) {
+    const hit = this.h.cast?.(at.clone().setY(from), new THREE.Vector3(0, -1, 0), far);
+    if (!hit || hit.normal.y < 0.5) return hit ? null : (this.h.cast ? null : this.h.ground?.(at.clone().setY(from), from - 1.2) ?? null);
+    const wy = this.h.water?.(at, hit.point.y + 0.5);
+    return wy != null && wy >= hit.point.y - 0.05 ? null : hit.point.y;
+  }
+
   drive(dt) {
     this.dt = dt;
     const sp = this.g.parent, c = this.c;
-    // Off the ground (just out of fly mode): it falls onto its wheels.
-    if (this.craft) {
-      const w = sp.localToWorld(this.g.position.clone()), gy = this.h.ground?.(w.clone().setY(w.y + 0.5), w.y);
-      if (gy != null && w.y - c.ride > gy + 0.05) {
-        this.vy -= 9.8 * dt; const y = Math.max(gy + c.ride, w.y + this.vy * dt);
-        if (y <= gy + c.ride + 1e-3) this.vy = 0;
-        this.g.position.y = sp.worldToLocal(w.setY(y)).y; this.wantY = null;
-        if (this.vy < -0.5) return;
-      } else this.vy = 0;
+    if (!this.craft) return this.driveCube(dt);
+    sp.updateMatrixWorld(true);
+    const w = sp.localToWorld(this.g.position.clone()), base = w.y - c.ride;
+    // Off the ground (just out of fly mode, or over a drop it came off): it falls onto its wheels.
+    const here = this.groundUnder(w, base + 1.2, 60);
+    if (here != null && base > here + 0.05) {
+      this.vy -= 9.8 * dt; const y = Math.max(here + c.ride, w.y + this.vy * dt);
+      if (y <= here + c.ride + 1e-3) this.vy = 0;
+      this.g.position.y = sp.worldToLocal(w.setY(y)).y;
+      if (this.vy < -0.5) return;
+    } else this.vy = 0;
+    // Every step: the ground where it is going, and a little ahead of that. None, a drop over 2.5 m, water, or a
+    // rise of more than 0.6 m in one step (a wall, a cliff face): it stops there. Else it goes, its wheels on that ground.
+    let ground = here;
+    if (this.speed) {
+      const { to, ok } = this.stepTo('walk');
+      const dirW = ok.lengthSq() > 1e-9 ? ok.clone().setY(0).normalize() : new THREE.Vector3(0, 0, -1).applyAxisAngle(Y, this.g.rotation.y).multiplyScalar(Math.sign(this.speed));
+      const gy = this.groundUnder(to, base + 1.4, 4.5), ahead = to.clone().addScaledVector(dirW, c.size[2] / 2 + 0.3), ay = this.groundUnder(ahead, base + 1.6, 4.5);
+      const wet = this.h.water?.(ahead, base + 1) != null && (ay == null || (this.h.water?.(ahead, base + 1) ?? -1e9) > ay + 0.15);
+      const why = gy == null || ay == null ? 'an edge' : wet ? 'the water (water mode floats it)' : gy > base + 0.6 || ay > base + 1.4 ? 'something too steep' : '';
+      if (why) { this.speed = 0; if (!this.edged) this.h.note?.(`${c.title}: stopped at ${why}`); this.edged = true; }
+      else { this.edged = false; const p = sp.worldToLocal(to); this.g.position.x = p.x; this.g.position.z = p.z; ground = gy; }
     }
+    // Its wheels on the ground: eased onto it, never under it.
+    if (ground != null && this.vy === 0) {
+      const at = sp.localToWorld(this.g.position.clone()), want = ground + c.ride;
+      let y = at.y + (want - at.y) * Math.min(1, dt * 12);
+      if (y < want - 0.03) y = want - 0.03;
+      this.g.position.y = sp.worldToLocal(at.setY(y)).y;
+    }
+    this.wantY = null;
+  }
+
+  // The clear cube (the first vehicle): as it was.
+  driveCube(dt) {
+    const sp = this.g.parent, c = this.c;
     if (this.speed) {
       const { a, to, ok } = this.stepTo('walk');
       const now = performance.now();
       let edge = false;
       if (now - this.groundAt > 90) {
         this.groundAt = now;
-        // The ground under where it is going, a little ahead of it. None there, a drop of more than 2.5 m, or water:
-        // it stops short (water: Water mode floats it).
         const dirW = ok.lengthSq() > 1e-9 ? ok.clone().setY(0).normalize() : new THREE.Vector3();
-        const base = this.craft ? a.y - c.ride : a.y, reach = this.craft ? c.size[2] / 2 + 0.3 : 0.9;
+        const base = a.y, reach = 0.9;
         const gy = this.h.ground?.(to.clone().setY(base + 1.2), base), ahead = to.clone().addScaledVector(dirW, reach), ay = this.h.ground?.(ahead.clone().setY(base + 1.2), base);
-        const wet = this.craft && this.h.water?.(ahead, base + 1) != null && (ay == null || (this.h.water?.(ahead, base + 1) ?? -1e9) > ay + 0.15);
-        edge = gy == null || gy < base - 2.5 || ay == null || ay < base - 2.5 || wet;
-        if (!edge) this.wantY = sp.worldToLocal(new THREE.Vector3(to.x, gy + (this.craft ? c.ride : 0), to.z)).y;
-        else if (!this.edged) this.h.note?.(`${c.title}: stopped at ${wet ? 'the water (water mode floats it)' : 'an edge'}`);
+        edge = gy == null || gy < base - 2.5 || ay == null || ay < base - 2.5;
+        if (!edge) this.wantY = sp.worldToLocal(new THREE.Vector3(to.x, gy, to.z)).y;
+        else if (!this.edged) this.h.note?.(`${c.title}: stopped at an edge`);
         this.edged = edge;
       }
       if (edge) this.speed = 0;
       else { const p = sp.worldToLocal(to); this.g.position.x = p.x; this.g.position.z = p.z; }
     }
     if (this.wantY != null) this.g.position.y += (this.wantY - this.g.position.y) * Math.min(1, dt * 10);
-    this.unsink();
-  }
-
-  // Never in the ground (#4784 832, the owner: "the vehicle fell through the map"): solid ground just over its wheels'
-  // reach (it sank on a rise the probe missed), and it is back on top of it.
-  unsink() {
-    if (!this.craft || this.mode !== 'drive') return;
-    const sp = this.g.parent, c = this.c, w = sp.localToWorld(this.g.position.clone()), base = w.y - c.ride;
-    const hit = this.h.cast?.(w.clone().setY(base + 1.4), new THREE.Vector3(0, -1, 0), 1.45);
-    if (hit && hit.point.y > base + 0.04 && hit.normal.y > 0.6) {
-      this.g.position.y = sp.worldToLocal(w.setY(hit.point.y + c.ride)).y; this.vy = 0; this.wantY = null;
-      if (!this.unsunk || performance.now() - this.unsunk > 3000) { this.unsunk = performance.now(); this.h.note?.(`${c.title}: back up onto the ground (it had sunk ${(hit.point.y - base).toFixed(2)} m)`); }
-    }
   }
 
   fly(dt) {
@@ -498,7 +532,7 @@ export class Vehicle {
     const sp = this.g.parent, c = this.c; sp.updateMatrixWorld(true);
     const w = sp.localToWorld(this.g.position.clone());
     if (this.mode === 'drive') {
-      const gy = this.h.ground?.(w.clone().setY(w.y + 0.5), w.y);
+      const gy = this.groundUnder(w, w.y - c.ride + 1.2, 60);
       if (gy != null && Math.abs(w.y - (gy + c.ride)) > 0.01) {
         this.vy = w.y > gy + c.ride ? this.vy - 9.8 * dt : 0;
         this.g.position.y = sp.worldToLocal(w.setY(Math.max(gy + c.ride, w.y + this.vy * dt))).y;
@@ -566,6 +600,6 @@ export class Vehicle {
     const wheelsDown = P.wheels.map((x) => +x.userData.comp.toFixed(3));
     return { ...out, mode: this.mode, seats: this.c.seats.length, wheels: +this.t.wheels.toFixed(2), pods: +this.t.pods.toFixed(2), depth: +this.depth.toFixed(2),
       above_ground: gy == null ? null : +(w.y - gy).toFixed(2), water_top: wy == null ? null : +wy.toFixed(2),
-      lights: { head: P.headL.visible, fly: P.flyL.visible, pods: P.podLight.visible }, tilt: [+P.body.rotation.x.toFixed(3), +P.body.rotation.z.toFixed(3)], springs: wheelsDown, space: !!sp, hold: this.hold, head_steer: this.headSteer };
+      lights: { head: P.headL.visible, fly: P.flyL.visible, pods: P.podLight.visible }, tilt: [+P.body.rotation.x.toFixed(3), +P.body.rotation.z.toFixed(3)], springs: wheelsDown, space: !!sp, hold: this.hold, head_steer: this.headSteer, motion: +this.motion.toFixed(2) };
   }
 }
