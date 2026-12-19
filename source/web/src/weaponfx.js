@@ -380,19 +380,17 @@ export class WeaponFx {
     while (this.casings.length > MAX_CASINGS) { const o = this.casings.shift(); this.layer.remove(o.obj); }
   }
 
-  // Where the kick has the gun now against where it was (world, metres): his body's hand goes with it (#4784 850, the
-  // owner: "the recoil only moves the weapon and not my body: they should move as one"). Null when it is not kicking.
-  kickWorld(obj) {
-    const k = this.state.get(obj)?.kick;
-    if (!k?.back || !obj.parent || !k.at) return null;
-    return k.back.clone().transformDirection(obj.parent.matrixWorld).multiplyScalar(k.back.length() * k.at * (obj.parent.getWorldScale(new THREE.Vector3()).x || 1));
-  }
-
   kick(obj, wd, s) {
     const r = wd.w.fire_control?.recoil;
     if (!r) return;
     s.yaw = r.yaw_policy === 'alternating-per-shot' ? -s.yaw : (Math.random() < 0.5 ? -1 : 1);
     const m = num(wd.item.stats?.recoil_mult, 1);
+    // In the agent's hands the body takes the kick and the gun goes with it (#4784 850, the owner: "show some
+    // recoil/jiggle and move with the rifle rather than just the rifle move in its hands").
+    if (this.h.bodyKick?.(obj, { pitch: THREE.MathUtils.degToRad(num(r.pitch_deg, 1)) * m, yaw: THREE.MathUtils.degToRad(num(r.yaw_deg, 0)) * s.yaw * m, rec: Math.max(0.02, num(r.recovery_s, 0.1)) })) {
+      this.kicks = (this.kicks || 0) + 1;
+      return;
+    }
     // With the muzzle's climb, a short push back along the barrel (#4784 681: "recoil on the weapons on the model
     // during shots. Just a little bit, not too much, so it looks real"): about 6 mm a degree of the store's pitch
     // (a pistol's 2.5 deg: 1.5 cm), the gun alone, never the arm; back where it was by the end of the recovery.

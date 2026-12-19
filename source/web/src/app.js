@@ -822,6 +822,7 @@ function agentGunTopUp() {
 window.__agentGunTopUp = () => { topUpAt = 0; agentGunTopUp(); };
 // Tests: the agent's first gun's rounds (null without one), and emptying it.
 const agentGunObj = () => { for (const n of state?.worn || []) { const o = motion?.props?.held.get(n)?.obj, wd = o && wfx.of?.(o); if (wd && wd.w.projectile?.kind !== 'flame_stream') return [o, wd]; } return [null, null]; };
+window.__agentGunObj = () => agentGunObj()[0] || null;
 window.__agentGunRounds = () => { const [o, wd] = agentGunObj(); return o ? wfx.st(o, wd).rounds : null; };
 window.__emptyAgentGun = () => { const [o, wd] = agentGunObj(); if (!o) return false; wfx.st(o, wd).rounds = 0; return true; };
 function npcAgentFight(dt) {
@@ -2774,7 +2775,7 @@ function animate() {
   carryAgent();
   comfortRing(dt);
   groundOwner(dt);
-  ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, kickedHands(xrHands()));
+  ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, xrHands());
   npcTick(dt);  // the enemies, with or without the agent's body
   if (mirrors.length) stepMirrors(head || camera.position);  // a mirror sees the twin: it goes where the body is, every frame (#4784 373: it stood where the last photo was taken)
   if (vrm) {
@@ -2850,6 +2851,7 @@ function animate() {
         la.pitch *= k;
       }
     }
+    applyAgentKick(dt);
     puppet?.update(dt);  // the agent's live pose: after the clip and the page's own face, before the VRM update
     hairGuard.step();  // the backpack's hair collider where the chest is now, before the springs move
     vrm.update(dt);
@@ -3911,6 +3913,35 @@ function vehiclePage() {
 }
 // A test's probe: the scope of the gun in hand i (where its sight is, the way its barrel looks), or null.
 window.__opticsGun = (i = 1) => { const x = hands?.held.get(vr?.gripOf(i)), o = x && optics.of(x); if (!o?.gun) return null; o.eye.updateWorldMatrix(true, false); return { eye: o.eye.getWorldPosition(new THREE.Vector3()).toArray(), dir: o.gun.dir().toArray(), zooms: o.zooms, range_m: o.range_m }; };
+// The agent's body takes its gun's kick (#4784 850): the chest and shoulders rock back and up with the muzzle's climb and
+// come back over the gun's recovery, the gun held fast in the hands, so the two move as one. Laid over the clip's pose
+// each frame (the clip sets every bone each frame, so nothing builds up).
+let agentKick = null, agentKickPeak = 0;
+wfx.h.bodyKick = (o, k) => {
+  if (!vrm || !onAgent(o)) return false;
+  // At least a visible rock (a pistol's store pitch is a degree or two), never a flail.
+  const pitch = THREE.MathUtils.clamp(k.pitch, THREE.MathUtils.degToRad(3.5), THREE.MathUtils.degToRad(9));
+  agentKick = { pitch, yaw: THREE.MathUtils.clamp(k.yaw, -0.06, 0.06), rec: THREE.MathUtils.clamp(k.rec * 1.6, 0.12, 0.45), t: 0, side: Math.random() < 0.5 ? -1 : 1 };
+  return true;
+};
+const kickEase = (x) => (x < 0.18 ? x / 0.18 : Math.max(0, 1 - (x - 0.18) / 0.82) ** 2);
+function applyAgentKick(dt) {
+  const k = agentKick;
+  if (!k || !vrm?.humanoid) return;
+  k.t += Math.min(dt, 0.05);
+  const f = kickEase(Math.min(1, k.t / k.rec));
+  const bone = (n) => vrm.humanoid.getNormalizedBoneNode(n);
+  const tilt = (n, x, y = 0, z = 0) => { const b = bone(n); if (b) b.quaternion.multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(x, y, z))); };
+  // Back and up through the spine and chest; the gun shoulder pushed back; a little sway to its side; the head steadied.
+  tilt('spine', -k.pitch * 0.35 * f, k.yaw * 0.3 * f);
+  tilt('chest', -k.pitch * 0.45 * f, k.yaw * 0.4 * f, k.side * 0.01 * f);
+  tilt('upperChest', -k.pitch * 0.2 * f);
+  tilt('rightShoulder', 0, -k.pitch * 0.5 * f, 0);
+  tilt('neck', k.pitch * 0.5 * f);
+  agentKickPeak = Math.max(agentKickPeak, k.pitch * f);
+  if (k.t >= k.rec) agentKick = null;
+}
+window.__agentKickPeak = () => +THREE.MathUtils.radToDeg(agentKickPeak).toFixed(2);
 wfx.h.onReload = (o, wd) => { if (game.on && gameSerial(wd)) game.reload(gameSerial(wd), { agent: onAgent(o) }); };
 wfx.h.onFlame = (o, wd, at, dir) => {
   if (npcFight?.flaming === o) {   // the agent's: along its aim at the enemy, as far as the flame reaches
@@ -6888,18 +6919,6 @@ $('ar').addEventListener('click', () => {
 // grip, else the hand's wrist, else the pointer). #4784 200/215: on a PC headset the arms stayed out in front and
 // stiff; three's controller slots need not match inputSources' order, and a hand's joints can keep a stale pose.
 const handSeen = { t: 0, n: 0 };
-// His hands with the guns in them as they kick (#4784 850): the arm goes back with the gun, not the gun alone.
-let lastKickHand = 0;
-function kickedHands(out) {
-  if (!vr || !out) return out;
-  for (let i = 0; i < 2; i++) {
-    const x = out[i] && hands.held.get(vr.gripOf(i));
-    const o = x?.node && wfx.kickWorld?.(x.node);
-    if (o) { out[i].add(o); lastKickHand = Math.max(lastKickHand, o.length()); }
-  }
-  return out;
-}
-window.__kickHand = () => +lastKickHand.toFixed(4);
 function xrHands() {
   const session = renderer.xr.getSession(), frame = renderer.xr.getFrame?.(), ref = renderer.xr.getReferenceSpace?.();
   if (!session || !vr) return [null, null];
