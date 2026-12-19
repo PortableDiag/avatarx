@@ -153,8 +153,8 @@ export function standAt(room, ray, why) {
 }
 
 export class VR {
-  constructor({ renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, reach, mayTurn, onPoint, onGrab, onRelease, onUse, onNote, onButton, onMoved, face }) {
-    Object.assign(this, { renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, reach, mayTurn, onPoint, onGrab, onRelease, onUse, onNote, onButton, onMoved, face });
+  constructor({ renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, reach, mayTurn, onPoint, onGrab, onRelease, onUse, onNote, onButton, onMoved, pace, face }) {
+    Object.assign(this, { renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, reach, mayTurn, onPoint, onGrab, onRelease, onUse, onNote, onButton, onMoved, pace, face });
     this.lastHand = 1;
     this.away = 0; this.turning = false;
     this.hands = [0, 1].map(() => ({ track: [], side: 0, turns: [], patted: 0 }));
@@ -604,7 +604,9 @@ export class VR {
         const dir = new THREE.Vector3(-e[8], 0, -e[10]);
         dir.y = 0; dir.normalize();
         const side = new THREE.Vector3(-dir.z, 0, dir.x);
-        const step = new THREE.Vector3().addScaledVector(dir, -y * dt * 1.4).addScaledVector(side, x * dt * 1.4);
+        // Its pace: 1.4 m/s, times what the screen's first person asks (a sprint, a crouch: fps.js).
+        const v = 1.4 * (this.pace?.() || 1);
+        const step = new THREE.Vector3().addScaledVector(dir, -y * dt * v).addScaledVector(side, x * dt * v);
         const head = new THREE.Vector3().setFromMatrixPosition(this.renderer.xr.getCamera().matrixWorld);
         const feet = this.rig.getWorldPosition(new THREE.Vector3()).y;
         const to = this.walk ? this.walk(head, step, feet) : step;

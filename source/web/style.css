@@ -146,9 +146,23 @@ body.render #app, body.render #gate { display: none !important; }
 /* First person on the screen (fps.js) */
 #fps-hud { position: fixed; inset: 0; pointer-events: none; z-index: 2147483647; }
 #fps-hud .fps-cross { position: absolute; left: 50%; top: 50%; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%; border: 2px solid rgba(255,255,255,.85); box-shadow: 0 0 2px #000; }
-#fps-hud .fps-help { position: absolute; left: 12px; bottom: 12px; max-width: 760px; padding: 8px 12px; border-radius: 8px; background: rgba(0,0,0,.55); color: #eee; font: 13px/1.45 system-ui, sans-serif; pointer-events: auto; }
+#fps-hud .fps-help { position: absolute; left: 12px; top: 12px; max-width: 760px; padding: 8px 12px; border-radius: 8px; background: rgba(0,0,0,.55); color: #eee; font: 13px/1.45 system-ui, sans-serif; pointer-events: auto; }
 #fps-hud .fps-help button { margin-left: 8px; pointer-events: auto; }
 #fps-hud.fps-short .fps-help { font-size: 0; padding: 6px 10px; }
 #fps-hud.fps-short .fps-help b::after { content: ' · H for the keys'; font-weight: normal; }
 #fps-hud.fps-short .fps-help b, #fps-hud.fps-short .fps-help button { font-size: 13px; }
 #fps-hud .fps-toast { position: absolute; left: 50%; top: 18%; transform: translateX(-50%); max-width: 560px; padding: 10px 14px; border-radius: 8px; background: rgba(120,30,20,.85); color: #fff; font: 14px/1.4 system-ui, sans-serif; text-align: center; }
+#fps-hud kbd { display: inline-block; min-width: 1.4em; padding: 0 4px; border-radius: 4px; background: rgba(255,255,255,.14); font: inherit; text-align: center; }
+#fps-hud .fps-stamina { position: absolute; left: 50%; bottom: 64px; width: 240px; height: 6px; margin-left: -120px; border-radius: 3px; background: rgba(0,0,0,.45); overflow: hidden; transition: opacity .6s; }
+#fps-hud .fps-stamina i { display: block; height: 100%; background: #7ee787; }
+#fps-hud .fps-stamina.full { opacity: 0; }
+#fps-hud .fps-stamina.low i { background: #f85149; }
+#fps-hud .fps-bar { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); display: flex; gap: 6px; font: 12px system-ui, sans-serif; color: #fff; }
+#fps-hud .fps-bar span { padding: 5px 8px; border-radius: 6px; background: rgba(0,0,0,.5); white-space: nowrap; max-width: 130px; overflow: hidden; text-overflow: ellipsis; }
+#fps-hud .fps-bar span.on { background: rgba(56,139,253,.75); }
+#fps-hud .fps-bar kbd { margin-right: 5px; }
+#fps-hud .fps-keypage { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(720px, 94vw); max-height: 86vh; overflow: auto; padding: 14px 16px; border-radius: 10px; background: rgba(13,17,23,.94); color: #fff; font: 13px system-ui, sans-serif; pointer-events: auto; }
+#fps-hud .fps-keypage span { opacity: .7; }
+#fps-hud .fps-keygrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 6px; margin: 10px 0; }
+#fps-hud .fps-keygrid button { display: flex; justify-content: space-between; align-items: center; padding: 6px 8px; border-radius: 6px; border: 1px solid rgba(255,255,255,.15); background: rgba(255,255,255,.05); color: #fff; cursor: pointer; }
+#fps-hud .fps-keygrid button span { opacity: 1; }

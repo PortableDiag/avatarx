@@ -3867,6 +3867,7 @@ const grenades = new Grenades({
     if (!agent) hands.gone(node);
   },
 });
+window.__grenadesObj = grenades;
 window.__grenades = () => grenades.snapshot();
 // Third person on the screen (fps.js): the frame drawn from behind and over the shoulder of his own body, looking where
 // he looks, with his whole body shown (its layer, which his own eyes never draw). Only the draw moves: the headset,
@@ -5511,12 +5512,14 @@ function weaponThumb(p) {
   return cv;
 }
 function spawnProp(p, i, grip) {
-  loadModel(p.name, p.rev).then((m) => {
+  return loadModel(p.name, p.rev).then((m) => {
     const obj = m.root.clone(true);
     if (p.item) obj.userData.item = isShield(p) ? 'shield' : p.item.class || 'item';
     if (isShield(p)) obj.userData.block = shieldBlock(p);
-    if (hands.spawn(i, grip, obj, propLabel(p), null, p.name) && p.item) itemSounds.play(p.name, ['draw', 'equip']);
-  }).catch((e) => report('prop_failed', `${p.name}: ${e.message}`));
+    const ok = hands.spawn(i, grip, obj, propLabel(p), null, p.name);
+    if (ok && p.item) itemSounds.play(p.name, ['draw', 'equip']);
+    return ok;
+  }).catch((e) => { report('prop_failed', `${p.name}: ${e.message}`); return false; });
 }
 function clearInk() { const dead = []; hands.room().traverse((o) => { if (o.userData.ink) dead.push(o); }); for (const o of dead) { o.parent.remove(o); o.geometry.dispose(); o.material.dispose(); } }
 window.__vrMenuClear = () => { vrMenu = null; if (vr) vr.lastDrawn = ""; };
@@ -7013,6 +7016,7 @@ vr = new VR({
   // Standing or talking it turns; in a move, on a chair, the floor or the pole it stays as the clip has it.
   // Never with a vehicle out (#4784 831/833, the owner: "the vehicle moves just by looking around"): turning her to
   // him swings the whole room round her, and the vehicle and his seat in it with the room.
+  pace: () => fps?.pace || 1,
   mayTurn: () => !vehicle.shown && !walking && !meeting.on && !game.on && !!motion && !motion.clip && !motion.gesture && !/sit|seat|chair|floor|kneel|lie|lying|prone|pole/.test(`${motion.idleName || ''} ${motion.talking ? motion.talkName || '' : ''}`),
   body: () => {
     const n = vrm?.humanoid?.getNormalizedBoneNode('head');
@@ -7069,6 +7073,59 @@ const vrCheck = () => VR.supported().then((yes) => {
   $('vr').title = yes ? 'Put the headset on and press this' : 'This browser sees no headset yet: press for why';
 });
 vrCheck();
+// First person on the screen, its keys (fps.js): what is to hand, into the right hand, eaten, the flashlight.
+const FOOD = /cupcake|cake|cookie|gingerbread|candy|cocoa|donut|doughnut|apple|banana|bread|sandwich|pizza|burger|snack|ration|medkit|med_kit|health/i;
+const isGrenadeProp = (p) => /grenade/i.test(`${p.name} ${p.item?.def || ''} ${p.item?.name || ''}`) || !!(p.explosive || p.item?.explosive);
+function fpsHotbar() {
+  const props = state?.props || [];
+  const guns = props.filter((p) => p.item && !isShield(p) && !isGrenadeProp(p)).map((p) => ({ id: `prop:${p.name}`, label: propLabel(p), kind: 'prop', name: p.name }));
+  const tools = props.filter((p) => !p.item && p.optics).map((p) => ({ id: `prop:${p.name}`, label: propLabel(p), kind: 'prop', name: p.name }));
+  return [...guns, ...tools, { id: 'toy:camera', label: 'Camera', kind: 'toy', name: 'camera' }].slice(0, 9);
+}
+const fpsGrip = () => vr.gripOf(handIndex('right'));
+function fpsPutAway() {
+  const g = fpsGrip(), x = hands.held.get(g);
+  if (!x) return false;
+  if (x.g.loose) hands.gone(x.node); else hands.release(g);
+  return true;
+}
+async function fpsEquip(e) {
+  if (!vr) return false;
+  fpsPutAway();
+  const g = fpsGrip(), i = handIndex('right');
+  if (e.kind === 'toy') { const toy = makeToy(e.name, toyCtx); return !!(toy && hands.spawn(i, g, toy.obj, toy.label, toy)); }
+  const p = (state?.props || []).find((q) => q.name === e.name);
+  return p ? spawnProp(p, i, g) : false;
+}
+function fpsHolding() {
+  const x = vr && hands.held.get(fpsGrip());
+  if (!x) return null;
+  const p = x.prop && (state?.props || []).find((q) => q.name === x.prop);
+  return { name: x.prop || x.g.label, weapon: !!(wfx.of?.(x.node) || x.node.userData.item), eat: !!(p?.consumable || p?.item?.consumable || FOOD.test(x.prop || x.g.label || '')) };
+}
+// E with food in hand: eaten, a quarter of his health back.
+function fpsEat() {
+  const x = hands.held.get(fpsGrip());
+  if (!x) return false;
+  const was = npcs.health ?? OWNER_HEALTH;
+  npcs.health = Math.min(OWNER_HEALTH, was + 25);
+  hands.gone(x.node);
+  vrNote('fps', `ate ${x.prop || x.g.label}: health ${Math.round(was)} to ${Math.round(npcs.health)}`);
+  fps?.toast(npcs.health > was ? `Ate it: health ${Math.round(npcs.health)}` : 'Ate it (health already full)', 1800);
+  return true;
+}
+// F: a light from his head, where he looks (the room's baked surfaces by the torch's own term, the rest by a spot).
+let fpsSpot = null;
+function fpsLight(on) {
+  if (!fpsSpot) { fpsSpot = new THREE.SpotLight(0xfff1d0, 0, 22, 0.5, 0.45, 1.2); fpsSpot.userData.fx = true; scene.add(fpsSpot, fpsSpot.target); }
+  if (!on) { fpsSpot.intensity = 0; torch.lit = false; return; }
+  const c = headCam(); if (!c) return;
+  const at = new THREE.Vector3().setFromMatrixPosition(c.matrixWorld), e = c.matrixWorld.elements, dir = new THREE.Vector3(-e[8], -e[9], -e[10]).normalize();
+  fpsSpot.position.copy(at).addScaledVector(dir, 0.1); fpsSpot.target.position.copy(at).addScaledVector(dir, 5); fpsSpot.intensity = 30;
+  torch.pos.value.copy(at); torch.dir.value.copy(dir); torch.lit = true; torch.seen = performance.now();
+}
+window.__fpsHolding = () => fpsHolding();
+window.__ownerHealth = (v) => { if (v != null) npcs.health = v; return npcs.health; };
 // The first-person button: on, the page reloads as a flat headset played by keyboard and mouse; off, back to the page.
 $('fps')?.addEventListener('click', () => setFps(!fpsWanted()));
 if ($('fps')) { $('fps').textContent = fpsDevice ? 'Leave FPS' : 'FPS'; $('fps').title = fpsDevice ? 'Back to the normal page' : 'Play on this screen, first person, with keyboard and mouse (no headset)'; }
@@ -7092,9 +7149,20 @@ if (fpsDevice) {
       return hit ? hit.distance / sc : 25;
     },
     hasBody: () => !!(ownerBody.vrm || ownerBody.id || localStorage.getItem('avatarx.ownerBody')),
+    // The hotbar (1 to 9): his weapons as the Loadout lists them, then his tools (a lens: the rangefinder), the Camera.
+    hotbar: () => fpsHotbar(),
+    grenades: () => (state?.props || []).filter(isGrenadeProp).map((p) => ({ id: `prop:${p.name}`, label: propLabel(p), kind: 'prop', name: p.name })),
+    equip: (e) => fpsEquip(e),
+    holding: () => fpsHolding(),
+    putAway: () => fpsPutAway(),
+    release: () => { const g = fpsGrip(); if (hands.held.get(g)) hands.release(g); },
+    eat: () => fpsEat(),
+    light: (on) => fpsLight(on),
     rays: (on) => { vr?.controllers?.forEach((c, i) => { if (c.userData.ray) c.userData.ray.visible = on && i === 1; }); },
   });
   window.__fps = () => fps.snapshot();
+  window.__fpsHotbar = () => fpsHotbar();
+  fpsLight(false);   // its light in the scene from the start: one added later rebuilds every material's shader
   window.__fpsObj = fps;
   // Tests: the view turned onto the i-th live enemy's chest.
   window.__fpsFaceNpc = (i = 0) => {

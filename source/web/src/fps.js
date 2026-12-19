@@ -32,6 +32,30 @@ export async function installFps() {
 }
 
 const STAND = 1.6, CROUCH = 1.05;
+// The keys, each action's own and his to change (the owner, 2026-12-19: "we should allow key mapping/settings").
+// Shift, Ctrl and Alt on the right count as the left ones.
+export const ACTIONS = [
+  ['forward', 'Walk ahead', 'KeyW'], ['back', 'Walk back', 'KeyS'], ['left', 'Step left', 'KeyA'], ['right', 'Step right', 'KeyD'],
+  ['sprint', 'Run (hold)', 'ShiftLeft'], ['jump', 'Jump', 'Space'], ['crouch', 'Crouch (hold)', 'ControlLeft'], ['crouchToggle', 'Crouch (on / off)', 'KeyC'],
+  ['use', 'Use / pick up / eat', 'KeyE'], ['drop', 'Drop', 'KeyQ'], ['throw', 'Throw', 'KeyT'], ['flashlight', 'Flashlight', 'KeyF'],
+  ['reload', 'Reload', 'KeyR'], ['grenade', 'Grenade (again: next kind)', 'KeyG'], ['fireMode', 'Fire mode', 'KeyX'], ['park', 'Park in the air', 'KeyB'],
+  ['watch', 'Watch', 'Tab'], ['view', 'First / third person', 'KeyV'], ['help', 'Show the keys', 'KeyH'], ['keys', 'Key settings', 'KeyK'],
+  ...Array.from({ length: 9 }, (_, i) => [`slot${i + 1}`, `Hotbar ${i + 1}`, `Digit${i + 1}`]),
+];
+const MAP_KEY = 'avatarx.fps.keys';
+const SAME = { ShiftRight: 'ShiftLeft', ControlRight: 'ControlLeft', AltRight: 'AltLeft', MetaRight: 'MetaLeft' };
+export function keyMap() {
+  let mine = {};
+  try { mine = JSON.parse(localStorage.getItem(MAP_KEY) || '{}') || {}; } catch { /* defaults */ }
+  return Object.fromEntries(ACTIONS.map(([id, , k]) => [id, typeof mine[id] === 'string' ? mine[id] : k]));
+}
+const keyName = (c) => (c || '-').replace(/^Key/, '').replace(/^Digit/, '').replace(/Left$/, '').replace(/^Arrow/, '↑ ').replace('Space', 'Space');
+// Stamina (the owner: "a stamina bar that rebuilds, should be generous to start"): a sprint of about 14 s, back in
+// about 4 s once he stops; run dry, it waits for a fifth before he can run again.
+const STAMINA = { max: 100, drain: 7, back: 25, wait: 0.5, again: 20 };
+const WALK_PACE = 1, RUN_PACE = 2.8, CROUCH_PACE = 0.5;
+// A jump: up and down in 0.65 s, half a metre (his eyes; the walk keeps his feet on the ground under him).
+const JUMP_V = 3.2, G = 9.8;
 const HIP = new THREE.Vector3(0.21, -0.27, -0.4);       // the gun hand at rest: low right, held out
 const LEFT_DOWN = new THREE.Vector3(-0.22, -0.5, -0.15);
 const LEFT_WATCH = new THREE.Vector3(-0.06, -0.11, -0.36); // the watch wrist raised before the face, mid-view
@@ -52,7 +76,10 @@ export class Fps {
     // First or third person (V): third draws the view from behind his own body (the page's chase draw); aiming and
     // the watch come back to his eyes while they last.
     try { this.third = localStorage.getItem('avatarx.fps.view') === 'third'; } catch { this.third = false; }
-    this.count = { shots: 0, grabs: 0, throws: 0, looks: 0 };
+    this.count = { shots: 0, grabs: 0, throws: 0, looks: 0, jumps: 0, slots: 0, grenades: 0, eaten: 0 };
+    this.map = keyMap();
+    this.stamina = STAMINA.max; this.restT = 0; this.winded = false; this.running = false;
+    this.jumpY = 0; this.jumpV = 0; this.crouchHeld = false; this.light = false;
     this.hud();
     this.bind();
   }
@@ -61,20 +88,60 @@ export class Fps {
     const el = document.createElement('div');
     el.id = 'fps-hud';
     el.innerHTML = `<div class="fps-cross"></div>
-<div class="fps-help"><b>FPS mode</b> · click the view to play, Esc frees the mouse<br>
-WASD walk · mouse look · click fire / use · right-click aim · E grab / drop · F throw · R reload · Q park in the air ·
-X fire mode · wheel zoom / scroll · Tab watch · C crouch · V first / third person · H hide this
+<div class="fps-help"><b>FPS mode</b> · click the view to play, Esc frees the mouse<br><span class="fps-keys"></span>
 <button type="button" id="fps-view">Third person</button>
+<button type="button" id="fps-keyset">Keys</button>
 <button type="button" id="fps-leave">Leave FPS</button></div>
-<div class="fps-toast" hidden></div>`;
+<div class="fps-stamina"><i></i></div>
+<div class="fps-bar"></div>
+<div class="fps-toast" hidden></div>
+<div class="fps-keypage" hidden></div>`;
     document.body.append(el);
     this.el = el;
     el.querySelector('#fps-leave').addEventListener('click', () => this.h.leave?.());
     el.querySelector('#fps-view').addEventListener('click', () => this.setThird(!this.third));
+    el.querySelector('#fps-keyset').addEventListener('click', () => this.keyPage(true));
     this.setThird(this.third, true);
+    this.helpText();
     // The keys in full for a while, then a line that says where they are (H shows them again).
     setTimeout(() => { if (!this.helpShown) this.help(false); }, 20000);
   }
+
+  helpText() {
+    const m = this.map, k = (id) => `<kbd>${keyName(m[id])}</kbd>`;
+    this.el.querySelector('.fps-keys').innerHTML = `${k('forward')}${k('left')}${k('back')}${k('right')} walk · ${k('sprint')} run · ${k('jump')} jump · ${k('crouch')} crouch (${k('crouchToggle')} stays down) · mouse look ·
+click fire / use · right-click aim · <kbd>1</kbd>-<kbd>9</kbd> weapons and tools · ${k('use')} use / pick up / eat · ${k('drop')} drop · ${k('throw')} throw ·
+${k('flashlight')} flashlight · ${k('reload')} reload · ${k('grenade')} grenade (again: next kind) · ${k('fireMode')} fire mode · ${k('park')} park in the air ·
+wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('keys')} keys · ${k('help')} hide this`;
+  }
+
+  // The key settings: each action and its key; click one, press the new key (Esc keeps the old one).
+  keyPage(open) {
+    const pg = this.el.querySelector('.fps-keypage');
+    this.keysOpen = open;
+    pg.hidden = !open;
+    if (!open) { this.waiting = null; return; }
+    if (document.pointerLockElement) document.exitPointerLock?.();
+    const rows = ACTIONS.map(([id, label]) => `<button type="button" data-act="${id}"><span>${label}</span><kbd>${this.waiting === id ? 'press a key…' : keyName(this.map[id])}</kbd></button>`).join('');
+    pg.innerHTML = `<b>Keys</b> <span>click one, then press its new key · Esc keeps it</span><div class="fps-keygrid">${rows}</div>
+<button type="button" id="fps-keyreset">Back to the usual keys</button> <button type="button" id="fps-keyclose">Done</button>`;
+    pg.querySelectorAll('[data-act]').forEach((b) => b.addEventListener('click', () => { this.waiting = b.dataset.act; this.keyPage(true); }));
+    pg.querySelector('#fps-keyreset').addEventListener('click', () => { try { localStorage.removeItem(MAP_KEY); } catch { /* */ } this.map = keyMap(); this.helpText(); this.keyPage(true); });
+    pg.querySelector('#fps-keyclose').addEventListener('click', () => this.keyPage(false));
+  }
+
+  setKey(id, code) {
+    // A key does one thing: the action that had it before gets the old key of this one.
+    const was = this.map[id], other = Object.keys(this.map).find((a) => a !== id && this.map[a] === code);
+    this.map[id] = code; if (other) this.map[other] = was;
+    try { localStorage.setItem(MAP_KEY, JSON.stringify(this.map)); } catch { /* private mode */ }
+    this.helpText();
+    this.h.note?.('fps', `key ${id}: ${code}${other ? ` (${other} now ${was})` : ''}`);
+  }
+
+  // What a key code does now (null: nothing).
+  act(code) { const c = SAME[code] || code; return Object.keys(this.map).find((a) => this.map[a] === c) || null; }
+  held(id) { const c = this.map[id]; for (const k of this.keys) if ((SAME[k] || k) === c) return true; return false; }
 
   bind() {
     const c = this.h.canvas;
@@ -100,11 +167,19 @@ X fire mode · wheel zoom / scroll · Tab watch · C crouch · V first / third p
     addEventListener('keydown', (e) => {
       if (TYPING(e.target)) return;
       const k = e.code;
-      if (k === 'Tab') e.preventDefault();
+      if (this.waiting) { e.preventDefault(); if (k !== 'Escape') this.setKey(this.waiting, SAME[k] || k); this.waiting = null; this.keyPage(true); return; }
+      if (this.keysOpen) { if (k === 'Escape') this.keyPage(false); return; }
+      // The browser's own keys left alone (Ctrl+W closes the tab), the game's taken: Tab, Space, Ctrl+key while playing.
+      if (k === 'Tab' || (document.pointerLockElement && (k === 'Space' || e.ctrlKey))) e.preventDefault();
       if (e.repeat) return;
       this.keys.add(k);
-      this.key(k);
+      const a = this.act(k);
+      if (a) this.key(a);
     });
+    // Ctrl held to crouch, then W: Ctrl+W, the browser's "close the tab". While playing the page asks before it goes
+    // (and in full screen the keyboard is the page's own, Ctrl+W included, where the browser allows it).
+    addEventListener('beforeunload', (e) => { if (document.pointerLockElement || this.keys.size) { e.preventDefault(); e.returnValue = ''; } });
+    document.addEventListener('pointerlockchange', () => { if (document.pointerLockElement) navigator.keyboard?.lock?.().catch?.(() => {}); });
     addEventListener('keyup', (e) => this.keys.delete(e.code));
     addEventListener('blur', () => { this.keys.clear(); this.button(0, false); this.button(2, false); });
   }
@@ -124,7 +199,11 @@ X fire mode · wheel zoom / scroll · Tab watch · C crouch · V first / third p
 
   button(b, down) {
     const r = this.d.controllers.right;
-    if (b === 0) { r.updateButtonValue('trigger', down ? 1 : 0); if (down) this.count.shots++; }
+    if (b === 0) {
+      r.updateButtonValue('trigger', down ? 1 : 0); if (down) this.count.shots++;
+      // A grenade: the trigger pulls its pin; then it goes, the hand swung out, and what was held before comes back.
+      if (down && this.drawn?.grenade && this.grip && this.throwT < 0) { setTimeout(() => { this.throwT = 0; this.count.throws++; }, 120); this.afterThrow = this.before; }
+    }
     if (b === 2) this.adsHeld = down;
   }
 
@@ -135,21 +214,90 @@ X fire mode · wheel zoom / scroll · Tab watch · C crouch · V first / third p
     setTimeout(() => c.updateButtonValue(name, 0), 120);
   }
 
-  key(k) {
+  // An action pressed (by its key in the map).
+  key(a) {
     const r = this.d.controllers.right;
-    if (k === 'KeyE') { this.grip = !this.grip; r.updateButtonValue('squeeze', this.grip ? 1 : 0); if (this.grip) this.count.grabs++; }
-    else if (k === 'KeyF') { if (this.grip && this.throwT < 0) { this.throwT = 0; this.count.throws++; } }
-    else if (k === 'KeyR') this.tap('right', 'b-button');
-    else if (k === 'KeyQ') { this.tap('right', 'a-button'); if (this.grip) { this.grip = false; setTimeout(() => r.updateButtonValue('squeeze', 0), 150); } }
-    else if (k === 'KeyX') this.tap('right', 'thumbstick');
-    else if (k === 'KeyC') this.crouch = !this.crouch;
-    else if (k === 'KeyV') this.setThird(!this.third);
-    else if (k === 'KeyH') { this.helpShown = true; this.help(this.el.classList.contains('fps-short')); }
-    else if (k === 'Tab') {
+    if (a === 'use') this.use();
+    else if (a === 'drop') this.dropHeld();
+    else if (a === 'throw') { if (this.grip && this.throwT < 0) { this.throwT = 0; this.count.throws++; } }
+    else if (a === 'reload') this.tap('right', 'b-button');
+    else if (a === 'park') { this.tap('right', 'a-button'); if (this.grip) { this.grip = false; setTimeout(() => r.updateButtonValue('squeeze', 0), 150); } }
+    else if (a === 'fireMode') this.tap('right', 'thumbstick');
+    else if (a === 'crouchToggle') this.crouch = !this.crouch;
+    else if (a === 'jump') { if (this.jumpY <= 0.001 && this.jumpV === 0) { this.jumpV = JUMP_V; this.count.jumps++; } }
+    else if (a === 'flashlight') { this.light = !this.light; this.h.light?.(this.light); this.toast(`Flashlight ${this.light ? 'on' : 'off'}`, 1500); }
+    else if (a === 'grenade') this.grenade();
+    else if (a === 'view') this.setThird(!this.third);
+    else if (a === 'help') { this.helpShown = true; this.help(this.el.classList.contains('fps-short')); }
+    else if (a === 'keys') this.keyPage(!this.keysOpen);
+    else if (a?.startsWith('slot')) this.slot(+a.slice(4));
+    else if (a === 'watch') {
       this.menu = !this.menu;
       this.aimX = 0; this.aimY = 0;
       this.h.toggleWatch?.(this.menu);
     }
+  }
+
+  // Into the right hand, held (as the grip held down): a hotbar thing or a grenade. The one held before is put away.
+  async equip(entry) {
+    const r = this.d.controllers.right;
+    if (this.grip) { this.grip = false; r.updateButtonValue('squeeze', 0); }
+    const ok = await this.h.equip?.(entry);
+    if (!ok) return false;
+    this.grip = true; r.updateButtonValue('squeeze', 1);
+    this.drawn = entry;
+    return true;
+  }
+
+  // 1 to 9: his weapons and tools (the hotbar along the bottom); the one held already: put away.
+  slot(n) {
+    const list = this.h.hotbar?.() || [], e = list[n - 1];
+    if (!e) { this.toast(`Nothing on ${n}`, 1200); return; }
+    this.count.slots++;
+    if (this.drawn?.id === e.id && this.h.holding?.()) { this.dropHeld(true); this.drawn = null; this.toast(`${e.label}: put away`, 1200); this.drawBar(); return; }
+    this.equip(e).then((ok) => { this.toast(ok ? e.label : `${e.label}: not to hand`, 1200); this.drawBar(); });
+  }
+
+  // G: a grenade to hand; G again, the next kind. A click then pulls its pin and throws it.
+  grenade() {
+    const kinds = this.h.grenades?.() || [];
+    if (!kinds.length) { this.toast('No grenades: the store has them', 2500); return; }
+    const now = this.drawn?.grenade ? kinds.findIndex((k) => k.id === this.drawn.id) : -1;
+    const next = kinds[(now + 1) % kinds.length];
+    this.before = this.drawn?.grenade ? this.before : this.drawn;
+    this.count.grenades++;
+    this.equip({ ...next, grenade: true }).then((ok) => { if (ok) this.toast(`${next.label}${kinds.length > 1 ? ` (${(now + 1) % kinds.length + 1} of ${kinds.length}, ${keyName(this.map.grenade)} for the next)` : ''} · click: pin out and throw`, 2500); this.drawBar(); });
+  }
+
+  // E: with something held that is eaten, eaten; a tool, used (its trigger); empty-handed, what the cross is on
+  // taken (as the grip in VR).
+  use() {
+    const r = this.d.controllers.right;
+    const what = this.h.holding?.();
+    if (what?.eat) { if (this.h.eat?.()) { this.count.eaten++; this.grip = false; r.updateButtonValue('squeeze', 0); this.drawn = null; } return; }
+    if (what && !what.weapon) { this.tap('right', 'trigger'); return; }
+    if (what?.weapon) { this.toast('Click fires it · R reloads', 1500); return; }
+    // Empty: take what is there.
+    this.grip = true; r.updateButtonValue('squeeze', 1); this.count.grabs++;
+    setTimeout(() => { if (!this.h.holding?.()) { this.grip = false; r.updateButtonValue('squeeze', 0); } }, 250);
+  }
+
+  // Q: let go (it falls); put away (from the hotbar): gone from the hand.
+  dropHeld(away = false) {
+    const r = this.d.controllers.right;
+    if (away) this.h.putAway?.();
+    this.grip = false; r.updateButtonValue('squeeze', 0);
+    if (!away) this.drawn = null;
+  }
+
+  // The hotbar along the bottom: 1 to 9, the one in hand lit.
+  drawBar() {
+    const list = this.h.hotbar?.() || [], bar = this.el.querySelector('.fps-bar');
+    const hold = this.h.holding?.();
+    const stamp = JSON.stringify([list.map((e) => e.id), this.drawn?.id, !!hold]);
+    if (stamp === this.barStamp) return;
+    this.barStamp = stamp;
+    bar.innerHTML = list.slice(0, 9).map((e, i) => `<span class="${this.drawn?.id === e.id && hold ? 'on' : ''}"><kbd>${i + 1}</kbd>${e.label}</span>`).join('');
   }
 
   help(full) { this.el.classList.toggle('fps-short', !full); }
@@ -166,11 +314,11 @@ X fire mode · wheel zoom / scroll · Tab watch · C crouch · V first / third p
     if (!quiet) this.h.note?.('fps', `view: ${this.third ? 'third' : 'first'} person`);
   }
 
-  toast(text) {
+  toast(text, ms = 6000) {
     const t = this.el.querySelector('.fps-toast');
     t.textContent = text; t.hidden = false;
     clearTimeout(this.toastT);
-    this.toastT = setTimeout(() => { t.hidden = true; }, 6000);
+    this.toastT = setTimeout(() => { t.hidden = true; }, ms);
     this.toasts = (this.toasts || 0) + 1;
   }
 
@@ -183,14 +331,31 @@ X fire mode · wheel zoom / scroll · Tab watch · C crouch · V first / third p
     const d = this.d;
     // The head.
     const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(this.pitch, this.yaw, 0, 'YXZ'));
-    const y = this.crouch ? CROUCH : STAND;
-    const hy = d.position.y + (y - d.position.y) * Math.min(1, dt * 10);
+    const ks0 = this.keys;
+    const down = this.crouch || this.held('crouch');
+    // The run: held with a way pressed, while the stamina lasts; the bar fills again a moment after.
+    const moving = ['forward', 'back', 'left', 'right'].some((x) => this.held(x));
+    const wantRun = this.held('sprint') && moving && !down;
+    if (this.winded && this.stamina >= STAMINA.again) this.winded = false;
+    this.running = wantRun && !this.winded && this.stamina > 0;
+    if (this.running) { this.stamina = Math.max(0, this.stamina - STAMINA.drain * dt); this.restT = 0; if (this.stamina === 0) { this.winded = true; this.toast('Out of breath', 1500); } }
+    else { this.restT += dt; if (this.restT > STAMINA.wait) this.stamina = Math.min(STAMINA.max, this.stamina + STAMINA.back * dt); }
+    this.pace = this.running ? RUN_PACE : down ? CROUCH_PACE : WALK_PACE;
+    const bar = this.el.querySelector('.fps-stamina');
+    bar.firstElementChild.style.width = `${this.stamina}%`;
+    bar.classList.toggle('full', this.stamina >= STAMINA.max); bar.classList.toggle('low', this.winded);
+    // The jump: his eyes up and down (the ground under his feet stays where the walk puts it).
+    if (this.jumpV !== 0 || this.jumpY > 0) { this.jumpY += this.jumpV * dt; this.jumpV -= G * dt; if (this.jumpY <= 0) { this.jumpY = 0; this.jumpV = 0; } }
+    const y = (down ? CROUCH : STAND);
+    const base = d.position.y - (this.jumpLast || 0);
+    const hy = base + (y - base) * Math.min(1, dt * 10) + this.jumpY;
+    this.jumpLast = this.jumpY;
+    void ks0;
     d.position.set(d.position.x, hy, d.position.z);
     d.quaternion.set(q.x, q.y, q.z, q.w);
     const head = new THREE.Vector3(d.position.x, hy, d.position.z);
     // The walk stick (left) by WASD; the right stick by the wheel (zoom, a list's pages).
-    const ks = this.keys;
-    const mx = (ks.has('KeyD') ? 1 : 0) - (ks.has('KeyA') ? 1 : 0), my = (ks.has('KeyS') ? 1 : 0) - (ks.has('KeyW') ? 1 : 0);
+    const mx = (this.held('right') ? 1 : 0) - (this.held('left') ? 1 : 0), my = (this.held('back') ? 1 : 0) - (this.held('forward') ? 1 : 0);
     d.controllers.left.updateAxes('thumbstick', mx, my);
     this.wheelT -= dt;
     d.controllers.right.updateAxes('thumbstick', 0, this.wheelT > 0 ? this.wheelY : 0);
@@ -220,8 +385,11 @@ X fire mode · wheel zoom / scroll · Tab watch · C crouch · V first / third p
       else if (t < 0.24) off.copy(new THREE.Vector3(0.22, 0.05, 0.05)).lerp(new THREE.Vector3(0.12, 0.25, -0.65), (t - 0.12) / 0.12);
       else {
         off.set(0.12, 0.25, -0.65);
-        if (this.grip) { this.grip = false; d.controllers.right.updateButtonValue('squeeze', 0); }
-        if (t > 0.45) this.throwT = -1;
+        if (this.grip) { this.grip = false; d.controllers.right.updateButtonValue('squeeze', 0); this.h.release?.(); }
+        if (t > 0.45) {
+          this.throwT = -1;
+          if (this.drawn?.grenade) { this.drawn = null; const b = this.afterThrow; this.afterThrow = null; if (b) setTimeout(() => this.equip(b).then(() => this.drawBar()), 300); }
+        }
       }
     }
     const rp = head.clone().add(off.applyQuaternion(q));
@@ -240,6 +408,8 @@ X fire mode · wheel zoom / scroll · Tab watch · C crouch · V first / third p
     d.controllers.left.position.set(lp.x, lp.y, lp.z);
     d.controllers.left.quaternion.set(lq.x, lq.y, lq.z, lq.w);
     this.el.querySelector('.fps-cross').hidden = this.menu || this.ads > 0.5;
+    if (this.light) this.h.light?.(true);
+    this.drawBar();
     // The hands' laser lines: the cross is the aim; the pointing hand's line shows only with the watch up.
     this.h.rays?.(this.menu);
     // The emulator's view is laid over the whole page when it starts: the help and the cross go back on top of it.
@@ -247,6 +417,7 @@ X fire mode · wheel zoom / scroll · Tab watch · C crouch · V first / third p
   }
 
   snapshot() {
-    return { ...this.count, third: this.third, chase: this.chase(), toasts: this.toasts || 0, yaw: +this.yaw.toFixed(3), pitch: +this.pitch.toFixed(3), grip: this.grip, ads: +this.ads.toFixed(2), menu: this.menu, crouch: this.crouch, locked: !!document.pointerLockElement };
+    return { ...this.count, third: this.third, chase: this.chase(), toasts: this.toasts || 0, yaw: +this.yaw.toFixed(3), pitch: +this.pitch.toFixed(3), grip: this.grip, ads: +this.ads.toFixed(2), menu: this.menu, crouch: this.crouch, crouching: this.crouch || this.held('crouch'), locked: !!document.pointerLockElement,
+      stamina: +this.stamina.toFixed(1), running: this.running, winded: this.winded, pace: this.pace, jumpY: +this.jumpY.toFixed(2), light: this.light, drawn: this.drawn?.id || null, map: this.map };
   }
 }
