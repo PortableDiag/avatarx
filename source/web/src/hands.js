@@ -156,6 +156,17 @@ function gunFrame(node, aimer) {
   return node.userData.gunFrame;
 }
 
+// A blade or bar's bend to its side in its own frame (its length is +Y): -1 to -X, 1 to +X, 0 straight (or flat as a
+// sword, wide across its thin side).
+function bendOf(obj) {
+  const p = obj.parent, pos = obj.position.clone(), q = obj.quaternion.clone();
+  p?.remove(obj); obj.position.set(0, 0, 0); obj.quaternion.identity(); obj.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(obj), c = box.getCenter(new THREE.Vector3()), sz = box.getSize(new THREE.Vector3());
+  p?.add(obj); obj.position.copy(pos); obj.quaternion.copy(q); obj.updateMatrixWorld(true);
+  const sc = obj.getWorldScale(new THREE.Vector3()).x || 1;
+  return Math.abs(c.x) > 0.02 * sc && sz.x > 2.5 * sz.z ? Math.sign(c.x) : 0;
+}
+
 export class Hands {
   // h: { set, agentNode(name) -> its node while the agent holds it, fromAgent(name), toAgent(name), agentAt() -> world
   //      position of the agent's chest or null, took(name), buzz(i), extra() -> more [{g, node}] to pick up,
@@ -204,7 +215,9 @@ export class Hands {
     obj.userData.aimer = aimer;
     // A blade follows your pointing ray as a gun does (the grip's own pose is tilted from it): +Y blade 20 deg above
     // the ray, its edge down (#4784: Items v1).
-    if (obj.userData.item === 'melee') { obj.userData.rayR = new THREE.Quaternion().setFromEuler(new THREE.Euler(-70 * Math.PI / 180, 0, 0)); obj.userData.aimRay = this.h.rayOf?.(i) || null; }
+    // One with a bend to a side (a crowbar's gooseneck and nail claw) is turned on its length so the bend is up (the
+    // owner, 2026-12-19: "the crowbar is sideways needs have the nail puller facing up").
+    if (obj.userData.item === 'melee') { const b = bendOf(obj); obj.userData.rayR = new THREE.Quaternion().setFromEuler(new THREE.Euler(-70 * Math.PI / 180, b ? -b * Math.PI / 2 : 0, 0, 'XYZ')); obj.userData.aimRay = this.h.rayOf?.(i) || null; }
     // A phone with a lens is held as a person holds one to take a picture (#4784 408: it lay flat in the palm, its
     // lens at the ceiling and its screen at the floor): upright, its rear lens along your pointing ray, its screen
     // to you. lensR turns the phone's own frame to that one: the lens's look to -Z, the phone's long side to +Y.

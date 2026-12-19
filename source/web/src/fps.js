@@ -40,7 +40,7 @@ export const ACTIONS = [
   ['use', 'Use / pick up / eat', 'KeyE'], ['drop', 'Drop', 'KeyQ'], ['throw', 'Throw', 'KeyT'], ['flashlight', 'Flashlight', 'KeyF'],
   ['reload', 'Reload', 'KeyR'], ['grenade', 'Grenade (again: next kind)', 'KeyG'], ['fireMode', 'Fire mode', 'KeyX'], ['park', 'Park in the air', 'KeyB'],
   ['watch', 'Watch', 'Tab'], ['view', 'First / third person', 'KeyV'], ['help', 'Show the keys', 'KeyH'], ['keys', 'Key settings', 'KeyK'],
-  ...['Melee', 'Pistol', 'Auto pistol', 'SMG', 'Shotgun', 'Rifle', 'Sniper', 'Heavy', 'Launcher'].map((k, i) => [`slot${i + 1}`, `${i + 1}: ${k}`, `Digit${i + 1}`]),
+  ...Array.from({ length: 9 }, (_, i) => [`slot${i + 1}`, `Weapons ${i + 1}`, `Digit${i + 1}`]),
   ['slot0', '0: Tools', 'Digit0'],
 ];
 const MAP_KEY = 'avatarx.fps.keys';
@@ -72,7 +72,7 @@ export class Fps {
     this.keys = new Set();
     this.grip = false; this.ads = 0; this.adsHeld = false;
     this.menu = false; this.aimX = 0; this.aimY = 0;  // with the watch up the mouse moves the pointing hand, not the head
-    this.crouch = false; this.throwT = -1; this.wheelT = 0; this.wheelY = 0;
+    this.crouch = false; this.throwT = -1; this.swingT = -1; this.wheelT = 0; this.wheelY = 0;
     this.adsFix = new THREE.Vector3();
     // First or third person (V): third draws the view from behind his own body (the page's chase draw); aiming and
     // the watch come back to his eyes while they last.
@@ -111,7 +111,7 @@ export class Fps {
   helpText() {
     const m = this.map, k = (id) => `<kbd>${keyName(m[id])}</kbd>`;
     this.el.querySelector('.fps-keys').innerHTML = `${k('forward')}${k('left')}${k('back')}${k('right')} walk · ${k('sprint')} run · ${k('jump')} jump · ${k('crouch')} crouch (${k('crouchToggle')} stays down) · mouse look ·
-click fire / use · right-click aim · <kbd>1</kbd>-<kbd>9</kbd> weapons, melee to launcher (again: the next of that kind) · <kbd>0</kbd> tools · ${k('use')} use / pick up / eat · ${k('drop')} drop · ${k('throw')} throw ·
+click fire / use · right-click aim · <kbd>1</kbd>-<kbd>9</kbd> weapons, melee up to launchers (again: the next of that kind) · <kbd>0</kbd> tools · ${k('use')} use / pick up / eat · ${k('drop')} drop · ${k('throw')} throw ·
 ${k('flashlight')} flashlight · ${k('reload')} reload · ${k('grenade')} grenade (again: next kind) · ${k('fireMode')} fire mode · ${k('park')} park in the air ·
 wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('keys')} keys · ${k('help')} hide this`;
   }
@@ -200,11 +200,21 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
 
   button(b, down) {
     const r = this.d.controllers.right;
+    // A melee weapon in hand: a click swings it (the owner: "no melee swing animation for the user").
+    if (b === 0 && this.grip && this.h.holding?.()?.melee) { if (down && this.swingT < 0) { this.swingT = 0; this.count.swings = (this.count.swings || 0) + 1; } return; }
     if (b === 0) {
       r.updateButtonValue('trigger', down ? 1 : 0); if (down) this.count.shots++;
       // A grenade: the trigger pulls its pin; then it goes, the hand swung out, and what was held before comes back.
       if (down && this.drawn?.grenade && this.grip && this.throwT < 0) { setTimeout(() => { this.throwT = 0; this.count.throws++; }, 120); this.afterThrow = this.before; }
     }
+    // A rangefinder: right-click raises it to his eyes or takes it down; a click raises it, and up, steps its zoom.
+    const lens = this.grip && this.h.holding?.()?.lens;
+    if (lens && b === 2) { if (down) this.lensUp = !this.lensUp; return; }
+    if (lens && b === 0) {
+      if (down && !this.lensUp) { this.lensUp = true; return; }
+      r.updateButtonValue('trigger', down ? 1 : 0); return;
+    }
+    if (!lens) this.lensUp = false;
     if (b === 2) this.adsHeld = down;
   }
 
@@ -369,7 +379,8 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
     d.controllers.right.updateAxes('thumbstick', 0, this.wheelT > 0 ? this.wheelY : 0);
     // The right hand: at the hip, or raised to the eye (right-click) with what it holds on his line of sight; with the
     // watch up, pointed by the mouse.
-    this.ads += ((this.adsHeld && !this.menu ? 1 : 0) - this.ads) * Math.min(1, dt * 12);
+    if (this.lensUp && !this.h.holding?.()?.lens) this.lensUp = false;
+    this.ads += (((this.adsHeld || this.lensUp) && !this.menu ? 1 : 0) - this.ads) * Math.min(1, dt * 12);
     // With the watch up the hand comes back to the chest: from out at the hip its line started past the menu.
     const off = (this.menu ? new THREE.Vector3(0.1, -0.16, -0.05) : HIP.clone()).lerp(new THREE.Vector3(0, -0.08, -0.3), this.ads);
     if (this.ads > 0.5) {
@@ -378,7 +389,8 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
       if (s && cam) {
         const inv = new THREE.Matrix4().copy(cam.matrixWorld).invert();
         const local = s.at.clone().applyMatrix4(inv);   // the sight in the head's own frame
-        const want = new THREE.Vector3(0, 0, s.gun ? -0.16 : -0.04);
+        const want = new THREE.Vector3(0, 0, s.iron ? -0.2 : s.gun ? -0.16 : -0.04);
+        this.ironSight = !!s.iron;
         const scale = cam.getWorldScale(new THREE.Vector3()).x || 1;
         this.adsFix.addScaledVector(want.sub(local).divideScalar(scale), Math.min(1, dt * 8));
         this.adsFix.clampLength(0, 0.3);
@@ -400,13 +412,41 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
         }
       }
     }
+    // A swing: up and out to the right, then down and across to the left through where he looks, then back.
+    let swingDir = null;
+    if (this.swingT >= 0) {
+      this.swingT += dt;
+      const t = this.swingT, ease = (x) => x * x * (3 - 2 * x);
+      const UP = new THREE.Vector3(0.3, 0.12, -0.1), DOWN = new THREE.Vector3(-0.14, -0.2, -0.42);
+      const D_UP = new THREE.Vector3(0.45, 0.85, -0.3), D_DOWN = new THREE.Vector3(-0.55, -0.55, -0.62);
+      const rest = off.clone(), dRest = new THREE.Vector3(0, 0, -1);
+      if (t < 0.14) { const k = ease(t / 0.14); off.lerp(UP, k); swingDir = dRest.lerp(D_UP, k); }
+      else if (t < 0.32) { const k = ease((t - 0.14) / 0.18); off.copy(UP).lerp(DOWN, k); swingDir = D_UP.clone().lerp(D_DOWN, k); }
+      else if (t < 0.6) { const k = ease((t - 0.32) / 0.28); off.copy(DOWN).lerp(rest, k); swingDir = D_DOWN.clone().lerp(dRest, k); }
+      else this.swingT = -1;
+      swingDir?.normalize().applyQuaternion(q);
+    }
     const rp = head.clone().add(off.applyQuaternion(q));
-    const dir = this.menu ? new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(this.aimY, this.aimX, 0, 'YXZ')).applyQuaternion(q) : new THREE.Vector3(0, 0, -1).applyQuaternion(q);
+    const dir = swingDir || (this.menu ? new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(this.aimY, this.aimX, 0, 'YXZ')).applyQuaternion(q) : new THREE.Vector3(0, 0, -1).applyQuaternion(q));
     // The hand points at what the middle of the view is on (what the eye's line meets, else 25 m out), so the shot
     // lands under the cross, near as well as far: from the hip a fixed 25 m missed an enemy a metre off.
     if (!this.menu) { this.aimAge = (this.aimAge || 0) + 1; if (this.aimAge >= 3) { this.aimAge = 0; this.aimD = this.h.aimDist?.() ?? 25; } }
-    const at = this.menu ? rp.clone().addScaledVector(dir, 3) : head.clone().addScaledVector(dir, THREE.MathUtils.clamp(this.aimD ?? 25, 0.8, 400));
+    // Aimed (iron sights or a scope): the barrel parallel to his look, so the sights' line, and a scope's picture down
+    // the barrel, are on what the cross was on (the owner: the moon under the cross came out below it in the scope).
+    const aimed = this.ads > 0.5 && !swingDir && !this.menu;
+    const at = swingDir ? rp.clone().addScaledVector(dir, 3) : aimed ? rp.clone().addScaledVector(dir, 100) : this.menu ? rp.clone().addScaledVector(dir, 3) : head.clone().addScaledVector(dir, THREE.MathUtils.clamp(this.aimD ?? 25, 0.8, 400));
     const rq = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().lookAt(rp, at, new THREE.Vector3(0, 1, 0).applyQuaternion(q)));
+    // The barrel's own way in the hand, measured on what was drawn last frame and turned out, so it lies along the look.
+    const gd = this.h.barrel?.(), c = d.controllers.right.quaternion;
+    const always = !!gd?.always;
+    if (gd && this.barrelFor === this.drawn?.id && c) {
+      // The barrel in the hand's own frame (as the hand was last drawn), and the turn that brings it to the hand's -Z.
+      const was = new THREE.Quaternion(c.x, c.y, c.z, c.w);
+      const g = gd.clone().applyQuaternion(was.clone().invert());
+      const fix = new THREE.Quaternion().setFromUnitVectors(g.normalize(), new THREE.Vector3(0, 0, -1));
+      this.barrelFix = (this.barrelFix || new THREE.Quaternion()).slerp(fix, Math.min(1, dt * 10));
+    } else if (this.barrelFor !== this.drawn?.id) { this.barrelFix = null; this.barrelFor = this.drawn?.id; }
+    if (this.barrelFix && (always || this.ads > 0.01)) rq.multiply(new THREE.Quaternion().slerp(this.barrelFix, always ? 1 : this.ads));
     d.controllers.right.position.set(rp.x, rp.y, rp.z);
     d.controllers.right.quaternion.set(rq.x, rq.y, rq.z, rq.w);
     // The left hand: down out of sight, or the watch raised before the face, its face turned up to him.

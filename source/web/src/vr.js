@@ -153,8 +153,8 @@ export function standAt(room, ray, why) {
 }
 
 export class VR {
-  constructor({ renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, reach, mayTurn, onPoint, onGrab, onRelease, onUse, onNote, onButton, onMoved, pace, face }) {
-    Object.assign(this, { renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, reach, mayTurn, onPoint, onGrab, onRelease, onUse, onNote, onButton, onMoved, pace, face });
+  constructor({ renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, reach, mayTurn, onPoint, onGrab, onRelease, onUse, onNote, onButton, onMoved, pace, noWatchRay, face }) {
+    Object.assign(this, { renderer, scene, camera, onEnter, onExit, actions, lines, walk, doorstep, body, onPat, onWave, around, reach, mayTurn, onPoint, onGrab, onRelease, onUse, onNote, onButton, onMoved, pace, noWatchRay, face });
     this.lastHand = 1;
     this.away = 0; this.turning = false;
     this.hands = [0, 1].map(() => ({ track: [], side: 0, turns: [], patted: 0 }));
@@ -503,7 +503,9 @@ export class VR {
       const c = this.watchTarget.getWorldPosition(new THREE.Vector3()), r = this.raycaster.ray, along = c.clone().sub(r.origin).dot(r.direction);
       return along > 0 && along < 1.2 && r.distanceToPoint(c) < 0.09;
     };
-    if (this.watchTarget?.parent && this.wristAnchor && onWatch()) {
+    // On the screen in first person the watch is Tab's: a shot or a swing low past the left wrist opened its menu
+    // over the fight.
+    if (this.watchTarget?.parent && this.wristAnchor && !this.noWatchRay?.() && onWatch()) {
       // Not from the hand that wears it. By which hand it is, where that is known: the old test, "the ray starts within
       // 20 cm of the watch", also threw out the other hand brought up close to press it, and with Move on that pull
       // went to the floor behind the watch, time after time (#4784 795: "every time I try to open the watch it just

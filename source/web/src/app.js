@@ -2107,7 +2107,7 @@ function laserRay() {
 function ownerPoint(ray0) {
     // The trigger on the vehicle from outside it: he gets in (out: the watch's Vehicle, or stepping out of it).
     if (ray0 && !vehicle.driving && vehicle.hitBy(ray0)) { vehicle.board(); return; }
-    if (watch.root?.visible && ray0 && ray0.intersectObject(watch.root, true).length) { clickWatch('point'); return; }
+    if (watch.root?.visible && ray0 && !(fps && !fps.menu) && ray0.intersectObject(watch.root, true).length) { clickWatch('point'); return; }
     // With a lit laser in your hand, the point is where its beam lands, not the controller's own ray: they part by
     // the prop's angle in the hand, and the caption said floor while the spot said the wall (#4784 345).
     const ray = laserRay() || ray0;
@@ -2871,6 +2871,7 @@ function animate() {
   gamePunches(dt);
   game.update(dt);
   itemSounds.step(dt, heldBlades());
+  ownerMelee(dt);
   laserWatch(dt);
   agentAimWatch();
   shooter.update();
@@ -3815,7 +3816,11 @@ function npcShot(o, wd, at, dir, { scale = 1, pellet = false } = {}) {
   const hit = wfx.h.fx.cast(at, dir.clone().normalize(), reach, o);
   let far = reach;
   if (hit) { let x = hit.object, isNpc = false; for (; x; x = x.parent) if (x.userData?.npc) { isNpc = true; break; } if (!isNpc) far = hit.distance; }
-  npcs.shot(at, dir, far, npcWeapon(wd), scale, wd.w.damage?.pellets > 1 ? wd.w.damage.falloff : null);
+  // From his grip, not the muzzle: an enemy at arm's length is past a long barrel's end, and a round from there
+  // missed it (an AKM fired into a zombie at 0.9 m hit nothing).
+  const dn = dir.clone().normalize(), g = o?.getObjectByName?.('grip_main');
+  const back = g ? THREE.MathUtils.clamp(at.clone().sub(g.getWorldPosition(new THREE.Vector3())).dot(dn), 0, 1.5) + 0.1 : 0.5;
+  npcs.shot(at.clone().addScaledVector(dn, -back), dir, far + back, npcWeapon(wd), scale, wd.w.damage?.pellets > 1 ? wd.w.damage.falloff : null);
 }
 let flameAt = 0;
 // The flame streams a clip turned on: off once its fire events stop (the clip ended or changed).
@@ -4196,6 +4201,33 @@ window.__itemSoundsObj = itemSounds;
 window.__itemSounds = () => itemSounds.played.slice();
 window.__itemFire = (n) => { const h = motion?.props?.held.get(n); return h?.obj && h.frame?.visible ? fx.fire(h.obj) : null; };
 // Blades held and showing: yours in VR, the agent's worn one and one handed to it.
+// His blade or bar swung into an enemy hurts it (it only made the swing's sound before): the tip's and the middle's
+// path since the last frame, fast enough for a swing, met against the enemies' hitboxes; one hit a swing.
+const meleeAt = new Map();
+function ownerMelee(dt) {
+  const now = performance.now() / 1000, seen = new Set();
+  for (const h of hands?.held?.values?.() || []) {
+    const o = h.node;
+    if (o?.userData?.item !== 'melee') continue;
+    seen.add(o);
+    const tip = (o.getObjectByName('tip') || o).getWorldPosition(new THREE.Vector3());
+    const mid = (o.getObjectByName('grip_off') || o).getWorldPosition(new THREE.Vector3());
+    const was = meleeAt.get(o), last = was?.last || 0;
+    meleeAt.set(o, { tip, mid, last });
+    if (!was || !(dt > 0) || tip.distanceTo(was.tip) / dt < 3.5 || now - last < 0.4) continue;
+    const it = itemSounds.itemOf(h.prop) || {};
+    const weapon = `${(state?.worn || []).join(' ')} ${it.name || h.prop || ''} melee ${it.weapon?.damage?.type || ''}`;
+    for (const [a, b] of [[was.tip, tip], [was.mid, mid]]) {
+      const d = b.clone().sub(a), len = d.length();
+      if (len < 1e-4 || !npcs.shot(a, d.divideScalar(len), len + 0.25, weapon)) continue;
+      meleeAt.get(o).last = now;
+      itemSounds.play(h.prop, ['impact_flesh', 'hit']);
+      vrNote('melee', `${h.prop || 'blade'} hit`);
+      break;
+    }
+  }
+  for (const o of meleeAt.keys()) if (!seen.has(o)) meleeAt.delete(o);
+}
 function heldBlades() {
   if (!itemSounds.items.size) return [];
   const out = [...(hands?.held?.values?.() || [])].map((h) => ({ obj: h.node, who: 'owner' }));
@@ -7017,6 +7049,7 @@ vr = new VR({
   // Never with a vehicle out (#4784 831/833, the owner: "the vehicle moves just by looking around"): turning her to
   // him swings the whole room round her, and the vehicle and his seat in it with the room.
   pace: () => fps?.pace || 1,
+  noWatchRay: () => !!(fps && !fps.menu),
   mayTurn: () => !vehicle.shown && !walking && !meeting.on && !game.on && !!motion && !motion.clip && !motion.gesture && !/sit|seat|chair|floor|kneel|lie|lying|prone|pole/.test(`${motion.idleName || ''} ${motion.talking ? motion.talkName || '' : ''}`),
   body: () => {
     const n = vrm?.humanoid?.getNormalizedBoneNode('head');
@@ -7112,7 +7145,9 @@ function fpsHotbar() {
   const guns = props.filter((p) => p.item?.weapon && (p.item.kind || 'weapon') === 'weapon' && !isShield(p) && !isGrenadeProp(p));
   const out = FPS_KINDS.map(([n, label]) => ({ n, label, items: guns.filter((p) => fpsKindOf(p) === n).sort((a, b) => fpsPower(a) - fpsPower(b)).map(ent) })).sort((a, b) => a.n - b.n);
   const tools = [...props.filter((p) => !p.item && p.optics).map(ent), { id: 'toy:camera', label: 'Camera', kind: 'toy', name: 'camera' }];
-  return [...out, { n: 0, label: 'Tools', items: tools }].filter((c) => c.items.length);
+  // No gaps (the owner: "4 is missing a wep, isnt that shotgun?"): the kinds he has, in order, on 1, 2, 3 and on.
+  const has = out.filter((c) => c.items.length).slice(0, 9).map((c, i) => ({ ...c, n: i + 1 }));
+  return [...has, { n: 0, label: 'Tools', items: tools }].filter((c) => c.items.length);
 }
 const fpsGrip = () => vr.gripOf(handIndex('right'));
 function fpsPutAway() {
@@ -7133,7 +7168,8 @@ function fpsHolding() {
   const x = vr && hands.held.get(fpsGrip());
   if (!x) return null;
   const p = x.prop && (state?.props || []).find((q) => q.name === x.prop);
-  return { name: x.prop || x.g.label, weapon: !!(wfx.of?.(x.node) || x.node.userData.item), eat: !!(p?.consumable || p?.item?.consumable || FOOD.test(x.prop || x.g.label || '')) };
+  const lens = optics.of(x);
+  return { name: x.prop || x.g.label, melee: x.node.userData.item === 'melee', lens: !!(lens && !lens.gun), weapon: !!(wfx.of?.(x.node) || x.node.userData.item), eat: !!(p?.consumable || p?.item?.consumable || FOOD.test(x.prop || x.g.label || '')) };
 }
 // E with food in hand: eaten, a quarter of his health back.
 function fpsEat() {
@@ -7156,6 +7192,43 @@ function fpsLight(on) {
   fpsSpot.position.copy(at).addScaledVector(dir, 0.1); fpsSpot.target.position.copy(at).addScaledVector(dir, 5); fpsSpot.intensity = 30;
   torch.pos.value.copy(at); torch.dir.value.copy(dir); torch.lit = true; torch.seen = performance.now();
 }
+// The barrel's way in the world (a scope looks down it): the gun's own, else its +Z.
+function fpsBarrel() {
+  const x = vr && hands.held.get(fpsGrip());
+  if (!x || x.node.userData.item === 'melee') return null;
+  const o = optics.of(x);
+  // A rangefinder (a lens, not a gun): the way it looks, +Z of its eye; held so always (the owner: "the range
+  // finders need to be tilted back 90 degrees in fps mode": a held pose made for a real controller's grip).
+  if (o && !o.gun) { o.eye.updateWorldMatrix(true, false); return Object.assign(new THREE.Vector3(0, 0, 1).transformDirection(o.eye.matrixWorld), { always: true }); }
+  const g = o?.gun;
+  const d = g?.dir?.() || (wfx.of?.(x.node) ? new THREE.Vector3(0, 0, 1).transformDirection(x.node.matrixWorld) : null);
+  return d ? d.clone().normalize() : null;
+}
+function fpsSight() {
+  const x = vr && hands.held.get(fpsGrip());
+  if (!x) return null;
+  const o = optics.of(x);
+  if (o?.eye) return { at: o.eye.getWorldPosition(new THREE.Vector3()), gun: !!o.gun };
+  if (x.node.userData.item === 'melee' || !wfx.of?.(x.node)) return null;
+  const s = x.node.getObjectByName('rear_sight') || x.node.getObjectByName('sight');
+  return s ? { at: s.getWorldPosition(new THREE.Vector3()), gun: true, iron: true } : null;
+}
+// For the tests: the sight's way off the line of his eye (m), how far ahead, and the gun's angle to his look (deg).
+window.__fpsSightCheck = () => {
+  const s = fpsSight(), c = headCam(), x = hands.held.get(fpsGrip());
+  if (!s || !c || !x) return null;
+  const inv = new THREE.Matrix4().copy(c.matrixWorld).invert(), l = s.at.clone().applyMatrix4(inv);
+  const look = new THREE.Vector3(0, 0, -1).transformDirection(c.matrixWorld);
+  const gunDir = fpsBarrel() || new THREE.Vector3(0, 0, 1).transformDirection(x.node.matrixWorld);
+  return { off: +Math.hypot(l.x, l.y).toFixed(4), ahead: +(-l.z).toFixed(3), deg: +THREE.MathUtils.radToDeg(gunDir.angleTo(look)).toFixed(2), iron: !!s.iron };
+};
+// For the tests: the scope's picture against his look before he raised it (deg between the two; 0: dead on).
+window.__fpsScopeCheck = (look) => {
+  const v = optics.v; if (!v?.cam || !optics.shown) return null;
+  const d = v.cam.getWorldDirection(new THREE.Vector3());
+  return { deg: +THREE.MathUtils.radToDeg(d.angleTo(new THREE.Vector3(...look))).toFixed(3), shown: optics.shown.name };
+};
+window.__fpsLook = () => { const c = headCam(); return new THREE.Vector3(0, 0, -1).transformDirection(c.matrixWorld).toArray(); };
 window.__fpsHolding = () => fpsHolding();
 window.__ownerHealth = (v) => { if (v != null) npcs.health = v; return npcs.health; };
 // The first-person button: on, the page reloads as a flat headset played by keyboard and mouse; off, back to the page.
@@ -7167,7 +7240,10 @@ if (fpsDevice) {
   fps = new Fps({
     device: fpsDevice, canvas: renderer.domElement,
     camera: () => headCam(),
-    sight: () => { const x = hands.held.get(vr.gripOf(1)); const o = x && optics.of(x); return o?.eye ? { at: o.eye.getWorldPosition(new THREE.Vector3()), gun: !!o.gun } : null; },
+    // What right-click lines up with his eye: a scope's eyepiece, else the gun's own iron sights (the owner,
+    // 2026-12-19: "right click for aim should work on iron sights in fps and line up so it can be used to aim").
+    sight: () => fpsSight(),
+    barrel: () => fpsBarrel(),
     toggleWatch: (on) => { if (on) openWatchMenu(); else watchMenuTo(null); },
     note: (k, t) => vrNote(k, t),
     leave: () => setFps(false),
@@ -7201,7 +7277,7 @@ if (fpsDevice) {
     const n = npcs.live.filter((x) => !x.dead)[i];
     if (!n) return false;
     const p = n.holder.getWorldPosition(new THREE.Vector3()); p.y += (+n.def.height_m || 1.8) * 0.6 * (n.holder.getWorldScale(new THREE.Vector3()).y || 1);
-    const d = p.sub(renderer.xr.getCamera().getWorldPosition(new THREE.Vector3())).applyQuaternion(vr.rig.getWorldQuaternion(new THREE.Quaternion()).invert());
+    const d = p.sub(new THREE.Vector3().setFromMatrixPosition(headCam().matrixWorld)).applyQuaternion(vr.rig.getWorldQuaternion(new THREE.Quaternion()).invert());
     fps.yaw = Math.atan2(-d.x, -d.z); fps.pitch = Math.atan2(d.y, Math.hypot(d.x, d.z));
     return +d.length().toFixed(2);
   };
