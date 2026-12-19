@@ -40,7 +40,8 @@ export const ACTIONS = [
   ['use', 'Use / pick up / eat', 'KeyE'], ['drop', 'Drop', 'KeyQ'], ['throw', 'Throw', 'KeyT'], ['flashlight', 'Flashlight', 'KeyF'],
   ['reload', 'Reload', 'KeyR'], ['grenade', 'Grenade (again: next kind)', 'KeyG'], ['fireMode', 'Fire mode', 'KeyX'], ['park', 'Park in the air', 'KeyB'],
   ['watch', 'Watch', 'Tab'], ['view', 'First / third person', 'KeyV'], ['help', 'Show the keys', 'KeyH'], ['keys', 'Key settings', 'KeyK'],
-  ...Array.from({ length: 9 }, (_, i) => [`slot${i + 1}`, `Hotbar ${i + 1}`, `Digit${i + 1}`]),
+  ...['Melee', 'Pistol', 'Auto pistol', 'SMG', 'Shotgun', 'Rifle', 'Sniper', 'Heavy', 'Launcher'].map((k, i) => [`slot${i + 1}`, `${i + 1}: ${k}`, `Digit${i + 1}`]),
+  ['slot0', '0: Tools', 'Digit0'],
 ];
 const MAP_KEY = 'avatarx.fps.keys';
 const SAME = { ShiftRight: 'ShiftLeft', ControlRight: 'ControlLeft', AltRight: 'AltLeft', MetaRight: 'MetaLeft' };
@@ -110,7 +111,7 @@ export class Fps {
   helpText() {
     const m = this.map, k = (id) => `<kbd>${keyName(m[id])}</kbd>`;
     this.el.querySelector('.fps-keys').innerHTML = `${k('forward')}${k('left')}${k('back')}${k('right')} walk · ${k('sprint')} run · ${k('jump')} jump · ${k('crouch')} crouch (${k('crouchToggle')} stays down) · mouse look ·
-click fire / use · right-click aim · <kbd>1</kbd>-<kbd>9</kbd> weapons and tools · ${k('use')} use / pick up / eat · ${k('drop')} drop · ${k('throw')} throw ·
+click fire / use · right-click aim · <kbd>1</kbd>-<kbd>9</kbd> weapons, melee to launcher (again: the next of that kind) · <kbd>0</kbd> tools · ${k('use')} use / pick up / eat · ${k('drop')} drop · ${k('throw')} throw ·
 ${k('flashlight')} flashlight · ${k('reload')} reload · ${k('grenade')} grenade (again: next kind) · ${k('fireMode')} fire mode · ${k('park')} park in the air ·
 wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('keys')} keys · ${k('help')} hide this`;
   }
@@ -249,13 +250,16 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
     return true;
   }
 
-  // 1 to 9: his weapons and tools (the hotbar along the bottom); the one held already: put away.
+  // 1 to 9: his weapons by kind, the stronger the higher; 0 his tools. A number's key again: the next of that kind,
+  // and past the last (or the only one) put away.
   slot(n) {
-    const list = this.h.hotbar?.() || [], e = list[n - 1];
-    if (!e) { this.toast(`Nothing on ${n}`, 1200); return; }
+    const cat = (this.h.hotbar?.() || []).find((c) => c.n === n);
+    if (!cat) { this.toast(`Nothing on ${n}`, 1200); return; }
     this.count.slots++;
-    if (this.drawn?.id === e.id && this.h.holding?.()) { this.dropHeld(true); this.drawn = null; this.toast(`${e.label}: put away`, 1200); this.drawBar(); return; }
-    this.equip(e).then((ok) => { this.toast(ok ? e.label : `${e.label}: not to hand`, 1200); this.drawBar(); });
+    const at = this.h.holding?.() ? cat.items.findIndex((e) => e.id === this.drawn?.id) : -1;
+    if (at >= 0 && at === cat.items.length - 1) { this.dropHeld(true); this.drawn = null; this.toast(`${cat.items[at].label}: put away`, 1200); this.drawBar(); return; }
+    const e = cat.items[at + 1];
+    this.equip(e).then((ok) => { this.toast(ok ? `${e.label}${cat.items.length > 1 ? ` (${at + 2} of ${cat.items.length})` : ''}` : `${e.label}: not to hand`, 1200); this.drawBar(); });
   }
 
   // G: a grenade to hand; G again, the next kind. A click then pulls its pin and throws it.
@@ -290,14 +294,18 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
     if (!away) this.drawn = null;
   }
 
-  // The hotbar along the bottom: 1 to 9, the one in hand lit.
+  // The hotbar along the bottom: each number with something on it, the one in hand named and lit.
   drawBar() {
     const list = this.h.hotbar?.() || [], bar = this.el.querySelector('.fps-bar');
     const hold = this.h.holding?.();
-    const stamp = JSON.stringify([list.map((e) => e.id), this.drawn?.id, !!hold]);
+    const stamp = JSON.stringify([list.map((c) => [c.n, c.items.map((e) => e.id)]), this.drawn?.id, !!hold]);
     if (stamp === this.barStamp) return;
     this.barStamp = stamp;
-    bar.innerHTML = list.slice(0, 9).map((e, i) => `<span class="${this.drawn?.id === e.id && hold ? 'on' : ''}"><kbd>${i + 1}</kbd>${e.label}</span>`).join('');
+    bar.innerHTML = list.map((c) => {
+      const inHand = hold && c.items.find((e) => e.id === this.drawn?.id);
+      const name = inHand ? inHand.label : c.items.length > 1 ? `${c.label} ×${c.items.length}` : c.items[0].label;
+      return `<span class="${inHand ? 'on' : ''}" title="${c.label}"><kbd>${c.n}</kbd>${name}</span>`;
+    }).join('');
   }
 
   help(full) { this.el.classList.toggle('fps-short', !full); }

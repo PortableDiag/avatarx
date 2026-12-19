@@ -1421,7 +1421,7 @@ function ownerAt() {
   const w = stageSet.world, doc = stageSet.doc;
   if (!renderer.xr.isPresenting) return { in_vr: false };
   const cam = renderer.xr.getCamera(), headW = new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld);
-  if (!w || !doc) return { in_vr: true, set: state?.background || 'nebula', position: [headW.x, 0, headW.z].map((v) => +v.toFixed(2)), eye_height_m: +headW.y.toFixed(2) };
+  if (!w || !doc) return { in_vr: true, ...(fps ? { screen: true } : {}), set: state?.background || 'nebula', position: [headW.x, 0, headW.z].map((v) => +v.toFixed(2)), eye_height_m: +headW.y.toFixed(2) };
   w.updateMatrixWorld(true);
   const inv = new THREE.Matrix4().copy(w.matrixWorld).invert();
   const head = headW.clone().applyMatrix4(inv), k = w.getWorldScale(new THREE.Vector3()).y || 1;
@@ -1437,7 +1437,7 @@ function ownerAt() {
   let near = null, nd = Infinity;
   for (const s of placeSpots.list) { const d = Math.hypot(s.at.x - head.x, s.at.z - head.z); if (d < nd) { nd = d; near = s; } }
   const toYou = Math.atan2(you.x - head.x, you.z - head.z) - Math.atan2(look.x, look.z);
-  return { in_vr: true, set: doc.id, position: [head.x, head.y - eye, head.z].map((v) => +v.toFixed(2)), eye_height_m: +eye.toFixed(2),
+  return { in_vr: true, ...(fps ? { screen: true } : {}), set: doc.id, position: [head.x, head.y - eye, head.z].map((v) => +v.toFixed(2)), eye_height_m: +eye.toFixed(2),
     facing_deg: Math.round(((Math.atan2(look.x, look.z) / WALK_RAD) % 360 + 360) % 360),
     ...(near && nd < 60 ? { near: near.label, near_m: +nd.toFixed(1) } : {}), ...(ownerSeat ? { seated: ownerSeat } : {}),
     from_you_m: +Math.hypot(you.x - head.x, you.z - head.z).toFixed(1), you_at: [you.x, you.y, you.z].map((v) => +v.toFixed(2)),
@@ -7076,11 +7076,43 @@ vrCheck();
 // First person on the screen, its keys (fps.js): what is to hand, into the right hand, eaten, the flashlight.
 const FOOD = /cupcake|cake|cookie|gingerbread|candy|cocoa|donut|doughnut|apple|banana|bread|sandwich|pizza|burger|snack|ration|medkit|med_kit|health/i;
 const isGrenadeProp = (p) => /grenade/i.test(`${p.name} ${p.item?.def || ''} ${p.item?.name || ''}`) || !!(p.explosive || p.item?.explosive);
+// The hotbar by kind, the stronger the higher (the owner, 2026-12-19: "1 is melee 2 is pistol 3 is auto pistol 4 smg
+// and so on so higher number is more powerful, like most games do"): each number one kind, its key again the next of
+// that kind; 0 his tools. The kind is the store's own (weapon.family, class melee), else told by the name.
+const FPS_KINDS = [
+  [1, 'Melee', /melee|blade|blunt/, /crowbar|sword|knife|axe|bat\b|machete|hammer|club/],
+  [2, 'Pistol', /^(pistol|handgun|revolver)$/, /pistol|revolver|handgun/],
+  [3, 'Auto pistol', /machine_?pistol|auto_?pistol/, /mac-?10|mac-?11|uzi-?pistol|micro-?uzi|tec-?9|skorpion|glock-?18|beretta-?93|93r|stechkin|m712|schnellfeuer|cz-?75-?auto|vp-?70|steyr-?tmp/],
+  [4, 'SMG', /smg|submachine/, /mp5|uzi|smg|p90|vector|ump|mp7|thompson/],
+  [5, 'Shotgun', /shotgun/, /shotgun|spas|benelli|saiga|aa-?12/],
+  [6, 'Rifle', /^(rifle|carbine|assault|battle_?rifle|assault_?rifle|dmr)$/, /rifle|carbine|ak-?47|akm|m4|m16|ar-?15/],
+  [7, 'Sniper', /sniper|anti_?materiel/, /barrett|m82|sniper|awp|l96|m24|dragunov|svd/],
+  [8, 'Heavy', /lmg|machine_?gun|minigun|flame/, /minigun|m134|m249|pkm|lmg|flame/],
+  [9, 'Launcher', /launcher|rocket/, /rpg|launcher|rocket|at-?4|m72|javelin/],
+];
+// A machine pistol by name first (the owner: the MAC-10 is a machine pistol, no front grip, not full size; the store
+// files it as smg); then the store's own family; then its class (melee); then a name; none of them: a rifle.
+function fpsKindOf(p) {
+  const it = p.item || {}, w = it.weapon || {}, fam = String(w.family || '').toLowerCase(), n = `${p.name} ${it.def || ''}`.toLowerCase();
+  if (it.class === 'melee' || w.class === 'melee') return 1;
+  if (FPS_KINDS[2][3].test(n)) return 3;
+  if (fam) for (const [k, , f] of FPS_KINDS) if (f.test(fam)) return k;
+  if (w.damage?.type === 'explosive') return 9;
+  if (w.projectile?.kind === 'flame_stream' || w.damage?.type === 'fire') return 8;
+  for (const [k, , , m] of FPS_KINDS.slice(1)) if (m.test(n)) return k;
+  return 6;
+}
+const fpsPower = (p) => +(p.item?.weapon?.damage?.base || 0) * Math.max(1, +(p.item?.weapon?.damage?.pellets || 1));
+// [{ n, label, items: [{id, label, kind, name}] }]: the numbers with something on them, 1 to 9, then 0.
 function fpsHotbar() {
   const props = state?.props || [];
-  const guns = props.filter((p) => p.item && !isShield(p) && !isGrenadeProp(p)).map((p) => ({ id: `prop:${p.name}`, label: propLabel(p), kind: 'prop', name: p.name }));
-  const tools = props.filter((p) => !p.item && p.optics).map((p) => ({ id: `prop:${p.name}`, label: propLabel(p), kind: 'prop', name: p.name }));
-  return [...guns, ...tools, { id: 'toy:camera', label: 'Camera', kind: 'toy', name: 'camera' }].slice(0, 9);
+  const ent = (p) => ({ id: `prop:${p.name}`, label: propLabel(p), kind: 'prop', name: p.name });
+  // Weapons only: a mod (a suppressor, a sight), a shield or a grenade has no number (the owner: "the suppressors are
+  // not weapons theyre mods, so only weapons on the number hotkeys").
+  const guns = props.filter((p) => p.item?.weapon && (p.item.kind || 'weapon') === 'weapon' && !isShield(p) && !isGrenadeProp(p));
+  const out = FPS_KINDS.map(([n, label]) => ({ n, label, items: guns.filter((p) => fpsKindOf(p) === n).sort((a, b) => fpsPower(a) - fpsPower(b)).map(ent) })).sort((a, b) => a.n - b.n);
+  const tools = [...props.filter((p) => !p.item && p.optics).map(ent), { id: 'toy:camera', label: 'Camera', kind: 'toy', name: 'camera' }];
+  return [...out, { n: 0, label: 'Tools', items: tools }].filter((c) => c.items.length);
 }
 const fpsGrip = () => vr.gripOf(handIndex('right'));
 function fpsPutAway() {
@@ -7161,7 +7193,7 @@ if (fpsDevice) {
     rays: (on) => { vr?.controllers?.forEach((c, i) => { if (c.userData.ray) c.userData.ray.visible = on && i === 1; }); },
   });
   window.__fps = () => fps.snapshot();
-  window.__fpsHotbar = () => fpsHotbar();
+  window.__fpsHotbar = () => fpsHotbar().map((c) => [c.n, c.label, c.items.map((e) => e.name)]);
   fpsLight(false);   // its light in the scene from the start: one added later rebuilds every material's shader
   window.__fpsObj = fps;
   // Tests: the view turned onto the i-th live enemy's chest.

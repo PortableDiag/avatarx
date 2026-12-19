@@ -1537,6 +1537,10 @@ fn owner_at_clean(v: &Value) -> Option<Value> {
             o[k] = json!(n);
         }
     }
+    // On the screen in first person (FPS mode), not in a headset: the same room and place, a keyboard and mouse.
+    if v["screen"] == json!(true) {
+        o["screen"] = json!(true);
+    }
     if let Some(a) = v["you_at"].as_array().map(|a| a.iter().filter_map(num).collect::<Vec<_>>()).filter(|a| a.len() == 3) {
         o["you_at"] = json!(a);
     }
