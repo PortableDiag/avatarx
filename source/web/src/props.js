@@ -76,8 +76,8 @@ const ROLES = {
 // A socket with no node (store weapon mods, #3910 9566: the Glock v11's optic, rail_under, mag_base) is a place in the
 // gun's glTF frame: a node made there, once, under the gun's scene root; one that `follows` a moving part (the optic on
 // the slide) is put under that part, where it was.
-function mountAt(root, item, socket) {
-  const m = socket && item.mounts?.[socket];
+function mountAt(root, item, socket, given = null) {
+  const m = (given && typeof given === 'object' ? given : null) || (socket && item.mounts?.[socket]);
   if (!m || !Array.isArray(m.position)) return null;
   const tag = `mount_${socket}`;
   const have = root.getObjectByName(tag);
@@ -86,6 +86,7 @@ function mountAt(root, item, socket) {
   n.name = tag;
   n.position.fromArray(m.position);
   if (Array.isArray(m.rotation) && m.rotation.length === 4) n.quaternion.fromArray(m.rotation).normalize();
+  else if (Array.isArray(m.rotation) && m.rotation.length === 3) n.rotation.set(...m.rotation.map((d) => THREE.MathUtils.degToRad(+d || 0)));
   root.add(n);
   const f = m.follows && (root.getObjectByName(THREE.PropertyBinding.sanitizeNodeName(m.follows)) || root.getObjectByName(m.follows));
   if (f) { root.updateMatrixWorld(true); f.attach(n); }
@@ -95,8 +96,13 @@ async function dress(name, root, item) {
   const jobs = [];
   for (const a of Array.isArray(item.attachments) ? item.attachments : []) {
     if (!a?.glb || !item.fx_files?.includes(a.glb) || !(a.mount_node || a.socket)) continue;
-    const want = a.mount_node ? THREE.PropertyBinding.sanitizeNodeName(String(a.mount_node)) : '';
-    const node = (a.mount_node && (root.getObjectByName(want) || root.getObjectByName(String(a.mount_node)))) || mountAt(root, item, a.socket);
+    // mount_node: a node's name, or the mount place itself (the docs: "a string or an object"), or none (the socket's).
+    const named = typeof a.mount_node === 'string' ? a.mount_node : '';
+    const want = named ? THREE.PropertyBinding.sanitizeNodeName(named) : '';
+    const node = (named && (root.getObjectByName(want) || root.getObjectByName(named))) || mountAt(root, item, a.socket, typeof a.mount_node === 'object' ? a.mount_node : null);
+    // What the part covers on the gun (its own iron sight under a scope) is hidden while it is on.
+    const mm = item.mounts?.[a.socket] || (typeof a.mount_node === 'object' ? a.mount_node : null);
+    for (const c of Array.isArray(mm?.covers) ? mm.covers : []) { const x = root.getObjectByName(THREE.PropertyBinding.sanitizeNodeName(String(c))) || root.getObjectByName(String(c)); if (x) x.visible = false; }
     if (!node) { console.warn(`${name}: no mount node ${a.mount_node || a.socket} for its ${a.def || 'part'}`); continue; }
     jobs.push(loadFx(name, a.glb).then((part) => {
       const c = part.clone(true);

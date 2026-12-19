@@ -6,6 +6,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { Planner } from './nav.js';
+import { Statuses, entriesOf } from './status.js';
 import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
 
 const loader = new GLTFLoader();
@@ -21,6 +22,17 @@ export class Npcs {
     this.h = h; this.defs = new Map(); this.models = new Map(); this.live = []; this.health = OWNER_HEALTH;
     this.attack = null;   // { npcs: [defs], max, left, next }
     this.kills = 0; this.spawned = 0; this.clock = 0;
+    // On-hit status effects (status.js): a tick that kills is the weapon's that put it on, by whoever fired it.
+    this.status = new Statuses({
+      live: () => this.live, world: () => this.h.world(), sound: (w, a) => this.h.sound?.(w, a), inWater: (n) => this.h.inWater?.(n.holder.getWorldPosition(new THREE.Vector3())),
+      hurt: (n, f, src) => {
+        n.hp -= f;
+        if (n.hp > 0) return false;
+        const by = this.by; this.by = src.by;
+        try { this.die(n, true, new THREE.Vector3(0, 0, 1), src.weapon, false); } finally { this.by = by; }
+        return true;
+      },
+    });
   }
 
   setDefs(list) {
@@ -184,6 +196,11 @@ export class Npcs {
     const hits = Math.max(1, num(hp[key ?? 'default'], 5));
     n.hp -= mult / hits;
     n.flash = 0.18;
+    // The weapon's on-hit statuses roll on a landed hit; one game HP is a share of a hit by its base damage.
+    if (n.hp > 0) {
+      const e = entriesOf(this.h.onHit?.(weapon));
+      if (e.length) this.status.hit(n, String(weapon || ''), e, 1 / (hits * Math.max(1, num(this.h.baseDamage?.(weapon), 25))), this.by || 'owner');
+    }
     if (n.hp > 0) this.h.hit?.({ by: this.by || 'owner', npc: n.def.id, weapon: String(weapon || ''), hp: +Math.max(0, n.hp).toFixed(2), distance_m: this.hitInfo?.distance_m });
     const w = this.h.world(), local = dir.clone().transformDirection(new THREE.Matrix4().copy(w.matrixWorld).invert()).setY(0).normalize();
     const facing = new THREE.Vector3(Math.sin(n.holder.rotation.y), 0, Math.cos(n.holder.rotation.y));
@@ -250,7 +267,8 @@ export class Npcs {
     return null;
   }
 
-  update(dt) {
+  update(dtAll) {
+    const dt = dtAll;
     const w = this.h.world();
     if (!w) { if (this.live.length) this.clear(); return; }
     w.updateMatrixWorld(true);
@@ -268,6 +286,9 @@ export class Npcs {
       }
     }
     for (const n of [...this.live]) {
+      // Slowed by a freeze, held still frozen solid or stunned: it moves and acts by its own dt.
+      const dt = this.status.step(n, dtAll);
+      if (!this.live.includes(n)) continue;
       n.mixer.update(dt);
       const H = n.holder;
       // A red flash on a hit.

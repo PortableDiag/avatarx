@@ -616,8 +616,22 @@ function walkTo(x, z, faceRad, arrive, label) {
 const npcHome = new THREE.Group(); scene.add(npcHome);
 const npcHead = () => (renderer.xr.isPresenting ? new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld) : camera.getWorldPosition(new THREE.Vector3()));
 let npcDoc = null, npcHurt = null;
+// The gun a hit's weapon label names (the worn props, then the item's name; or the prop, id, name and class): the
+// first of its words that is a prop with a store weapon part that shoots.
+function gunOfLabel(w) {
+  for (const t of String(w || '').split(/\s+/)) {
+    const item = t && itemSounds.itemOf(t);
+    if (item?.weapon && item.class !== 'shield' && item.class !== 'melee') return { prop: t, item };
+  }
+  return null;
+}
 const npcs = new Npcs({
   world: () => stageSet.world || npcHome,
+  // On-hit statuses (store 0.117.0): the weapon's on_hit and base damage, its sounds, and water that puts out a fire.
+  onHit: (w) => gunOfLabel(w)?.item.weapon?.on_hit || null,
+  baseDamage: (w) => gunOfLabel(w)?.item.weapon?.damage?.base,
+  sound: (w, a) => { const g = gunOfLabel(w); if (g) itemSounds.play(g.prop, [a]); },
+  inWater: (at) => { const t = waterTop(at, at.y); return t != null && t > at.y + 0.1; },
   owner: npcHead,
   ownerLook: () => (renderer.xr.isPresenting ? lookOf(renderer.xr.getCamera()) : camera.getWorldDirection(new THREE.Vector3())),
   walk: (at, step, feet, body) => (stageSet.world ? stageSet.walk(at, step, feet, false, body) : step),
@@ -718,6 +732,10 @@ window.__npcSink = () => npcs.live.filter((n) => !n.dead).map((n) => {
 window.__npcFeet = () => npcs.live.map((n) => { const b = new THREE.Box3().setFromObject(n.holder, true), p = n.holder.getWorldPosition(new THREE.Vector3()); return { id: n.def.id, feet: +(b.min.y - p.y).toFixed(2), top: +(b.max.y - p.y).toFixed(2) }; });
 window.__setObj = stageSet;
 window.__npcsObj = npcs;
+// Tests: the on-hit statuses (status.js) on each live NPC, and the running counts.
+window.__npcStatus = () => ({ ...npcs.status.snapshot(), live: npcs.live.map((n) => ({ n: n.id, id: n.def.id, dead: !!n.dead, hp: +n.hp.toFixed(3), k: n.stK ?? 1, frozen: +(n.frozen || 0).toFixed(2), stun: +(n.stun || 0).toFixed(2),
+  st: Object.fromEntries(Object.entries(n.st || {}).map(([k, s]) => [k, s.stacks])), fx: [...(n.fxs?.keys() || [])], tint: n.tintKey || '1.000,1.000,1.000',
+  at: n.holder.getWorldPosition(new THREE.Vector3()).toArray().map((v) => +v.toFixed(2)), chest: n.holder.localToWorld(new THREE.Vector3(0, (+n.def.height_m || 1.8) * 0.55, 0)).toArray() })) });
 window.__npcClear = () => npcs.clear();
 window.__npcHurtOwner = (d) => npcs.hurt(d, null);
 window.__npcSpawn = (id, ahead = 6) => npcSpawnAhead(id, ahead).then((n) => !!n);

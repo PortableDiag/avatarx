@@ -1579,7 +1579,14 @@ fn parse_item(v: &serde_json::Value) -> Result<serde_json::Value, String> {
                     (a.len() == n && v.len() == n).then_some(v)
                 };
                 let word = |key: &str| o.get(key).and_then(|t| t.as_str()).filter(|t| t.len() <= 64 && t.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)));
-                let mut one = serde_json::json!({ "position": nums("position", 3, 10.0)?, "rotation": nums("rotation", 4, 1.0001).unwrap_or(vec![0.0, 0.0, 0.0, 1.0]) });
+                // rotation: a quaternion (x, y, z, w), or three angles in degrees (the store's docs allow both).
+                let rot = nums("rotation", 4, 1.0001).or_else(|| nums("rotation", 3, 360.0)).unwrap_or(vec![0.0, 0.0, 0.0, 1.0]);
+                let mut one = serde_json::json!({ "position": nums("position", 3, 10.0)?, "rotation": rot });
+                // covers: the gun's own nodes hidden while a part is on (its iron sight under a scope).
+                if let Some(c) = o.get("covers").and_then(|c| c.as_array()) {
+                    let c: Vec<&str> = c.iter().take(8).filter_map(|t| t.as_str()).filter(|t| t.len() <= 64 && t.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))).collect();
+                    if !c.is_empty() { one["covers"] = serde_json::json!(c); }
+                }
                 for key in ["mount", "follows", "visible_with", "node"] {
                     if let Some(t) = word(key) { one[key] = serde_json::json!(t); }
                 }
