@@ -633,6 +633,7 @@ function gunOfLabel(w) {
 }
 const npcs = new Npcs({
   world: () => stageSet.world || npcHome,
+  seaLevel: () => seaLevel(),
   // On-hit statuses (store 0.117.0): the weapon's on_hit and base damage, its sounds, and water that puts out a fire.
   onHit: (w) => gunOfLabel(w)?.item.weapon?.on_hit || null,
   medium: (w) => gunOfLabel(w)?.item.weapon?.projectile?.medium || null,
@@ -669,7 +670,7 @@ const npcs = new Npcs({
 // The farthest kill on record (#4784 830): on the watch's Enemies page; from the page's kill log.
 let farKill = null;
 api('GET', '/api/npcs/longest').then((r) => { farKill = r?.longest || null; }).catch(() => {});
-const farText = (k) => (k ? `${Math.round(k.distance_m)} m, ${npcTitle(k.npc)}${k.weapon ? `, ${k.weapon}` : ''}${k.by === 'agent' ? ' (the agent)' : ''}` : 'none yet');
+const farText = (k) => (k ? `${Math.round(k.distance_m)} m${elevText(k) ? ` (${elevText(k)})` : ''}, ${npcTitle(k.npc)}${k.weapon ? `, ${k.weapon}` : ''}${k.by === 'agent' ? ' (the agent)' : ''}` : 'none yet');
 const fightTally = { owner: { shots: 0, hits: 0, kills: 0 }, agent: { shots: 0, hits: 0, kills: 0 } };
 let fightHitAt = 0;
 // What just happened in the fight, by name and time, for the agent's next turn (the owner, 2026-12-13: "it was
@@ -709,6 +710,26 @@ window.__fightWords = () => fightWords();
 // The torch's beam put where a test says, as the flashlight would put it (torch.js): on for 2 s.
 window.__torchState = () => ({ on: torch.on.value, lit: torch.lit, ahead: Math.round(torch.seen - performance.now()), pos: torch.pos.value.toArray(), progs: (renderer.info.programs || []).filter((p) => /torch/.test(p.cacheKey || '')).map((p) => { const gl = renderer.getContext(), sh = gl.getAttachedShaders(p.program) || []; return sh.map((x) => { const src = gl.getShaderSource(x) || ''; return [src.includes('torchOn'), src.includes('outgoingLight += alb'), src.includes('vTorchW = ')]; }); }) });
 window.__torchAt = (pos, dir, on = true, cos) => { if (cos != null) torch.cos.value = cos; torch.pos.value.set(...pos); torch.dir.value.set(...dir).normalize(); torch.lit = on; torch.seen = performance.now() + 2000; };
+// The map's sea level, in its own metres: the set's sea_level_y, else the lowest ground under its marks and spawn
+// points, where the fight is (not its lowest mesh: Rock Hill's skirt is 372 m down). Worked out once a room.
+let seaAt = null;
+function seaLevel() {
+  const doc = stageSet.doc, w = stageSet.world;
+  if (!doc || !w) return null;
+  if (Number.isFinite(+doc.sea_level_y) && doc.sea_level_y !== null) return +doc.sea_level_y;
+  if (seaAt?.id === doc.id && seaAt.w === w) return seaAt.y;
+  w.updateMatrixWorld(true);
+  let lo = Infinity;
+  for (const p of [...(doc.marks || []), ...(doc.spawns || [])].map((m) => m.position).filter((p) => Array.isArray(p) && p.length === 3)) {
+    const top = w.localToWorld(new THREE.Vector3(+p[0], +p[1] + 60, +p[2])), hit = stageSet.cast?.(top, new THREE.Vector3(0, -1, 0), 400);
+    const y = hit ? w.worldToLocal(hit.point.clone()).y : +p[1];
+    if (Number.isFinite(y) && y < lo) lo = y;
+  }
+  seaAt = { id: doc.id, w, y: Number.isFinite(lo) ? +lo.toFixed(2) : 0 };
+  return seaAt.y;
+}
+window.__seaLevel = () => seaLevel();
+const elevText = (k) => (k?.elev_m != null || k?.rel_elev_m != null ? `${k.elev_m != null ? `${Math.round(k.elev_m)} m up` : ''}${k.elev_m != null && k.rel_elev_m != null ? ', ' : ''}${k.rel_elev_m != null ? `${k.rel_elev_m >= 0 ? '+' : ''}${Math.round(k.rel_elev_m)} m to the shooter` : ''}` : '');
 function fightNote(kind, k = {}) {
   const now = performance.now();
   if (['hit', 'kill', 'down'].includes(kind)) { fightRecent.push({ kind, by: k.by, npc: k.npc, headshot: !!k.headshot, t: now }); if (fightRecent.length > 200) fightRecent.splice(0, fightRecent.length - 200); }
@@ -716,7 +737,7 @@ function fightNote(kind, k = {}) {
   if (kind === 'kill' && call?.dc?.readyState === 'open') voiceSay(call, { type: 'message', role: 'system', content: [{ type: 'input_text', text: `Fight: ${k.by === 'agent' ? 'you' : 'the owner'} just killed ${npcTitle(k.npc)}${k.headshot ? ' with a headshot' : ''}${k.distance_m != null ? ` at ${Math.round(k.distance_m)} m` : ''}.` }] });
   if (kind === 'hit') { if (now - fightHitAt < 250) return; fightHitAt = now; }
   const live = npcs.live.filter((n) => !n.dead).map((n) => ({ id: n.def.id, title: n.def.title || n.def.id, hp: +Math.max(0, n.hp).toFixed(2), at: n.holder.position.toArray().map((x) => +x.toFixed(1)) }));
-  api('POST', '/api/npcs/event', { kind, by: k.by, npc: k.npc, weapon: k.weapon, hp: k.hp, headshot: k.headshot, distance_m: k.distance_m, tally: fightTally, live, health: npcs.health, attack: npcs.attack ? { wave: npcs.attack.wave, made: npcs.attack.made } : null }).catch(() => {});
+  api('POST', '/api/npcs/event', { kind, by: k.by, npc: k.npc, weapon: k.weapon, hp: k.hp, headshot: k.headshot, distance_m: k.distance_m, elev_m: k.elev_m, shooter_elev_m: k.shooter_elev_m, rel_elev_m: k.rel_elev_m, tally: fightTally, live, health: npcs.health, attack: npcs.attack ? { wave: npcs.attack.wave, made: npcs.attack.made } : null }).catch(() => {});
 }
 window.__fightTally = () => fightTally;
 // How far the room is open from here this way (walls, the tank's glass), at waist height; NPCs and the agent left out.
@@ -834,6 +855,20 @@ const agentGunObj = () => { for (const n of state?.worn || []) { const o = motio
 window.__agentGunObj = () => agentGunObj()[0] || null;
 window.__agentGunRounds = () => { const [o, wd] = agentGunObj(); return o ? wfx.st(o, wd).rounds : null; };
 window.__emptyAgentGun = () => { const [o, wd] = agentGunObj(); if (!o) return false; wfx.st(o, wd).rounds = 0; return true; };
+// Only one it can see (#4784 892, the owner: "you're apparently targeting things that don't have a line of sight"):
+// nothing of the room between its eyes and the enemy's middle. Looked again at most every 0.4 s an enemy.
+function agentSees(n) {
+  const now = performance.now();
+  if (n.losAt && now - n.losAt < 400) return n.los;
+  const w = stageSet.world || npcHome, k = w.getWorldScale(new THREE.Vector3()).y || 1;
+  const eye = vrm ? vrm.scene.getWorldPosition(new THREE.Vector3()) : npcHead(); eye.y += 1.45 * k;
+  const mid = n.holder.getWorldPosition(new THREE.Vector3()); mid.y += num0(n.def.height_m, 1.8) * 0.5 * k;
+  const to = mid.clone().sub(eye), d = to.length(), hit = d > 0.5 ? stageSet.cast?.(eye, to.normalize(), d) : null;
+  n.losAt = now; n.los = !hit || hit.distance > d - 0.6;
+  return n.los;
+}
+window.__BoxGeometry = THREE.BoxGeometry;
+window.__agentSees = (i) => { const n = npcs.live.filter((x) => !x.dead)[i]; if (!n) return null; n.losAt = 0; return agentSees(n); };
 function npcAgentFight(dt) {
   agentGunTopUp();
   const live = npcs.live.filter((n) => !n.dead);
@@ -849,7 +884,10 @@ function npcAgentFight(dt) {
   const wd0 = gun.obj ? wfx.of?.(gun.obj) : null, reach = gunReach(wd0, 40);
   const mine = vrm ? vrm.scene.getWorldPosition(new THREE.Vector3()) : head;
   let best = null;
-  for (const n of live) { n.holder.getWorldPosition(c); const d = c.distanceTo(head); if ((d < 40 || c.distanceTo(mine) < reach) && (!best || d < best.d)) best = { n, d, at: c.clone() }; }
+  // Only one it can see (#4784 892, the owner: "you're apparently targeting things that don't have a line of sight"):
+  // nothing of the room between its eyes and the enemy's middle. Looked again at most every 0.4 s an enemy.
+  for (const n of live) { n.holder.getWorldPosition(c); const d = c.distanceTo(head); if ((d < 40 || c.distanceTo(mine) < reach) && (!best || d < best.d) && agentSees(n)) best = { n, d, at: c.clone() }; }
+  if (!best && npcFight.target) { npcFight.target = null; if (npcFight.holding) { wfx.trigger(npcFight.holding, false); npcFight.holding = null; } if (npcFight.flaming) { wfx.trigger(npcFight.flaming, false); npcFight.flaming = null; } }
   if (!best) return;
   npcFight.target = best.n;
   // At its body: the biggest of its own hit spheres, where that is now. The point was its feet's place plus 60% of
@@ -1131,12 +1169,60 @@ function npcSpawnAhead(id, ahead = 12) {
 // Attack from NPCs, kept on or off per room (the owner: turned on from the watch, on maps like Pripyat).
 const npcKey = () => `avatarx.npcAttack.${stageSet.doc?.id || 'none'}`;
 function npcAttackKept() { try { return localStorage.getItem(npcKey()) === '1'; } catch { return false; } }
+// Which enemies attack, kept per room (#4784 882): this map's list, and any wave's own; a wave with none of its own
+// takes the map's, the map with none the room's attack_mode list.
+const waveKey = () => `avatarx.npcWaves.${stageSet.doc?.id || 'none'}`;
+function wavePlan() { try { const p = JSON.parse(localStorage.getItem(waveKey()) || '{}'); return p && typeof p === 'object' ? p : {}; } catch { return {}; } }
+function setWavePlan(p) { try { localStorage.setItem(waveKey(), JSON.stringify(p)); } catch { /* private mode */ } }
+const waveMap = () => (wavePlan().map?.length ? wavePlan().map : null);
+function waveIds(k) { const p = wavePlan(); return k ? p.waves?.[k] || null : p.map || null; }
+function setWaveIds(k, ids) {
+  const p = wavePlan();
+  if (k) { p.waves = p.waves || {}; if (ids?.length) p.waves[k] = ids; else delete p.waves[k]; } else if (ids?.length) p.map = ids; else delete p.map;
+  setWavePlan(p);
+  // A running attack: the map's list counts from the next one in (a wave's own is read as each comes).
+  if (npcs.attack && !k) npcs.attack.npcs = npcs.pickDefs(ids?.length ? ids : stageSet.doc?.attack_mode?.npcs || []);
+}
+const defName = (id) => { const d = npcs.defs.get(id); return d?.title || d?.pack?.title || id; };
+const idsText = (ids) => (ids?.length ? (ids.length > 3 ? `${ids.slice(0, 2).map(defName).join(', ')} +${ids.length - 2}` : ids.map(defName).join(', ')) : '');
+// The pages: the map's list, then wave by wave (as many as the attack has, or the first three and one more).
+function wavesPage() {
+  const am = stageSet.doc?.attack_mode || {}, p = wavePlan(), set = Object.keys(p.waves || {}).map(Number);
+  const n = +am.waves || Math.max(3, ...set, 0) + 1;
+  return [
+    { label: 'This map', icon: 'room', on: !!p.map?.length, caption: p.map?.length ? idsText(p.map) : am.npcs?.length ? `the map's own: ${idsText(am.npcs)}` : 'every enemy you have', fn: () => openMenu(() => wavePick(0), 'This map: enemies') },
+    ...Array.from({ length: Math.min(n, 12) }, (_, i) => i + 1).map((k) => ({ label: `Wave ${k}`, icon: 'sword', on: !!p.waves?.[k]?.length,
+      caption: p.waves?.[k]?.length ? idsText(p.waves[k]) : 'as the map', fn: () => openMenu(() => wavePick(k), `Wave ${k}: enemies`) })),
+    ...(p.map || set.length ? [{ label: 'Clear choices', icon: 'trash', caption: 'back to the map\'s own', fn: () => { setWavePlan({}); if (npcs.attack) npcs.attack.npcs = npcs.pickDefs(am.npcs || []); watchNotice('alert', 'Enemy choices cleared for this map'); if (onWrist()) showWrist(); } }] : []),
+    { label: 'Back', fn: () => openMenu(npcMenu, 'Enemies') },
+  ];
+}
+// One list (k 0: the map's): each enemy, and each pack whole, in or out with a tap.
+function wavePick(k, pack) {
+  const ids = waveIds(k) || [], list = [...npcs.defs.values()].filter((d) => d.kind !== 'target');
+  const flip = (id) => { const on = ids.includes(id); setWaveIds(k, on ? ids.filter((x) => x !== id) : [...ids, id]); openMenu(() => wavePick(k, pack), k ? `Wave ${k}: enemies` : 'This map: enemies'); };
+  const row = (d) => ({ icon: 'sword', image: npcThumb(d), label: d.title || d.id, on: ids.includes(d.id), badge: ids.includes(d.id) ? 'in' : '', caption: ids.includes(d.id) ? 'in: tap to take out' : d.boss ? 'boss' : '', fn: () => flip(d.id) });
+  if (pack) return [{ label: `All ${pack.title || pack.id}`, icon: 'sword', on: ids.includes(pack.id), caption: ids.includes(pack.id) ? 'the whole pack is in' : 'the whole pack', fn: () => flip(pack.id) },
+    ...list.filter((d) => d.pack?.id === pack.id).map(row), { label: 'Back', fn: () => openMenu(() => wavePick(k), k ? `Wave ${k}: enemies` : 'This map: enemies') }];
+  const packs = [...new Map(list.filter((d) => d.pack?.id).map((d) => [d.pack.id, d.pack])).values()];
+  return [
+    { label: ids.length ? `${ids.length} chosen` : 'None chosen', icon: 'list', caption: ids.length ? 'only these come' : k ? 'this wave is as the map' : 'the map\'s own come', fn: () => {} },
+    ...packs.map((pk) => { const n = list.filter((d) => d.pack?.id === pk.id && ids.includes(d.id)).length + (ids.includes(pk.id) ? 1 : 0);
+      return { icon: 'sword', label: pk.title || pk.id, on: n > 0, caption: ids.includes(pk.id) ? 'whole pack in' : n ? `${n} in` : 'pack', fn: () => openMenu(() => wavePick(k, pk), pk.title || pk.id) }; }),
+    ...list.filter((d) => !d.pack?.id).map(row),
+    ...(ids.length ? [{ label: 'Clear', icon: 'trash', caption: k ? 'as the map again' : 'the map\'s own again', fn: () => { setWaveIds(k, []); openMenu(() => wavePick(k), k ? `Wave ${k}: enemies` : 'This map: enemies'); } }] : []),
+    { label: 'Back', fn: () => openMenu(wavesPage, 'Which enemies') },
+  ];
+}
+window.__wavePlan = () => wavePlan();
+window.__setWave = (k, ids) => setWaveIds(k, ids);
+window.__wavesPage = () => wavesPage().map((x) => `${x.label} | ${x.caption || ''}`);
 function npcAttack(on, quiet, by = 'owner') {
   try { localStorage.setItem(npcKey(), on ? '1' : '0'); } catch { /* private mode */ }
   if (!on) { npcs.attackOff(); if (!quiet) { vrNote('npc', 'attack stopped: enemies cleared'); fightNote('attack_off', { by }); } return false; }
   const am = stageSet.doc?.attack_mode || {};
   npcs.warmUp(am.npcs || []).then((w) => w.length && vrNote('npc', `ready: ${w.join(', ')}`));
-  const ok = npcs.attackOn(am.npcs || [], { max: +am.max_alive || 4, waves: +am.waves || 0, spawns: npcSpawnPoints() });
+  const ok = npcs.attackOn(waveMap() || am.npcs || [], { max: +am.max_alive || 4, waves: +am.waves || 0, spawns: npcSpawnPoints(), forWave: (k) => wavePlan().waves?.[k] });
   if (!ok) { if (!quiet) vrNote('npc', 'no enemies on this page yet'); return false; }
   if (!quiet) { vrNote('npc', 'attack mode on'); fightNote('attack_on', { by }); }
   return true;
@@ -1159,6 +1245,7 @@ function npcMenu() {
     // ... idk what its purpose is"): the points show in the room while it is open.
     { label: radarOn() ? 'Radar: on' : 'Radar', icon: 'holo', on: radarOn(), caption: radarOn() ? 'enemies show as pips over your watch; tap to hide' : 'enemies as pips over your watch',
       fn: () => { try { localStorage.setItem('avatarx.radar', radarOn() ? '0' : '1'); } catch { /* private mode: on */ } vrNote('watch_hud', `radar ${radarOn() ? 'on' : 'off'}`); if (onWrist()) showWrist(); } },
+    { label: 'Which enemies', icon: 'list', caption: wavePlan().map || Object.keys(wavePlan().waves || {}).length ? `chosen: ${[wavePlan().map ? 'map' : '', ...Object.keys(wavePlan().waves || {}).map((k) => `w${k}`)].filter(Boolean).join(', ')}` : 'per map and per wave', fn: () => openMenu(wavesPage, 'Which enemies') },
     { label: 'Spawn points', icon: 'move', caption: `${npcOwnSpawns().length} yours · ${npcMapSpawnsOn() ? npcMapSpawns().length : 0} the map's`, fn: () => openMenu(spawnPage, 'Spawn points') },
   ];
 }
@@ -1276,7 +1363,14 @@ function walkToOwner(side, atOnce = false, ahead = false) {
     const f = new THREE.Vector2(look.x, look.z); if (f.lengthSq() < 1e-6) f.set(0, -1); f.normalize();
     const right = new THREE.Vector2(-f.y, f.x);   // his right, on the floor
     const k = side === 'right' ? 1 : side === 'left' ? -1 : (p.clone().sub(h).dot(right) >= 0 ? 1 : -1);
-    to = h.clone().add(right.multiplyScalar(0.8 * k));
+    // A side with room for her (#4784 894, the owner: "you're clipping through the wall in dungeon crawler": in a
+    // corridor his side was in the wall, or past it): the side asked for, else the other, else behind him, else
+    // ahead; each clear of the room for 0.8 m and a body's half-width more, at waist height.
+    const feetY = head.y - Math.min(2.5, Math.max(0.5, cam.position.y)) / (w.getWorldScale(new THREE.Vector3()).y || 1);
+    const clear = (d2) => { const from = w.localToWorld(new THREE.Vector3(h.x, feetY + 0.9, h.y)), dir = new THREE.Vector3(d2.x, 0, d2.y).transformDirection(w.matrixWorld); const hit = stageSet.cast?.(from, dir, 1.3); return !hit; };
+    const tries = [right.clone().multiplyScalar(k), right.clone().multiplyScalar(-k), f.clone().multiplyScalar(-1), f.clone()];
+    const pickDir = tries.find(clear) || tries[0];
+    to = h.clone().add(pickDir.clone().multiplyScalar(0.8));
     face = -Math.atan2(f.x, f.y);
   } else {
     // In front of him, the way he looks, when asked so (he took a place for himself) or when it stands on his spot
@@ -1296,7 +1390,15 @@ function walkToOwner(side, atOnce = false, ahead = false) {
   // No walk (no walk clip, or very far): stood there at once, his place in the room kept.
   const doc = stageSet.doc, id = '@by-owner';
   doc.marks = doc.marks.filter((m) => m.id !== id);
-  doc.marks.push({ id, position: [to.x, stageSet.mark?.position?.[1] || 0, to.y], facing_deg: -face / WALK_RAD, use: ['stand'], uses: { label } });
+  // On the ground there (#3910 9687/9688: "standing waist deep in the floor"): the spot took the height of the mark
+  // stood on before (the main mark's 0) and the room was moved to put that under her, so ground 0.8 m higher there
+  // came up round her waist. The ground under the spot, cast from over his head; none found, his own feet's height.
+  // From his own head height (2 m over it met a dungeon's ceiling), and only ground within 1.5 m of his feet.
+  const feetAt = head.y - Math.min(2.5, Math.max(0.5, cam.position.y)) / (w.getWorldScale(new THREE.Vector3()).y || 1);
+  const overW = w.localToWorld(new THREE.Vector3(to.x, feetAt + 1.5, to.y)), down = stageSet.cast?.(overW, new THREE.Vector3(0, -1, 0), 3.5);
+  const gyHit = down ? w.worldToLocal(down.point.clone()).y : null;
+  const gy = gyHit != null && Math.abs(gyHit - feetAt) < 1.5 ? gyHit : feetAt;
+  doc.marks.push({ id, position: [to.x, +gy.toFixed(3), to.y], facing_deg: -face / WALK_RAD, use: ['stand'], uses: { label } });
   moveRoom(() => stageSet.standAt(id)); pickIdle();
   return { ok: true, note: `stood at ${label} (${far.toFixed(1)} m, no walk)` };
 }

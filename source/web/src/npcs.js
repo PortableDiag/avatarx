@@ -159,7 +159,7 @@ export class Npcs {
     // part it met, in the world's metres.
     best.b.o.getWorldPosition(c); if (best.b.up) c.y += best.b.up;
     const r2 = (v) => v.toArray().map((x) => +x.toFixed(2));
-    this.hitInfo = { distance_m: +best.d.toFixed(1), shooter_pos: r2(from), target_pos: r2(c) };
+    this.hitInfo = { distance_m: +best.d.toFixed(1), shooter_pos: r2(from), target_pos: r2(c), ...this.heights(from, c) };
     try { this.damage(best.n, weapon, best.b.mult * k, ray.direction, best.b.mult > 1.5); } finally { this.hitInfo = null; }
     return true;
   }
@@ -185,7 +185,7 @@ export class Npcs {
         this.lastBlast.push({ d: +d.toFixed(2), mult: +m.toFixed(3) });
         // A blast's kill: from where the round was fired (blastFrom, when the caller knows) to the one it took.
         const f = this.blastFrom;
-        this.hitInfo = f ? { distance_m: +f.distanceTo(c).toFixed(1), shooter_pos: f.toArray().map((x) => +x.toFixed(2)), target_pos: c.toArray().map((x) => +x.toFixed(2)) } : null;
+        this.hitInfo = f ? { distance_m: +f.distanceTo(c).toFixed(1), shooter_pos: f.toArray().map((x) => +x.toFixed(2)), target_pos: c.toArray().map((x) => +x.toFixed(2)), ...this.heights(f, c) } : null;
         try { this.damage(n, weapon, m, c.clone().sub(at).setY(0).normalize()); } finally { this.hitInfo = null; }
       }
     }
@@ -204,7 +204,7 @@ export class Npcs {
       const e = entriesOf(this.h.onHit?.(weapon));
       if (e.length) this.status.hit(n, String(weapon || ''), e, 1 / (hits * Math.max(1, num(this.h.baseDamage?.(weapon), 25))), this.by || 'owner');
     }
-    if (n.hp > 0) this.h.hit?.({ by: this.by || 'owner', npc: n.def.id, weapon: String(weapon || ''), hp: +Math.max(0, n.hp).toFixed(2), distance_m: this.hitInfo?.distance_m });
+    if (n.hp > 0) this.h.hit?.({ by: this.by || 'owner', npc: n.def.id, weapon: String(weapon || ''), hp: +Math.max(0, n.hp).toFixed(2), distance_m: this.hitInfo?.distance_m, elev_m: this.hitInfo?.elev_m, shooter_elev_m: this.hitInfo?.shooter_elev_m, rel_elev_m: this.hitInfo?.rel_elev_m });
     const w = this.h.world(), local = dir.clone().transformDirection(new THREE.Matrix4().copy(w.matrixWorld).invert()).setY(0).normalize();
     const facing = new THREE.Vector3(Math.sin(n.holder.rotation.y), 0, Math.cos(n.holder.rotation.y));
     const front = facing.dot(local) < 0;   // the shot came at its face
@@ -235,14 +235,28 @@ export class Npcs {
   }
 
   // Attack from NPCs: these ids (or every enemy here), max at once, waves of `per`; 0 waves = until turned off.
-  attackOn(ids, { max = 4, per = 6, waves = 0, spawns = [] } = {}) {
+  // The enemies named: by id, tag or pack (an attack_mode may name a whole pack, BnB #3910 9038); none named, all.
+  pickDefs(ids) {
     const all = [...this.defs.values()].filter((d) => d.kind !== 'target');
-    // By id, tag or pack (an attack_mode may name a whole pack, BnB #3910 9038).
-    const pick = ids?.length ? all.filter((d) => ids.includes(d.id) || (d.tags || []).some((t) => ids.includes(t)) || (d.pack?.id && ids.includes(d.pack.id))) : all;
+    return ids?.length ? all.filter((d) => ids.includes(d.id) || (d.tags || []).some((t) => ids.includes(t)) || (d.pack?.id && ids.includes(d.pack.id))) : all;
+  }
+  // forWave(k): the ids he chose for wave k (#4784 882: "control what's in each wave ... some maps it doesn't make
+  // sense to have a cartoon attack"); none chosen, ids. Read as each one comes, so a change counts at once.
+  attackOn(ids, { max = 4, per = 6, waves = 0, spawns = [], forWave = null } = {}) {
+    const pick = this.pickDefs(ids);
     if (!pick.length) return false;
-    this.attack = { npcs: pick, max: Math.max(1, Math.min(12, max)), per: Math.max(1, per), waves, wave: 1, made: 0, dead: 0, next: 0, spawns };
+    this.attack = { npcs: pick, forWave, max: Math.max(1, Math.min(12, max)), per: Math.max(1, per), waves, wave: 1, made: 0, dead: 0, next: 0, spawns };
     this.health = OWNER_HEALTH;
     return true;
+  }
+  // Its elevation (#4784 886, the owner: "elevation as well in your combat stats, compared to sea level and compared
+  // to your relative position, two different values"): over the map's sea level (the set's sea_level_y, else the lowest
+  // ground of the map), and over (+) or under (-) the one who shot. Metres, from world points.
+  heights(from, c) {
+    const w = this.h.world(), sea = this.h.seaLevel?.();
+    if (!w || sea == null) return { rel_elev_m: +(c.y - from.y).toFixed(1) };
+    const t = w.worldToLocal(c.clone()).y, s = w.worldToLocal(from.clone()).y;
+    return { elev_m: +(t - sea).toFixed(1), shooter_elev_m: +(s - sea).toFixed(1), rel_elev_m: +(t - s).toFixed(1) };
   }
   attackOff() { this.attack = null; this.clear(); }
 
@@ -312,7 +326,8 @@ export class Npcs {
       }
       if (a.next <= 0 && alive < a.max && a.made < a.per) {
         a.next = 1.5; a.made++;
-        const def = a.npcs[Math.floor(Math.random() * a.npcs.length)], at = this.spawnPoint(head);
+        const chosen = a.forWave?.(a.wave), pool = chosen?.length ? this.pickDefs(chosen) : [], from = pool.length ? pool : a.npcs;
+        const def = from[Math.floor(Math.random() * from.length)], at = this.spawnPoint(head);
         if (at) this.spawn(def.id, at, Math.atan2(me.x - at.x, me.z - at.z)).catch((e) => this.h.report('npc', e.message));
       }
     }
@@ -329,8 +344,11 @@ export class Npcs {
       }
       if (n.knock) {
         n.knock.t += dt; const k = Math.max(0, 1 - n.knock.t / KNOCK_S);
+        // Over its own lift, never instead of it (#4784 884/885, 888: a werewolf, its model 4.85 m under its origin, and
+        // a Shrimp Drone, flying 2.7 m up, went into the ground at the first hit and were never seen again).
         n.body.position.copy(n.knock.v).multiplyScalar(KNOCK_M * k).applyAxisAngle(new THREE.Vector3(0, 1, 0), -H.rotation.y);
-        if (k === 0) { n.knock = null; n.body.position.set(0, 0, 0); }
+        n.body.position.y += n.flyY || 0;
+        if (k === 0) { n.knock = null; n.body.position.set(0, n.flyY || 0, 0); }
       }
       if (n.dead) {
         n.dead += dt;

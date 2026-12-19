@@ -597,6 +597,10 @@ export class Hands {
       const dt = fdt;
       f.t += dt;
       if (f.y0 == null) f.y0 = f.node.getWorldPosition(new THREE.Vector3()).y;
+      // Parked (A): it hangs there until taken, never "at rest" and sent home (#4784 889, the owner: "the rangefinder
+      // stops working in hover mode after a few moments": at 10 s it rested, at 16 s it left this list, and its
+      // optics with it).
+      if (f.parked) continue;
       if (f.rest > 0) {
         f.rest += dt;
         if (f.g.home !== false && f.rest > HOME_AFTER) { this.goHome(f.node); this.flying.splice(this.flying.indexOf(f), 1); }

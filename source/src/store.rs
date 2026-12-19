@@ -2503,12 +2503,14 @@ mod tests {
         let d = std::env::temp_dir().join(format!("avx-kills-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let _ = std::fs::remove_file(d.join("npc-kills.json"));
-        super::add_npc_kill(&d, &serde_json::json!({ "npc": "zombie", "weapon": "akm", "at": 1, "by": "agent", "distance_m": 41.26, "shooter_pos": [0, 1.4, 0], "target_pos": [41.2, 1.0, 0], "room": "woods" })).unwrap();
+        super::add_npc_kill(&d, &serde_json::json!({ "npc": "zombie", "weapon": "akm", "at": 1, "by": "agent", "distance_m": 41.26, "elev_m": 12.34, "rel_elev_m": -8.04, "shooter_pos": [0, 1.4, 0], "target_pos": [41.2, 1.0, 0], "room": "woods" })).unwrap();
         super::add_npc_kill(&d, &serde_json::json!({ "npc": "orc", "weapon": "barrett", "at": 2, "by": "owner", "distance_m": 638.04 })).unwrap();
         super::add_npc_kill(&d, &serde_json::json!({ "npc": "old", "weapon": "akm", "at": 3 })).unwrap();
         super::add_npc_kill(&d, &serde_json::json!({ "npc": "bad", "weapon": "akm", "at": 4, "distance_m": -3.0, "shooter_pos": [1, 2], "by": "npc" })).unwrap();
         let all = super::npc_kills(&d, 0);
         assert_eq!(all[0]["distance_m"], 41.3);
+        assert_eq!(all[0]["elev_m"], 12.3);
+        assert_eq!(all[0]["rel_elev_m"], -8.0);
         assert_eq!(all[0]["by"], "agent");
         assert_eq!(all[0]["room"], "woods");
         assert_eq!(all[0]["target_pos"][0], 41.2);
@@ -3636,6 +3638,10 @@ pub fn add_npc_kill(dir: &std::path::Path, v: &serde_json::Value) -> Result<u64,
     if let Some(b) = s("by").filter(|b| ["owner", "agent"].contains(&b.as_str())) { k["by"] = b.into(); }
     if let Some(r) = s("room") { k["room"] = r.into(); }
     if let Some(d) = v["distance_m"].as_f64().filter(|d| d.is_finite() && (0.0..100_000.0).contains(d)) { k["distance_m"] = ((d * 10.0).round() / 10.0).into(); }
+    // Its elevation (#4784 886): over the map's sea level, the shooter's too, and the one against the other.
+    for key in ["elev_m", "shooter_elev_m", "rel_elev_m"] {
+        if let Some(e) = v[key].as_f64().filter(|e| e.is_finite() && e.abs() < 100_000.0) { k[key] = ((e * 10.0).round() / 10.0).into(); }
+    }
     for key in ["shooter_pos", "target_pos"] {
         if let Some(p) = v[key].as_array().filter(|a| a.len() == 3 && a.iter().all(|x| x.as_f64().is_some_and(f64::is_finite))) {
             k[key] = p.iter().map(|x| (x.as_f64().unwrap_or(0.0) * 100.0).round() / 100.0).collect::<Vec<f64>>().into();
@@ -3664,7 +3670,8 @@ pub fn add_npc_event(dir: &std::path::Path, v: &serde_json::Value) -> Result<u64
     if kind != "now" {
         // Its range on a hit or a kill (#4784 830, the owner: "kills should have range associated with them"), metres.
         let dist = v["distance_m"].as_f64().filter(|d| d.is_finite() && *d >= 0.0 && *d <= 100_000.0).map(|d| (d * 10.0).round() / 10.0);
-        all.push(serde_json::json!({ "seq": seq, "kind": kind, "by": by, "npc": s("npc"), "weapon": s("weapon"), "hp": v["hp"].as_f64(), "n": v["n"].as_u64(), "headshot": v["headshot"].as_bool(), "distance_m": dist, "at": at }));
+        let el = |k: &str| v[k].as_f64().filter(|e| e.is_finite() && e.abs() < 100_000.0).map(|e| (e * 10.0).round() / 10.0);
+        all.push(serde_json::json!({ "seq": seq, "kind": kind, "by": by, "npc": s("npc"), "weapon": s("weapon"), "hp": v["hp"].as_f64(), "n": v["n"].as_u64(), "headshot": v["headshot"].as_bool(), "distance_m": dist, "elev_m": el("elev_m"), "shooter_elev_m": el("shooter_elev_m"), "rel_elev_m": el("rel_elev_m"), "at": at }));
         let n = all.len().saturating_sub(500);
         all.drain(..n);
         std::fs::write(&p, serde_json::to_vec(&all).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;

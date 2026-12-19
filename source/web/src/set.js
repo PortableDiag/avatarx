@@ -793,7 +793,7 @@ export class StageSet {
     if (!h) return null;
     const normal = h.face.normal.clone().transformDirection(h.object.matrixWorld);
     if (normal.dot(dir) > 0) normal.negate();
-    return { point: h.point.clone(), normal, name: h.object.name || h.object.parent?.name || '' };
+    return { point: h.point.clone(), normal, distance: h.distance, name: h.object.name || h.object.parent?.name || '' };
   }
 
   /** Is the air clear for a step (something that flies): rays at these heights over `at`, the body's width. */

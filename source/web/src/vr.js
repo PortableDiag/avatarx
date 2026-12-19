@@ -619,10 +619,19 @@ export class VR {
           par?.updateMatrixWorld(true); this.rig.updateMatrixWorld(true);
           const inRig = this.rig.worldToLocal(new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld)).multiply(this.rig.scale); inRig.y = 0;
           const before = inRig.clone().applyEuler(this.rig.rotation);
+          { const r = this.around?.(); this.rig.updateMatrixWorld(true); r?.updateMatrixWorld(true); const d = new THREE.Vector3(0, 0, -1).applyQuaternion(this.rig.getWorldQuaternion(new THREE.Quaternion())); if (r) d.transformDirection(new THREE.Matrix4().copy(r.matrixWorld).invert()); this.lastFacing = Math.round(Math.atan2(-d.x, -d.z) * 180 / Math.PI); }
           this.rig.rotation.y -= Math.sign(x) * Math.PI / 6;
           const after = inRig.clone().applyEuler(this.rig.rotation);
           this.rig.position.add(before.sub(after));
           this.turned = true; this.turns = (this.turns || 0) + 1; this.onTurn?.();
+          // Which way it went, in the room (#4784 890/891, the owner: in move mode "I press left and I turn right ... not
+          // constant"): the stick, his facing in the room before and after, and what else was on. Not seen in the
+          // emulator; this says it the next time.
+          { const r = this.around?.(), yawIn = (q) => { const d = new THREE.Vector3(0, 0, -1).applyQuaternion(q); if (r) d.transformDirection(new THREE.Matrix4().copy(r.matrixWorld).invert()); return Math.round(Math.atan2(-d.x, -d.z) * 180 / Math.PI); };
+            const was = this.lastFacing ?? null; this.rig.updateMatrixWorld(true); r?.updateMatrixWorld(true);
+            const now = yawIn(this.rig.getWorldQuaternion(new THREE.Quaternion()));
+            this.onNote?.('vr_turn', `stick ${x > 0 ? 'right' : 'left'} ${x.toFixed(2)}: facing ${now} deg in the room (was ${was ?? '?'}), pivot ${Math.round(this.pivot.rotation.y * 180 / Math.PI)}${this.moving ? ', move on' : ''}${this.drive ? '' : ''}`);
+            this.lastFacing = now; }
         }
         if (Math.abs(x) < 0.3) this.turned = false;
       }
