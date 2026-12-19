@@ -404,9 +404,19 @@ export class Hands {
       this.ray.far = 2000;
       const hit = this.ray.intersectObject(room, true).find((h) => !inside(h.object, f.node) && seen(h.object) && h.face && !h.object.userData.beam && !h.object.isSkinnedMesh);
       if (hit) y = hit.point.y;
+      // Under the ground (#4784 841, the owner: "I dropped the crowbar through the ground": on the lake room's rock his
+      // hand was below its surface when he let go, and the ground under the crowbar was a lower sheet, hidden under the
+      // rock's). Over it within 3 m only ground seen from below (up-facing sheets, no ceiling or underside between):
+      // it is under the ground, and the top of that ground is its floor. Under a table (its underside faces down) it is not.
+      this.ray.set(new THREE.Vector3(p.x, p.y + 3, p.z), new THREE.Vector3(0, -1, 0)); this.ray.far = 3;
+      const ok = (h) => !inside(h.object, f.node) && seen(h.object) && h.face && !h.object.userData.beam && !h.object.isSkinnedMesh && !this.h.set.leafy?.(h);  // a tree's leaves are no ground
+      const ny = (h) => h.face.normal.clone().transformDirection(h.object.matrixWorld).y;
+      const over = this.ray.intersectObject(room, true).filter(ok);
+      if (over.length && over.every((h) => ny(h) > 0.3)) y = Math.max(y ?? -Infinity, over[0].point.y);
     }
     const feet = this.h.feet?.();
-    f.base = y != null ? Math.min(y, 0) : Math.min(0, Number.isFinite(feet) ? feet : 0);
+    // The ground found is the floor, whatever its height (a hill top over zero too: it sank to zero before).
+    f.base = y != null ? y : Math.min(0, Number.isFinite(feet) ? feet : 0);
     return f.base;
   }
 
@@ -577,8 +587,12 @@ export class Hands {
     }
     const room = this.h.set.group || this.h.scene;
     const agent = this.h.agentAt?.();
+    // A long frame is a short fall (the lake room runs at 20-25 fps with frames of seconds in his headset).
+    const fdt = Math.min(dt, 0.05);
     for (const f of [...this.flying]) {
+      const dt = fdt;
       f.t += dt;
+      if (f.y0 == null) f.y0 = f.node.getWorldPosition(new THREE.Vector3()).y;
       if (f.rest > 0) {
         f.rest += dt;
         if (f.g.home !== false && f.rest > HOME_AFTER) { this.goHome(f.node); this.flying.splice(this.flying.indexOf(f), 1); }
@@ -612,6 +626,14 @@ export class Hands {
       const base = this.baseUnder(f, p, room);
       if (p.y < base + f.r) { p.y = base + f.r; f.v.y = Math.abs(f.v.y) * k.bounce; f.v.x *= 0.7; f.v.z *= 0.7; landed = f.v.length() < 0.5; }
       if (k.gravity < 0 && p.y > 6) landed = true;
+      // Never lost under the world: 20 m under where it was let go and still falling, it comes back up there, on the
+      // surface over that spot, and rests.
+      if (k.gravity >= 0 && p.y < f.y0 - 20) {
+        this.ray.set(new THREE.Vector3(p.x, f.y0 + 3, p.z), new THREE.Vector3(0, -1, 0)); this.ray.far = 8;
+        const top = this.ray.intersectObject(room, true).find((h) => !inside(h.object, f.node) && seen(h.object) && h.face && !h.object.isSkinnedMesh);
+        p.y = (top ? top.point.y : f.y0) + f.r; f.base = p.y - f.r; f.baseAt = f.t; landed = true;
+        this.h.note?.(`${f.g.label || 'a thing'} fell under the ground: put back on top`);
+      }
       if (landed || f.t > (k.gravity < 0 ? 30 : 10)) { f.rest = 0.001; f.v.set(0, 0, 0); }
       f.node.position.copy(f.node.parent.worldToLocal(p));
       // The floor holds the thing's own bottom, not its origin: a store prop's model hangs below its origin, and in a

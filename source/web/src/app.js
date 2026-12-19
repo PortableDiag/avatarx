@@ -3980,6 +3980,7 @@ window.__camPut = (p, t) => { camera.position.set(...p); if (controls) { control
 const hands = new Hands({
   set: stageSet,
   scene,
+  note: (t) => vrNote('drop', t),
   feet: () => (renderer.xr.isPresenting && vr?.rig ? vr.rig.position.y : 0),
   extra: () => bowling.grabbables(),
   thrown: (node, p, v) => bowling.take(node, p, v),
@@ -5072,6 +5073,17 @@ window.__wristMenu = () => vr?.wristMenu && vr.wristMenu.items.map((c) => c.labe
 window.__watch = () => watch.root && { on: watch.on, shown: watch.root.visible, awake: watch.awake, level: +watch.level.toFixed(2), unread: watch.unread, settings: watch.settings, at: watch.root.getWorldPosition(new THREE.Vector3()).toArray().map((x) => +x.toFixed(3)), face: !!watch.face, drawn: watch.drawn };
 window.__ownerBodyVrm = () => ownerBody?.vrm || null;
 window.__dropOwnerBody = () => ownerBody?.drop();
+// Tests: a small loose thing let go at a world point (falling from rest), and where it is now.
+window.__dropTest = (at) => {
+  const room = stageSet.group || scene, m = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 0.1), new THREE.MeshBasicMaterial({ color: 0xff00ff }));
+  m.name = `droptest-${Math.random().toString(36).slice(2, 7)}`; room.add(m); room.updateMatrixWorld(true);
+  m.position.copy(room.worldToLocal(new THREE.Vector3(...at)));
+  hands.flying.push({ g: { label: 'test box', loose: true, home: false }, node: m, v: new THREE.Vector3(), spin: new THREE.Vector3(), r: 0.05, rest: 0, t: 0, k: { bounce: 0.35, gravity: 1, drag: 0.05, ball: false } });
+  return m.name;
+};
+window.__dropWhere = (name) => { const o = (stageSet.group || scene).getObjectByName(name); if (!o) return null; const f = hands.flying.find((x) => x.node === o); return { at: o.getWorldPosition(new THREE.Vector3()).toArray().map((v) => +v.toFixed(2)), resting: !f || f.rest > 0 }; };
+window.__hitsDown = (at, n = 5) => { const r = new THREE.Raycaster(new THREE.Vector3(...at), new THREE.Vector3(0, -1, 0), 0, 6); return r.intersectObject(stageSet.group, true).filter((q) => q.face).slice(0, n).map((q) => ({ y: +q.point.y.toFixed(2), name: q.object.name, vis: q.object.visible, ny: +q.face.normal.clone().transformDirection(q.object.matrixWorld).y.toFixed(2), side: q.object.material?.side, skinned: !!q.object.isSkinnedMesh })); };
+window.__groundTop = (at) => { const r = new THREE.Raycaster(new THREE.Vector3(at[0], at[1] + 3, at[2]), new THREE.Vector3(0, -1, 0), 0, 6); const h = r.intersectObject(stageSet.group, true).find((q) => q.face && q.object.visible && !q.object.isSkinnedMesh && !/^droptest/.test(q.object.name)); return h ? +h.point.y.toFixed(2) : null; };
 window.__watchShot = async () => { if (!watch.root) return null; const at = watch.root.getWorldPosition(new THREE.Vector3()), up = new THREE.Vector3(0, 1, 0).transformDirection(watch.root.matrixWorld);
   const c = new THREE.PerspectiveCamera(30, 4 / 3, 0.01, 50); c.position.copy(at).addScaledVector(up, 0.2); c.up.set(1, 0, 0).transformDirection(watch.root.matrixWorld); c.lookAt(at.clone().addScaledVector(up, 0.03)); c.updateMatrixWorld(true);
   return (await shooter.photo(c, { by: 'owner' })).meta; };
