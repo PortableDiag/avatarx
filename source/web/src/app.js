@@ -1118,7 +1118,7 @@ function npcAttack(on, quiet, by = 'owner') {
   if (!quiet) { vrNote('npc', 'attack mode on'); fightNote('attack_on', { by }); }
   return true;
 }
-const npcRow = (d) => ({ icon: 'sword', image: npcThumb(d), label: d.title || d.id, caption: d.boss ? 'boss' : d.kind === 'target' ? 'target' : '', fn: () => npcPick(`${d.title || d.id} comes from`, (p) => (p ? npcSpawnAtWorld(d.id, p) : npcSpawnSomewhere(d.id))) });
+const npcRow = (d) => ({ icon: 'sword', image: npcThumb(d), label: d.title || d.id, caption: d.boss ? 'boss' : '', fn: () => npcPick(`${d.title || d.id} comes from`, (p) => (p ? npcSpawnAtWorld(d.id, p) : npcSpawnSomewhere(d.id))) });
 window.__npcMenu = () => npcMenu().map((x) => ({ label: x.label, caption: x.caption }));
 function npcMenu() {
   const list = [...npcs.defs.values()];
@@ -1705,7 +1705,10 @@ function holdSeatEyes(dt) {
     return;
   }
   if (seatEyes == null) return;
-  const eye = at.y;
+  // His eyes from the camera's place in the rig, not its world matrix: that is a frame behind a move, and right after
+  // a seat change it read the old place, threw him tens of metres and let him sink back (#4784 845).
+  vr.rig.updateMatrixWorld(true);
+  const eye = vr.rig.localToWorld((vr.camera || camera).position.clone()).y;
   const off = seatEyes - eye;
   if (Math.abs(off) > 0.12) vr.rig.position.y += off * Math.min(1, dt * 1.5);
 }
@@ -1738,15 +1741,20 @@ function seatCamera() {
     // the rig goes back by where your head is in it (#4784 359: he came out behind the log, the offset of where he
     // stood). Taken before the rig moves, turned by its new facing.
     vr.rig.updateMatrixWorld(true);
-    const inRig = vr.rig.worldToLocal(new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld));
+    // His head in the rig is the camera's own place in it (the camera is the rig's child): world matrices are a frame
+    // behind any move.
+    const inRig = (vr.camera || camera).position.clone();
+    const headUp = inRig.y;
     inRig.y = 0;
     vr.rig.rotation.set(0, s.yaw + Math.PI - vr.pivot.rotation.y, 0);  // the rig looks down -Z
     vr.rig.position.copy(vr.pivot.worldToLocal(s.pos.clone())).sub(inRig.applyEuler(vr.rig.rotation));
     vr.bringPanel?.();
     if (sits) {
       // Your eyes where a seated person's are, standing or sitting where you are; your body sits on the seat.
-      const local = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld).y - vr.rig.position.y;
-      vr.rig.position.y = s.pos.y + seat + 0.78 - local;
+      // Put there at once (#4784 845, the owner: "every time I change location it wants to drop me out of the skybox"):
+      // his head's height came from the camera before it had moved with the rig, so the rig went as far off as the
+      // move was long (38 m over a tower-top bench) and sank onto the seat from there.
+      vr.rig.position.y = vr.pivot.worldToLocal(s.pos.clone().setY(s.pos.y + seat + 0.78)).y - headUp;
       seatEyes = s.pos.y + seat + 0.78;
       const u = roomUses().find((x) => x.mark === ownerSeat);
       // The cushion's top, measured: straight down onto the room, a little behind the mark (where you sit back).
@@ -2743,7 +2751,13 @@ function animate() {
   if (meeting.on) meeting.update(dt, head || camera.position);
   holdSeatEyes(dt);
   stepPatches();
-  vehicle.step(dt);
+  // A fault in the vehicle never takes his view (#4784 844, the owner: "as soon as I entered the saucer, the screen
+  // went black": a call to a function 0.4.285 took out threw every frame, before anything was drawn). Reported once a
+  // fault, and the rest of the frame goes on.
+  try { vehicle.step(dt); } catch (e) {
+    const m = String(e?.message || e);
+    if (vehicleFault !== m) { vehicleFault = m; report('vehicle', `vehicle step failed: ${m}`); }
+  }
   carryAgent();
   comfortRing(dt);
   groundOwner(dt);
@@ -3757,6 +3771,7 @@ const optics = new Optics({
 });
 window.__optics = () => optics.snapshot();
 // The first vehicle (vehicle.js, #4784 796): a clear cube with a chair, driven with the sticks.
+let vehicleFault = '';
 const vehicle = new Vehicle({
   space: () => (renderer.xr.isPresenting ? vr?.pivot || null : null),
   rig: () => vr.rig,

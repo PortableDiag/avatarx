@@ -537,7 +537,6 @@ export class Vehicle {
         this.vy = w.y > gy + c.ride ? this.vy - 9.8 * dt : 0;
         this.g.position.y = sp.worldToLocal(w.setY(Math.max(gy + c.ride, w.y + this.vy * dt))).y;
       }
-      this.unsink();
     } else if (this.mode === 'water') { this.in.rise = 0; this.dt = dt; this.swim(dt); }
   }
 
