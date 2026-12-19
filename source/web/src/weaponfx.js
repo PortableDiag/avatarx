@@ -484,9 +484,12 @@ export class WeaponFx {
     const use = num(wd.w.fuel?.units_per_second, 10) * dt;
     if (s.rounds <= 0) { this.h.items.play(wd.prop, ['dry_fire']); this.release(obj, wd, s); s.held = false; return; }
     s.rounds = Math.max(0, s.rounds - use);
+    // A stream of water (the Water Blaster, projectile.medium "water", BnB #3910 9593): the store's own drops, falling
+    // under its gravity; the stand-ins blue and unlit, not glowing fire that rises.
+    const water = p.medium === 'water';
     if (!s.lit) {
       const mf = wd.w.muzzle_flash || {};
-      s.lit = this.spawn(wd, mf.glb, () => this.ball(0xffb040, 0.015, 0.7, true), num(mf.scale, 0.4));
+      s.lit = this.spawn(wd, mf.glb, () => this.ball(water ? 0x9fd8ff : 0xffb040, 0.015, 0.7, !water), num(mf.scale, 0.4));
       this.h.items.play(wd.prop, ['fire_start', 'fire', 'ignite']);
     }
     muzzle.getWorldPosition(s.lit.position);
@@ -501,7 +504,7 @@ export class WeaponFx {
       this.flames++;
       // The stand-in: a small glowing puff, added light (a jet, not a ball), hot near the nozzle and orange out.
       const hot = Math.random();
-      const g = this.spawn(wd, v.glb, () => this.ball(hot < 0.35 ? 0xffe08a : hot < 0.8 ? 0xff8a1c : 0xd8400c, 0.018, 0.55, true), num(v.scale, 1) * 0.15);
+      const g = this.spawn(wd, v.glb, () => (water ? this.ball(hot < 0.5 ? 0x8ccfff : 0xd8f1ff, 0.014, 0.7, false) : this.ball(hot < 0.35 ? 0xffe08a : hot < 0.8 ? 0xff8a1c : 0xd8400c, 0.018, 0.55, true)), num(v.scale, 1) * 0.15);
       const d = dir.clone().add(new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(spread * 2)).normalize();
       const tur = num(v.turbulence_mps, 0.6);
       const vel = d.multiplyScalar(num(p.speed_mps, 20) * (0.8 + Math.random() * 0.3));
@@ -509,7 +512,8 @@ export class WeaponFx {
       const age = Math.random() * Math.min(dt, 0.1);
       g.position.copy(at).addScaledVector(vel, age);
       this.live.push({ obj: g, t: age, life: num(v.particle_lifetime_s, num(p.lifetime_s, 0.75)), v: vel,
-        tur, from: at.clone(), fade: true, up: 1.2, flame: true });
+        tur, from: at.clone(), fade: true, up: water ? num(v.gravity_mps2?.[1], -9.81) : 1.2, flame: !water, water });
+      if (water) this.waters = (this.waters || 0) + 1;
     }
     // The stream's reach: one ray each tick, scorch where it stops.
     s.scorch = (s.scorch || 0) + dt;
@@ -667,6 +671,6 @@ export class WeaponFx {
 
   snapshot() {
     return { shots: this.shots, tracers: this.tracers, impacts: this.impacts.slice(-10), decals: this.decals.length, casings: this.casings.length,
-      live: this.live.length, explosions: this.explosions, models: this.loaded || 0, flames: this.flames, firing: this.firing.size, lastShot: this.lastShot || null, kicks: this.kicks || 0, pellets: this.pellets || 0, shells: this.shells || 0, kickPeak: +(this.kickPeak || 0).toFixed(4) };
+      live: this.live.length, explosions: this.explosions, models: this.loaded || 0, flames: this.flames, waters: this.waters || 0, firing: this.firing.size, lastShot: this.lastShot || null, kicks: this.kicks || 0, pellets: this.pellets || 0, shells: this.shells || 0, kickPeak: +(this.kickPeak || 0).toFixed(4) };
   }
 }

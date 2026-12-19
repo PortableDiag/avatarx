@@ -197,6 +197,8 @@ export class Npcs {
     n.hp -= mult / hits;
     n.flash = 0.18;
     // The weapon's on-hit statuses roll on a landed hit; one game HP is a share of a hit by its base damage.
+    // Water on it puts out a burn the store marks as one water ends (the Water Blaster, BnB #3910 9593).
+    if (n.st?.burn?.e?.extinguished_by_water && this.h.medium?.(weapon) === 'water') { this.status.end(n, 'burn'); this.doused = (this.doused || 0) + 1; }
     if (n.hp > 0) {
       const e = entriesOf(this.h.onHit?.(weapon));
       if (e.length) this.status.hit(n, String(weapon || ''), e, 1 / (hits * Math.max(1, num(this.h.baseDamage?.(weapon), 25))), this.by || 'owner');

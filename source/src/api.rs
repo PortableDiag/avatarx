@@ -472,6 +472,8 @@ fn handle(app: &App, req: tiny_http::Request) {
         ("GET", "/assets/wrist-device-left.glb") => asset(req, include_bytes!("../web/assets/wrist-device-left.glb"), "model/gltf-binary"),
         ("GET", "/assets/wrist-device-right.glb") => asset(req, include_bytes!("../web/assets/wrist-device-right.glb"), "model/gltf-binary"),
         ("GET", "/assets/watch.glb") => asset(req, include_bytes!("../web/assets/watch.glb"), "model/gltf-binary"),
+        // Desktop first-person play: the headset emulator that turns keyboard and mouse into a headset and two hands.
+        ("GET", "/assets/iwer.js") => asset(req, include_bytes!("../web/assets/iwer.js"), "text/javascript; charset=utf-8"),
         ("GET", "/assets/watch-face.png") => asset(req, include_bytes!("../web/assets/watch-face.png"), "image/png"),
         // A bare VR check: is it the headset and browser, or this page? (no data, nothing but a cube)
         ("GET", "/vr-check") => asset(req, include_bytes!("../web/vrcheck.html"), "text/html; charset=utf-8"),

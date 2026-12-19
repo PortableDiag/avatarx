@@ -142,3 +142,13 @@ body.render #app, body.render #gate { display: none !important; }
 #meet-status .failed .dot { background: #f87171; }
 #meet-status small { opacity: 0.75; }
 @keyframes meet-pulse { 50% { opacity: 0.3; } }
+
+/* First person on the screen (fps.js) */
+#fps-hud { position: fixed; inset: 0; pointer-events: none; z-index: 2147483647; }
+#fps-hud .fps-cross { position: absolute; left: 50%; top: 50%; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%; border: 2px solid rgba(255,255,255,.85); box-shadow: 0 0 2px #000; }
+#fps-hud .fps-help { position: absolute; left: 12px; bottom: 12px; max-width: 760px; padding: 8px 12px; border-radius: 8px; background: rgba(0,0,0,.55); color: #eee; font: 13px/1.45 system-ui, sans-serif; pointer-events: auto; }
+#fps-hud .fps-help button { margin-left: 8px; pointer-events: auto; }
+#fps-hud.fps-short .fps-help { font-size: 0; padding: 6px 10px; }
+#fps-hud.fps-short .fps-help b::after { content: ' · H for the keys'; font-weight: normal; }
+#fps-hud.fps-short .fps-help b, #fps-hud.fps-short .fps-help button { font-size: 13px; }
+#fps-hud .fps-toast { position: absolute; left: 50%; top: 18%; transform: translateX(-50%); max-width: 560px; padding: 10px 14px; border-radius: 8px; background: rgba(120,30,20,.85); color: #fff; font: 14px/1.4 system-ui, sans-serif; text-align: center; }

@@ -50,6 +50,10 @@ import { Shooter } from './capture.js';
 import { Watch } from './watch.js';
 import { Npcs, OWNER_HEALTH } from './npcs.js';
 import { wearLook, closeOpenShells } from './look.js';
+import { Fps, fpsWanted, installFps, setFps } from './fps.js';
+// First person on the screen (fps.js): the headset emulator goes in before anything asks the browser for VR.
+const fpsDevice = fpsWanted() ? await installFps().catch((e) => { console.error(`first person: ${e.message}`); return null; }) : null;
+let fps = null;
 import { attach as puppetAttach, connect as puppetConnect } from './vendor/bnb-puppet-1.1.0.js';
 
 const $ = (id) => document.getElementById(id);
@@ -629,6 +633,7 @@ const npcs = new Npcs({
   world: () => stageSet.world || npcHome,
   // On-hit statuses (store 0.117.0): the weapon's on_hit and base damage, its sounds, and water that puts out a fire.
   onHit: (w) => gunOfLabel(w)?.item.weapon?.on_hit || null,
+  medium: (w) => gunOfLabel(w)?.item.weapon?.projectile?.medium || null,
   baseDamage: (w) => gunOfLabel(w)?.item.weapon?.damage?.base,
   sound: (w, a) => { const g = gunOfLabel(w); if (g) itemSounds.play(g.prop, [a]); },
   inWater: (at) => { const t = waterTop(at, at.y); return t != null && t > at.y + 0.1; },
@@ -2708,6 +2713,7 @@ function animate() {
   const now = performance.now();
   perfTick(now - lastFrame);
   const dt = fixedDt || Math.min((now - lastFrame) / 1000, 0.1);
+  if (fps) { try { fps.step(dt); } catch (e) { if (!fps.fault) { fps.fault = true; report('fps', `first person step failed: ${e.message}`); } } }
   lastFrame = now;
   elapsed += dt;
   const t = elapsed;
@@ -2882,7 +2888,7 @@ function animate() {
     if (vrmId === id) try { agentFace = faceShot(renderer, scene, vrm, 128, camera.layers.mask); if (agentFace) { agentFace.dataset.id = id; agentFace.dataset.n = String(++faceN); } } catch (e) { report('face_failed', e.message); }
   }
   if (HOLO_3D) holoEyes();
-  else if (!skipDraw) renderer.render(scene, lensCam() || camera);
+  else if (!skipDraw) { if (fps?.chase() && renderer.xr.isPresenting && !lensCam()) drawChase(); else renderer.render(scene, lensCam() || camera); }
   if (HOLO) { holoFrame(); holoWatch(); }
 }
 
@@ -3751,11 +3757,61 @@ const grenades = new Grenades({
   },
 });
 window.__grenades = () => grenades.snapshot();
+// Third person on the screen (fps.js): the frame drawn from behind and over the shoulder of his own body, looking where
+// he looks, with his whole body shown (its layer, which his own eyes never draw). Only the draw moves: the headset,
+// his hands, the aim and everything the page reads stay at his head; the camera is put back after the draw.
+const chaseRay = new THREE.Raycaster(), fpsRay = new THREE.Raycaster();
+let chaseAt = null;
+function drawChase() {
+  const xr = renderer.xr, auto = xr.cameraAutoUpdate;
+  xr.cameraAutoUpdate = false;
+  camera.layers.enable(THIRD_PERSON);
+  const cx = xr.getCamera(), cams = [cx, ...cx.cameras];
+  const saved = [];
+  try {
+    xr.updateCamera(camera);
+    for (const c of cams) saved.push([c.matrixWorld.clone(), c.matrixWorldInverse.clone()]);
+    const m = cx.matrixWorld, H = new THREE.Vector3().setFromMatrixPosition(m), sc = new THREE.Vector3().setFromMatrixScale(m).x || 1;
+    const e = m.elements, look = new THREE.Vector3(-e[8], -e[9], -e[10]).normalize();
+    const flat = look.clone().setY(0); if (flat.lengthSq() < 1e-6) flat.set(0, 0, -1); flat.normalize();
+    const right = new THREE.Vector3(-flat.z, 0, flat.x);
+    const want = H.clone().addScaledVector(flat, -2.4 * sc).addScaledVector(right, 0.45 * sc).add(new THREE.Vector3(0, 0.45 * sc, 0));
+    // A wall or a ceiling behind him: the camera comes in front of it.
+    const to = want.clone().sub(H), len = to.length();
+    let C = want;
+    const room = stageSet.world;
+    if (room && len > 0) {
+      chaseRay.set(H, to.clone().divideScalar(len)); chaseRay.far = len + 0.25;
+      const hit = chaseRay.intersectObject(room, true).find((h) => { for (let o = h.object; o; o = o.parent) if (!o.visible) return false; return true; });
+      if (hit) C = H.clone().addScaledVector(to, Math.max(0.15, (hit.distance - 0.25)) / len);
+    }
+    // Eased, so it does not jump when a wall comes and goes.
+    chaseAt = chaseAt && chaseAt.distanceTo(C) < 3 * sc ? chaseAt.lerp(C, 0.35) : C.clone();
+    const T = H.clone().addScaledVector(look, 25 * sc);
+    const cm = new THREE.Matrix4().lookAt(chaseAt, T, new THREE.Vector3(0, 1, 0)).setPosition(chaseAt);
+    for (const c of cams) { c.matrixWorld.copy(cm); c.matrixWorldInverse.copy(cm).invert(); }
+    window.__chase = { cam: chaseAt.toArray().map((v) => +v.toFixed(2)), head: H.toArray().map((v) => +v.toFixed(2)) };
+    renderer.render(scene, camera);
+  } finally {
+    cams.forEach((c, i) => { if (saved[i]) { c.matrixWorld.copy(saved[i][0]); c.matrixWorldInverse.copy(saved[i][1]); } });
+    xr.cameraAutoUpdate = auto;
+    camera.layers.disable(THIRD_PERSON);
+  }
+}
+// His head in the world now, from the page's own camera (it rides the rig): three's XR camera holds the pose of the
+// last render, and a render with a camera outside the rig (a lens, a mirror, the radar) leaves it where his real room
+// is, without his walking. The optics measured his eye 0.8 m back where he had started (first person, 2026-12-18).
+function headCam() {
+  if (!renderer.xr.isPresenting) return null;
+  const c = vr?.camera || camera;
+  c.updateWorldMatrix(true, false);
+  return c;
+}
 // Binoculars and the like (optics.js): the lens's picture before his eyes when one is raised.
 const optics = new Optics({
   renderer, scene,
   get hands() { return hands; },
-  head: () => (renderer.xr.isPresenting ? renderer.xr.getCamera() : null),
+  head: headCam,
   around: () => stageSet.group,
   targets: () => {
     const rod = (o, h, lift, name) => { const a = o.getWorldPosition(new THREE.Vector3()); a.y += lift; return { a, b: a.clone().setY(a.y + h), r: Math.max(0.22, h * 0.14), name }; };
@@ -3788,6 +3844,9 @@ const optics = new Optics({
   rayOf: (i) => (renderer.xr.isPresenting ? vr?.controllers?.[i] || null : null),
 });
 window.__optics = () => optics.snapshot();
+window.__opticsObj = optics;
+// Tests: why the gun in the right hand is or is not at his eye (the sight from his eye along the barrel, and the barrel against his look).
+window.__opticsWhy = () => { const x = hands.held.get(vr.gripOf(1)); const o = x && optics.of(x); if (!o) return null; const head = renderer.xr.getCamera(); const hp = new THREE.Vector3().setFromMatrixPosition(head.matrixWorld), e = head.matrixWorld.elements, look = new THREE.Vector3(-e[8], -e[9], -e[10]).normalize(); o.eye.updateWorldMatrix(true, false); const at = o.eye.getWorldPosition(new THREE.Vector3()); const aim = o.gun ? o.gun.dir() : null; if (!aim) return { gun: false }; const to = at.clone().sub(hp), along = to.dot(aim), off = to.addScaledVector(aim, -along).length(); return { along: +along.toFixed(3), off: +off.toFixed(3), same: +aim.dot(look).toFixed(3), up: o.up }; };
 // The first vehicle (vehicle.js, #4784 796): a clear cube with a chair, driven with the sticks.
 let vehicleFault = '';
 const vehicle = new Vehicle({
@@ -6852,6 +6911,50 @@ const vrCheck = () => VR.supported().then((yes) => {
   $('vr').title = yes ? 'Put the headset on and press this' : 'This browser sees no headset yet: press for why';
 });
 vrCheck();
+// The first-person button: on, the page reloads as a flat headset played by keyboard and mouse; off, back to the page.
+$('fps')?.addEventListener('click', () => setFps(!fpsWanted()));
+if ($('fps')) { $('fps').textContent = fpsDevice ? 'Leave FPS' : 'FPS'; $('fps').title = fpsDevice ? 'Back to the normal page' : 'Play on this screen, first person, with keyboard and mouse (no headset)'; }
+if (fpsDevice) {
+  // The mouse-drag camera stays out of it: with the mouse locked to the view its pointer capture throws.
+  if (controls) controls.enabled = false;
+  fps = new Fps({
+    device: fpsDevice, canvas: renderer.domElement,
+    camera: () => headCam(),
+    sight: () => { const x = hands.held.get(vr.gripOf(1)); const o = x && optics.of(x); return o?.eye ? { at: o.eye.getWorldPosition(new THREE.Vector3()), gun: !!o.gun } : null; },
+    toggleWatch: (on) => { if (on) openWatchMenu(); else watchMenuTo(null); },
+    note: (k, t) => vrNote(k, t),
+    leave: () => setFps(false),
+    // How far the eye's line goes to what it meets (the room or an enemy), in the headset's metres.
+    aimDist: () => {
+      const c = headCam(); if (!c) return 25;
+      const o = new THREE.Vector3().setFromMatrixPosition(c.matrixWorld), e = c.matrixWorld.elements, sc = new THREE.Vector3().setFromMatrixScale(vr.rig.matrixWorld).x || 1;
+      fpsRay.set(o, new THREE.Vector3(-e[8], -e[9], -e[10]).normalize()); fpsRay.far = 400 * sc;
+      const targets = [stageSet.world, ...npcs.live.filter((n) => !n.dead).map((n) => n.holder)].filter(Boolean);
+      const hit = fpsRay.intersectObjects(targets, true).find((h) => { for (let x = h.object; x; x = x.parent) if (!x.visible || x.userData?.ui || x.userData?.fx) return false; return true; });
+      return hit ? hit.distance / sc : 25;
+    },
+    hasBody: () => !!(ownerBody.vrm || ownerBody.id || localStorage.getItem('avatarx.ownerBody')),
+    rays: (on) => { vr?.controllers?.forEach((c, i) => { if (c.userData.ray) c.userData.ray.visible = on && i === 1; }); },
+  });
+  window.__fps = () => fps.snapshot();
+  window.__fpsObj = fps;
+  // Tests: the view turned onto the i-th live enemy's chest.
+  window.__fpsFaceNpc = (i = 0) => {
+    const n = npcs.live.filter((x) => !x.dead)[i];
+    if (!n) return false;
+    const p = n.holder.getWorldPosition(new THREE.Vector3()); p.y += (+n.def.height_m || 1.8) * 0.6 * (n.holder.getWorldScale(new THREE.Vector3()).y || 1);
+    const d = p.sub(renderer.xr.getCamera().getWorldPosition(new THREE.Vector3())).applyQuaternion(vr.rig.getWorldQuaternion(new THREE.Quaternion()).invert());
+    fps.yaw = Math.atan2(-d.x, -d.z); fps.pitch = Math.atan2(d.y, Math.hypot(d.x, d.z));
+    return +d.length().toFixed(2);
+  };
+  // Into the view by itself once the page has its agent: no headset to put on, nothing to press.
+  const go = setInterval(() => {
+    if (renderer.xr.isPresenting) { clearInterval(go); return; }
+    if (!state || !vr) return;
+    clearInterval(go);
+    vr.enter('vr').then(() => vrNote('fps', 'first person started')).catch((e) => { report('fps', `first person did not start: ${e.message}`); addMsg('error', `First person did not start: ${e.message}`); });
+  }, 500);
+}
 try { navigator.xr?.addEventListener('devicechange', vrCheck); } catch { /* older browsers */ }
 setInterval(() => {
   if (!vrReady && !document.hidden) vrCheck();
@@ -7058,6 +7161,7 @@ async function loadOwnerBody() {
   const a = state?.avatars?.find((x) => x.id === id);
   try { await ownerBody.load(a ? id : '', `/api/avatars/${id}/file`, a?.look); await warmUp(ownerBody.vrm?.scene); } catch (err) { addMsg('error', `Your body did not load: ${err.message}`); }
 }
+window.__loadOwnerBody = () => loadOwnerBody();
 window.__warmUp = warmUp;
 stageSet.warm = warmUp;
 let meetGuests = [];
