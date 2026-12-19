@@ -57,6 +57,7 @@ export class Grenades {
   }
 
   step(dt) {
+    this.stepFlying(dt);
     const held = new Set([...this.h.hands.held.values()].map((x) => x.node));
     for (const g of this.live) {
       if (g.done || !g.node.parent) { g.done = true; continue; }
@@ -91,7 +92,60 @@ export class Grenades {
     this.bits = this.bits.filter((b) => { if (b.t < 8) return true; b.o.parent?.remove(b.o); return false; });
   }
 
-  clear() { for (const b of this.bits) b.o.parent?.remove(b.o); this.bits = []; this.live = []; }
+  // The agent throws one (#4784 847/848/849: the throw clip played and nothing left her hand): a copy of what she holds
+  // goes from her hand, in an arc, to `to` (world), lands, and goes off after its fuse there. The one in her hand is
+  // hidden until another is in it (`back` s).
+  throwFrom(held, name, from, to, { back = 1.2 } = {}) {
+    const room = this.h.room();
+    if (!room || !held) return false;
+    const block = this.h.block?.(held, name);
+    const g = held.clone(true);
+    g.traverse((o) => { o.userData = { ...o.userData }; });
+    room.add(g);
+    held.updateMatrixWorld(true);
+    const q = held.getWorldQuaternion(new THREE.Quaternion()), s = held.getWorldScale(new THREE.Vector3());
+    const pr = room.getWorldQuaternion(new THREE.Quaternion()).invert(), ps = room.getWorldScale(new THREE.Vector3());
+    g.quaternion.copy(pr.multiply(q)); g.scale.set(s.x / ps.x, s.y / ps.y, s.z / ps.z);
+    g.position.copy(room.worldToLocal(from.clone()));
+    // A lob: there in t seconds, by its distance, under gravity.
+    const d = to.clone().sub(from), flat = Math.hypot(d.x, d.z), t = THREE.MathUtils.clamp(flat / 11, 0.5, 1.8);
+    const v = new THREE.Vector3(d.x / t, (d.y + 0.5 * 9.81 * t * t) / t, d.z / t);
+    held.visible = false;
+    setTimeout(() => { held.visible = true; }, back * 1000);
+    const spin = new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize();
+    this.flying = this.flying || [];
+    this.flying.push({ g, v, t: 0, fuse: num(block?.fuse_s, FUSE) * 0.6, block, name, spin, landed: false });
+    this.count.thrown = (this.count.thrown || 0) + 1;
+    this.h.sound?.('spoon', from, name);
+    this.h.note?.(`${name}: thrown by the agent, ${flat.toFixed(1)} m`);
+    return true;
+  }
 
-  snapshot() { return { ...this.count, live: this.live.map((g) => ({ name: g.name, armed: g.armed, fuse: g.fuse == null ? null : +g.fuse.toFixed(2), pin: g.parts.pin.length, spoon: g.parts.spoon.length })), bits: this.bits.length }; }
+  stepFlying(dt) {
+    for (const f of this.flying || []) {
+      f.t += dt;
+      const p = f.g.getWorldPosition(new THREE.Vector3());
+      if (!f.landed) {
+        f.v.y -= 9.81 * dt;
+        const n = p.clone().addScaledVector(f.v, dt), floor = this.h.floorY?.(n);
+        if (floor != null && n.y <= floor + 0.04) { n.y = floor + 0.04; f.landed = true; f.v.set(0, 0, 0); }
+        else if (f.t > 4) f.landed = true;
+        f.g.position.copy(f.g.parent.worldToLocal(n));
+        if (!f.landed) f.g.rotateOnAxis(f.spin, dt * 9);
+      }
+      f.fuse -= dt;
+      if (f.fuse <= 0 && !f.done) {
+        f.done = true; this.count.blasts++;
+        const at = f.g.getWorldPosition(new THREE.Vector3());
+        this.h.explode(at, num(f.block?.blast_radius_m, RADIUS), f.block, f.g, f.name, true);
+        this.h.note?.(`${f.name}: went off where the agent threw it`);
+        f.g.parent?.remove(f.g);
+      }
+    }
+    if (this.flying) this.flying = this.flying.filter((f) => !f.done);
+  }
+
+  clear() { for (const b of this.bits) b.o.parent?.remove(b.o); for (const f of this.flying || []) f.g.parent?.remove(f.g); this.flying = []; this.bits = []; this.live = []; }
+
+  snapshot() { return { ...this.count, flying: (this.flying || []).length, live: this.live.map((g) => ({ name: g.name, armed: g.armed, fuse: g.fuse == null ? null : +g.fuse.toFixed(2), pin: g.parts.pin.length, spoon: g.parts.spoon.length })), bits: this.bits.length }; }
 }

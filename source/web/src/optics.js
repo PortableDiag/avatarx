@@ -114,6 +114,9 @@ export class Optics {
     const head = this.h.head?.();
     let shown = null;
     const held = new Map([...this.h.hands.held.values()].map((x) => [x.node, x]));
+    // Parked in the air too (#4784 852, the owner: hover the rangefinder somewhere and walk up and put his face to it,
+    // hands free): a parked thing with optics is looked through as one held.
+    for (const f of this.h.hands.flying || []) if (f.parked && f.prop && !held.has(f.node)) held.set(f.node, { node: f.node, prop: f.prop, parked: true });
     const gripOf = new Map([...this.h.hands.held.entries()].map(([grip, x]) => [x.node, grip]));
     for (const [node, o] of this.live) { if (!held.has(node)) { if (o?.up) o.up = false; if (!node.parent) this.live.delete(node); } }
     if (head && this.h.renderer.xr.isPresenting) {

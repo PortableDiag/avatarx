@@ -852,6 +852,19 @@ function npcAgentFight(dt) {
   gameAimAt(chest);
   if (gun.obj) wfx.aimAt?.(gun.obj, chest);
   npcFight.next -= dt;
+  // A grenade is thrown, not fired (#4784 849: she stood with it while the enemies fell to rounds no one saw): its throw
+  // clip every few seconds, the grenade leaving her hand at the clip's release, the blast where it lands. With no
+  // throw clip, the throw from where she stands.
+  if (gun.obj && !wd0 && (itemSounds.itemOf(gun.name)?.weapon?.explosive || itemSounds.itemOf(gun.name)?.explosive)) {
+    if (npcFight.next > 0) return;
+    const it = itemSounds.itemOf(gun.name) || {};
+    const clip = it.handling?.['standing-throw']?.clip || `weapon-${gun.name}-standing-throw`;
+    npcFight.next = Math.max(4, num0(it.handling?.['standing-throw']?.duration_s, 3.5) + 1.5);
+    fightTally.agent.shots++;
+    if ((state?.animations || []).includes(clip) && !refused(clip)) { vrNote('npc', `the agent throws its ${gun.name}`); playGesture(clip, num0(it.handling?.['standing-throw']?.duration_s, 3.5)); }
+    else grenades.throwFrom(gun.obj, gun.name, gun.obj.getWorldPosition(new THREE.Vector3()), chest.clone());
+    return;
+  }
   // A flamethrower is held on, not fired round by round (the owner, 2026-12-12: no flames, only its sound, and too
   // loud): the trigger down while the nearest enemy is in the flame's reach, the stream from its nozzle, up when not.
   const wd = wd0;
@@ -2761,7 +2774,7 @@ function animate() {
   carryAgent();
   comfortRing(dt);
   groundOwner(dt);
-  ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, xrHands());
+  ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, kickedHands(xrHands()));
   npcTick(dt);  // the enemies, with or without the agent's body
   if (mirrors.length) stepMirrors(head || camera.position);  // a mirror sees the twin: it goes where the body is, every frame (#4784 373: it stood where the last photo was taken)
   if (vrm) {
@@ -3697,7 +3710,8 @@ window.__clipFlames = () => clipFlames.size;
 wfx.h.onPellet = (o, wd, at, dir, n) => npcShot(o, wd, at, dir, { scale: 3 / n, pellet: true });
 wfx.h.onShot = (o, wd, at, dir) => (wd.w.projectile?.kind !== 'rocket' && !(wd.w.damage?.pellets > 1) && npcShot(o, wd, at, dir), game.on && !game.agentFiring && gameSerial(wd) ? game.shot(gameSerial(wd), at, dir, { ray: wd.w.projectile?.kind !== 'rocket', agent: onAgent(o) }) : null);
 // The fireball is fx.radius_m; the hurt reaches blast_radius_m, by the store's falloff where it gives one (#3910 9307).
-wfx.h.onExplode = (at, rad, tok, e) => { npcs.blast(at, Math.max(rad, +e?.blast_radius_m || 0), 'rpg grenade', e?.falloff); if (tok) game.blast(tok, at, rad); };
+let blastBy = '';   // a thrown grenade's own name for its blast's hits (else the rocket's)
+wfx.h.onExplode = (at, rad, tok, e) => { npcs.blast(at, Math.max(rad, +e?.blast_radius_m || 0), blastBy || 'rpg grenade', e?.falloff); if (tok) game.blast(tok, at, rad); };
 // A short made sound where the store sends none for it yet (a grenade's pin, its spoon, its blast).
 function madeSound(kind) {
   const out = sound.sfx(), ctx = sound.ctx;
@@ -3725,11 +3739,13 @@ const grenades = new Grenades({
   // What the store says of it, when it does: item.explosive {fuse_s, blast_radius_m, fx, sound_action}.
   block: (node, name) => { const it = (state?.props || []).find((q) => q.name === name)?.item; return it?.explosive || it?.weapon?.explosive || null; },
   sound: (kind, at, name) => { if (!itemSounds.play(name, grenadeSounds[kind])) madeSound(kind); },
-  explode: (at, rad, block, node, name) => {
+  explode: (at, rad, block, node, name, agent = false) => {
     const had = itemSounds.play(name, grenadeSounds.boom);
-    wfx.explode({ w: { explosive: { ...(block || {}), blast_radius_m: rad, sound_action: had ? '-' : block?.sound_action } }, prop: name, item: itemSounds.itemOf(name) || {}, root: node }, at);
+    if (agent) npcs.by = 'agent';
+    blastBy = `${name} ${itemSounds.itemOf(name)?.name || ''}`.trim();
+    try { wfx.explode({ w: { explosive: { ...(block || {}), blast_radius_m: rad, sound_action: had ? '-' : block?.sound_action } }, prop: name, item: itemSounds.itemOf(name) || {}, root: node }, at); } finally { npcs.by = 'owner'; blastBy = ''; }
     if (!had && !itemSounds.itemOf?.(name)?.sounds?.[block?.sound_action || 'explosion']?.length) madeSound('boom');
-    hands.gone(node);
+    if (!agent) hands.gone(node);
   },
 });
 window.__grenades = () => grenades.snapshot();
@@ -5384,6 +5400,56 @@ window.__voiceEvent = (e) => onVoiceEvent(e);
 // facing changes. A weapon move with no target keeps the facing it has (aim at the barrel, then fire); any other move,
 // or at=owner, turns back to the viewer.
 const facing = { yaw: 0, raf: 0 };
+// Where a thing named in at= is, as a world point: his spot (by id, label or node; this page's, else the server's: a
+// spot made on his headset's page is not in another page's memory, #4784 847), else a thing in the room. Null if none.
+const bareName = (x) => String(x || '').trim().toLowerCase().replace(/^(the|a|an)\s+/, '');
+let spotsKnown = [];
+function spotRecord(at) {
+  const a = bareName(at), id = String(at || '').trim();
+  const sp = [...laser.spots.values()].reverse().find((x) => x.id === id || [x.label, x.node, x.words?.split('|')[0]].some((v) => v && bareName(v) === a));
+  if (sp?.point) return { point: sp.point.clone(), label: sp.label || sp.node || `spot ${sp.id}` };
+  const here = stageSet.doc?.id || stageSet.id || '';
+  const k = [...spotsKnown].reverse().find((x) => x.set === here && Array.isArray(x.point_set) && (x.id === id || [x.label, x.node, String(x.words || '').split('|')[0]].some((v) => v && bareName(v) === a)));
+  if (k && stageSet.world) return { point: stageSet.world.localToWorld(new THREE.Vector3(...k.point_set)), label: k.label || k.node || `spot ${k.id}` };
+  return null;
+}
+function refreshSpots() { return api('GET', '/api/spots').then((r) => { spotsKnown = Array.isArray(r?.spots) ? r.spots.slice(-60) : []; }).catch(() => {}); }
+function pointFor(at) {
+  const sp = spotRecord(at);
+  if (sp) return sp;
+  const t = at && findThing(at);
+  return t ? { point: new THREE.Box3().setFromObject(t.obj).getCenter(new THREE.Vector3()), label: t.label } : null;
+}
+// The agent's throw (#4784 847/848/849): a throw move with a grenade in her hand lets it go partway through the clip,
+// to his point (at=), else to the nearest enemy, else 10 m ahead of her. It flies, lands and goes off (grenade.js).
+const THROW_CLIP = /^weapon-(.+?)-(standing|crouching|prone|walking)(-.+)?-throw$/;
+function agentThrows(name, at) {
+  const m = THROW_CLIP.exec(name);
+  if (!m || !vrm) return false;
+  const prop = (state?.worn || []).find((w) => w === m[1]) || m[1];
+  const h = motion?.props?.held.get(prop);
+  if (!h?.obj || !grenades.h.block(h.obj, prop) && !/grenade/i.test(prop)) return false;
+  const it = itemSounds.itemOf(prop) || {};
+  const ev = Object.values(it.handling || {}).find((x) => x?.clip === name)?.events || [];
+  const rel = ev.find((e) => /release|throw|let_?go/i.test(String(e?.event || '')))?.t;
+  const after = Number.isFinite(+rel) ? +rel : 0.55;
+  const go = (pt) => setTimeout(() => {
+    const from = h.obj.getWorldPosition(new THREE.Vector3());
+    grenades.throwFrom(h.obj, prop, from, pt);
+  }, after * 1000);
+  const ahead = () => vrm.scene.localToWorld(new THREE.Vector3(0, 0, 10));
+  if (at && !/^(owner|me|you|viewer|camera|front)$/i.test(String(at).trim())) {
+    const p = pointFor(at);
+    if (p) { go(p.point); return true; }
+    refreshSpots().then(() => { const q = pointFor(at); go(q ? q.point : ahead()); });
+    return true;
+  }
+  const foe = npcs.live.filter((n) => !n.dead).map((n) => n.holder.getWorldPosition(new THREE.Vector3())).sort((a, b) => a.distanceTo(vrm.scene.getWorldPosition(new THREE.Vector3())) - b.distanceTo(vrm.scene.getWorldPosition(new THREE.Vector3())))[0];
+  go(npcFight?.aim?.clone() || foe || ahead());
+  return true;
+}
+window.__agentThrows = (name, at) => agentThrows(name, at);
+window.__pointFor = (at) => { const p = pointFor(at); return p && { point: p.point.toArray().map((v) => +v.toFixed(2)), label: p.label }; };
 function yawFor(at) {
   const a = String(at).trim().toLowerCase();
   const dirs = { left: 90, right: -90, 'half left': 45, 'half right': -45, 'half-left': 45, 'half-right': -45, away: 180, downrange: 180 };
@@ -5398,6 +5464,11 @@ function yawFor(at) {
     const p = vrm.scene.parent.worldToLocal(sp.point.clone()), me = vrm.scene.position;
     return { yaw: Math.atan2(p.x - me.x, p.z - me.z), label: sp.label || sp.node || `spot ${sp.id}` };
   }
+  const known = spotRecord(at);
+  if (known) {
+    const p = vrm.scene.parent.worldToLocal(known.point.clone()), me = vrm.scene.position;
+    return { yaw: Math.atan2(p.x - me.x, p.z - me.z), label: known.label };
+  }
   const t = findThing(at);
   if (!t) return null;
   const c = new THREE.Box3().setFromObject(t.obj).getCenter(new THREE.Vector3());
@@ -5410,7 +5481,11 @@ function faceFor(at, name) {
   if (at && !/^(owner|me|you|viewer|camera|front)$/i.test(String(at).trim())) {
     const y = yawFor(at);
     // Not found: the facing stays as it was (#4784 595: turning to him put the held weapon on him); the miss is told.
-    if (!y) { report('aim', `no ${JSON.stringify(at)} in this room or among his points: facing kept`); vrNote('aim', `no ${at} here`); return; }
+    if (!y) {
+      // Not on this page: his points from the server (made on another page of his), then once more.
+      if (!faceFor.retry) { faceFor.retry = true; refreshSpots().then(() => faceFor(at, name)).finally(() => { faceFor.retry = false; }); return; }
+      report('aim', `no ${JSON.stringify(at)} in this room or among his points: facing kept`); vrNote('aim', `no ${at} here`); return;
+    }
     want = y.yaw; vrNote('aim', `${name} toward ${y.label}`);
   } else if (!at && WEAPON_CLIP.test(name)) return;
   window.__facing = { at: at || null, yaw: +want.toFixed(3) };
@@ -5425,6 +5500,7 @@ function playGesture(name, seconds, at) {
   window.__lastGesture = name;
   if (!motion) return;
   faceFor(at, name);
+  agentThrows(name, at);
   if (motion.play(name)) return;
   // A pole routine in a room with a pole of its own: danced on the room's (its mark, fitted to this body), not on a
   // second pole the clip brings (#4784 424: two poles in the Velvet Club).
@@ -6812,6 +6888,18 @@ $('ar').addEventListener('click', () => {
 // grip, else the hand's wrist, else the pointer). #4784 200/215: on a PC headset the arms stayed out in front and
 // stiff; three's controller slots need not match inputSources' order, and a hand's joints can keep a stale pose.
 const handSeen = { t: 0, n: 0 };
+// His hands with the guns in them as they kick (#4784 850): the arm goes back with the gun, not the gun alone.
+let lastKickHand = 0;
+function kickedHands(out) {
+  if (!vr || !out) return out;
+  for (let i = 0; i < 2; i++) {
+    const x = out[i] && hands.held.get(vr.gripOf(i));
+    const o = x?.node && wfx.kickWorld?.(x.node);
+    if (o) { out[i].add(o); lastKickHand = Math.max(lastKickHand, o.length()); }
+  }
+  return out;
+}
+window.__kickHand = () => +lastKickHand.toFixed(4);
 function xrHands() {
   const session = renderer.xr.getSession(), frame = renderer.xr.getFrame?.(), ref = renderer.xr.getReferenceSpace?.();
   if (!session || !vr) return [null, null];

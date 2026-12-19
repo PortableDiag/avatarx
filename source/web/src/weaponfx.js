@@ -380,6 +380,14 @@ export class WeaponFx {
     while (this.casings.length > MAX_CASINGS) { const o = this.casings.shift(); this.layer.remove(o.obj); }
   }
 
+  // Where the kick has the gun now against where it was (world, metres): his body's hand goes with it (#4784 850, the
+  // owner: "the recoil only moves the weapon and not my body: they should move as one"). Null when it is not kicking.
+  kickWorld(obj) {
+    const k = this.state.get(obj)?.kick;
+    if (!k?.back || !obj.parent || !k.at) return null;
+    return k.back.clone().transformDirection(obj.parent.matrixWorld).multiplyScalar(k.back.length() * k.at * (obj.parent.getWorldScale(new THREE.Vector3()).x || 1));
+  }
+
   kick(obj, wd, s) {
     const r = wd.w.fire_control?.recoil;
     if (!r) return;

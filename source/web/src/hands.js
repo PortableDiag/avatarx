@@ -346,7 +346,7 @@ export class Hands {
     const { node, g } = x;
     this.room().attach(node);
     const s = new THREE.Box3().setFromObject(node).getSize(new THREE.Vector3());
-    this.flying.push({ g, node, v: new THREE.Vector3(), spin: new THREE.Vector3(), r: Math.max(0.01, Math.min(s.x, s.y, s.z) / 2), rest: 0, t: 0, k: kindOf('photo'), parked: true });
+    this.flying.push({ g, node, v: new THREE.Vector3(), spin: new THREE.Vector3(), r: Math.max(0.01, Math.min(s.x, s.y, s.z) / 2), rest: 0, t: 0, k: kindOf('photo'), parked: true, prop: x.prop || null });
     return true;
   }
 

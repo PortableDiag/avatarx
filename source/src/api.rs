@@ -628,6 +628,8 @@ fn handle(app: &App, req: tiny_http::Request) {
         // Captures (#4784 165-170): the page keeps photos and videos; the agent lists, fetches, deletes and asks.
         // Laser spots (2026-12-06): where the owner's laser rests; the agent reads them and has them refined.
         ("POST", "/api/spots") => spot_add(app, req),
+        // His points for the page to aim at (#4784 847): one made on his headset's page is not in another page's memory.
+        ("GET", "/api/spots") => send(req, 200, json!({ "spots": crate::spots::list(&app.data).into_iter().rev().take(60).rev().collect::<Vec<_>>() })),
         ("POST", "/api/point-answer") => point_answer(req),
         // Store games (Bots & Borgs 0.101.0, Scrapyard Holdout): the page plays, the agent talks to the store (game.rs).
         ("GET", "/api/game") => send(req, 200, crate::game::games().lock().unwrap().view()),
