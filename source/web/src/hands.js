@@ -415,6 +415,10 @@ export class Hands {
       if (over.length && over.every((h) => ny(h) > 0.3)) y = Math.max(y ?? -Infinity, over[0].point.y);
     }
     const feet = this.h.feet?.();
+    // Let go by him (#4784 867, the lake room: walked off the start, a crowbar let go at his side fell 15 m through
+    // the ground he stood on, to the lake bed): what he stands on is under it, so it comes to rest at his feet at least.
+    const me = this.h.ownerAt?.();
+    if (me && Number.isFinite(feet) && Math.hypot(p.x - me.x, p.z - me.z) < 1.2 && (y == null || y < feet - 0.25) && p.y > feet - 0.3) y = feet;
     // The ground found is the floor, whatever its height (a hill top over zero too: it sank to zero before).
     f.base = y != null ? y : Math.min(0, Number.isFinite(feet) ? feet : 0);
     return f.base;

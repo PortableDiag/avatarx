@@ -51,12 +51,22 @@ export class ItemSounds {
     const on = [...Object.entries(item?.weapon?.attachments || {}).filter(([k, x]) => x && x.sounds_when_on && partOn(prop, item, k)).map(([, x]) => x),
       ...modSounds(item).map((s) => ({ sounds_when_on: s }))];
     if (!on.length) return [].concat(actions);
-    return [].concat(actions).flatMap((a) => { const to = on.map((x) => x.sounds_when_on[a]).find((t) => t && item.sounds?.[t]?.length); return to ? [to, a] : [a]; });
+    const has = (t) => item.sounds?.[t]?.length || (item.worn_parts || []).some((x) => this.itemOf?.(x.prop)?.sounds?.[t]?.length);
+    return [].concat(actions).flatMap((a) => { const to = on.map((x) => x.sounds_when_on[a]).find((t) => t && has(t)); return to ? [to, a] : [a]; });
   }
 
   play(prop, actions, delay = 0) {
-    const item = this.itemOf(prop);
-    const action = this.worn(prop, item, actions).find((a) => item?.sounds?.[a]?.length);
+    let item = this.itemOf(prop);
+    // A part worn on the gun (props.js mountParts: a suppressor bought and worn, not installed) has its own sound for
+    // the swapped action (fire_suppressed): that take, from the part's own files.
+    const own = (a) => item?.sounds?.[a]?.length;
+    const all = this.worn(prop, item, actions);
+    let action = all.find(own);
+    for (const a of all) {
+      if (a === action) break;
+      const part = (item?.worn_parts || []).map((x) => x.prop).find((n) => this.itemOf(n)?.sounds?.[a]?.length);
+      if (part) { prop = part; item = this.itemOf(part); action = a; break; }
+    }
     if (!action) return false;
     const takes = item.sounds[action];
     const take = takes[Math.floor(Math.random() * takes.length)];

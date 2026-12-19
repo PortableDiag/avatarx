@@ -2139,8 +2139,14 @@ fn wear(app: &App, mut req: tiny_http::Request) {
             // One weapon to a hand (#4784 789, the owner: "you can't seem to switch weapons when asked": a gun taken
             // was added beside the one held, two guns worn and the old one still the one in the hand). A weapon taken
             // puts away the other weapons of its hand; a shield, a helmet or a pack stays.
+            let before = worn.len();
             for other in weapons_of_hand(&list, p) {
                 if other != name { worn.retain(|n| n != &other); }
+            }
+            // A switch takes the old gun's worn parts with it in the same change (#4784 863: AKM to shotgun was three
+            // changes, the gun off, its suppressor off, the shotgun on): one call, the new gun in hand at once.
+            if worn.len() < before {
+                worn.retain(|n| !list.iter().any(|x| x["name"].as_str() == Some(n.as_str()) && x["item"]["kind"].as_str() == Some("attachment")));
             }
             if !worn.contains(&name) {
                 worn.push(name);

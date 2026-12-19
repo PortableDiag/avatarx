@@ -92,6 +92,26 @@ function mountAt(root, item, socket, given = null) {
   if (f) { root.updateMatrixWorld(true); f.attach(n); }
   return n;
 }
+// The socket a worn gun part goes on: the store's own (fits[].socket), else by what it is.
+export function partSocket(p) {
+  const it = p?.item;
+  if (it?.kind !== 'attachment') return null;
+  const f = Array.isArray(it.fits) ? it.fits.find((x) => x?.socket) : null;
+  if (f) return String(f.socket);
+  const id = `${it.def || p.name} ${it.name || ''}`.toLowerCase();
+  if (/suppress|silenc|muzzle|compensat|brake|flash.?hider/.test(id)) return 'muzzle';
+  if (/scope|sight|optic|reflex|holo|red.?dot/.test(id)) return 'sight';
+  return null;
+}
+// What a worn part does on the gun: a muzzle part hides the flash, fires from its own muzzle node, and swaps each
+// sound it has a suppressed take of (fire -> fire_suppressed).
+function partEffects(p, sock) {
+  if (sock !== 'muzzle') return {};
+  const sw = {};
+  for (const k of Object.keys(p.item?.sounds || {})) { const m = /^(.*)_suppressed$/.exec(k); if (m) sw[m[1]] = k; }
+  return { muzzle: { node: 'muzzle', flash: /suppress|silenc|flash.?hider/i.test(`${p.item.def} ${p.item.name}`) ? 'hide' : 'show', sounds_when_on: sw } };
+}
+
 async function dress(name, root, item) {
   const jobs = [];
   for (const a of Array.isArray(item.attachments) ? item.attachments : []) {
@@ -630,6 +650,9 @@ export class Props {
     for (const p of this.list) {
       const base = this.held.get(p.name);
       if (!base?.frame) continue;
+      // A gun part worn beside its gun (a suppressor bought and worn, not installed at the store) goes on the gun
+      // (mountParts), never in a hand of its own (#4784 864: a silver cylinder in front of the face, the AKM aside).
+      if (partSocket(p) && this.worn.includes(p.name)) continue;
       const mine = slots(p).map((s) => this.held.get(s.key)).filter((x) => x?.frame);
       const shown = mine.some((x) => x.frame.visible);
       let at = null;
@@ -715,6 +738,38 @@ export class Props {
     for (const p of this.list) {
       const h = this.held.get(p.name);
       if (h?.mags && !h.frame?.visible) for (const m of h.mags.values()) m.frame.visible = false;
+    }
+    this.mountParts();
+  }
+
+  // Worn gun parts (kind "attachment") on the shown gun that has their socket: the part's own `mount` node on the
+  // gun's socket node (the store re-axes a part to the gun frame and sets its mount origin), so it moves with the gun.
+  // The gun then fires through it: its own muzzle node, the flash hidden, its suppressed sounds (wornParts).
+  mountParts() {
+    const guns = this.list.filter((g) => g.item?.weapon && g.item.sockets && this.worn.includes(g.name));
+    for (const g of guns) g.item.worn_parts = [];
+    for (const p of this.list) {
+      const sock = partSocket(p), h = this.held.get(p.name);
+      if (!sock || !h?.frame) continue;
+      if (!this.worn.includes(p.name)) continue;
+      let on = null;
+      for (const g of guns) {
+        const gh = this.held.get(g.name), node = g.item.sockets[sock];
+        if (!gh?.frame?.visible || !node) continue;
+        const root = gh.fit?.root || gh.obj, n = root && (root.getObjectByName(THREE.PropertyBinding.sanitizeNodeName(String(node))) || root.getObjectByName(String(node)));
+        if (n) { on = { g, n }; break; }
+      }
+      if (!on) { h.frame.visible = false; continue; }
+      if (h.frame.parent !== on.n) { on.n.add(h.frame); h.frame.rotation.set(0, 0, 0); h.frame.position.set(0, 0, 0); h.frame.scale.set(1, 1, 1); }
+      if (h.mountedOn !== on.n) {
+        const m = h.obj.getObjectByName('mount');
+        h.holder.position.set(0, 0, 0); h.holder.rotation.set(0, 0, 0); h.holder.scale.setScalar(1); h.at = null;
+        if (m) { h.obj.updateMatrixWorld(true); const inv = new THREE.Matrix4().copy(h.obj.matrixWorld).invert().multiply(m.matrixWorld); const pos = new THREE.Vector3(), q = new THREE.Quaternion(), k = new THREE.Vector3(); inv.decompose(pos, q, k); const back = new THREE.Matrix4().compose(pos, q, new THREE.Vector3(1, 1, 1)).invert(); back.decompose(h.holder.position, h.holder.quaternion, k); }
+        h.obj.userData.part = sock;
+        h.mountedOn = on.n;
+      }
+      h.frame.visible = true;
+      on.g.item.worn_parts.push({ socket: sock, def: p.name, prop: p.name, effects: partEffects(p, sock) });
     }
   }
 

@@ -14,7 +14,8 @@ import * as THREE from 'three';
 import { aimOf, muzzleOf } from './fx.js';
 
 const num = (v, d) => (Number.isFinite(+v) ? +v : d);
-export const modsOf = (item) => (Array.isArray(item?.attachments) ? item.attachments : []).filter((a) => a && a.effects && typeof a.effects === 'object');
+// Installed at the store (attachments) and worn beside the gun (worn_parts, props.js mountParts).
+export const modsOf = (item) => [...(Array.isArray(item?.attachments) ? item.attachments : []), ...(Array.isArray(item?.worn_parts) ? item.worn_parts : [])].filter((a) => a && a.effects && typeof a.effects === 'object');
 export const modKey = (a, kind) => `mod_${String(a.socket || a.mount_node || 'part').replace(/[^A-Za-z0-9_-]/g, '_')}_${kind}`.slice(0, 40);
 export const modLabel = (a, kind) => `${a.name || a.def || 'Part'}${kind === 'light' || kind === 'laser' ? '' : ` ${kind}`}`;
 // On: the owner's pick, else the part's default_on (a light or a laser on unless it says not).

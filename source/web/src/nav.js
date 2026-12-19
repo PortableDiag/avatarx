@@ -9,8 +9,8 @@
 const DIRS = [[1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1], [1, 1, Math.SQRT2], [1, -1, Math.SQRT2], [-1, 1, Math.SQRT2], [-1, -1, Math.SQRT2]];
 
 export class Planner {
-  constructor({ step, from, to, cell = 0.5, maxNodes = 5000, greed = 1.5 }) {
-    Object.assign(this, { stepFn: step, from: { ...from }, to: { ...to }, cell, maxNodes, greed, calls: 0, phase: 'line', result: undefined });
+  constructor({ step, from, to, cell = 0.5, maxNodes = 5000, greed = 1.5, partial = false }) {
+    Object.assign(this, { stepFn: step, from: { ...from }, to: { ...to }, cell, maxNodes, greed, calls: 0, phase: 'line', result: undefined, allowPartial: partial });
     this.dist = Math.hypot(to.x - from.x, to.z - from.z);
     this.linePos = { ...from }; this.lineLeft = this.dist;
   }
@@ -51,6 +51,9 @@ export class Planner {
         if (n.closed) continue;
         n.closed = true;
         const px = this.from.x + n.i * c, pz = this.from.z + n.j * c;
+        // The square nearest the place so far: with no whole way, the way there is still a way on (#4784 869).
+        const hn = Math.hypot(this.to.x - px, this.to.z - pz);
+        if (!this.best || hn < this.best.h) this.best = { n, h: hn };
         if (Math.hypot(this.to.x - px, this.to.z - pz) <= c * 1.5) {
           // The last step, off the squares to the place itself.
           this.calls++;
@@ -81,6 +84,15 @@ export class Planner {
           Object.assign(m, { g, y, prev: n, f: g + h * this.greed });
           this.push(m);
         }
+      }
+      // None the whole way: as near as it got, when that is a good step nearer (a body in trees goes on round them,
+      // and searches again from there). partial says so.
+      if (this.phase === 'search' && this.allowPartial && this.best && this.best.h < this.dist - 2) {
+        const way = [];
+        for (let q = this.best.n; q; q = q.prev) way.push({ x: this.from.x + q.i * c, y: q.y, z: this.from.z + q.j * c });
+        way.reverse(); this.partial = true;
+        if (way.length < 2) return (this.result = null);
+        this.way = way; this.phase = 'pull'; this.pullAt = 0; this.pulled = [way[0]];
       }
       if (this.phase === 'search') return (this.result = null);
     }

@@ -692,7 +692,16 @@ export class VR {
       if (a.badge) { g.fillStyle = 'rgba(0,0,0,0.6)'; g.beginPath(); g.roundRect(b.x + 6, b.y + 6, 70, 28, 8); g.fill(); g.fillStyle = '#fff'; g.font = '600 18px system-ui, sans-serif'; g.fillText(a.badge, b.x + 12, b.y + 11); }
       g.fillStyle = this.hover?.label === a.label ? '#05070D' : '#E6EDF7';
       g.font = '18px system-ui, sans-serif'; g.textAlign = 'center';
-      g.fillText(a.caption || a.label, b.x + TW / 2, b.y + TH + 6);
+      // The name under every picture; a caption (boss, target) is a tag on its corner, never in place of the name
+      // (#4784 851/861: the Shrimp Drone read "Target", Calibur and the Destroyer read "Boss").
+      g.fillText(a.label, b.x + TW / 2, b.y + TH + 6);
+      if (a.caption) {
+        g.font = '600 16px system-ui, sans-serif';
+        const t = String(a.caption).slice(0, 14), w = g.measureText(t).width + 16;
+        g.fillStyle = 'rgba(120,20,30,0.85)'; g.beginPath(); g.roundRect(b.x + TW - w - 6, b.y + 6, w, 26, 8); g.fill();
+        g.fillStyle = '#fff'; g.fillText(t, b.x + TW - w / 2 - 6, b.y + 10);
+      }
+      this.tileText = (this.tileText || []).slice(-40).concat([a.label]);
       g.textAlign = 'left'; g.font = '26px system-ui, sans-serif';
     }
     for (const [k, a] of acts.entries()) {

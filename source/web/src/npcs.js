@@ -269,6 +269,17 @@ export class Npcs {
     return null;
   }
 
+  // A boxed-in enemy comes in again at a spawn point (the way a new one comes): never left standing in the trees.
+  reenter(n) {
+    const head = this.h.owner?.(); if (!head) return;
+    const p = this.spawnPoint(head); if (!p) return;
+    n.holder.position.set(p.x, n.holder.position.y, p.z);
+    const w = this.h.world(), down = w && this.h.cast?.(w.localToWorld(p.clone().setY(p.y + 50)), new THREE.Vector3(0, -1, 0), 400);
+    if (down) n.holder.position.y = w.worldToLocal(down.point.clone()).y;
+    n.lost = 0; n.via = null; n.plan = null; n.stuck = 0; n.stuckT = 0; n.stalled = false; n.gauge = null; n.reentered = (n.reentered || 0) + 1;
+    this.h.report('npc_way', `${n.def.id}: boxed in, came in again at a spawn point`);
+  }
+
   update(dtAll) {
     const dt = dtAll;
     const w = this.h.world();
@@ -374,7 +385,11 @@ export class Npcs {
         const step = this.h.stepper?.(size);
         if (step) {
           n.planAt = this.clock; n.via = null; n.viaFor = me.clone();
-          n.plan = new Planner({ from: { x: H.position.x, y: H.position.y, z: H.position.z }, to: { x: me.x, y: H.position.y, z: me.z }, step, maxNodes: 2500 });
+          // Far off (#4784 869: bears 425-492 m away in the lake room's trees never came), a way to a place 30 m on
+          // toward him, not the whole way: the search's 2500 squares cover some 25 m round it, and it never found him.
+          const toMe = new THREE.Vector3(me.x - H.position.x, 0, me.z - H.position.z), far = toMe.length() > 30;
+          const goal = far ? H.position.clone().addScaledVector(toMe.normalize(), 30) : me;
+          n.plan = new Planner({ from: { x: H.position.x, y: H.position.y, z: H.position.z }, to: { x: goal.x, y: H.position.y, z: goal.z }, step, maxNodes: 2500, partial: true });
         }
       }
       if (n.stuck > STUCK_S) { n.stuckT = (n.stuckT || 0) + dt; if (n.stuckT < 2) { this.play(n, 'idle'); continue; } n.stuck = 0; n.stuckT = 0; }
@@ -431,9 +446,15 @@ export class Npcs {
     if (planning.length) {
       const n = planning[(this.turn = (this.turn || 0) + 1) % planning.length], r = n.plan.run(2.5);
       if (r !== 'busy') {
-        const calls = n.plan.calls; n.plan = null; n.noWay = !r;
-        if (r?.length > 1) { n.via = r.slice(0, -1); n.stuck = 0; n.stuckT = 0; this.h.report('npc_way', `${n.def.id}: round what stands between by ${n.via.length} points (${calls} steps tried)`); }
-        else if (!r) this.h.report('npc_way', `${n.def.id}: no way to him on foot (${calls} steps tried)`);
+        const calls = n.plan.calls, part = n.plan.partial; n.plan = null; n.noWay = !r;
+        n.lost = r ? 0 : (n.lost || 0) + 1;
+        // A partial way is walked to its end (where it searches again); a whole one up to its last point (him).
+        if (r?.length > 1 || (part && r?.length)) { n.via = part ? r : r.slice(0, -1); n.stuck = 0; n.stuckT = 0; this.h.report('npc_way', `${n.def.id}: round what stands between by ${n.via.length} points${part ? ', as far as it found' : ''} (${calls} steps tried)`); }
+        else if (!r) {
+          this.h.report('npc_way', `${n.def.id}: no way to him on foot (${calls} steps tried)`);
+          // Boxed in for good (three searches, some 20 s): it comes in again where a new one would, so the wave goes on.
+          if (n.lost >= 3 && !n.def.flies) this.reenter(n);
+        }
       }
     }
     // Never two in one place (#4784 768: two spiders at the same spot, one inside the other): those that overlap move

@@ -4078,6 +4078,7 @@ async function gameToggle() {
 }
 window.__gameToggle = gameToggle;
 fx.h.isItem = (o) => !!itemSounds.itemOf(itemSounds.propOf(o));
+window.__itemSoundsObj = itemSounds;
 window.__itemSounds = () => itemSounds.played.slice();
 window.__itemFire = (n) => { const h = motion?.props?.held.get(n); return h?.obj && h.frame?.visible ? fx.fire(h.obj) : null; };
 // Blades held and showing: yours in VR, the agent's worn one and one handed to it.
@@ -4203,7 +4204,8 @@ const hands = new Hands({
     ownerBody.act(clip, x.node, place).then((ok) => vrNote('owner_act', `${x.prop}: ${clip}${ok ? '' : ' (did not play)'}`));
     return true;
   },
-  ownerAt: () => (renderer.xr.isPresenting ? new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld).add(new THREE.Vector3(0, -0.35, 0)) : null),
+  // His head on the rig (headCam: three's XR camera keeps the last render's pose, without his walk).
+  ownerAt: () => (renderer.xr.isPresenting && headCam() ? new THREE.Vector3().setFromMatrixPosition(headCam().matrixWorld).add(new THREE.Vector3(0, -0.35, 0)) : null),
   caught: (label) => tellAgent(`The owner threw you the ${label} and you caught it${/ball/i.test(label) ? '; you throw it back to them in a moment' : ''}.`),
   agentNode: (n) => grabs.get(n)?.node || null,
   fromAgent: (n) => { const h = grabs.get(n); if (h) { h.release(); grabs.delete(n); postHeld(); } },
