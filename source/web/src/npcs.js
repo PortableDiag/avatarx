@@ -303,7 +303,13 @@ export class Npcs {
     if (a && (a.waves === 0 || a.wave <= a.waves)) {
       a.next -= dt;
       const alive = this.live.filter((n) => !n.dead).length;
-      if (a.made - a.dead >= a.per && alive === 0) { a.wave++; a.made = a.dead = 0; a.next = 4; this.h.report('npc', `wave ${a.wave}`); }
+      // The wave all made and all down: the next one, in 6 s, told on his wrist (#4784 878: "the attack only has one
+      // wave": the test was made - dead >= per, never true once all were down, so it sat at wave 1 all night).
+      if (a.made >= a.per && alive === 0) {
+        a.wave++; a.made = a.dead = 0; a.next = 6;
+        this.h.report('npc', `wave ${a.wave}`);
+        if (a.waves === 0 || a.wave <= a.waves) this.h.wave?.(a.wave, a.next, a.waves); else this.h.wave?.(0, 0, a.waves);
+      }
       if (a.next <= 0 && alive < a.max && a.made < a.per) {
         a.next = 1.5; a.made++;
         const def = a.npcs[Math.floor(Math.random() * a.npcs.length)], at = this.spawnPoint(head);

@@ -651,6 +651,8 @@ const npcs = new Npcs({
   kill: (k) => { api('POST', '/api/npcs/kill', { ...k, room: stageSet.doc?.id || '', at: Math.floor(Date.now() / 1000) }).then((r) => { if (r?.longest) farKill = r.longest; }).catch(() => {}); fightTally[k.by]?.kills !== undefined && fightTally[k.by].kills++; fightNote('kill', k); if (onWrist()) showWrist(); },
   hit: (k) => { if (fightTally[k.by]) fightTally[k.by].hits++; fightNote('hit', k); },
   spawned: (n) => fightNote('spawn', { by: 'npc', npc: n.def.id }),
+  // Between waves: the next one's number and when, on his wrist; the last one done, said so.
+  wave: (k, inS, of) => { if (k) watchNotice('alert', `Wave ${k}${of ? ` of ${of}` : ''} in ${Math.round(inS)} s`); else watchNotice('info', `All ${of} waves cleared`); },
   // Hit: a red flash round his eyes, stronger the harder.
   hurt: (d) => { npcHurt ??= (() => { const m = new THREE.Mesh(new THREE.SphereGeometry(0.25, 16, 12), new THREE.MeshBasicMaterial({ color: 0xff1020, transparent: true, opacity: 0, side: THREE.BackSide, depthTest: false, depthWrite: false })); m.renderOrder = 9999; m.userData.fx = true; scene.add(m); return m; })(); npcHurt.material.opacity = Math.min(0.6, 0.15 + d / 40); if (onWrist()) showWrist(); },
   // Down: the wave starts again in 5 s, and he is back where he came in.
