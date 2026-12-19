@@ -1008,6 +1008,58 @@ pub fn shader_text(dir: &std::path::Path, id: &str, i: usize) -> Option<String> 
 }
 
 /// A set as the store ships it: one zip of set.json and the media file it names. The same id replaces it.
+/// A dungeon kit (bnb-kit/1, the store's, #3910 9610): kit.json and its pieces' .glb files, one stored zip. Kept in
+/// kits/<id>/ by the names kit.json gives them; the page joins its pieces into a dungeon (dungeon.js).
+pub fn receive_kit(dir: &std::path::Path, data: &[u8]) -> Result<serde_json::Value, String> {
+    let files = stored_zip_max(data, 64)?;
+    let text = files.iter().find(|(n, b)| n == "kit.json" && b.len() <= 256 * 1024).ok_or("no kit.json in the zip")?.1;
+    let v: serde_json::Value = serde_json::from_slice(text).map_err(|e| format!("kit.json: {e}"))?;
+    if v["format"] != "bnb-kit/1" {
+        return Err("kit.json: format must be bnb-kit/1".into());
+    }
+    let id = v["id"].as_str().and_then(set_id).ok_or("kit.json: id must be lowercase letters, digits and -")?.to_string();
+    let pieces = v["pieces"].as_array().filter(|a| !a.is_empty() && a.len() <= 60).ok_or("kit.json: pieces must list 1 to 60 pieces")?;
+    let mut want = Vec::new();
+    for p in pieces {
+        let f = p["file"].as_str().unwrap_or_default();
+        if f.is_empty() || f.contains('/') || f.contains('\\') || !f.ends_with(".glb") {
+            return Err(format!("kit.json: piece {} needs a file name ending .glb", p["id"]));
+        }
+        let b = files.iter().find(|(n, _)| n == f).ok_or_else(|| format!("{f} is not in the zip"))?.1;
+        if !b.starts_with(b"glTF") {
+            return Err(format!("{f} is not a .glb"));
+        }
+        want.push((f.to_string(), b));
+    }
+    let folder = dir.join("kits").join(&id);
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    for (n, b) in &want {
+        std::fs::write(folder.join(n), b).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(folder.join("kit.json"), text).map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "ok": true, "kit": id, "pieces": want.len() }))
+}
+
+/// The kits here: each one's kit.json.
+pub fn kits(dir: &std::path::Path) -> Vec<serde_json::Value> {
+    let mut v: Vec<serde_json::Value> = std::fs::read_dir(dir.join("kits"))
+        .map(|r| r.filter_map(|e| e.ok()).filter_map(|e| std::fs::read(e.path().join("kit.json")).ok()).filter_map(|b| serde_json::from_slice(&b).ok()).collect())
+        .unwrap_or_default();
+    v.sort_by_key(|k: &serde_json::Value| k["id"].as_str().unwrap_or_default().to_string());
+    v
+}
+
+/// A kit piece's file, by the kit's id and the name kit.json gives it.
+pub fn kit_file(dir: &std::path::Path, id: &str, name: &str) -> Option<PathBuf> {
+    let id = set_id(id)?;
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.starts_with('.') || !name.ends_with(".glb") {
+        return None;
+    }
+    let p = dir.join("kits").join(id).join(name);
+    p.is_file().then_some(p)
+}
+
 pub fn receive_set(dir: &std::path::Path, body: &mut dyn Read) -> Result<serde_json::Value, String> {
     use sha2::{Digest, Sha256};
     let mut data = Vec::new();

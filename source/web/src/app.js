@@ -223,6 +223,7 @@ stageSet.renderer = renderer;  // a set's live surfaces draw into their pictures
 // Someone who asked their device for less motion sees a set's screens still.
 if (!RENDER) { const less = matchMedia('(prefers-reduced-motion: reduce)'); stageSet.still = less.matches; less.addEventListener?.('change', () => { stageSet.still = less.matches; }); }
 window.__stageSet = stageSet;  // for the tests
+stageSet.kitOf = (id) => (state?.kits || []).find((k) => k.id === id) || null;
 // Drag to walk the camera round the avatar, pinch or wheel to come closer, double-tap for the front
 // again. The avatar stays where it stands; the view is the owner's.
 const controls = RENDER ? null : new OrbitControls(camera, canvas);
@@ -2711,10 +2712,12 @@ function perfTick(ms) {
   vrNote('vr_frames', `${(perf.n / secs).toFixed(0)} fps over ${secs.toFixed(0)} s, longest ${perf.worst.toFixed(0)} ms, ${perf.slow} over 50 ms; enemies ${live}, room ${stageSet.doc?.id || stageSet.id || 'none'}${game.on ? ', game on' : ''}`);
   Object.assign(perf, { n: 0, worst: 0, slow: 0, at: now });
 }
+let lastFrameDt = 0;
 function animate() {
   const now = performance.now();
   perfTick(now - lastFrame);
   const dt = fixedDt || Math.min((now - lastFrame) / 1000, 0.1);
+  lastFrameDt = (now - lastFrame) / 1000;
   if (fps) { try { fps.step(dt); } catch (e) { if (!fps.fault) { fps.fault = true; report('fps', `first person step failed: ${e.message}`); } } }
   lastFrame = now;
   elapsed += dt;
@@ -2869,6 +2872,8 @@ function animate() {
     const hips = vrm?.humanoid?.getNormalizedBoneNode('hips')?.getWorldPosition(new THREE.Vector3());
     stageSet.bands = sound.bands;
     stageSet.update(renderer.xr.isPresenting ? renderer.xr.getCamera() : camera, hips, framing.top || 1.6, renderer.xr.isPresenting, dt);
+    // A dungeon's torches: the lights go to those nearest him (or the camera).
+    if (stageSet.dungeonStep && stageSet.world) { const c = (renderer.xr.isPresenting && headCam()) || camera; stageSet.dungeonStep(dt, stageSet.world.worldToLocal(new THREE.Vector3().setFromMatrixPosition(c.matrixWorld))); }
     if (controls && !renderer.xr.isPresenting && !ownerSeat) stageSet.clampControls(controls);  // a viewer seat is outside the set's camera arc
   }
   if (controls && !renderer.xr.isPresenting) controls.update();
@@ -3815,6 +3820,8 @@ const optics = new Optics({
   get hands() { return hands; },
   head: headCam,
   around: () => stageSet.group,
+  cast: (from, dir, far) => (stageSet.world && stageSet.doc?.kind !== 'equirect' ? stageSet.cast(from, dir, far) : null),
+  dt: () => lastFrameDt,
   targets: () => {
     const rod = (o, h, lift, name) => { const a = o.getWorldPosition(new THREE.Vector3()); a.y += lift; return { a, b: a.clone().setY(a.y + h), r: Math.max(0.22, h * 0.14), name }; };
     const out = npcs.live.filter((n) => !n.dead).map((n) => rod(n.holder, +n.def.height_m || 1.8, n.body?.position.y || 0, n.def.title || n.def.id));
@@ -5071,8 +5078,8 @@ function moveItem() {
 // The dungeon of this playthrough: its seed from the page's state (a new one each time it is put up).
 let dungeonMade = null;
 function dungeonSet() {
-  const seed = state?.dungeon_seed || 1;
-  if (dungeonMade?.seed !== seed) dungeonMade = dungeonDoc(seed);
+  const seed = state?.dungeon_seed || 1, kit = (state?.kits || []).find((k) => k.format === 'bnb-kit/1') || null;
+  if (dungeonMade?.seed !== seed || dungeonMade?.kit_id !== (kit?.id || null)) dungeonMade = dungeonDoc(seed, { kit });
   return dungeonMade;
 }
 // Its enemies, waiting in its rooms (a crawl, not waves): one at each of its spots, up to 14, of this run's three to
@@ -5081,22 +5088,28 @@ async function fillDungeon(doc) {
   if (doc?.kind !== 'dungeon' || !npcs) return;
   await npcs.ready?.();
   const all = [...npcs.defs.values()].filter((d) => d.kind !== 'target' && !d.flies);
-  const kinds = dungeonCast(doc.seed, all.filter((d) => !d.boss).map((d) => d.id));
+  // The kit's own enemies when it names them and they are here; else any on the page.
+  const named = doc.enemies ? all.filter((d) => doc.enemies.includes(d.id) && !d.boss) : [];
+  const kinds = dungeonCast(doc.seed, (named.length >= 2 ? named : all.filter((d) => !d.boss && !(doc.bosses || []).includes(d.id))).map((d) => d.id));
   if (!kinds.length) { report('dungeon', 'no enemies on this page to fill it'); return; }
   npcs.clear();
   const w = stageSet.world, r = (k) => ((doc.seed * 2654435761 + k * 40503) >>> 0) % 1000 / 1000;
-  const spots = doc.spawns.slice(0, 14);
+  // Spread through the dungeon, start to boss: every k-th spot by its depth, not the first 14 by the start.
+  const byDepth = [...doc.spawns].sort((a, b) => (a.depth ?? 0) - (b.depth ?? 0)), k0 = Math.max(1, byDepth.length / 14);
+  const spots = Array.from({ length: Math.min(14, byDepth.length) }, (_, i) => byDepth[Math.floor(i * k0 + r(i + 300) * (k0 - 1))]).filter(Boolean);
   let made = 0;
   for (const [k, s] of spots.entries()) {
     if (stageSet.doc !== doc) return;
     const id = kinds[Math.floor(r(k) * kinds.length)];
     try { const n = await npcs.spawn(id, new THREE.Vector3(...s.position), r(k + 99) * Math.PI * 2); if (n) { n.guard = 12; made++; } } catch (e) { report('dungeon', `${id}: ${e.message}`); }
   }
-  const bossDef = all.find((d) => d.boss && r(7) < 2) && all.filter((d) => d.boss)[Math.floor(r(8) * all.filter((d) => d.boss).length)];
+  // The boss: the kit's (over 3 m tall: only in the boss room, kept there), else a boss here.
+  const bossList = doc.bosses ? [...npcs.defs.values()].filter((d) => doc.bosses.includes(d.id)) : all.filter((d) => d.boss);
+  const bossDef = bossList.length ? bossList[Math.floor(r(8) * bossList.length)] : null;
   const bs = doc.boss_spawns?.[0];
   if (bs) {
     const id = bossDef?.id || kinds[0];
-    try { const n = await npcs.spawn(id, new THREE.Vector3(...bs.position), 0); if (n) { n.guard = 16; n.dungeonBoss = true; } } catch (e) { report('dungeon', `boss ${id}: ${e.message}`); }
+    try { const n = await npcs.spawn(id, new THREE.Vector3(...bs.position), 0); if (n) { n.guard = 16; n.dungeonBoss = true; if (doc.boss_room) n.leash = { cells: doc.boss_room }; } } catch (e) { report('dungeon', `boss ${id}: ${e.message}`); }
   }
   dungeonRun = { seed: doc.seed, kinds, made, boss: bossDef?.id || kinds[0], pieces: doc.pieces };
   report('dungeon', `seed ${doc.seed}: ${doc.pieces} pieces, ${made} enemies of ${kinds.join(', ')}, boss ${dungeonRun.boss}`);

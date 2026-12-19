@@ -12,7 +12,9 @@
 import * as THREE from 'three';
 
 const HALF = 33 * Math.PI / 180;   // the picture's half angle before his eyes
-const DIST = 1.5, PX = 1024, HUD = 768;
+// The picture 640 px a side (#4784 875, the owner: "it's very laggy with the AKM and the scope": 1024 px, drawn every
+// other frame, took his headset from 20 fps to 8-13).
+const DIST = 1.5, PX = 640, HUD = 768;
 const ON = 0.22, OFF = 0.3;        // the eye node from his head, metres: up at, down at
 const GUN_ON = 0.16, GUN_OFF = 0.24; // his eye from the line of a gun's sight: up at, down at
 const num = (v, d) => (Number.isFinite(+v) ? +v : d);
@@ -95,9 +97,14 @@ export class Optics {
   range(o, from, dir) {
     const ray = new THREE.Raycaster(from, dir, 0.3, o.range_m);
     const seen = (q) => { for (let p = q; p; p = p.parent) if (!p.visible || p.userData?.ui || p.userData?.sky || /^sky(box|dome)?(_|$)/i.test(p.name || '')) return false; return true; };
-    const root = this.h.around?.();
-    const hit = root ? ray.intersectObject(root, true).find((q) => seen(q.object) && !inside(q.object, o.node)) : null;
-    let best = hit ? { m: hit.distance, on: hit.object.name || hit.object.parent?.name || '' } : null;
+    // The room by its ray index (the set's cast: only the parts near the line), not every surface of it.
+    let best = null;
+    if (this.h.cast) { const c = this.h.cast(from, dir, o.range_m); if (c) best = { m: c.point.distanceTo(from), on: c.name || '' }; }
+    else {
+      const root = this.h.around?.();
+      const hit = root ? ray.intersectObject(root, true).find((q) => seen(q.object) && !inside(q.object, o.node)) : null;
+      best = hit ? { m: hit.distance, on: hit.object.name || hit.object.parent?.name || '' } : null;
+    }
     // Bodies (the agent, enemies) as an upright rod each, feet to crown: a cast at a skinned mesh poses every vertex.
     const near = new THREE.Vector3(), on = new THREE.Vector3();
     for (const t of this.h.targets?.() || []) {
@@ -179,14 +186,16 @@ export class Optics {
     // The range, ten times a second.
     const now = performance.now();
     if (now >= o.hudAt) {
-      o.hudAt = now + 100;
+      o.hudAt = now + 250;
       const r = this.range(o, from, dir);
       o.range = r ? r.m : null; o.on = r ? r.on : '';
       this.hint = o.gun ? 'STICK: ZOOM' : 'TRIGGER: ZOOM';
       this.drawHud(o, zoom, dir);
     }
     // The picture, every other frame (the scene drawn once more through a narrow lens: most of it is culled).
-    if (this.frame % 2 === 0 || !w.drawnOnce) {
+    // Every third frame when the headset is slow (under 30 fps), else every other.
+    this.slow = (this.slow ?? 0) * 0.9 + (this.h.dt?.() > 0.034 ? 0.1 : 0);
+    if (this.frame % (this.slow > 0.5 ? 3 : 2) === 0 || !w.drawnOnce) {
       w.drawnOnce = true;
       const r = this.h.renderer, xrOn = r.xr.enabled, was = r.getRenderTarget(), ui = this.h.uiShown?.() || [];
       const hid = ui.filter((q) => q.visible); for (const q of hid) q.visible = false;

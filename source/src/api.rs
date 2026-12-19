@@ -339,6 +339,7 @@ fn public_state(app: &App) -> Value {
     let sets = store::sets(&app.data);
     bgs.extend(sets.iter().filter_map(|s| s["id"].as_str().map(String::from)));
     v["sets"] = json!(sets);
+    v["kits"] = json!(store::kits(&app.data));
     v["backgrounds"] = json!(bgs);
     v["custom_backgrounds"] = json!(custom);
     v["moods"] = json!(store::MOODS);
@@ -1074,6 +1075,32 @@ fn handle(app: &App, req: tiny_http::Request) {
             match got {
                 Ok(n) => send(req, 200, json!({ "clips": n })),
                 Err(e) => err(req, 400, &e),
+            }
+        }
+        ("POST", "/agent/v1/kits") | ("POST", "/api/kits") => {
+            let mut req = req;
+            let mut data = Vec::new();
+            let _ = req.as_reader().take(store::MAX_SET + 1).read_to_end(&mut data);
+            if data.len() as u64 > store::MAX_SET {
+                return err(req, 400, "the kit is over 64 MB");
+            }
+            match store::receive_kit(&app.data, &data) {
+                Ok(v) => {
+                    log("kit added", v["kit"].as_str().unwrap_or_default());
+                    broadcast(app, json!({ "type": "state" }));
+                    send(req, 200, v)
+                }
+                Err(e) => err(req, 400, &e),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/kits/") => {
+            let (id, name) = p.trim_start_matches("/api/kits/").split_once('/').unwrap_or_default();
+            match store::kit_file(&app.data, id, name).and_then(|p| std::fs::File::open(p).ok()) {
+                Some(f) => {
+                    let r = with_security(tiny_http::Response::from_file(f)).with_header(h("Content-Type", "model/gltf-binary")).with_header(h("Cache-Control", versioned(&req)));
+                    let _ = req.respond(r);
+                }
+                None => err(req, 404, "no such kit piece"),
             }
         }
         ("POST", "/agent/v1/sets") | ("POST", "/api/sets") => {

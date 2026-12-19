@@ -270,6 +270,17 @@ export class Npcs {
     return null;
   }
 
+  // It sees him: nothing of the room between its eyes and his head (a wall between, in the next corridor, it does
+  // not). Looked again at most twice a second.
+  sees(n, head) {
+    if (n.seeAt != null && this.clock - n.seeAt < 0.5) return n.seeing;
+    n.seeAt = this.clock;
+    const eye = n.holder.localToWorld(new THREE.Vector3(0, num(n.def.height_m, 1.8) * 0.8, 0)), to = head.clone().sub(eye), d = to.length();
+    const hit = this.h.cast?.(eye, to.normalize(), d);
+    n.seeing = !hit || hit.distance > d - 0.4;
+    return n.seeing;
+  }
+
   // A boxed-in enemy comes in again at a spawn point (the way a new one comes): never left standing in the trees.
   reenter(n) {
     const head = this.h.owner?.(); if (!head) return;
@@ -335,7 +346,9 @@ export class Npcs {
       // Standing guard (a dungeon's, waiting in its room): idle until he comes within its distance, it is hit, or one
       // near it wakes; then it comes like any other.
       if (n.guard) {
-        const near = dist < n.guard && Math.abs(me.y - H.position.y) < 3, woke = this.live.some((o) => o !== n && !o.dead && !o.guard && o.wokeAt && o.holder.position.distanceTo(H.position) < 8);
+        const near = dist < n.guard && Math.abs(me.y - H.position.y) < 3 && this.sees(n, head);
+        // One near it woke just now (in the last 3 s, he within 25 m): not a chain through the whole dungeon.
+        const woke = dist < n.guard + 6 && this.live.some((o) => o !== n && !o.dead && !o.guard && o.wokeAt != null && this.clock - o.wokeAt < 3 && o.holder.position.distanceTo(H.position) < 8);
         if (near || n.hurtBy || woke) { n.guard = 0; n.wokeAt = this.clock; this.h.report('npc', `${n.def.id} wakes (${near ? 'he came near' : n.hurtBy ? 'hit' : 'one near it woke'})`); }
         else { n.state = 'idle'; this.play(n, 'idle'); continue; }
       }
@@ -445,6 +458,8 @@ export class Npcs {
         if (n.via?.length && n.stuck > 0.6) n.via = null;   // the way found does not go: another
       }
       const local = out.clone().applyMatrix3(new THREE.Matrix3().setFromMatrix4(inv));
+      // Kept to its room (a dungeon's boss, taller than its doors): a step out of its cells is not taken.
+      if (n.leash) { const nx = H.position.x + local.x, nz = H.position.z + local.z; if (!n.leash.cells.some(([cx, cz]) => Math.abs(nx - cx) <= 3 && Math.abs(nz - cz) <= 3)) { local.set(0, 0, 0); n.leashed = (n.leashed || 0) + 1; } }
       H.position.add(local);
     }
     // One search a frame, in turn.

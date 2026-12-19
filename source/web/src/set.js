@@ -209,7 +209,7 @@ export function audioGain(audio, bands) {
   return g;
 }
 
-import { build as buildDungeon, layout as dungeonLayout } from './dungeon.js';
+import { build as buildDungeon, buildKit, kitPieces, layout as dungeonLayout } from './dungeon.js';
 
 export class StageSet {
   constructor(scene, pageLights, maxTexture) {
@@ -223,8 +223,13 @@ export class StageSet {
     const url = `/api/sets/${encodeURIComponent(doc.id)}/file?v=${doc.sha256.slice(0, 12)}`;
     const mark = mainMark(doc), group = new THREE.Group(), world = new THREE.Group(), hide = [], loops = [], shaders = [], shaderNotes = [], turnNodes = [];
     if (doc.kind === 'dungeon') {
-      // Made here from its seed (dungeon.js): the same seed, the same dungeon.
-      world.add(buildDungeon(dungeonLayout(doc.seed)));
+      // Made here from its seed (dungeon.js): the same seed, the same dungeon; of the kit's own pieces when it is here.
+      const kit = doc.kit_id && this.kitOf?.(doc.kit_id), pieces = kitPieces(kit);
+      if (pieces) {
+        const loader = new GLTFLoader();
+        const made = await buildKit(dungeonLayout(doc.seed, { pieces }), kit, (file) => loader.loadAsync(`/api/kits/${encodeURIComponent(kit.id)}/${encodeURIComponent(file)}`).then((x) => x.scene));
+        world.add(made.group); this.dungeonStep = made.step;
+      } else { world.add(buildDungeon(dungeonLayout(doc.seed))); this.dungeonStep = null; }
     } else if (doc.kind === 'equirect') {
       const tex = await new THREE.TextureLoader().loadAsync(url);
       tex.colorSpace = THREE.SRGBColorSpace;
