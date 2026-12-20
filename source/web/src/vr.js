@@ -448,7 +448,7 @@ export class VR {
   // Is this hand on the menu: its ray on the menu or the handle anywhere (not only on a button), or the hand
   // itself within 15 cm of either (#4784 328: the grip took the menu only when the ray sat on a button).
   onPanel(con, i) {
-    if (this.panelHidden) return false;
+    if (this.panelOff) return false;
     const m = new THREE.Matrix4().extractRotation(con.matrixWorld);
     this.raycaster.ray.origin.setFromMatrixPosition(con.matrixWorld);
     this.raycaster.ray.direction.set(0, 0, -1).applyMatrix4(m);
@@ -514,7 +514,7 @@ export class VR {
       const own = hand && side ? hand === side : this.wristAnchor.getWorldPosition(new THREE.Vector3()).distanceTo(this.raycaster.ray.origin) < 0.2;
       if (!own) return this.watchButton;
     }
-    if (this.panelHidden) return null;
+    if (this.panelOff) return null;
     if (this.raycaster.intersectObject(this.panelPinBtn, false).length) return this.panelPinKey;
     const h = this.raycaster.intersectObject(this.panel)[0];
     if (!h?.uv) return null;
@@ -642,9 +642,12 @@ export class VR {
     }
   }
 
+  // Hidden by him (Hide panel), or on the screen in first person with Tab's menu shut (the owner, 2026-12-19: "its
+  // hard to operate the floating ui": the panel floated before him in FPS; Tab brings it with the watch's menu).
+  get panelOff() { return this.panelHidden || !!this.noWatchRay?.(); }
   draw() {
-    this.panel.visible = !this.panelHidden;
-    if (this.panelHidden) return;
+    this.panel.visible = !this.panelOff;
+    if (this.panelOff) return;
     const all = this.actions();
     // Buttons with a picture (a photo, a video's frame) are tiles in a grid at the top, 3 to a row (#4784 216: names
     // told him nothing); the rest are the usual buttons below.

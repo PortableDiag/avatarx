@@ -157,6 +157,12 @@ body.render #app, body.render #gate { display: none !important; }
 #fps-hud .fps-stamina i { display: block; height: 100%; background: #7ee787; }
 #fps-hud .fps-stamina.full { opacity: 0; }
 #fps-hud .fps-stamina.low i { background: #f85149; }
+#fps-hud .fps-ammo { position: absolute; right: 18px; bottom: 60px; padding: 6px 12px; border-radius: 8px; background: rgba(0,0,0,.5); color: #fff; font: 13px system-ui, sans-serif; text-align: right; }
+#fps-hud .fps-ammo b { display: block; font-size: 30px; line-height: 1.1; font-variant-numeric: tabular-nums; }
+#fps-hud .fps-ammo b small { font-size: 16px; opacity: .75; }
+#fps-hud .fps-ammo span { opacity: .75; text-transform: capitalize; }
+#fps-hud .fps-ammo.low b { color: #f87171; }
+#fps-hud .fps-ammo.busy b { color: #fbbf24; font-size: 20px; }
 #fps-hud .fps-bar { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); display: flex; gap: 6px; font: 12px system-ui, sans-serif; color: #fff; }
 #fps-hud .fps-bar span { padding: 5px 8px; border-radius: 6px; background: rgba(0,0,0,.5); white-space: nowrap; max-width: 130px; overflow: hidden; text-overflow: ellipsis; }
 #fps-hud .fps-bar span.on { background: rgba(56,139,253,.75); }

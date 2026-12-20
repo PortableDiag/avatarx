@@ -136,13 +136,30 @@ export class Npcs {
   shot(from, dir, far, weapon, scale = 1, falloff = null) {
     const ray = new THREE.Ray(from, dir.clone().normalize()), c = new THREE.Vector3(), out = new THREE.Vector3();
     let best = null;
+    const cs = [], onRay = new THREE.Vector3();
     for (const n of this.live) {
       if (n.dead) continue;
+      const sc = n.holder.getWorldScale(out).x;
+      cs.length = 0;
       for (const b of n.hit) {
         b.o.getWorldPosition(c); if (b.up) c.y += b.up;
-        const r = b.r * n.holder.getWorldScale(out).x;
+        cs.push({ b, c: c.clone(), r: b.r * sc });
+        const r = b.r * sc;
         if (ray.distanceSqToPoint(c) > r * r) continue;
         const d = ray.origin.distanceTo(c);
+        if (d <= far && (!best || d < best.d)) best = { n, b, d };
+      }
+      // Between two of its hitboxes, the body that joins them (a belly between chest and hips): a sphere each left a
+      // gap there, and a shot into a zombie's stomach at arm's length went through it.
+      if (best?.n === n) continue;
+      for (let i = 0; i < cs.length; i++) for (let j = i + 1; j < cs.length; j++) {
+        const A = cs[i], B = cs[j], gap = A.c.distanceTo(B.c);
+        if (gap < 1e-3 || gap > 0.9 * sc + A.r + B.r) continue;
+        const r = Math.min(A.r, B.r), at = new THREE.Vector3();
+        if (ray.distanceSqToSegment(A.c, B.c, onRay, at) > r * r) continue;
+        const d = ray.origin.distanceTo(onRay);
+        // Scored as the lesser of the two (a hit between head and chest is not a head shot).
+        const b = A.b.mult <= B.b.mult ? A.b : B.b;
         if (d <= far && (!best || d < best.d)) best = { n, b, d };
       }
     }

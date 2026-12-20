@@ -56,6 +56,18 @@ export function modOptic(root, item) {
   return null;
 }
 
+// A reflex sight on the gun (an optic at zoom 1, a red dot): {eye, lens}, else null. Looked through as it is: the eye
+// on its line, no magnified picture.
+export function modReflex(root, item) {
+  for (const a of modsOf(item)) {
+    const o = a.effects.optic;
+    if (!o || num(o.zoom, 1) >= 1.5) continue;
+    const part = partNode(root, a), eye = inPart(part, o.eye_node || 'eye');
+    if (eye) return { eye, lens: inPart(part, o.lens_node || 'lens') || eye, def: a.def };
+  }
+  return null;
+}
+
 // The lights and lasers of the guns in hands, each frame.
 export class Mods {
   // h: { wfx, room() -> what a laser meets, picks() -> the page's part picks, scene }

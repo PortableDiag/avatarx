@@ -35,7 +35,7 @@ import { Hands } from './hands.js';
 import { Bowling } from './bowling.js';
 import { Grenades } from './grenade.js';
 import { Optics } from './optics.js';
-import { Mods, modsOf, modOn, modKey, modLabel, modOptic } from './mods.js';
+import { Mods, modsOf, modOn, modKey, modLabel, modOptic, modReflex } from './mods.js';
 import { Vehicle, CLASSES as VEHICLES, MODES as VEHICLE_MODES } from './vehicle.js';
 import { Patches } from './patch.js';
 import { Fx, muzzleOf, emitterOf, aimOf } from './fx.js';
@@ -2872,6 +2872,8 @@ function animate() {
   game.update(dt);
   itemSounds.step(dt, heldBlades());
   ownerMelee(dt);
+  fpsZero();
+  ownerAmmo(dt);
   laserWatch(dt);
   agentAimWatch();
   shooter.update();
@@ -3950,6 +3952,9 @@ const optics = new Optics({
     // An installed scope (#3910 9566: mod-scope-4x on the AKM): its eye is the sight, at its own zoom, on any gun.
     const mo = muzzle && modOptic(wd.root, wd.item);
     if (mo) return { eye: mo.eye, from: () => muzzle.getWorldPosition(new THREE.Vector3()), dir: () => aimOf(muzzle, wd.root).normalize(), zoom: [mo.zoom], range_m: Math.max(reach, 100), mod: mo.def };
+    // A red dot on it (a reflex sight, the owner: "aiming will also depend on which mods the gun has"): looked through
+    // as it is, not the long gun's magnified sight.
+    if (modReflex(wd.root, wd.item)) return null;
     if (!sight || !muzzle || reach < 300) return null;
     return { eye: sight, from: () => muzzle.getWorldPosition(new THREE.Vector3()), dir: () => aimOf(muzzle, wd.root).normalize(), zoom: reach >= 1000 ? [4, 8, 16] : [2, 4], range_m: reach };
   },
@@ -7192,6 +7197,114 @@ function fpsLight(on) {
   fpsSpot.position.copy(at).addScaledVector(dir, 0.1); fpsSpot.target.position.copy(at).addScaledVector(dir, 5); fpsSpot.intensity = 30;
   torch.pos.value.copy(at); torch.dir.value.copy(dir); torch.lit = true; torch.seen = performance.now();
 }
+// On the screen in first person his rounds go where the cross is (as a gun zeroed to its sights): from the hip the
+// hand only points near it, and a sight line over the barrel is a few degrees from the bore (2.5 on the shotgun).
+let fpsAimWorld = null, fpsAimAt = 0;
+function fpsZero() {
+  if (!fps || fps.menu || !fpsAimWorld || performance.now() - fpsAimAt > 500) return;
+  const x = hands.held.get(fpsGrip());
+  if (x && wfx.of?.(x.node)) wfx.aimAt(x.node, fpsAimWorld);
+}
+// His gun's rounds, as a counter: in first person on the screen, the corner's (fps.js); in VR a small one on the gun
+// (the owner, 2026-12-19: "for VR and FPS i need an ammo counter"). And its reload to be seen: a magazine that is
+// its own part (the MAC-10's, the Barrett's) drops out and goes back in.
+let ammoTag = null;
+function heldGunAmmo() {
+  for (const [g, x] of hands?.held || []) {
+    const a = wfx.of?.(x.node) && wfx.ammo?.(x.node);
+    if (a) return { ...a, node: x.node, grip: g, name: x.prop };
+  }
+  return null;
+}
+window.__ammo = () => { const a = heldGunAmmo(); return a && { rounds: a.rounds, cap: a.cap, mode: a.mode, reloading: a.reloading, p: a.p, name: a.name, tag: !!ammoTag?.visible, tagText: ammoTag?.userData.text || null }; };
+function ammoText(a) { return a.reloading && !a.tube ? 'RELOAD' : `${a.rounds}/${a.cap}`; }
+function ownerAmmo() {
+  const a = vr ? heldGunAmmo() : null;
+  // The magazine out and back in, by the reload's own time.
+  for (const x of hands?.held?.values?.() || []) {
+    const m = wfx.of?.(x.node) && x.node.getObjectByName('magazine_body');
+    if (!m) continue;
+    const st = wfx.ammo(x.node);
+    if (!m.userData.home) m.userData.home = m.position.clone();
+    const p = st?.p;
+    if (p == null) { m.position.copy(m.userData.home); m.visible = true; continue; }
+    const out = p < 0.3 ? p / 0.3 : p < 0.65 ? 1 : p < 0.95 ? 1 - (p - 0.65) / 0.3 : 0;
+    m.position.copy(m.userData.home).y -= 0.2 * out * out;
+    m.visible = !(p >= 0.3 && p < 0.65);
+  }
+  if (!a || !renderer.xr.isPresenting || fps) { if (ammoTag) ammoTag.visible = false; return; }
+  if (!ammoTag) {
+    const c = document.createElement('canvas'); c.width = 256; c.height = 96;
+    const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+    ammoTag = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true }));
+    ammoTag.renderOrder = 10; ammoTag.userData.fx = true; ammoTag.userData.ctx = c.getContext('2d'); ammoTag.userData.tex = tex;
+    scene.add(ammoTag);
+  }
+  const text = ammoText(a);
+  if (ammoTag.userData.text !== text) {
+    const ctx = ammoTag.userData.ctx, low = !a.reloading && a.rounds <= Math.max(1, Math.ceil(a.cap * 0.2));
+    ctx.clearRect(0, 0, 256, 96);
+    ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.beginPath(); ctx.roundRect(4, 4, 248, 88, 18); ctx.fill();
+    ctx.fillStyle = a.reloading ? '#fbbf24' : low ? '#f87171' : '#e5e7eb'; ctx.font = 'bold 56px system-ui, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(text, 128, 50);
+    ammoTag.userData.tex.needsUpdate = true; ammoTag.userData.text = text;
+  }
+  // Beside the gun, above its grip on the side toward his eyes: a glance down the gun reads it.
+  const sc = new THREE.Vector3().setFromMatrixScale(vr.rig.matrixWorld).x || 1;
+  const s = a.node.getObjectByName('sight') || a.node, at = s.getWorldPosition(new THREE.Vector3());
+  // On the side of the gun toward his face (the gun's own left or right as he holds it), a little above its top; held
+  // up to aim (his eye behind it), its left.
+  const up = new THREE.Vector3(0, 1, 0).transformDirection(a.node.matrixWorld), fwd = new THREE.Vector3(0, 0, 1).transformDirection(a.node.matrixWorld);
+  const c = headCam(), eye = c ? new THREE.Vector3().setFromMatrixPosition(c.matrixWorld) : at.clone();
+  const side = eye.clone().sub(at); side.addScaledVector(fwd, -side.dot(fwd)).addScaledVector(up, -side.dot(up));
+  if (side.length() < 0.03 * sc) side.set(-1, 0, 0).transformDirection(a.node.matrixWorld); else side.normalize();
+  ammoTag.position.copy(at).addScaledVector(up, 0.025 * sc).addScaledVector(side, 0.045 * sc);
+  ammoTag.scale.set(0.075 * sc, 0.028 * sc, 1);
+  ammoTag.visible = true;
+}
+// A gun's iron sight line in its own frame (the owner, 2026-12-19: "it doesnt line them up in front of the cam so i
+// can use them to aim"): its sight node is a point on the gun's top, not the line one looks along (the MAC-10's is
+// on the back of its receiver, and the eye put there saw the back plate). The line: over the top of what stands on
+// the gun's middle line by its sight node (the rear sight) and the top of what stands on it toward the muzzle (the
+// front sight). Kept on the gun; null without the two nodes or a model to read.
+function ironLine(node) {
+  if (node.userData.ironLine !== undefined) return node.userData.ironLine;
+  let line = null;
+  const s = node.getObjectByName('rear_sight') || node.getObjectByName('sight'), m = node.getObjectByName('muzzle');
+  if (s && m) {
+    node.updateMatrixWorld(true);
+    const inv = new THREE.Matrix4().copy(node.matrixWorld).invert();
+    const sp = s.getWorldPosition(new THREE.Vector3()).applyMatrix4(inv), mp = m.getWorldPosition(new THREE.Vector3()).applyMatrix4(inv);
+    if (mp.z - sp.z > 0.03) {
+      // The gun's top along its middle line, from its rear sight to its muzzle (what is fitted on it, a suppressor,
+      // included: aiming goes by the mods on it).
+      const pts = [], v = new THREE.Vector3(), k = new THREE.Matrix4(), seen = (o) => { for (let x = o; x && x !== node; x = x.parent) if (!x.visible) return false; return true; };
+      node.traverse((o) => {
+        const pos = o.isMesh && seen(o) && o.geometry?.attributes?.position;
+        if (!pos || o.isSkinnedMesh) return;
+        k.multiplyMatrices(inv, o.matrixWorld);
+        const step = Math.max(1, Math.floor(pos.count / 150000));
+        for (let i = 0; i < pos.count; i += step) {
+          v.fromBufferAttribute(pos, i).applyMatrix4(k);
+          if (Math.abs(v.x - sp.x) <= 0.008 && v.z > sp.z - 0.04 && v.z < mp.z + 0.01) pts.push(v.y, v.z);
+        }
+      });
+      // The rear sight's top; then the line from it over everything ahead (touching the highest-standing thing: the
+      // front sight, or a fitted part that would stand in the way), so nothing of the gun is before his eye.
+      let ry = -Infinity, rz = sp.z;
+      for (let i = 0; i < pts.length; i += 2) if (Math.abs(pts[i + 1] - sp.z) < 0.04 && pts[i] > ry) { ry = pts[i]; rz = pts[i + 1]; }
+      let slope = -Infinity, fz = mp.z;
+      for (let i = 0; i < pts.length; i += 2) { const dz = pts[i + 1] - rz; if (dz > 0.03) { const t = (pts[i] - ry) / dz; if (t > slope) { slope = t; fz = pts[i + 1]; } } }
+      // Sights that look along the gun: within 10 degrees of its length (a tall rear sight over a low front, as a
+      // MAC-10's, slopes it a few: the rounds are zeroed to it, fpsZero).
+      if (Number.isFinite(ry) && Number.isFinite(slope) && Math.abs(Math.atan(slope)) < 0.18) {
+        line = { rear: new THREE.Vector3(sp.x, ry + 0.002, rz), front: new THREE.Vector3(sp.x, ry + 0.002 + slope * (fz - rz), fz) };
+      }
+    }
+  }
+  node.userData.ironLine = line;
+  return line;
+}
 // The barrel's way in the world (a scope looks down it): the gun's own, else its +Z.
 function fpsBarrel() {
   const x = vr && hands.held.get(fpsGrip());
@@ -7200,6 +7313,9 @@ function fpsBarrel() {
   // A rangefinder (a lens, not a gun): the way it looks, +Z of its eye; held so always (the owner: "the range
   // finders need to be tilted back 90 degrees in fps mode": a held pose made for a real controller's grip).
   if (o && !o.gun) { o.eye.updateWorldMatrix(true, false); return Object.assign(new THREE.Vector3(0, 0, 1).transformDirection(o.eye.matrixWorld), { always: true }); }
+  // Iron sights: the sight line, rear to front, is what goes along his look (a red dot: the bore, zeroed to the cross).
+  const wd = wfx.of?.(x.node), il = !o && wd && !modReflex(wd.root, wd.item) && ironLine(x.node);
+  if (il) return il.front.clone().applyMatrix4(x.node.matrixWorld).sub(il.rear.clone().applyMatrix4(x.node.matrixWorld)).normalize();
   const g = o?.gun;
   const d = g?.dir?.() || (wfx.of?.(x.node) ? new THREE.Vector3(0, 0, 1).transformDirection(x.node.matrixWorld) : null);
   return d ? d.clone().normalize() : null;
@@ -7210,6 +7326,11 @@ function fpsSight() {
   const o = optics.of(x);
   if (o?.eye) return { at: o.eye.getWorldPosition(new THREE.Vector3()), gun: !!o.gun };
   if (x.node.userData.item === 'melee' || !wfx.of?.(x.node)) return null;
+  // What he aims by, by the gun's mods: a scope (above), a red dot, else its iron sights.
+  const wd = wfx.of(x.node), rd = modReflex(wd.root, wd.item);
+  if (rd) return { at: rd.eye.getWorldPosition(new THREE.Vector3()), gun: true, iron: true, reflex: rd.def || true };
+  const il = ironLine(x.node);
+  if (il) return { at: il.rear.clone().applyMatrix4(x.node.matrixWorld), gun: true, iron: true };
   const s = x.node.getObjectByName('rear_sight') || x.node.getObjectByName('sight');
   return s ? { at: s.getWorldPosition(new THREE.Vector3()), gun: true, iron: true } : null;
 }
@@ -7220,7 +7341,13 @@ window.__fpsSightCheck = () => {
   const inv = new THREE.Matrix4().copy(c.matrixWorld).invert(), l = s.at.clone().applyMatrix4(inv);
   const look = new THREE.Vector3(0, 0, -1).transformDirection(c.matrixWorld);
   const gunDir = fpsBarrel() || new THREE.Vector3(0, 0, 1).transformDirection(x.node.matrixWorld);
-  return { off: +Math.hypot(l.x, l.y).toFixed(4), ahead: +(-l.z).toFixed(3), deg: +THREE.MathUtils.radToDeg(gunDir.angleTo(look)).toFixed(2), iron: !!s.iron };
+  // Anything of the gun on his line of sight within 3 m (its own body before his eye blocks the view).
+  const eye = new THREE.Vector3().setFromMatrixPosition(c.matrixWorld), rc = new THREE.Raycaster(eye, look, 0, 3);
+  const hits = rc.intersectObject(x.node, true).filter((h) => h.object.isMesh);
+  const il = ironLine(x.node);
+  const bore = new THREE.Vector3(0, 0, 1).transformDirection(x.node.matrixWorld);
+  return { off: +Math.hypot(l.x, l.y).toFixed(4), ahead: +(-l.z).toFixed(3), deg: +THREE.MathUtils.radToDeg(gunDir.angleTo(look)).toFixed(2), iron: !!s.iron,
+    line: !!il, blocked: hits.length ? +hits[0].distance.toFixed(3) : null, bore_deg: +THREE.MathUtils.radToDeg(bore.angleTo(look)).toFixed(2) };
 };
 // For the tests: the scope's picture against his look before he raised it (deg between the two; 0: dead on).
 window.__fpsScopeCheck = (look) => {
@@ -7244,7 +7371,7 @@ if (fpsDevice) {
     // 2026-12-19: "right click for aim should work on iron sights in fps and line up so it can be used to aim").
     sight: () => fpsSight(),
     barrel: () => fpsBarrel(),
-    toggleWatch: (on) => { if (on) openWatchMenu(); else watchMenuTo(null); },
+    toggleWatch: (on) => { if (on) { if (vr) vr.panelForce = true; openWatchMenu(); } else watchMenuTo(null); },
     note: (k, t) => vrNote(k, t),
     leave: () => setFps(false),
     // How far the eye's line goes to what it meets (the room or an enemy), in the headset's metres.
@@ -7254,6 +7381,9 @@ if (fpsDevice) {
       fpsRay.set(o, new THREE.Vector3(-e[8], -e[9], -e[10]).normalize()); fpsRay.far = 400 * sc;
       const targets = [stageSet.world, ...npcs.live.filter((n) => !n.dead).map((n) => n.holder)].filter(Boolean);
       const hit = fpsRay.intersectObjects(targets, true).find((h) => { for (let x = h.object; x; x = x.parent) if (!x.visible || x.userData?.ui || x.userData?.fx) return false; return true; });
+      // Where the cross is on, for his rounds (zeroed to it, from the hip and down the sights: fpsZero).
+      fpsAimWorld = hit ? hit.point.clone() : o.clone().addScaledVector(fpsRay.ray.direction, 400 * sc);
+      fpsAimAt = performance.now();
       return hit ? hit.distance / sc : 25;
     },
     hasBody: () => !!(ownerBody.vrm || ownerBody.id || localStorage.getItem('avatarx.ownerBody')),
@@ -7266,6 +7396,7 @@ if (fpsDevice) {
     release: () => { const g = fpsGrip(); if (hands.held.get(g)) hands.release(g); },
     eat: () => fpsEat(),
     light: (on) => fpsLight(on),
+    ammo: () => { const x = vr && hands.held.get(fpsGrip()), a = x && wfx.of?.(x.node) && wfx.ammo(x.node); return a || null; },
     rays: (on) => { vr?.controllers?.forEach((c, i) => { if (c.userData.ray) c.userData.ray.visible = on && i === 1; }); },
   });
   window.__fps = () => fps.snapshot();

@@ -258,6 +258,7 @@ export class WeaponFx {
     const fuel = wd.w.fuel;
     // In a game the store's reload time and magazine rule (a shot sooner would not count).
     s.reloading = this.h.reloadTime?.(wd) ?? (fuel ? num(fuel.reload_s, 4) : wd.w.projectile?.kind === 'rocket' ? 2.6 : 1.8);
+    s.reloadTotal = s.reloading;
     // A tube (#3910 9355): a shell at a time, each with its insert sound and its round, until it is full; from empty
     // the first goes in the chamber and the action closes on it. Not in a game: there the store's reload time rules.
     if (tubeOf(wd) && !fuel && this.h.reloadTime?.(wd) == null) {
@@ -661,6 +662,17 @@ export class WeaponFx {
 
   // Seen by the reload and spin ticks from the moment it is held (a reload can start with the trigger up).
   hold(obj) { (this.watched ||= new Set()).add(obj); }
+
+  // What the counter shows: rounds in it, its capacity, the mode, and how far a reload has gone (0 to 1, else null;
+  // a tube's reload goes a shell at a time, its rounds counting up).
+  ammo(obj) {
+    const wd = this.of(obj);
+    if (!wd) return null;
+    const s = this.st(obj, wd), fuel = wd.w.fuel;
+    const cap = fuel ? num(fuel.capacity_units, 100) : (this.h.magazine?.(wd) ?? capOf(wd));
+    const p = s.reloading > 0 && !s.tube && s.reloadTotal > 0 ? 1 - s.reloading / s.reloadTotal : null;
+    return { rounds: Math.max(0, Math.floor(s.rounds)), cap, mode: s.mode || null, reloading: s.reloading > 0, p, tube: !!s.tube, fuel: !!fuel };
+  }
 
   modeOf(obj) {
     const wd = this.of(obj);

@@ -94,6 +94,7 @@ export class Fps {
 <button type="button" id="fps-keyset">Keys</button>
 <button type="button" id="fps-leave">Leave FPS</button></div>
 <div class="fps-stamina"><i></i></div>
+<div class="fps-ammo" hidden><b></b><span></span></div>
 <div class="fps-bar"></div>
 <div class="fps-toast" hidden></div>
 <div class="fps-keypage" hidden></div>`;
@@ -304,6 +305,23 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
     if (!away) this.drawn = null;
   }
 
+  // The rounds in the gun in hand, bottom right: rounds / what it holds, its mode; RELOADING while it reloads.
+  drawAmmo() {
+    const a = this.h.ammo?.(), el = this.el.querySelector('.fps-ammo');
+    this.ammoNow = a;
+    if (!a) { el.hidden = true; return; }
+    const low = !a.reloading && a.rounds <= Math.max(1, Math.ceil(a.cap * 0.2));
+    const big = a.reloading && !a.tube ? 'RELOADING' : `${a.rounds}<small> / ${a.cap}</small>`;
+    const mode = a.rounds === 0 && !a.reloading ? `${keyName(this.map.reload)} to reload` : a.mode || '';
+    const stamp = `${big}|${mode}|${low}`;
+    if (stamp !== this.ammoStamp) {
+      this.ammoStamp = stamp;
+      el.querySelector('b').innerHTML = big; el.querySelector('span').textContent = mode;
+      el.classList.toggle('low', low); el.classList.toggle('busy', a.reloading);
+    }
+    el.hidden = false;
+  }
+
   // The hotbar along the bottom: each number with something on it, the one in hand named and lit.
   drawBar() {
     const list = this.h.hotbar?.() || [], bar = this.el.querySelector('.fps-bar');
@@ -412,6 +430,11 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
         }
       }
     }
+    // A reload (the owner: "it would be nice if the reload animation worked for the user"): the gun comes down and in,
+    // tipped on its side toward him, while the magazine goes out and in, and back up as it ends.
+    const rl = this.ammoNow?.p;
+    this.reloadW = rl != null ? Math.sin(Math.PI * Math.min(1, rl * 1.15)) : Math.max(0, (this.reloadW || 0) - dt * 6);
+    if (this.reloadW > 0.001) off.lerp(new THREE.Vector3(0.1, -0.24, -0.33), this.reloadW);
     // A swing: up and out to the right, then down and across to the left through where he looks, then back.
     let swingDir = null;
     if (this.swingT >= 0) {
@@ -447,6 +470,7 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
       this.barrelFix = (this.barrelFix || new THREE.Quaternion()).slerp(fix, Math.min(1, dt * 10));
     } else if (this.barrelFor !== this.drawn?.id) { this.barrelFix = null; this.barrelFor = this.drawn?.id; }
     if (this.barrelFix && (always || this.ads > 0.01)) rq.multiply(new THREE.Quaternion().slerp(this.barrelFix, always ? 1 : this.ads));
+    if (this.reloadW > 0.001) rq.multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(0.35 * this.reloadW, 0.25 * this.reloadW, 0.9 * this.reloadW)));
     d.controllers.right.position.set(rp.x, rp.y, rp.z);
     d.controllers.right.quaternion.set(rq.x, rq.y, rq.z, rq.w);
     // The left hand: down out of sight, or the watch raised before the face, its face turned up to him.
@@ -458,6 +482,7 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
     this.el.querySelector('.fps-cross').hidden = this.menu || this.ads > 0.5;
     if (this.light) this.h.light?.(true);
     this.drawBar();
+    this.drawAmmo();
     // The hands' laser lines: the cross is the aim; the pointing hand's line shows only with the watch up.
     this.h.rays?.(this.menu);
     // The emulator's view is laid over the whole page when it starts: the help and the cross go back on top of it.
