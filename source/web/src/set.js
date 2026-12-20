@@ -668,7 +668,10 @@ export class StageSet {
    *  storey you walk onto (#4784 508: a stair could not be climbed). */
   // body: { half, heights } for something wider or lower than a person (an enemy: #4784 767, "the NPCs are able to
   // clip through pretty much everything": a 1.2 m spider was tested as a 0.4 m person at chest height).
-  walk(at, step, feet = 0, plan = false, body = null) {   // plan: a question, not a step (nav.js): no sliding, and the true height there
+  // fall: his own walk (not an enemy's, not the agent's): over a ledge with ground or water somewhere under it he steps
+  // off it and falls (the owner, 2026-12-20: "make sure you can walk off the edge in Big Rock Lake"); this.steppedOff
+  // says he did.
+  walk(at, step, feet = 0, plan = false, body = null, fall = false) {   // plan: a question, not a step (nav.js): no sliding, and the true height there
     const half = body?.half ?? 0.2, heights = body?.heights ?? [1.35, 0.9];
     if (!this.group || step.lengthSq() < 1e-10) return step;
     const out = step.clone();
@@ -714,6 +717,14 @@ export class StageSet {
       // Under the step itself too (the probe looks a little ahead): the height to stand at now.
       const here = floorHit(new THREE.Raycaster(at.clone().add(v).setY(feet + 0.45), new THREE.Vector3(0, -1, 0), 0, 1.05).intersectObjects(shown, false));
       ground = here ? here.point.y : g ? g.point.y : null;
+      if (!g && fall && !plan) {
+        // Off the edge: anything under it to land on (a floor, rocks, a lake's top), 400 m at most.
+        const deep = new THREE.Raycaster(at.clone().add(v).addScaledVector(v.clone().normalize(), 0.25).setY(feet - 0.5), new THREE.Vector3(0, -1, 0), 0, 400);
+        // (the room's surfaces that far down: the walk's own list is only those within a step of him)
+        const under = this.solid.filter((o) => { if (o.isSkinnedMesh) return false; if (!o.userData.collider) for (let q = o; q; q = q.parent) if (!q.visible || q.userData?.npc) return false; return true; });
+        const any = deep.intersectObjects(under, false).find((q) => !this.leafy(q));
+        if (any) { ground = here ? here.point.y : null; this.steppedOff = { below: any.point.y, at: performance.now() }; return true; }
+      }
       if (!g) this.barred = null;
       return !!g;
     };

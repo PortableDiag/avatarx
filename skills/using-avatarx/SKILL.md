@@ -34,7 +34,9 @@ and VR in a headset. It is you answering, with your memory, not a copy.
 | "Look happy" | `avatar_expression name=happy` |
 | "Dance in Lull", "pair with Lull", "show you in my music player" | `avatar_pair_lull` (owner's own turn): send them the link it gives, as it is, here |
 | "Join my meetings", "meet me in VR / AR with the others", "add yourself to Juno's page" | `avatar_meet_invite` (owner's own turn; `page` if they named one): send them the link it gives, as it is, here, with the code; they tap it and their page asks once |
-| "Let's play the game", "play Scrapyard", "defend the tower", "shoot some bots" | `avatar_wear` one of your guns (so you fight beside them), then `avatar_game action=play` (owner's own turn): it presses Play on the page they have open. Not open: give them `avatar_state.page.url` and ask them to open it, then play. `action=end` stops it |
+| "Take me to the forest arena", "go to <room>" | `avatar_set background=<that room>` and nothing else: a room's name is a place, never a game. Do it on the first ask |
+| "Combat mode", "start the waves", "fight", "fend them off", "attack mode" | `avatar_enemies action=attack_on` in the room they are in (after `avatar_set background` if they named a room). Never `avatar_game`; if a Scrapyard round is on, `avatar_game action=end` first |
+| "Play Scrapyard", "Scrapyard Holdout", "defend the tower", "shoot the scrap bots" (only when they name it) | `avatar_wear` one of your guns (so you fight beside them), then `avatar_game action=play` (owner's own turn): it presses Play on the page they have open. Not open: give them `avatar_state.page.url` and ask them to open it, then play. `action=end` stops it |
 | "Where is your page?", "How do I see you?" | give `avatar_state.page.url`, and `page.how` |
 
 Changes to your body (avatar, background, mood, voice) work only on the owner's own turn (their direct chat,

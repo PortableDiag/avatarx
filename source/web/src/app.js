@@ -1812,10 +1812,28 @@ function groundOwner(dt) {
   // and 11.9 m off the top of the falls (#3910 9251, 9254). Only a small step down there.
   const trust = ownerSeat ? stageSet.spotOf(ownerSeat)?.pos?.y : groundTrust;
   if (trust != null && Math.abs(feet - trust) < 0.3 && off < -0.5) return;
+  // A drop he walked off (a ledge, the rock over the lake): he falls to it, by gravity, not put there in one frame.
+  if (off < -0.6 && performance.now() - ownerFall.armed < 1500) { ownerFall.to = hit.point.y; ownerFall.v ||= 0; return; }
+  if (ownerFall.to != null) return;
   vr.rig.position.y += off;
   if (Math.abs(off) > 0.5) vrNote('ground', `${off > 0 ? 'up' : 'down'} ${Math.abs(off).toFixed(2)} m onto the floor under you`);
 }
 window.__groundOwner = () => { groundAt = 0; groundOwner(1); };
+// His fall off an edge: down at gravity's pace (9.8 m/s/s, at most 50 m/s) to what is under him, then on his feet.
+const ownerFall = { armed: 0, to: null, v: 0 };
+function fallOwner(dt) {
+  if (ownerFall.to == null || !vr?.rig) return;
+  if (!renderer.xr.isPresenting || vehicle.driving || ownerSeat) { ownerFall.to = null; ownerFall.v = 0; return; }
+  const h = Math.min(dt, 0.1);
+  ownerFall.v = Math.min(50, ownerFall.v + 9.8 * h);
+  const feet = vr.rig.getWorldPosition(new THREE.Vector3()).y, d = Math.min(ownerFall.v * h, feet - ownerFall.to);
+  vr.rig.position.y -= Math.max(0, d);
+  if (feet - d <= ownerFall.to + 1e-3) {
+    vrNote('ground', `fell ${(ownerFall.from ?? feet) - ownerFall.to > 0 ? ((ownerFall.from ?? feet) - ownerFall.to).toFixed(1) : '?'} m off an edge, landed at ${ownerFall.v.toFixed(1)} m/s`);
+    groundTrust = ownerFall.to; ownerFall.to = null; ownerFall.v = 0; ownerFall.from = null; ownerFall.armed = 0;
+  } else if (ownerFall.from == null) ownerFall.from = feet;
+}
+window.__ownerFall = () => ({ ...ownerFall });
 // A test's probe: the floor groundOwner would put feet at y (world) on, from a head at hx, hy, hz: its height minus feet.
 window.__floorDown = (hx, hy, hz, feet) => { const h = groundHit(new THREE.Vector3(hx, hy, hz), feet); return h ? +(h.point.y - feet).toFixed(2) : null; };
 function holdSeatEyes(dt) {
@@ -2897,6 +2915,7 @@ function animate() {
   carryAgent();
   comfortRing(dt);
   groundOwner(dt);
+  fallOwner(dt);
   ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, xrHands());
   npcTick(dt);  // the enemies, with or without the agent's body
   if (mirrors.length) stepMirrors(head || camera.position);  // a mirror sees the twin: it goes where the body is, every frame (#4784 373: it stood where the last photo was taken)
@@ -7105,7 +7124,12 @@ vr = new VR({
   // With where his feet are: left out, the room took them to be at 0 m, and on ground below that each step of a walk
   // went down by the difference (11 cm a frame on a bank 0.2 m down), under the ground in a quarter second, and the
   // look for a floor under him then found only the one 900 m down (the Woods, 2026-12-17; "down 898 m" in the log).
-  walk: (at, step, feet) => stageSet.walk(at, step, feet),
+  // His own walk steps off a ledge with something under it (he falls: fallOwner).
+  walk: (at, step, feet) => {
+    const out = stageSet.walk(at, step, feet, false, null, true);
+    if (stageSet.steppedOff && performance.now() - stageSet.steppedOff.at < 50) { groundTrust = null; ownerFall.armed = performance.now(); }
+    return out;
+  },
   onNote: (k, t) => vrNote(k, t),
   doorstep: () => stageSet.doorstep(),
   around: () => stageSet.group,
