@@ -425,6 +425,27 @@ export class Vehicle {
   }
 
   // Its pose from the physics (drawn between its last two steps) and its heading.
+  // The room moved (app.js moveRoom: the agent walking slides and turns the room round its own body, and carries his
+  // rig with it): it goes with the room too, where it stands, how it is turned, how it moves, and where it last stood.
+  // Left behind, a parked one drifted off sideways as the agent walked up beside him, and one he drove was slid out
+  // over the room's ground and fell through it (the owner, 2026-12-20, the Quarter-Ton 4x4 in Rock Hill).
+  carry(m) {
+    if (!this.g?.parent || !this.sim) return;
+    const sp = this.g.parent;
+    sp.updateMatrixWorld(true);
+    const L = sp.matrixWorld.clone().invert().multiply(m).multiply(sp.matrixWorld), turn = new THREE.Quaternion();
+    L.decompose(new THREE.Vector3(), turn, new THREE.Vector3());
+    const sim = this.sim;
+    sim.p.applyMatrix4(L); sim.prev.p.applyMatrix4(L);
+    sim.q.premultiply(turn).normalize(); sim.prev.q.premultiply(turn).normalize();
+    sim.v.applyQuaternion(turn); sim.av.applyQuaternion(turn);
+    if (this.safe) { this.safe.p.applyMatrix4(L); this.safe.q.premultiply(turn).normalize(); }
+    this.sync();
+    // Not a turn or a climb of its own: the comfort ring is not to close for the room moving.
+    this.lastYaw = this.yawNow; this.lastY = this.g.position.y;
+    this.g.updateMatrixWorld(true);
+  }
+
   sync() {
     this.sim.pose(this._p, this._q);
     this.g.position.copy(this._p); this.g.quaternion.copy(this._q);
@@ -471,7 +492,12 @@ export class Vehicle {
         const front = sp.localToWorld(pt);
         const top = this.h.water?.(front, front.y + 1.5), bed = top == null ? null : this.h.ground?.(front.clone().setY(top + 0.2), top);
         if (top != null && (bed == null || top - bed > 0.5)) { why = 'water'; break; }
-        if (here != null) { const gy = this.h.ground?.(front.clone().setY(here + 1.5), here + 1); if (gy == null || here - gy > 1.2) { why = 'edge'; break; } }
+        // An edge is ground that falls away steeper than a wheel can go down (over 42 degrees from here), or none: a
+        // hillside is driven down (Rock Hill's top, 2026-12-20: every slope off it read as a drop and it would not go).
+        if (here != null) {
+          const gy = this.h.ground?.(front.clone().setY(here + 1.5), here + 1), run = Math.hypot(pt.x - this.g.position.x, pt.z - this.g.position.z) - this.c.size[2] / 2 + 0.6;
+          if (gy == null || here - gy > Math.max(1.2, run * 0.9)) { why = 'edge'; break; }
+        }
       }
       if (why) {
         input.go = v > 0.4 ? -sgn : 0;

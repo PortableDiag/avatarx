@@ -162,6 +162,15 @@ body.render #app, body.render #gate { display: none !important; }
 #fps-hud .fps-ammo b small { font-size: 16px; opacity: .75; }
 #fps-hud .fps-ammo span { opacity: .75; text-transform: capitalize; }
 #fps-hud .fps-ammo.low b { color: #f87171; }
+#fps-hud .fps-prompt { position: absolute; left: 50%; top: calc(50% + 34px); transform: translateX(-50%); padding: 5px 12px; border-radius: 6px; background: rgba(0,0,0,.55); color: #fff; font: 14px system-ui, sans-serif; white-space: nowrap; pointer-events: none; }
+#fps-hud .fps-wave { position: absolute; right: 18px; top: 14px; min-width: 180px; padding: 6px 14px 8px; border-radius: 8px; background: rgba(0,0,0,.5); color: #fff; font: 13px system-ui, sans-serif; text-align: center; pointer-events: none; }
+#fps-hud .fps-wave b { display: block; font-size: 22px; letter-spacing: .04em; font-variant-numeric: tabular-nums; }
+#fps-hud .fps-wave b small { font-size: 14px; opacity: .75; }
+#fps-hud .fps-wave span { display: block; opacity: .85; }
+#fps-hud .fps-wave.wait span { color: #fbbf24; }
+#fps-hud .fps-wave i { display: block; height: 5px; margin-top: 5px; border-radius: 3px; background: rgba(255,255,255,.18); overflow: hidden; }
+#fps-hud .fps-wave u { display: block; height: 100%; background: #4ade80; transition: width .2s; }
+#fps-hud .fps-wave.hurt u { background: #f87171; }
 #fps-hud .fps-ammo.busy b { color: #fbbf24; font-size: 20px; }
 #fps-hud .fps-bar { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); display: flex; gap: 6px; font: 12px system-ui, sans-serif; color: #fff; }
 #fps-hud .fps-bar span { padding: 5px 8px; border-radius: 6px; background: rgba(0,0,0,.5); white-space: nowrap; max-width: 130px; overflow: hidden; text-overflow: ellipsis; }

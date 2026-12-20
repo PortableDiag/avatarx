@@ -566,7 +566,9 @@ function moveRoom(fn) {
   rig.parent.matrixWorld.clone().invert().multiply(m).decompose(rig.position, rig.quaternion, rig.scale);
   rig.updateMatrixWorld(true);
   vr.carry(move);
+  carryVehicle?.(move);
 }
+let carryVehicle = null;   // set once the vehicle is made (it comes later in this file)
 // Its own way there (nav.js, #4784 764/765): the room's step test is asked, a few milliseconds a frame, while it
 // stands; the way found is walked as a path's points are. The room must not move meanwhile (it is planned in the
 // world as it stands).
@@ -752,6 +754,7 @@ function npcFree(from, dir, far) {
   return hit.distance;
 }
 window.__npcs = () => npcs.view();
+window.__npcObj = () => npcs;
 // Tests: each live one's lowest drawn point against the ground (or water) under it, world metres.
 window.__npcSink = () => npcs.live.filter((n) => !n.dead).map((n) => {
   n.body.updateMatrixWorld(true); const b = new THREE.Box3().setFromObject(n.body, true), c = b.getCenter(new THREE.Vector3());
@@ -4043,6 +4046,8 @@ const vehicle = new Vehicle({
   put: (y) => { groundTrust = y; groundAt = performance.now() + 400; },
   note: (t) => vrNote('vehicle', t),
 });
+carryVehicle = (m) => vehicle.carry(m);
+
 window.__vehicle = () => vehicle.snapshot();
 window.__vehicleDo = (what, a) => (what === 'spawn' ? vehicle.spawn(a || 'craft') : what === 'board' ? vehicle.board() : what === 'leave' ? vehicle.leave() : what === 'away' ? (vehicle.away(), true)
   : what === 'mode' ? vehicle.setMode(a) : what === 'next' ? vehicle.nextMode() : what === 'hold' ? vehicle.setHold(a !== false) : what === 'headsteer' ? vehicle.setHeadSteer(a !== false)
@@ -4061,7 +4066,8 @@ window.__groundAt = (at, y) => (stageSet.world ? groundHit(new THREE.Vector3(...
 // open again. A soft-edged hole in a dark sheet just before his eyes. Off on the Vehicle page if he would rather.
 let ring = null, ringOn = (() => { try { return localStorage.getItem('avatarx.vehicle.comfort') !== '0'; } catch { return true; } })(), ringAt = 0;
 function comfortRing(dt) {
-  const want = renderer.xr.isPresenting && vehicle.driving && ringOn ? vehicle.motion : 0;
+  // A headset's aid only: on a screen (FPS) it closed his view to a keyhole for nothing (the owner, 2026-12-20).
+  const want = renderer.xr.isPresenting && vehicle.driving && ringOn && !fps ? vehicle.motion : 0;
   ringAt += (want - ringAt) * Math.min(1, dt * 6);
   if (!ring && ringAt < 0.02) return;
   if (!ring) {
@@ -4165,7 +4171,7 @@ function vehiclePage() {
     ...(vehicle.craft ? [riding ? { label: 'Agent out', icon: 'exit', caption: 'it gets out beside the vehicle', fn: () => { rideAlong(false); again(); } }
       : { label: 'Bring agent', icon: 'move', caption: 'it rides in the seat beside you', fn: () => { const r = rideAlong(true); if (!r.ok) watchNotice('alert', r.why); again(); } }] : []),
     ...(vehicle.driving ? [{ label: vehicle.hold ? 'Go' : 'Hold', icon: 'move', on: vehicle.hold, caption: vehicle.hold ? 'held: the sticks are free; this, or the left stick pushed all the way, takes it again' : 'it stays right here, your hands free', fn: () => { vehicle.setHold(!vehicle.hold); again(); } }] : []),
-    { label: 'Comfort ring', icon: 'gear', on: ringOn, caption: ringOn ? 'on: your view narrows while it turns and speeds up' : 'off', fn: () => { setComfortRing(!ringOn); again(); } },
+    ...(fps ? [] : [{ label: 'Comfort ring', icon: 'gear', on: ringOn, caption: ringOn ? 'on: your view narrows while it turns and speeds up' : 'off', fn: () => { setComfortRing(!ringOn); again(); } }]),
     { label: 'Head steer', icon: 'move', on: vehicle.headSteer, caption: vehicle.headSteer ? 'on: where you look turns it' : 'off: the sticks only', fn: () => { vehicle.setHeadSteer(!vehicle.headSteer); again(); } },
     ...(vehicle.driving ? [] : [{ label: 'Bring it here', caption: 'in front of me', fn: () => { if (vehicle.storeName) spawnStoreVehicle(vehicle.storeName).then(again); else { vehicle.spawn(vehicle.cls); again(); } } }]),
     { label: 'Put it away', fn: () => { unride('the vehicle was put away'); vehicle.away(); again(); } },
@@ -7613,7 +7619,28 @@ if (fpsDevice) {
     ammo: () => { const m = turrets.manned(); if (m?.man?.kind === 'fps') return m.t.heat ? { rounds: Math.round((1 - m.heat) * 100), cap: 100, mode: m.lock > 0 ? 'overheated' : 'heat', reloading: m.lock > 0, p: 0 } : { rounds: m.rounds, cap: Math.round(+m.t.ammo?.capacity || 0) || 1, mode: 'turret', reloading: m.reload > 0, p: m.reload > 0 ? 1 - m.reload / (+m.t.ammo?.reload_s || 1) : 0 }; const x = vr && hands.held.get(fpsGrip()), a = x && wfx.of?.(x.node) && wfx.ammo(x.node); return a || null; },
     turret: { use: () => turretUse(), fire: (on) => turrets.fpsFire(on), key: () => turretKey(), manned: () => turrets.manned()?.man?.kind === 'fps' },
     rays: (on) => { vr?.controllers?.forEach((c, i) => { if (c.userData.ray) c.userData.ray.visible = on && i === 1; }); },
+    // The attack key: on as the watch's Start attack does it, off as its Stop attack; and the wave for the heads-up.
+    attack: () => (npcs.attack ? (npcAttack(false), 'off') : npcAttack(true) ? 'on' : 'none'),
+    wave: () => npcs.waveInfo(),
+    // Vehicles from the keyboard: in it, or within reach of its side (its half length and 2 m), and getting in or out.
+    ride: {
+      state: () => {
+        if (!vehicle.shown || !vehicle.g) return null;
+        const title = vehicle.c.title || 'vehicle';
+        if (vehicle.driving) return { in: true, title };
+        const at = vehicle.g.getWorldPosition(new THREE.Vector3()), eye = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
+        return { in: false, near: Math.hypot(at.x - eye.x, at.z - eye.z) < (vehicle.c.size?.[2] || 3) / 2 + 2 && Math.abs(at.y - eye.y) < 3, title };
+      },
+      use: () => {
+        const s = fpsRide();
+        if (!s) return null;
+        if (s.in) { vehicle.leave(); return { in: false, title: s.title }; }
+        if (s.near) { vehicle.board(); return vehicle.driving ? { in: true, title: s.title } : null; }
+        return null;
+      },
+    },
   });
+  function fpsRide() { return fps?.h?.ride?.state?.() ?? null; }
   window.__fps = () => fps.snapshot();
   window.__fpsHotbar = () => fpsHotbar().map((c) => [c.n, c.label, c.items.map((e) => e.name)]);
   fpsLight(false);   // its light in the scene from the start: one added later rebuilds every material's shader

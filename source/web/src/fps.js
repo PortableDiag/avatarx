@@ -39,7 +39,7 @@ export const ACTIONS = [
   ['sprint', 'Run (hold)', 'ShiftLeft'], ['jump', 'Jump', 'Space'], ['crouch', 'Crouch (hold)', 'ControlLeft'], ['crouchToggle', 'Crouch (on / off)', 'KeyC'],
   ['use', 'Use / pick up / eat', 'KeyE'], ['drop', 'Drop', 'KeyQ'], ['throw', 'Throw', 'KeyT'], ['flashlight', 'Flashlight', 'KeyF'],
   ['reload', 'Reload', 'KeyR'], ['grenade', 'Grenade (again: next kind)', 'KeyG'], ['fireMode', 'Fire mode', 'KeyX'], ['park', 'Park in the air', 'KeyB'], ['turret', 'Turret: put down / take up', 'KeyY'],
-  ['watch', 'Watch', 'Tab'], ['view', 'First / third person', 'KeyV'], ['help', 'Show the keys', 'KeyH'], ['keys', 'Key settings', 'KeyK'],
+  ['attack', 'Attack: start / stop', 'KeyP'], ['watch', 'Watch', 'Tab'], ['view', 'First / third person', 'KeyV'], ['help', 'Show the keys', 'KeyH'], ['keys', 'Key settings', 'KeyK'],
   ...Array.from({ length: 9 }, (_, i) => [`slot${i + 1}`, `Weapons ${i + 1}`, `Digit${i + 1}`]),
   ['slot0', '0: Tools', 'Digit0'],
 ];
@@ -98,6 +98,8 @@ export class Fps {
 <button type="button" id="fps-leave">Leave FPS</button></div>
 <div class="fps-stamina"><i></i></div>
 <div class="fps-ammo" hidden><b></b><span></span></div>
+<div class="fps-prompt" hidden></div>
+<div class="fps-wave" hidden><b></b><span></span><i><u></u></i></div>
 <div class="fps-bar"></div>
 <div class="fps-toast" hidden></div>
 <div class="fps-keypage" hidden></div>`;
@@ -116,7 +118,7 @@ export class Fps {
     const m = this.map, k = (id) => `<kbd>${keyName(m[id])}</kbd>`;
     this.el.querySelector('.fps-keys').innerHTML = `${k('forward')}${k('left')}${k('back')}${k('right')} walk · ${k('sprint')} run · ${k('jump')} jump · ${k('crouch')} crouch (${k('crouchToggle')} stays down) · mouse look ·
 click fire / use · right-click aim · <kbd>1</kbd>-<kbd>9</kbd> weapons, melee up to launchers (again: the next of that kind) · <kbd>0</kbd> tools · ${k('use')} use / pick up / eat · ${k('drop')} drop · ${k('throw')} throw ·
-${k('flashlight')} flashlight · ${k('reload')} reload · ${k('grenade')} grenade (again: next kind) · ${k('fireMode')} fire mode · ${k('park')} park in the air · ${k('turret')} turret down / up (${k('use')} at one: man it) ·
+${k('flashlight')} flashlight · ${k('reload')} reload · ${k('grenade')} grenade (again: next kind) · ${k('fireMode')} fire mode · ${k('park')} park in the air · ${k('turret')} turret down / up (${k('use')} at one: man it) · ${k('attack')} attack start / stop ·
 wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('keys')} keys · ${k('help')} hide this`;
   }
 
@@ -259,6 +261,7 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
     else if (a === 'jump') { if (this.jumpY <= 0.001 && this.jumpV === 0) { this.jumpV = JUMP_V; this.count.jumps++; } }
     else if (a === 'flashlight') { this.light = !this.light; this.h.light?.(this.light); this.toast(`Flashlight ${this.light ? 'on' : 'off'}`, 1500); }
     else if (a === 'grenade') this.grenade();
+    else if (a === 'attack') { const r3 = this.h.attack?.(); this.toast(r3 === 'on' ? 'Attack started: waves come for you' : r3 === 'off' ? 'Attack stopped: enemies cleared' : 'No enemies on this page yet', 2000); }
     else if (a === 'view') this.setThird(!this.third);
     else if (a === 'help') { this.helpShown = true; this.help(this.el.classList.contains('fps-short')); }
     else if (a === 'keys') this.keyPage(!this.keysOpen);
@@ -311,6 +314,10 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
     // At one of his manned turrets: E takes it (the cross aims it, a click fires), E again lets go.
     const was = this.h.turret?.manned?.();
     if (this.h.turret?.use?.()) { this.count.manned = (this.count.manned || 0) + (was ? 0 : 1); this.toast(was ? 'Off the turret' : 'On the turret · click fires · E lets go', 1800); return; }
+    // In a vehicle: E gets out. Beside one: E gets in, and how to drive it shows (the owner, 2026-12-20: "how do I get
+    // in? the expected E button doesn't work and it should have a pop saying how to get in/out and how to operate it").
+    const ride = this.h.ride?.use?.();
+    if (ride) { this.toast(ride.in ? `${ride.title} · ${this.driveHelp()}` : `Out of the ${ride.title} · ${keyName(this.map.use)} beside it gets back in`, ride.in ? 7000 : 2500); return; }
     const what = this.h.holding?.();
     if (what?.eat) { if (this.h.eat?.()) { this.count.eaten++; this.grip = false; r.updateButtonValue('squeeze', 0); this.drawn = null; } return; }
     if (what && !what.weapon) { this.tap('right', 'trigger'); return; }
@@ -326,6 +333,25 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
     if (away) this.h.putAway?.();
     this.grip = false; r.updateButtonValue('squeeze', 0);
     if (!away) this.drawn = null;
+  }
+
+  // The attack, top right (the owner, 2026-12-20: "the fps version needs a wave indicator"): the wave and of how
+  // many, the enemies left in it or the seconds to the next, and his health as a bar; hidden with no attack on.
+  drawWave() {
+    const w = this.h.wave?.(), el = this.el.querySelector('.fps-wave');
+    if (!w) { el.hidden = true; this.waveStamp = ''; return; }
+    const big = w.done ? 'ALL WAVES BEATEN' : `WAVE ${w.wave}${w.waves ? `<small> / ${w.waves}</small>` : ''}`;
+    const sub = w.done ? (w.left ? `${w.left} left` : `${keyName(this.map.attack)} to stop`) : w.next ? `next wave in ${w.next} s` : `${w.left} ${w.left === 1 ? 'enemy' : 'enemies'} left`;
+    const hp = Math.max(0, Math.min(1, w.health / (w.max || 100)));
+    const stamp = `${big}|${sub}|${w.health}`;
+    if (stamp !== this.waveStamp) {
+      this.waveStamp = stamp;
+      el.querySelector('b').innerHTML = big; el.querySelector('span').textContent = sub;
+      el.querySelector('u').style.width = `${(hp * 100).toFixed(0)}%`;
+      el.querySelector('i').title = `health ${w.health}`;
+      el.classList.toggle('hurt', hp < 0.35); el.classList.toggle('wait', !!w.next);
+    }
+    el.hidden = false;
   }
 
   // The rounds in the gun in hand, bottom right: rounds / what it holds, its mode; RELOADING while it reloads.
@@ -371,6 +397,19 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
     const b = this.el.querySelector('#fps-view');
     if (b) b.textContent = this.third ? 'First person' : 'Third person';
     if (!quiet) this.h.note?.('fps', `view: ${this.third ? 'third' : 'first'} person`);
+  }
+
+  // How a vehicle is driven, by his keys.
+  driveHelp() {
+    const k = (id) => keyName(this.map[id]);
+    return `${k('forward')} go · ${k('back')} brake, then reverse · ${k('left')} ${k('right')} steer · mouse looks · ${k('use')} gets out`;
+  }
+
+  // The prompt by the cross: beside a vehicle, how to get in; in one, how to drive and get out.
+  drawRide() {
+    const r = this.h.ride?.state?.(), el = this.el.querySelector('.fps-prompt');
+    const text = !r ? '' : r.in ? this.driveHelp() : r.near ? `${keyName(this.map.use)}: get in the ${r.title}` : '';
+    if (text !== this.rideText) { this.rideText = text; el.textContent = text; el.hidden = !text; }
   }
 
   toast(text, ms = 6000) {
@@ -516,6 +555,8 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
     if (this.light) this.h.light?.(true);
     this.drawBar();
     this.drawAmmo();
+    this.drawWave();
+    this.drawRide();
     // The hands' laser lines: the cross is the aim; the pointing hand's line shows only with the watch up.
     this.h.rays?.(this.menu);
     // The emulator's view is laid over the whole page when it starts: the help and the cross go back on top of it.

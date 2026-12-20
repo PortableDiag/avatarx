@@ -266,6 +266,15 @@ export class Npcs {
     this.health = OWNER_HEALTH;
     return true;
   }
+  // The attack as a heads-up shows it: the wave, of how many (0: no end), enemies still to beat in it (to come and
+  // about), whole seconds to the next wave while it waits, all waves beaten, and his health.
+  waveInfo() {
+    const a = this.attack;
+    if (!a) return null;
+    const alive = this.live.filter((n) => !n.dead).length, done = a.waves > 0 && a.wave > a.waves;
+    return { wave: a.wave, waves: a.waves, left: done ? alive : Math.max(0, a.per - a.made) + alive,
+      next: !done && a.made === 0 && alive === 0 && a.next > 0 ? Math.ceil(a.next) : 0, done, health: Math.max(0, Math.round(this.health)), max: OWNER_HEALTH };
+  }
   // Its elevation (#4784 886, the owner: "elevation as well in your combat stats, compared to sea level and compared
   // to your relative position, two different values"): over the map's sea level (the set's sea_level_y, else the lowest
   // ground of the map), and over (+) or under (-) the one who shot. Metres, from world points.
