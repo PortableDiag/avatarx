@@ -1,6 +1,6 @@
 [package]
 name = "avatarx"
-version = "0.4.301"
+version = "0.4.302"
 edition = "2021"
 description = "A 3D body for a Hermes agent: password login, a VRM avatar, chat and talk"
 license = "MIT"

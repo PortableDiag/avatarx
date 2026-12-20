@@ -7121,7 +7121,7 @@ const FPS_KINDS = [
   [1, 'Melee', /melee|blade|blunt/, /crowbar|sword|knife|axe|bat\b|machete|hammer|club/],
   [2, 'Pistol', /^(pistol|handgun|revolver)$/, /pistol|revolver|handgun/],
   [3, 'Auto pistol', /machine_?pistol|auto_?pistol/, /mac-?10|mac-?11|uzi-?pistol|micro-?uzi|tec-?9|skorpion|glock-?18|beretta-?93|93r|stechkin|m712|schnellfeuer|cz-?75-?auto|vp-?70|steyr-?tmp/],
-  [4, 'SMG', /smg|submachine/, /mp5|uzi|smg|p90|vector|ump|mp7|thompson/],
+  [4, 'SMG', /smg|submachine/, /mp5|mp-?40|uzi|smg|sub-?machine|p90|vector|ump|mp7|mpx|thompson|tommy|sten\b|ppsh|pps-?43|grease|kriss|scorpion-?evo/],
   [5, 'Shotgun', /shotgun/, /shotgun|spas|benelli|saiga|aa-?12/],
   [6, 'Rifle', /^(rifle|carbine|assault|battle_?rifle|assault_?rifle|dmr)$/, /rifle|carbine|ak-?47|akm|m4|m16|ar-?15/],
   [7, 'Sniper', /sniper|anti_?materiel/, /barrett|m82|sniper|awp|l96|m24|dragunov|svd/],
@@ -7131,7 +7131,7 @@ const FPS_KINDS = [
 // A machine pistol by name first (the owner: the MAC-10 is a machine pistol, no front grip, not full size; the store
 // files it as smg); then the store's own family; then its class (melee); then a name; none of them: a rifle.
 function fpsKindOf(p) {
-  const it = p.item || {}, w = it.weapon || {}, fam = String(w.family || '').toLowerCase(), n = `${p.name} ${it.def || ''}`.toLowerCase();
+  const it = p.item || {}, w = it.weapon || {}, fam = String(w.family || '').toLowerCase(), n = `${p.name} ${it.def || ''} ${it.name || ''}`.toLowerCase();
   if (it.class === 'melee' || w.class === 'melee') return 1;
   if (FPS_KINDS[2][3].test(n)) return 3;
   if (fam) for (const [k, , f] of FPS_KINDS) if (f.test(fam)) return k;
