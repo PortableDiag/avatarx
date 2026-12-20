@@ -46,7 +46,7 @@ import { torch, torchTick } from './torch.js';
 import { popSound } from './propphys.js';
 import { ChatPad } from './chatpad.js';
 import { stowed as stowedOf, HairGuard } from './backpack.js';
-import { loadModel, Props, setFrameSpan, weaponTalk as propWeaponTalk } from './props.js';
+import { loadModel, mountOn, partEffects, partSocket, Props, setFrameSpan, weaponTalk as propWeaponTalk } from './props.js';
 import { setPicks, partsOf, switchable, partOn, partClip, showParts } from './parts.js';
 import { Shooter } from './capture.js';
 import { Watch } from './watch.js';
@@ -5139,7 +5139,7 @@ function homeItems(where) {
   ];
 }
 function loadoutPage() {
-  const x = state?.xp, items = (state?.props || []).filter((p) => p.item), worn = state?.worn || [];
+  const x = state?.xp, items = (state?.props || []).filter((p) => p.item && !isPart(p)), worn = state?.worn || [];
   return [
     ...(x && x.enabled !== false ? [{ icon: 'level', label: `Level ${x.level}${x.rank ? ` ${x.rank}` : ''}`, caption: `${x.total} XP${x.xp_to_next_level != null ? ` · ${x.xp_to_next_level} to go` : ''}`, fn: () => {} }] : []),
     ...items.map((p) => ({ icon: 'sword', image: weaponThumb(p), label: propLabel(p), caption: worn.includes(p.name) ? 'held' : '', fn: () => openMenu(() => weaponMenu(p), p.item.name || p.name) })),
@@ -5209,10 +5209,78 @@ window.__shieldPose = () => {
   return null;
 };
 window.__heldNow = () => ['left', 'right'].map((k) => { const x = hands.held.get(vr.gripOf(handIndex(k))); return x ? x.prop || x.g.label : null; });
+// A gun part (a suppressor, a sight: kind attachment) is no weapon of its own (the owner, #4784 909 and 910: "it should
+// not be listed as a weapon itself but rather a component tool for applicable weapons"): it is offered in the menu of
+// each gun it fits, put on there, and drawn on that gun in his hand. Which guns: the store's own fits (families, defs)
+// when it sends them; else a pistol suppressor on pistols, machine pistols and SMGs, a rifle one on rifles and sniper
+// rifles, any other muzzle part on all of those, a sight on any gun with a sight socket but a launcher's.
+const isPart = (p) => !!partSocket(p);
+const partKey = (name) => `fit-${[...String(name)].reduce((h, c) => (Math.imul(h, 33) + c.charCodeAt(0)) >>> 0, 5381).toString(36)}`;
+function partFits(part, gun) {
+  const sock = partSocket(part), g = gun.item || {};
+  if (!sock || !g.weapon || !g.sockets?.[sock]) return false;
+  const fits = Array.isArray(part.item?.fits) ? part.item.fits.filter((f) => f && (f.families || f.defs || f.family || f.def)) : [];
+  if (fits.length) {
+    const fam = String(g.weapon.family || '').toLowerCase(), def = String(g.def || gun.name);
+    return fits.some((f) => [].concat(f.defs || f.def || []).includes(def) || [].concat(f.families || f.family || []).map((x) => String(x).toLowerCase()).includes(fam));
+  }
+  const k = fpsKindOf(gun), n = `${part.item?.def || part.name} ${part.item?.name || ''}`.toLowerCase();
+  if (sock === 'sight') return k >= 2 && k <= 8;
+  if (/pistol|9mm|smg/.test(n)) return k >= 2 && k <= 4;
+  if (/rifle|5\.56|7\.62|\.50|sniper/.test(n)) return k === 6 || k === 7;
+  return k >= 2 && k <= 7 && k !== 5;
+}
+const partsFor = (gun) => (state?.props || []).filter((q) => isPart(q) && partFits(q, gun));
+const partOnGun = (gun, part) => !!state?.parts?.[gun.name]?.[partKey(part.name)];
+// One part on each socket: a second muzzle part put on takes the first one off.
+function setGunPart(gun, part, on) {
+  const off = on ? partsFor(gun).filter((q) => q !== part && partSocket(q) === partSocket(part) && partOnGun(gun, q)) : [];
+  return off.reduce((pr, q) => pr.then(() => patch({ part: { prop: gun.name, part: partKey(q.name), on: false } })), Promise.resolve())
+    .then(() => patch({ part: { prop: gun.name, part: partKey(part.name), on } }))
+    .then(() => {
+      // Kept here at once too (the state the server sends back may come after the gun is drawn again).
+      if (state) { state.parts ||= {}; state.parts[gun.name] = { ...(state.parts[gun.name] || {}), [partKey(part.name)]: on }; for (const q of off) state.parts[gun.name][partKey(q.name)] = false; }
+      ownerParts(gun); refitHeld(gun);
+    });
+}
+// The gun's fitted parts, its effects (muzzle, flash, sounds) to the shot and sound code, which read item.worn_parts.
+function ownerParts(gun) {
+  if (!gun?.item) return [];
+  const on = partsFor(gun).filter((q) => partOnGun(gun, q));
+  gun.item.worn_parts = [...(gun.item.worn_parts || []).filter((x) => !x.owner), ...on.map((q) => ({ socket: partSocket(q), def: q.name, prop: q.name, owner: true, effects: partEffects(q, partSocket(q)) }))];
+  return on;
+}
+// Its parts drawn on the gun in his hand: made again when one is put on or taken off.
+async function fitOwnerGun(gun, obj) {
+  const tok = (obj.userData.fitTok = (obj.userData.fitTok || 0) + 1);   // a newer fitting wins over one still loading
+  const old = []; obj.traverse((o) => { if (o.userData.ownerPart) old.push(o); });
+  for (const o of old) o.parent?.remove(o);
+  for (const q of ownerParts(gun)) {
+    const node = obj.getObjectByName(THREE.PropertyBinding.sanitizeNodeName(String(gun.item.sockets[partSocket(q)]))) || obj.getObjectByName(String(gun.item.sockets[partSocket(q)]));
+    if (!node) { report('part', `${gun.name}: no ${partSocket(q)} node for ${q.name}`); continue; }
+    try {
+      const m = await loadModel(q.name, q.rev), model = m.root.clone(true), holder = new THREE.Group();
+      if (obj.userData.fitTok !== tok) return;
+      holder.userData.ownerPart = q.name; holder.add(model);
+      mountOn(node, holder, model);
+    } catch (e) { report('part', `${q.name}: ${e.message}`); }
+  }
+}
+function refitHeld(gun) {
+  for (const x of hands.loose) if (x.prop === gun.name) fitOwnerGun(gun, x.node);
+  if (vr) vr.lastDrawn = '';
+}
+window.__loadout = () => loadoutPage().map((x) => x.label);
+window.__gunParts = (gun) => { const g = (state?.props || []).find((x) => x.name === gun); return g ? partsFor(g).map((q) => ({ part: q.name, on: partOnGun(g, q) })) : null; };
+window.__setGunPart = (gun, part, on) => { const g = (state?.props || []).find((x) => x.name === gun), q = (state?.props || []).find((x) => x.name === part); return g && q ? setGunPart(g, q, on).then(() => true) : Promise.resolve(false); };
+window.__heldParts = (gun) => { const x = hands.loose.find((y) => y.prop === gun); const out = []; x?.node.traverse((o) => { if (o.userData.ownerPart) out.push({ part: o.userData.ownerPart, on: o.parent?.name }); }); return out; };
 function weaponMenu(p) {
   const on = (state?.worn || []).includes(p.name), hand = loadoutHand(p);
   return [
     { label: 'In my hand', caption: hand === handIndex('left') ? 'left hand' : 'right hand', fn: () => { spawnProp(p, hand, vr.gripOf(hand)); watchMenuTo(null); } },
+    // The parts that fit it (a suppressor, a sight): on it or off.
+    ...partsFor(p).map((q) => { const is = partOnGun(p, q); return { label: propLabel(q), caption: is ? 'on this gun' : 'off', on: is,
+      fn: () => setGunPart(p, q, !is).then(() => openMenu(() => weaponMenu(p), propLabel(p))).catch((e) => report('part', e.message)) }; }),
     // Its parts that switch (#3910 9372: the MAC-10's stock out for the SMG hold, its suppressor off).
     ...partsOf(p.item).filter(([, a]) => switchable(a)).map(([k, a]) => {
       const is = partOn(p.name, p.item, k), label = k.replace(/[_-]+/g, ' ').replace(/^./, (c) => c.toUpperCase());
@@ -5557,7 +5625,7 @@ window.__fxProps = () => motion?.props;
 window.__heldNode = (i = 1) => hands.held.get(vr.gripOf(i))?.node || null;
 // The Things menu in VR: the page's toys and every store prop this agent has, into the hand that pressed.
 function thingsMenu(page = 0) {
-  const props = (state?.props || []).filter((p) => p.name !== 'chair' && p.name !== 'desk');
+  const props = (state?.props || []).filter((p) => p.name !== 'chair' && p.name !== 'desk' && !isPart(p));
   const per = onWatchList() ? 999 : 8, pages = Math.max(1, Math.ceil(props.length / per));
   const into = (fn) => () => fn(vr.lastHand ?? 1, vr.gripOf(vr.lastHand ?? 1));
   const items = [
@@ -5610,6 +5678,7 @@ function spawnProp(p, i, grip) {
     const obj = m.root.clone(true);
     if (p.item) obj.userData.item = isShield(p) ? 'shield' : p.item.class || 'item';
     if (isShield(p)) obj.userData.block = shieldBlock(p);
+    if (p.item?.weapon) fitOwnerGun(p, obj);
     const ok = hands.spawn(i, grip, obj, propLabel(p), null, p.name);
     if (ok && p.item) itemSounds.play(p.name, ['draw', 'equip']);
     return ok;

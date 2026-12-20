@@ -103,9 +103,20 @@ export function partSocket(p) {
   if (/scope|sight|optic|reflex|holo|red.?dot/.test(id)) return 'sight';
   return null;
 }
+// A part's model on a gun's socket node: the part's own `mount` node on it (the store re-axes a part to the gun frame and
+// sets its mount origin). holder: the group the part's model sits in, made child of the socket node here.
+export function mountOn(node, holder, model) {
+  node.add(holder); holder.position.set(0, 0, 0); holder.quaternion.identity(); holder.scale.set(1, 1, 1);
+  const m = model.getObjectByName('mount');
+  if (!m) return;
+  holder.updateMatrixWorld(true);
+  const inv = new THREE.Matrix4().copy(model.matrixWorld).invert().multiply(m.matrixWorld), pos = new THREE.Vector3(), q = new THREE.Quaternion(), k = new THREE.Vector3();
+  inv.decompose(pos, q, k);
+  new THREE.Matrix4().compose(pos, q, new THREE.Vector3(1, 1, 1)).invert().decompose(model.position, model.quaternion, k);
+}
 // What a worn part does on the gun: a muzzle part hides the flash, fires from its own muzzle node, and swaps each
 // sound it has a suppressed take of (fire -> fire_suppressed).
-function partEffects(p, sock) {
+export function partEffects(p, sock) {
   if (sock !== 'muzzle') return {};
   const sw = {};
   for (const k of Object.keys(p.item?.sounds || {})) { const m = /^(.*)_suppressed$/.exec(k); if (m) sw[m[1]] = k; }
@@ -747,7 +758,8 @@ export class Props {
   // The gun then fires through it: its own muzzle node, the flash hidden, its suppressed sounds (wornParts).
   mountParts() {
     const guns = this.list.filter((g) => g.item?.weapon && g.item.sockets && this.worn.includes(g.name));
-    for (const g of guns) g.item.worn_parts = [];
+    // The owner's own fitted parts (app.js ownerParts) stay; the agent's worn ones are found again each frame.
+    for (const g of guns) g.item.worn_parts = (g.item.worn_parts || []).filter((x) => x.owner);
     for (const p of this.list) {
       const sock = partSocket(p), h = this.held.get(p.name);
       if (!sock || !h?.frame) continue;
@@ -769,7 +781,7 @@ export class Props {
         h.mountedOn = on.n;
       }
       h.frame.visible = true;
-      on.g.item.worn_parts.push({ socket: sock, def: p.name, prop: p.name, effects: partEffects(p, sock) });
+      if (!on.g.item.worn_parts.some((x) => x.prop === p.name)) on.g.item.worn_parts.push({ socket: sock, def: p.name, prop: p.name, effects: partEffects(p, sock) });
     }
   }
 
