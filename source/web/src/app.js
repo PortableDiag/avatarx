@@ -4133,14 +4133,20 @@ function vehicleMode(m) {
   return r;
 }
 // His store vehicles (items of kind "vehicle" with the store's figures): each one he can bring out and drive.
-const storeVehicles = () => (state?.props || []).filter((p) => p.item?.kind === 'vehicle' && (p.item.vehicle || p.item.components?.vehicle));
+const storeVehicles = () => (state?.props || []).filter((p) => p.item?.kind === 'vehicle');
 // One brought out: its model loaded (once, kept), its spec from its figures, put in front of him.
 async function spawnStoreVehicle(name, ahead = 4.5) {
   const p = (state?.props || []).find((x) => x.name === name);
   if (!p) return false;
   try {
+    let item = p.item;
+    // Its figures, when its item came without them: from the store's item list, through the server.
+    if (!item.vehicle && !item.components?.vehicle && item.def) {
+      const r = await fetch(`/api/item-vehicle/${encodeURIComponent(item.def)}`).then((x) => x.json()).catch(() => ({}));
+      if (r.vehicle) item = { ...item, vehicle: r.vehicle };
+    }
     const m = await loadModel(p.name, p.rev), model = m.root.clone(true);
-    const built = buildStore(p.item, model, propLabel(p));
+    const built = buildStore(item, model, propLabel(p));
     if (!built) { report('vehicle', `${name}: no vehicle figures from the store`); return false; }
     return vehicle.spawn(name, ahead, built);
   } catch (e) { report('vehicle', `${name}: ${e.message}`); return false; }

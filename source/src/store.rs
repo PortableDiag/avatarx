@@ -1516,6 +1516,37 @@ fn clean_skin(v: &serde_json::Value) -> Result<serde_json::Value, String> {
 
 /// A weapon definition's `components.weapon` (Weapons v2) as the page gets it: plain JSON kept as it is (the page
 /// reads only the numbers and names it knows), bounded in depth, size and length, every model it names <sha256>.glb.
+/// A store vehicle's figures (store vehicles v1, components.vehicle) by its def, from the store's public item list
+/// (GET /api/items/defs, no key), kept ten minutes: for a vehicle item that reached the page without its part (a
+/// store plugin that passes only a turret's).
+pub fn vehicle_def(id: &str) -> Result<serde_json::Value, String> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static DEFS: Mutex<Option<(Instant, serde_json::Value)>> = Mutex::new(None);
+    if id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) {
+        return Err("no such item".into());
+    }
+    let defs = {
+        let mut c = DEFS.lock().unwrap_or_else(|e| e.into_inner());
+        match &*c {
+            Some((at, v)) if at.elapsed() < Duration::from_secs(600) => v.clone(),
+            _ => {
+                let v: serde_json::Value = ureq::get("https://botsandborgs.com/api/items/defs").timeout(Duration::from_secs(20))
+                    .set("User-Agent", concat!("avatarx/", env!("CARGO_PKG_VERSION"))).call()
+                    .map_err(|e| format!("the store's item list did not answer: {e}"))?.into_json().map_err(|e| format!("the store's item list did not read: {e}"))?;
+                *c = Some((Instant::now(), v.clone()));
+                v
+            }
+        }
+    };
+    let d = defs["defs"].as_array().and_then(|a| a.iter().find(|d| d["id"] == id && d["kind"] == "vehicle")).ok_or("not a store vehicle")?;
+    let v = &d["components"]["vehicle"];
+    if !v.is_object() {
+        return Err("the store lists no vehicle figures for it".into());
+    }
+    clean_weapon(v, 0)
+}
+
 fn clean_weapon(v: &serde_json::Value, depth: usize) -> Result<serde_json::Value, String> {
     if depth > 7 {
         return Err("item weapon: nested too deep".into());
