@@ -4157,6 +4157,8 @@ window.__opticsGun = (i = 1) => { const x = hands?.held.get(vr?.gripOf(i)), o = 
 // each frame (the clip sets every bone each frame, so nothing builds up).
 let agentKick = null, agentKickPeak = 0;
 wfx.h.bodyKick = (o, k) => {
+  // His own gun in first person: his view and hand take the kick (fps.recoil); the gun's own kick goes on as well.
+  if (fps && !onAgent(o) && [...hands.held.values()].some((x) => x.node === o)) { fps.recoil(k); return false; }
   if (!vrm || !onAgent(o)) return false;
   // At least a visible rock (a pistol's store pitch is a degree or two), never a flail.
   const pitch = THREE.MathUtils.clamp(k.pitch, THREE.MathUtils.degToRad(3.5), THREE.MathUtils.degToRad(9));
@@ -7523,6 +7525,21 @@ window.__fpsSightCheck = () => {
   return { off: +Math.hypot(l.x, l.y).toFixed(4), ahead: +(-l.z).toFixed(3), deg: +THREE.MathUtils.radToDeg(gunDir.angleTo(look)).toFixed(2), iron: !!s.iron,
     line: !!il, blocked: hits.length ? +hits[0].distance.toFixed(3) : null, bore_deg: +THREE.MathUtils.radToDeg(bore.angleTo(look)).toFixed(2) };
 };
+// What the aim did, in the log (the owner, 2026-12-20: "right click still doesnt work to aim, it makes the gun like
+// rotate in mid air", not seen in the tests): each second of an aim, up to six, the gun, how far its sight is off his
+// eye's line, the gun's angle to his look, the hand's correction, and how far the gun turned against his head since.
+const aimLog = { n: 0, q: null };
+setInterval(() => {
+  if (!fps?.adsHeld) { aimLog.n = 0; aimLog.q = null; return; }
+  if (aimLog.n >= 6) return;
+  const c = window.__fpsSightCheck?.(), x = hands.held.get(fpsGrip()), cam = headCam();
+  if (!x || !cam) { if (aimLog.n++ === 0) vrNote('fps_aim', `right-click held with nothing aimable in hand (${fpsHolding()?.label || 'empty'})`); return; }
+  const rel = cam.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(x.node.getWorldQuaternion(new THREE.Quaternion()));
+  const turned = aimLog.q ? THREE.MathUtils.radToDeg(aimLog.q.angleTo(rel)).toFixed(1) : '-';
+  aimLog.q = rel;
+  vrNote('fps_aim', `${aimLog.n}s ${x.prop || x.g?.label || '?'}: ${c ? `sight ${(c.off * 1000).toFixed(0)} mm off his eye line, ${c.ahead} m ahead, gun ${c.deg} deg to his look, ${c.iron ? 'iron sights' : 'scope or none'}` : 'no sight found'}; hand fix ${(fps.adsFix.length() * 100).toFixed(1)} cm, barrel fix ${fps.barrelFix ? THREE.MathUtils.radToDeg(2 * Math.acos(Math.min(1, Math.abs(fps.barrelFix.w)))).toFixed(0) : 0} deg; turned ${turned} deg against his head since the last`);
+  aimLog.n++;
+}, 1000);
 // For the tests: the scope's picture against his look before he raised it (deg between the two; 0: dead on).
 window.__fpsScopeCheck = (look) => {
   const v = optics.v; if (!v?.cam || !optics.shown) return null;
@@ -7545,6 +7562,8 @@ if (fpsDevice) {
     // 2026-12-19: "right click for aim should work on iron sights in fps and line up so it can be used to aim").
     sight: () => fpsSight(),
     barrel: () => fpsBarrel(),
+    // The headset's space in the world: the rig's turn (a snap turn, a room's) between the hands' own and the world's.
+    space: () => (vr?.rig ? vr.rig.getWorldQuaternion(new THREE.Quaternion()) : new THREE.Quaternion()),
     toggleWatch: (on) => { if (on) { if (vr) vr.panelForce = true; openWatchMenu(); } else watchMenuTo(null); },
     note: (k, t) => vrNote(k, t),
     leave: () => setFps(false),

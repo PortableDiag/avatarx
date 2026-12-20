@@ -62,6 +62,9 @@ const LEFT_DOWN = new THREE.Vector3(-0.22, -0.5, -0.15);
 const LEFT_WATCH = new THREE.Vector3(-0.06, -0.11, -0.36); // the watch wrist raised before the face, mid-view
 const TYPING = (t) => t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
 
+// A kick's shape over its time (0 to 1): up fast (the first 15%), then back down easing out.
+const kickCurve = (x) => (x < 0.15 ? x / 0.15 : (1 - (x - 0.15) / 0.85) ** 2);
+
 export class Fps {
   // h: { device, canvas, sight() -> null | { at: world Vector3, gun: bool } for what the right hand holds,
   //      camera() -> the XR camera (world), toggleWatch(), note(kind, text), leave() }
@@ -221,6 +224,19 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
     if (b === 2) this.adsHeld = down;
   }
 
+  // A shot from the gun in his hand (the owner, 2026-12-20: "the weapons should have some recoil in the fps so its
+  // realistic"), by the store's own figures for the gun (fire_control.recoil: pitch_deg, yaw_deg, recovery_s): the
+  // view and the gun jump up and to a side and come back over the recovery, all but a third of the climb, which stays
+  // (a burst walks up, as a real one does, till he pulls it down); the gun pushed back into his hand. A heavier
+  // kick held longer: a 50-cal's 6 deg over 0.35 s, a pistol's 2.5 deg over 0.14 s.
+  recoil(k) {
+    const p = Math.min(0.2, Math.max(0, k.pitch || 0)), y = THREE.MathUtils.clamp(k.yaw || 0, -0.05, 0.05);
+    this.pitch = Math.min(1.45, this.pitch + p * 0.3);
+    this.yaw += y * 0.3;
+    this.rk = { t: 0, rec: THREE.MathUtils.clamp((k.rec || 0.1) * 1.8, 0.12, 0.6), p: p * 0.7, y: y * 0.7, back: Math.min(0.06, 0.012 + p * 0.35) };
+    this.count.kicks = (this.count.kicks || 0) + 1;
+  }
+
   // A press: the hands' own buttons, a moment down.
   tap(hand, name) {
     const c = this.d.controllers[hand];
@@ -372,8 +388,10 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
   step(dt) {
     dt = Math.min(dt || 0.016, 0.05);
     const d = this.d;
-    // The head.
-    const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(this.pitch, this.yaw, 0, 'YXZ'));
+    // The head, with a shot's kick on it (recoil(): up and to a side, back over the gun's recovery).
+    const rk = this.rk, kf = rk ? kickCurve(Math.min(1, (rk.t += dt) / rk.rec)) : 0;
+    if (rk && rk.t >= rk.rec) this.rk = null;
+    const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(this.pitch + (rk ? rk.p * kf : 0), this.yaw + (rk ? rk.y * kf : 0), 0, 'YXZ'));
     const ks0 = this.keys;
     const down = this.crouch || this.held('crouch');
     // The run: held with a way pressed, while the stamina lasts; the bar fills again a moment after.
@@ -418,7 +436,9 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
         this.ironSight = !!s.iron;
         const scale = cam.getWorldScale(new THREE.Vector3()).x || 1;
         this.adsFix.addScaledVector(want.sub(local).divideScalar(scale), Math.min(1, dt * 8));
-        this.adsFix.clampLength(0, 0.3);
+        // As far as a long gun needs (the Barrett's scope eye sits 0.7 m ahead of where the hand first brings it: held
+        // to 0.3 m it stayed 5 cm off his eye line and never lined up).
+        this.adsFix.clampLength(0, 1.0);
       }
     } else this.adsFix.multiplyScalar(Math.max(0, 1 - dt * 10));
     off.addScaledVector(this.adsFix, this.ads);
@@ -456,6 +476,8 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
       else this.swingT = -1;
       swingDir?.normalize().applyQuaternion(q);
     }
+    // The kick in the hand: the gun pushed back into it and its muzzle up a little more than the view.
+    if (rk) { off.z += rk.back * kf; off.y += rk.back * 0.3 * kf; }
     const rp = head.clone().add(off.applyQuaternion(q));
     const dir = swingDir || (this.menu ? new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(this.aimY, this.aimX, 0, 'YXZ')).applyQuaternion(q) : new THREE.Vector3(0, 0, -1).applyQuaternion(q));
     // The hand points at what the middle of the view is on (what the eye's line meets, else 25 m out), so the shot
@@ -471,12 +493,16 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
     const always = !!gd?.always;
     if (gd && this.barrelFor === this.drawn?.id && c) {
       // The barrel in the hand's own frame (as the hand was last drawn), and the turn that brings it to the hand's -Z.
-      const was = new THREE.Quaternion(c.x, c.y, c.z, c.w);
+      // In the world: the hand's turn in the headset's space, times that space's own turn (snap turns, the room's).
+      // Without the space's, a rig turned 90 deg left the gun 90 deg off his look (the owner: "it makes the gun like
+      // rotate in mid air").
+      const was = (this.h.space?.() || new THREE.Quaternion()).multiply(new THREE.Quaternion(c.x, c.y, c.z, c.w));
       const g = gd.clone().applyQuaternion(was.clone().invert());
       const fix = new THREE.Quaternion().setFromUnitVectors(g.normalize(), new THREE.Vector3(0, 0, -1));
       this.barrelFix = (this.barrelFix || new THREE.Quaternion()).slerp(fix, Math.min(1, dt * 10));
     } else if (this.barrelFor !== this.drawn?.id) { this.barrelFix = null; this.barrelFor = this.drawn?.id; }
     if (this.barrelFix && (always || this.ads > 0.01)) rq.multiply(new THREE.Quaternion().slerp(this.barrelFix, always ? 1 : this.ads));
+    if (rk) rq.multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(rk.p * 0.8 * kf, 0, 0)));
     if (this.reloadW > 0.001) rq.multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(0.35 * this.reloadW, 0.25 * this.reloadW, 0.9 * this.reloadW)));
     d.controllers.right.position.set(rp.x, rp.y, rp.z);
     d.controllers.right.quaternion.set(rq.x, rq.y, rq.z, rq.w);
