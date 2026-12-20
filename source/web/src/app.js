@@ -35,6 +35,7 @@ import { Hands } from './hands.js';
 import { Bowling } from './bowling.js';
 import { Grenades } from './grenade.js';
 import { Optics } from './optics.js';
+import { Turrets, isTurret } from './turrets.js';
 import { Mods, modsOf, modOn, modKey, modLabel, modOptic, modReflex } from './mods.js';
 import { Vehicle, CLASSES as VEHICLES, MODES as VEHICLE_MODES } from './vehicle.js';
 import { Patches } from './patch.js';
@@ -2395,7 +2396,7 @@ function showSet(doc) {
     orbited = false;
     if (vrm && RENDER) frameModel(); else placeCamera();
   };
-  bowling.clear(); grenades.clear(); optics.clear(); vehicle.clear(); mods.clear();
+  bowling.clear(); grenades.clear(); optics.clear(); vehicle.clear(); mods.clear(); turrets.clear();
   if (!doc) { stageSet.clear(); settle(); return; }
   bg.name = '';
   adventure.start(null);
@@ -2868,6 +2869,7 @@ function animate() {
   stepOwnerWear(dt);
   fx.update(dt);
   wfx.update(dt);
+  turrets.update(dt);
   gamePunches(dt);
   game.update(dt);
   itemSounds.step(dt, heldBlades());
@@ -3352,6 +3354,18 @@ const itemSounds = new ItemSounds(sound, report);
 // owner's trigger in VR, and the agent's clip's fire events, both come here.
 const wfx = new WeaponFx({ scene, fx, items: itemSounds, report, groundBelow: casingGround, buzz: (o) => { const i = [0, 1].find((k) => hands.held.get(vr?.gripOf(k))?.node === o); if (i !== undefined) vr?.buzz?.(i, 0.5, 25); } });
 window.__wfx = () => wfx.snapshot();
+// His turrets (turrets.js): put down from Things (or Y on the screen), auto ones on the enemies, a manned one by its
+// grips in the headset or E on the screen.
+const turrets = new Turrets({
+  scene, fx, npcs,
+  load: (p) => loadModel(p.name, p.rev).then((m) => m.root.clone(true)),
+  sound: (n, a) => { try { itemSounds.play(n, a); } catch { /* no such sound */ } },
+  buzz: (i, s, ms) => vr?.buzz(i, s, ms),
+  handAt: (i) => vr?.gripOf(i)?.getWorldPosition(new THREE.Vector3()) || null,
+  ownerAt: () => (headCam() || camera).getWorldPosition(new THREE.Vector3()),
+  note: (k, t) => report(k, t),
+});
+window.__turrets = () => turrets.snapshot();
 // A gun's lights and lasers (mods.js), on the guns in his hands and the agent's.
 const mods = new Mods({ wfx, scene, room: () => stageSet.group || null, picks: () => state?.parts || {} });
 window.__mods = () => mods.snapshot();
@@ -5062,7 +5076,7 @@ function homeItems(where) {
     roomOnly({ label: 'Things', icon: 'hand', caption: 'into your hand', fn: () => openMenu(() => thingsMenu(0), 'Things') }),
     ...(weapons || state?.xp ? [{ label: 'Loadout', icon: 'sword', caption: `${weapons} weapon${weapons === 1 ? '' : 's'}${state?.xp ? ` · level ${state.xp.level}` : ''}`, fn: () => openMenu(loadoutPage, 'Loadout') }] : []),
     // Put away, as on the panel (#4784 616): the room's loose things and what the agent wears; shown when there is any.
-    ...(hands.loose.length || state?.worn?.length ? [{ label: 'Put away', icon: 'trash', caption: 'loose things, its gear', fn: () => { hands.putAway(); clearInk(); hushThings(); if (state?.worn?.length) api('POST', '/api/wear', { prop: 'none' }).catch(() => {}); vrNote('watch', 'put away'); if (onWrist()) showWrist(); } }] : []),
+    ...(hands.loose.length || turrets.list.length || state?.worn?.length ? [{ label: 'Put away', icon: 'trash', caption: 'loose things, its gear', fn: () => { hands.putAway(); turrets.clear(); clearInk(); hushThings(); if (state?.worn?.length) api('POST', '/api/wear', { prop: 'none' }).catch(() => {}); vrNote('watch', 'put away'); if (onWrist()) showWrist(); } }] : []),
     // While an attack runs its stop is on the main menu too, one press (#4784 601).
     ...(npcs.attack ? [{ label: 'Stop attack', icon: 'close', on: true, caption: `wave ${npcs.attack.wave} · health ${npcs.health}`, fn: () => { npcAttack(false); if (onWrist()) showWrist(); } }] : []),
     ...(npcs.defs.size ? [roomOnly({ label: 'Enemies', icon: 'sword', caption: npcs.attack ? `attack on · ${npcs.health}` : `${npcs.defs.size} to spawn`, badge: npcs.attack ? 'on' : '', fn: () => openMenu(npcMenu, 'Enemies') })] : []),
@@ -5511,7 +5525,7 @@ function thingsMenu(page = 0) {
     ...(page === 0 ? [{ label: 'Photos', fn: () => openMenu(() => capturesMenu('things'), 'Photos') }, { label: 'Bodies', fn: () => openMenu(bodiesMenu, 'Bodies') }] : []),
     ...(pages > 1 && !onWatchList() ? [{ label: 'More', fn: () => openMenu(() => thingsMenu((page + 1) % pages), 'Things') }] : []),
     // Put away: everything brought out, in any room and either of you holding it, and what the agent wears (#4784 175).
-    ...(hands.loose.length || state?.worn?.length ? [{ label: 'Put away', fn: () => { hands.putAway(); clearInk(); hushThings(); if (state?.worn?.length) api('POST', '/api/wear', { prop: 'none' }).catch(() => {}); } }] : []),
+    ...(hands.loose.length || turrets.list.length || state?.worn?.length ? [{ label: 'Put away', fn: () => { hands.putAway(); turrets.clear(); clearInk(); hushThings(); if (state?.worn?.length) api('POST', '/api/wear', { prop: 'none' }).catch(() => {}); } }] : []),
   ];
   return items;
 }
@@ -5549,6 +5563,7 @@ function weaponThumb(p) {
   return cv;
 }
 function spawnProp(p, i, grip) {
+  if (isTurret(p)) return turretPlace(p);
   return loadModel(p.name, p.rev).then((m) => {
     const obj = m.root.clone(true);
     if (p.item) obj.userData.item = isShield(p) ? 'shield' : p.item.class || 'item';
@@ -5558,6 +5573,49 @@ function spawnProp(p, i, grip) {
     return ok;
   }).catch((e) => { report('prop_failed', `${p.name}: ${e.message}`); return false; });
 }
+// A turret on the floor 1.6 m before him, facing where he looks (his feet's level when the floor is not met).
+function turretPlace(p) {
+  const cam = headCam() || camera, head = cam.getWorldPosition(new THREE.Vector3());
+  const fwd = cam.getWorldDirection(new THREE.Vector3()).setY(0);
+  if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, -1);
+  fwd.normalize();
+  const at = head.clone().addScaledVector(fwd, 1.6);
+  const feet = vr?.rig ? vr.rig.getWorldPosition(new THREE.Vector3()).y : 0;
+  const r = new THREE.Raycaster(at.clone().setY(head.y), new THREE.Vector3(0, -1, 0));
+  const f = stageSet.world ? floorAt(stageSet.world, r, feet, 4) : null;
+  at.y = f ? f.point.y : feet;
+  return turrets.place(p, at, Math.atan2(fwd.x, fwd.z)).then(() => true).catch((e) => { report('turret_failed', `${p.name}: ${e.message}`); return false; });
+}
+// The screen's Y: near one of his, it is taken up; else the next of his turrets is put down.
+function turretKey() {
+  const cam = headCam() || camera, at = cam.getWorldPosition(new THREE.Vector3());
+  const u = turrets.near(at, 2.2);
+  if (u && !u.man) return turrets.pack(u) ? 'packed' : null;
+  const list = (state?.props || []).filter(isTurret);
+  if (!list.length) return 'none';
+  const last = turrets.list.at(-1)?.p.name, next = list[(list.findIndex((p) => p.name === last) + 1) % list.length];
+  turretPlace(next);
+  return 'placed';
+}
+// The screen's E near a manned one: his look aims it (the point the cross is on), E again lets go.
+function turretUse() {
+  const m = turrets.manned();
+  if (m?.man?.kind === 'fps') { turrets.leave(m); return true; }
+  const cam = headCam() || camera, at = cam.getWorldPosition(new THREE.Vector3());
+  const u = turrets.near(at, 1.8);
+  if (!u || !u.t.control?.manned) return false;
+  return turrets.manFps(u, () => {
+    const c = headCam() || camera, o = c.getWorldPosition(new THREE.Vector3()), d = c.getWorldDirection(new THREE.Vector3());
+    // What the cross is on, past the agent's body and anything at arm's length (a point that near would swing the
+    // gun to its limit): else far along the look.
+    const h = fx.cast(o, d, 400, vrm?.scene || u.root);
+    return h && h.distance > 3 ? h.point : o.addScaledVector(d, 150);
+  });
+}
+window.__turretPlace = (name) => { const p = (state?.props || []).find((x) => x.name === name); return p ? turretPlace(p) : false; };
+window.__turretKey = () => turretKey();
+window.__turretUse = () => turretUse();
+window.__turretsObj = turrets;
 function clearInk() { const dead = []; hands.room().traverse((o) => { if (o.userData.ink) dead.push(o); }); for (const o of dead) { o.parent.remove(o); o.geometry.dispose(); o.material.dispose(); } }
 window.__vrMenuClear = () => { vrMenu = null; if (vr) vr.lastDrawn = ""; };
 window.__things = (page = 0) => thingsMenu(page).map((x) => x.label);
@@ -5848,7 +5906,7 @@ async function resetFor(what) {
     vrNote('reset', 'you: back where you come in');
   }
   if (what === 'room' || what === 'both') {
-    hands.putAway(); clearInk(); hushThings();
+    hands.putAway(); turrets.clear(); clearInk(); hushThings();
     await reloadRoom();
     vrNote('reset', 'room: put away and rebuilt');
   }
@@ -7010,10 +7068,10 @@ $('meet-join-yes').addEventListener('click', async () => {
 resize();
 vr = new VR({
   renderer, scene, camera,
-  onGrab: (i, grip, ray) => hands.grab(i, grip, ray),
-  onRelease: (i, grip) => hands.release(grip),
+  onGrab: (i, grip, ray) => turrets.grab(i, grip.getWorldPosition(new THREE.Vector3())) || hands.grab(i, grip, ray),
+  onRelease: (i, grip) => turrets.release(i) || hands.release(grip),
   onMoved: (p) => { groundTrust = p.y; },
-  onUse: (i, grip, on) => hands.use(grip, on),
+  onUse: (i, grip, on) => turrets.trigger(i, on) || hands.use(grip, on),
   // A/X leaves what that hand holds hanging in the air where it is, a weapon too (#4784 821, the owner: "change reload
   // to B and make A stick in place like everything else, for weapons"); B/Y reloads a store weapon, and pressing the
   // thumbstick turns its fire selector (safe, auto, semi), told on the wrist.
@@ -7396,7 +7454,8 @@ if (fpsDevice) {
     release: () => { const g = fpsGrip(); if (hands.held.get(g)) hands.release(g); },
     eat: () => fpsEat(),
     light: (on) => fpsLight(on),
-    ammo: () => { const x = vr && hands.held.get(fpsGrip()), a = x && wfx.of?.(x.node) && wfx.ammo(x.node); return a || null; },
+    ammo: () => { const m = turrets.manned(); if (m?.man?.kind === 'fps') return m.t.heat ? { rounds: Math.round((1 - m.heat) * 100), cap: 100, mode: m.lock > 0 ? 'overheated' : 'heat', reloading: m.lock > 0, p: 0 } : { rounds: m.rounds, cap: Math.round(+m.t.ammo?.capacity || 0) || 1, mode: 'turret', reloading: m.reload > 0, p: m.reload > 0 ? 1 - m.reload / (+m.t.ammo?.reload_s || 1) : 0 }; const x = vr && hands.held.get(fpsGrip()), a = x && wfx.of?.(x.node) && wfx.ammo(x.node); return a || null; },
+    turret: { use: () => turretUse(), fire: (on) => turrets.fpsFire(on), key: () => turretKey(), manned: () => turrets.manned()?.man?.kind === 'fps' },
     rays: (on) => { vr?.controllers?.forEach((c, i) => { if (c.userData.ray) c.userData.ray.visible = on && i === 1; }); },
   });
   window.__fps = () => fps.snapshot();

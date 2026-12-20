@@ -38,7 +38,7 @@ export const ACTIONS = [
   ['forward', 'Walk ahead', 'KeyW'], ['back', 'Walk back', 'KeyS'], ['left', 'Step left', 'KeyA'], ['right', 'Step right', 'KeyD'],
   ['sprint', 'Run (hold)', 'ShiftLeft'], ['jump', 'Jump', 'Space'], ['crouch', 'Crouch (hold)', 'ControlLeft'], ['crouchToggle', 'Crouch (on / off)', 'KeyC'],
   ['use', 'Use / pick up / eat', 'KeyE'], ['drop', 'Drop', 'KeyQ'], ['throw', 'Throw', 'KeyT'], ['flashlight', 'Flashlight', 'KeyF'],
-  ['reload', 'Reload', 'KeyR'], ['grenade', 'Grenade (again: next kind)', 'KeyG'], ['fireMode', 'Fire mode', 'KeyX'], ['park', 'Park in the air', 'KeyB'],
+  ['reload', 'Reload', 'KeyR'], ['grenade', 'Grenade (again: next kind)', 'KeyG'], ['fireMode', 'Fire mode', 'KeyX'], ['park', 'Park in the air', 'KeyB'], ['turret', 'Turret: put down / take up', 'KeyY'],
   ['watch', 'Watch', 'Tab'], ['view', 'First / third person', 'KeyV'], ['help', 'Show the keys', 'KeyH'], ['keys', 'Key settings', 'KeyK'],
   ...Array.from({ length: 9 }, (_, i) => [`slot${i + 1}`, `Weapons ${i + 1}`, `Digit${i + 1}`]),
   ['slot0', '0: Tools', 'Digit0'],
@@ -113,7 +113,7 @@ export class Fps {
     const m = this.map, k = (id) => `<kbd>${keyName(m[id])}</kbd>`;
     this.el.querySelector('.fps-keys').innerHTML = `${k('forward')}${k('left')}${k('back')}${k('right')} walk · ${k('sprint')} run · ${k('jump')} jump · ${k('crouch')} crouch (${k('crouchToggle')} stays down) · mouse look ·
 click fire / use · right-click aim · <kbd>1</kbd>-<kbd>9</kbd> weapons, melee up to launchers (again: the next of that kind) · <kbd>0</kbd> tools · ${k('use')} use / pick up / eat · ${k('drop')} drop · ${k('throw')} throw ·
-${k('flashlight')} flashlight · ${k('reload')} reload · ${k('grenade')} grenade (again: next kind) · ${k('fireMode')} fire mode · ${k('park')} park in the air ·
+${k('flashlight')} flashlight · ${k('reload')} reload · ${k('grenade')} grenade (again: next kind) · ${k('fireMode')} fire mode · ${k('park')} park in the air · ${k('turret')} turret down / up (${k('use')} at one: man it) ·
 wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('keys')} keys · ${k('help')} hide this`;
   }
 
@@ -201,6 +201,8 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
 
   button(b, down) {
     const r = this.d.controllers.right;
+    // On a turret: the click is its trigger, the hand's own gun left alone.
+    if (this.h.turret?.manned?.()) { if (b === 0) this.h.turret.fire(down); return; }
     // A melee weapon in hand: a click swings it (the owner: "no melee swing animation for the user").
     if (b === 0 && this.grip && this.h.holding?.()?.melee) { if (down && this.swingT < 0) { this.swingT = 0; this.count.swings = (this.count.swings || 0) + 1; } return; }
     if (b === 0) {
@@ -230,6 +232,8 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
   key(a) {
     const r = this.d.controllers.right;
     if (a === 'use') this.use();
+    else if (a === 'turret') { const r2 = this.h.turret?.key?.(); if (r2 === 'none') this.toast('No turret: the store sells them', 2000); else if (r2) this.toast(r2 === 'packed' ? 'Turret taken up' : 'Turret down', 1500); }
+    else if (this.h.turret?.manned?.() && (a === 'drop' || a === 'reload' || a === 'fireMode' || a === 'throw' || a === 'grenade' || a === 'park' || a?.startsWith('slot'))) return;
     else if (a === 'drop') this.dropHeld();
     else if (a === 'throw') { if (this.grip && this.throwT < 0) { this.throwT = 0; this.count.throws++; } }
     else if (a === 'reload') this.tap('right', 'b-button');
@@ -288,6 +292,9 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
   // taken (as the grip in VR).
   use() {
     const r = this.d.controllers.right;
+    // At one of his manned turrets: E takes it (the cross aims it, a click fires), E again lets go.
+    const was = this.h.turret?.manned?.();
+    if (this.h.turret?.use?.()) { this.count.manned = (this.count.manned || 0) + (was ? 0 : 1); this.toast(was ? 'Off the turret' : 'On the turret · click fires · E lets go', 1800); return; }
     const what = this.h.holding?.();
     if (what?.eat) { if (this.h.eat?.()) { this.count.eaten++; this.grip = false; r.updateButtonValue('squeeze', 0); this.drawn = null; } return; }
     if (what && !what.weapon) { this.tap('right', 'trigger'); return; }
