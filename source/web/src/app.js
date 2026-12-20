@@ -1,5 +1,6 @@
 // The page: login, the avatar on stage, chat, talk, settings. The agent's changes arrive on
 // /api/events; a model's own expressions are read at load, since they differ from one to the next.
+import { useRenderer } from './gltf.js';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
@@ -198,6 +199,7 @@ const canvas = $('stage');
 // Logarithmic depth (BnB #4784 563): rooms reach out 4 km, and the headset's 24-bit depth from a 5 cm near plane
 // cannot keep a far city's layers apart (they flickered, as Big Rock Lake's bridge did). Read once, at the start.
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: !RENDER, alpha: !RENDER, preserveDrawingBuffer: !!RENDER, logarithmicDepthBuffer: true });
+useRenderer(renderer);
 renderer.xr.enabled = true;
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -1780,7 +1782,7 @@ window.__groundTrust = (y) => { groundTrust = y; };
 const groundRay = new THREE.Raycaster();
 function groundHit(head, feet, solid = false) {
   groundRay.set(new THREE.Vector3(head.x, Math.max(head.y, feet + 1.2), head.z), new THREE.Vector3(0, -1, 0)); groundRay.far = 1200;
-  return groundRay.intersectObject(stageSet.world, true).find((q) => q.face && !q.object.isSkinnedMesh && q.object.visible
+  return groundRay.intersectObject(stageSet.world, true).find((q) => q.face && !q.object.isSkinnedMesh && (stageSet.world.userData.colliders ? q.object.userData.collider : q.object.visible)
     && q.face.normal.clone().transformDirection(q.object.matrixWorld).y > 0.7 && q.point.y <= feet + 0.5 && !(solid && watery(q.object)));
 }
 // Water in a room: a mesh named for it (water, lake, sea, ocean, river, pond, lagoon), or under one so named.
@@ -3996,7 +3998,8 @@ const vehicle = new Vehicle({
   // Solid ground only: a lake's sheet is not ground for its wheels (Water mode floats it).
   ground: (at, feet) => (stageSet.world ? groundHit(at, feet, true)?.point.y ?? null : null),
   water: (at, y) => waterTop(at, y),
-  cast: (from, dir, far) => (stageSet.world ? stageSet.cast(from, dir, far) : null),
+  // A lake's sheet is marked (its wheels and hull pass it: Water mode floats it on its top).
+  cast: (from, dir, far) => { const c = stageSet.world ? stageSet.cast(from, dir, far) : null; if (c) c.water = watery(c.object); return c; },
   body: (seat) => { if (seat && ownerSeat) takeSeat(null); ownerBody.sit(seat); },
   put: (y) => { groundTrust = y; groundAt = performance.now() + 400; },
   note: (t) => vrNote('vehicle', t),

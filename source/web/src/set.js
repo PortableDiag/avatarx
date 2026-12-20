@@ -13,6 +13,7 @@ THREE.BufferGeometry.prototype.disposeBoundsTree = disposeBoundsTree;
 THREE.Mesh.prototype.raycast = acceleratedRaycast;
 
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { roomLoader, prepRoom } from './gltf.js';
 
 const RAD = Math.PI / 180;
 
@@ -240,7 +241,9 @@ export class StageSet {
       sky.userData.sky = true;
       world.add(sky);
     } else {
-      const { scene: room } = await new GLTFLoader().loadAsync(url);
+      const gltf = await roomLoader().loadAsync(url), room = gltf.scene;
+      this.prep = await prepRoom(gltf);
+      world.userData.colliders = room.userData.colliders;
       for (const h of doc.hide || []) {
         const nodes = [];
         // The loader rewrites a node's name (spaces, dots) and keeps the true one in userData.
@@ -278,7 +281,7 @@ export class StageSet {
       // An escape room (adventure/1): its later states' nodes come in a second file, in the same frame as the room.
       if (doc.adventure?.states_file?.sha256) {
         try {
-          const { scene: later } = await new GLTFLoader().loadAsync(`/api/sets/${encodeURIComponent(doc.id)}/states?v=${doc.adventure.states_file.sha256.slice(0, 12)}`);
+          const { scene: later } = await roomLoader().loadAsync(`/api/sets/${encodeURIComponent(doc.id)}/states?v=${doc.adventure.states_file.sha256.slice(0, 12)}`);
           later.userData.states = true;
           world.add(later); litByTorch(later);
         } catch { /* the room starts as it is: the steps still run, their later looks are missing */ }
@@ -649,6 +652,8 @@ export class StageSet {
     if (!this.group || this.solid || this.doc?.kind === 'equirect') return;
     this.solid = [];
     this.group.traverse((o) => { if (o.isMesh && o !== this.shadow && !o.userData.beam) this.solid.push(o); });
+    // A room with collision meshes (collision_*): they alone are walked on and met, its drawn meshes are not.
+    if (this.solid.some((o) => o.userData.collider)) this.solid = this.solid.filter((o) => o.userData.collider || o.userData.solidAnyway);
     for (const o of this.solid) if (!o.isSkinnedMesh && !o.geometry.boundsTree && o.geometry.index !== undefined) try { o.geometry.computeBoundsTree(); } catch { /* left to the plain cast */ }
     // Each surface's box in the room's own frame (the room moves round the body, its pieces do not move in it): a
     // step only looks at the pieces near it. Every piece cast at every step set six enemies in attack mode at 8%
@@ -684,7 +689,7 @@ export class StageSet {
       if (o.isSkinnedMesh) return false;
       const b = this.solidBox?.[i];
       if (b && !b.isEmpty() && b.distanceToPoint(P) > R) return false;
-      for (let a = o; a; a = a.parent) if (!a.visible || a.userData?.npc) return false;
+      if (!o.userData.collider) for (let a = o; a; a = a.parent) if (!a.visible || a.userData?.npc) return false;
       return true;
     });
     let hit = null, ground = null;
@@ -763,7 +768,7 @@ export class StageSet {
       if (o.isSkinnedMesh) return false;
       const b = this.solidBox?.[i];
       if (b && !b.isEmpty() && b.distanceToPoint(P) > R) return false;
-      for (let q = o; q; q = q.parent) if (!q.visible || q.userData?.npc) return false;
+      if (!o.userData.collider) for (let q = o; q; q = q.parent) if (!q.visible || q.userData?.npc) return false;
       return true;
     });
     const ray = new THREE.Raycaster(at.clone().setY(at.y + y), across, 0, half);
@@ -786,14 +791,14 @@ export class StageSet {
       if (o.isSkinnedMesh) return false;
       const b = this.solidBox?.[i];
       if (b && !b.isEmpty() && b.distanceToPoint(P) > R) return false;
-      for (let q = o; q; q = q.parent) if (!q.visible || q.userData?.npc) return false;
+      if (!o.userData.collider) for (let q = o; q; q = q.parent) if (!q.visible || q.userData?.npc) return false;
       return true;
     });
     const h = new THREE.Raycaster(from, dir.clone().normalize(), 0, far).intersectObjects(shown, false).find((q) => q.face && !this.leafy(q));
     if (!h) return null;
     const normal = h.face.normal.clone().transformDirection(h.object.matrixWorld);
     if (normal.dot(dir) > 0) normal.negate();
-    return { point: h.point.clone(), normal, distance: h.distance, name: h.object.name || h.object.parent?.name || '' };
+    return { point: h.point.clone(), normal, distance: h.distance, name: h.object.name || h.object.parent?.name || '', object: h.object };
   }
 
   /** Is the air clear for a step (something that flies): rays at these heights over `at`, the body's width. */
@@ -808,7 +813,7 @@ export class StageSet {
       if (o.isSkinnedMesh) return false;
       const b = this.solidBox?.[i];
       if (b && !b.isEmpty() && b.distanceToPoint(P) > R) return false;
-      for (let q = o; q; q = q.parent) if (!q.visible || q.userData?.npc) return false;
+      if (!o.userData.collider) for (let q = o; q; q = q.parent) if (!q.visible || q.userData?.npc) return false;
       return true;
     });
     for (const side of [0, -half, half]) for (const y of heights) {

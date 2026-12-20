@@ -472,6 +472,19 @@ fn handle(app: &App, req: tiny_http::Request) {
         // CC BY, "wrist Device" and "wrist device (2)" by Dirk.z, fitted by Bots & Borgs (web/assets/NOTICE).
         ("GET", "/assets/wrist-device-left.glb") => asset(req, include_bytes!("../web/assets/wrist-device-left.glb"), "model/gltf-binary"),
         ("GET", "/assets/wrist-device-right.glb") => asset(req, include_bytes!("../web/assets/wrist-device-right.glb"), "model/gltf-binary"),
+        // Basis Universal's transcoder (Apache-2.0, from three.js): KTX2 textures in the rooms (web/assets/NOTICE).
+        // Its worker, alone allowed to build functions at run time (the transcoder's bindings): its own CSP, no DOM.
+        ("GET", "/assets/basis/ktx2-worker.js") => {
+            let r = tiny_http::Response::from_data(&include_bytes!("../web/assets/basis/ktx2-worker.js")[..])
+                .with_header(h("Content-Type", "text/javascript; charset=utf-8"))
+                .with_header(h("Cache-Control", "no-cache"))
+                .with_header(h("X-Content-Type-Options", "nosniff"))
+                .with_header(h("Content-Security-Policy", "default-src 'none'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'"));
+            let _ = req.respond(r);
+        }
+        // The transcoder's wrapper: KTX2Loader fetches it (it builds a worker of its own from it, never started here).
+        ("GET", "/assets/basis/basis_transcoder.js") => asset(req, b"", "text/javascript; charset=utf-8"),
+        ("GET", "/assets/basis/basis_transcoder.wasm") => asset(req, include_bytes!("../web/assets/basis/basis_transcoder.wasm"), "application/wasm"),
         ("GET", "/assets/watch.glb") => asset(req, include_bytes!("../web/assets/watch.glb"), "model/gltf-binary"),
         // Desktop first-person play: the headset emulator that turns keyboard and mouse into a headset and two hands.
         ("GET", "/assets/iwer.js") => asset(req, include_bytes!("../web/assets/iwer.js"), "text/javascript; charset=utf-8"),

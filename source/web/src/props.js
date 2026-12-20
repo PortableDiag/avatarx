@@ -380,7 +380,7 @@ export class Props {
     // For tests on a real page: each prop, whether it shows, where it is and where its bone is.
     window.__propsBody = () => ({ hash: this.hash, store: this.store, flip: this.flip, meta: vrm.meta?.metaVersion });
     window.__flipProps = (on) => { this.flip = on; for (const h of this.held.values()) if (h.frame?.parent && h.frame.parent !== this.floor) h.frame.rotation.set(0, on ? Math.PI : 0, 0); };
-    window.__bone = (b) => vrm.humanoid?.getNormalizedBoneNode(b)?.getWorldPosition(new THREE.Vector3()).toArray().map((v) => +v.toFixed(4)) || null;
+    window.__bonePos = (b) => vrm.humanoid?.getNormalizedBoneNode(b)?.getWorldPosition(new THREE.Vector3()).toArray().map((v) => +v.toFixed(4)) || null;
     // Tests: a backpack weapon's tank, wand and hose joints, and the back bone, in the avatar's own space (+x its left).
     window.__backpack = () => {
       const inv = this.avatarFrame().invert();

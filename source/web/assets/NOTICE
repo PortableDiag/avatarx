@@ -5,3 +5,6 @@ Modified by Bots & Borgs: left hand only, real scale (45 cm), wrist origin, disp
 wrist-device-left.glb: "wrist Device" by Dirk.z (https://sketchfab.com/3d-models/4e5ee70a5100451883102c76ceb82321), CC BY 4.0.
 wrist-device-right.glb: "wrist device (2)" by Dirk.z (https://sketchfab.com/3d-models/7a25ce9f20bd41ae9585c1895015932e), CC BY 4.0.
 Modified by Bots & Borgs: real size, wrist frame, a 'screen' mesh with 0-1 UVs, 'accent' material on the strips.
+
+basis/basis_transcoder.wasm, basis/ktx2-worker.js (with three.js's KTX2 worker, MIT): Basis Universal transcoder (https://github.com/BinomialLLC/basis_universal),
+Apache License 2.0, as shipped with three.js (examples/jsm/libs/basis). Unmodified.
