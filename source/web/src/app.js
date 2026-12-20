@@ -1178,6 +1178,15 @@ const waveKey = () => `avatarx.npcWaves.${stageSet.doc?.id || 'none'}`;
 function wavePlan() { try { const p = JSON.parse(localStorage.getItem(waveKey()) || '{}'); return p && typeof p === 'object' ? p : {}; } catch { return {}; } }
 function setWavePlan(p) { try { localStorage.setItem(waveKey(), JSON.stringify(p)); } catch { /* private mode */ } }
 const waveMap = () => (wavePlan().map?.length ? wavePlan().map : null);
+// Every enemy a fight here may send: the map's list (or the room's), and each wave's own, as the attack resolves them
+// (a pack or a tag is its enemies; none chosen is all of them). All of them are made ready before they come: the room's
+// list alone was, and the ones only a wave named loaded mid-fight (#4784 905: 30 s frames in the Forest Arena).
+function fightIds() {
+  const am = stageSet.doc?.attack_mode || {}, out = new Set();
+  for (const l of [waveMap() || am.npcs || [], ...Object.values(wavePlan().waves || {})]) for (const d of npcs.pickDefs(l)) out.add(d.id);
+  return [...out];
+}
+window.__fightIds = () => fightIds();
 function waveIds(k) { const p = wavePlan(); return k ? p.waves?.[k] || null : p.map || null; }
 function setWaveIds(k, ids) {
   const p = wavePlan();
@@ -1224,7 +1233,7 @@ function npcAttack(on, quiet, by = 'owner') {
   try { localStorage.setItem(npcKey(), on ? '1' : '0'); } catch { /* private mode */ }
   if (!on) { npcs.attackOff(); if (!quiet) { vrNote('npc', 'attack stopped: enemies cleared'); fightNote('attack_off', { by }); } return false; }
   const am = stageSet.doc?.attack_mode || {};
-  npcs.warmUp(am.npcs || []).then((w) => w.length && vrNote('npc', `ready: ${w.join(', ')}`));
+  npcs.warmUp(fightIds()).then((w) => w.length && vrNote('npc', `ready: ${w.join(', ')}`));
   const ok = npcs.attackOn(waveMap() || am.npcs || [], { max: +am.max_alive || 4, waves: +am.waves || 0, spawns: npcSpawnPoints(), forWave: (k) => wavePlan().waves?.[k] });
   if (!ok) { if (!quiet) vrNote('npc', 'no enemies on this page yet'); return false; }
   if (!quiet) { vrNote('npc', 'attack mode on'); fightNote('attack_on', { by }); }
@@ -1560,8 +1569,8 @@ function sendPlaces() {
   api('POST', '/api/places', { set: doc.id, places }).catch(() => {});
   vrNote('places', `${places.length} named places to go: ${places.map((p) => p.label).join(', ')}`);
   // A room with a fight in it: its enemies made ready once the room is up, before any attack (#4784 684).
-  const fightIn = stageSet.doc?.attack_mode?.npcs;
-  if (fightIn?.length) setTimeout(() => npcs.warmUp(fightIn).then((w) => w.length && vrNote('npc', `ready: ${w.join(', ')}`)), 4000);
+  const fightIn = stageSet.doc?.attack_mode ? fightIds() : [];
+  if (fightIn.length) setTimeout(() => npcs.warmUp(fightIn).then((w) => w.length && vrNote('npc', `ready: ${w.join(', ')}`)), 4000);
 }
 window.__placeMark = (n) => { const m = placeMark(n); return m && { id: m.id, place: !!m.place, at: m.position }; };
 window.__places = () => (stageSet.doc?.marks || []).filter((m) => m.place).map((m) => ({ id: m.id, label: m.uses.label, at: m.position }));
@@ -2826,7 +2835,18 @@ function applyMood() {
 
 // Frame times all through a VR session (#4784 591: only its first 10 s were logged): each minute, the rate, the
 // longest frame, how many ran long, and what was in the room, so a slow fight leaves numbers.
-const perf = { n: 0, worst: 0, slow: 0, at: 0 };
+// A long gap is the page busy (its longest task, the browser's own count) or the headset holding frames back (taken
+// off, the dashboard up: the session not visible), and the note says which (#4784 905: 29 s frames, cause unknown).
+const perf = { n: 0, worst: 0, slow: 0, at: 0, task: 0, hidden: 0, hidAt: 0 };
+try { new PerformanceObserver((l) => { for (const e of l.getEntries()) perf.task = Math.max(perf.task, e.duration); }).observe({ type: 'longtask' }); } catch { /* not in this browser */ }
+renderer.xr.addEventListener('sessionstart', () => {
+  const se = renderer.xr.getSession();
+  se?.addEventListener('visibilitychange', () => {
+    const now = performance.now();
+    if (se.visibilityState !== 'visible') perf.hidAt ||= now;
+    else if (perf.hidAt) { perf.hidden += now - perf.hidAt; perf.hidAt = 0; }
+  });
+});
 function perfTick(ms) {
   if (!renderer.xr.isPresenting) { perf.at = 0; return; }
   const now = performance.now();
@@ -2834,8 +2854,8 @@ function perfTick(ms) {
   perf.n++; perf.worst = Math.max(perf.worst, ms); if (ms > 50) perf.slow++;
   if (now - perf.at < 60000) return;
   const secs = (now - perf.at) / 1000, live = npcs.live.filter((n) => !n.dead).length;
-  vrNote('vr_frames', `${(perf.n / secs).toFixed(0)} fps over ${secs.toFixed(0)} s, longest ${perf.worst.toFixed(0)} ms, ${perf.slow} over 50 ms; enemies ${live}, room ${stageSet.doc?.id || stageSet.id || 'none'}${game.on ? ', game on' : ''}`);
-  Object.assign(perf, { n: 0, worst: 0, slow: 0, at: now });
+  vrNote('vr_frames', `${(perf.n / secs).toFixed(0)} fps over ${secs.toFixed(0)} s, longest ${perf.worst.toFixed(0)} ms, ${perf.slow} over 50 ms; enemies ${live}, room ${stageSet.doc?.id || stageSet.id || 'none'}${game.on ? ', game on' : ''}; page busy at most ${perf.task.toFixed(0)} ms at once, headset paused ${((perf.hidden + (perf.hidAt ? now - perf.hidAt : 0)) / 1000).toFixed(1)} s`);
+  Object.assign(perf, { n: 0, worst: 0, slow: 0, at: now, task: 0, hidden: 0, hidAt: perf.hidAt ? now : 0 });
 }
 let lastFrameDt = 0;
 function animate() {
@@ -7700,9 +7720,10 @@ async function warmUp(obj) {
   const was = obj.visible;
   obj.visible = true;
   try {
-    obj.traverse((o) => {
-      for (const m of [].concat(o.material || [])) for (const v of Object.values(m)) if (v?.isTexture) renderer.initTexture(v);
-    });
+    // Its textures to the GPU one at a time, a pause between (all at once was one long frame on his 1070).
+    const tex = new Set();
+    obj.traverse((o) => { for (const m of [].concat(o.material || [])) for (const v of Object.values(m)) if (v?.isTexture) tex.add(v); });
+    for (const t of tex) { renderer.initTexture(t); await new Promise((ok) => setTimeout(ok, 0)); }
     await renderer.compileAsync(obj, camera, scene);
   } catch { /* drawing it will do the same, only later */ }
   obj.visible = was;
