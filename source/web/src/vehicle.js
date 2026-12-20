@@ -14,7 +14,7 @@
 // pitch and roll (the horizon stays level for him: a tilting horizon is what makes a rider sick).
 import * as THREE from 'three';
 import { VehSim } from './vehsim.js';
-import { SAUCER } from './vehspecs.js';
+import { SAUCER, storeSpec } from './vehspecs.js';
 
 export const CLASSES = {
   // Seats: [x, z] on its deck, he drives from the first (front left). deck: the deck's height over its hull's bottom.
@@ -25,6 +25,40 @@ export const CLASSES = {
 export const MODES = { drive: 'Drive', fly: 'Fly', water: 'Water' };
 const EYES = 0.78;   // seated eyes above the seat
 const ease = (t) => t * t * (3 - 2 * t);
+
+// A store vehicle (an item of kind "vehicle", components.vehicle v1) from its model: the model turned half round so
+// its front is our -Z, its spec from the store's figures with its wheels and seats where its nodes are, and the nodes
+// the drawing moves (each wheel's spin and spring, each steered wheel's knuckle, the steering wheel).
+export function buildStore(item, model, label) {
+  const v = item?.vehicle || item?.components?.vehicle;
+  if (!v || !model) return null;
+  const g = new THREE.Group(), inner = new THREE.Group();
+  inner.rotation.y = Math.PI; inner.add(model); g.add(inner);
+  g.updateMatrixWorld(true);
+  const node = (n) => (n ? model.getObjectByName(n) || model.getObjectByName(THREE.PropertyBinding.sanitizeNodeName(String(n))) : null);
+  const at = (n) => { const o = node(n); return o ? g.worldToLocal(o.getWorldPosition(new THREE.Vector3())) : null; };
+  const phys = storeSpec({ ...v, title: label }, at);
+  // Each wheel's node, where it sits and how it is turned now, and our up in its parent's own frame (scale and all).
+  const upIn = (o) => { const pa = o.parent; const a = pa.worldToLocal(new THREE.Vector3()), b = pa.worldToLocal(new THREE.Vector3(0, 1, 0)); return b.sub(a); };
+  const axis = (x) => ({ '+X': [1, 0, 0], '-X': [-1, 0, 0], '+Y': [0, 1, 0], '-Y': [0, -1, 0], '+Z': [0, 0, 1], '-Z': [0, 0, -1] }[String(x || '+X').toUpperCase()] || [1, 0, 0]);
+  const wheels = phys.wheels.map((w) => {
+    const def = (v.wheels || []).find((x) => x.node === w.node) || {}, o = node(w.node), s = node(def.steer_node);
+    return { o, base: o.position.clone(), baseQ: o.quaternion.clone(), up: upIn(o), axis: new THREE.Vector3(...axis(def.spin_axis)), ang: 0,
+      s, sBaseQ: s?.quaternion.clone() || null, sUp: s ? s.parent.worldToLocal(new THREE.Vector3(0, 1, 0)).sub(s.parent.worldToLocal(new THREE.Vector3())).normalize() : null };
+  });
+  const sw = node(v.steering?.wheel_node);
+  const seats = (v.seats || []).map((x) => ({ x, p: at(x.node), eye: at(x.eye_node) })).filter((x) => x.p);
+  const drv = seats.find((x) => x.x.role === 'driver') || seats[0];
+  const d = phys.size_m;
+  const c = {
+    title: label, store: true, size: [d[0], d[1], d[2]], modes: ['drive'], phys,
+    // [x, z, y] of each seat's cushion; his eyes over it by the model's own eye node.
+    seats: (drv ? [drv, ...seats.filter((x) => x !== drv)] : seats).map((x) => [x.p.x, x.p.z, x.p.y]),
+    seat: 0, deck: 0, eyes: drv?.eye ? Math.max(0.5, drv.eye.y - drv.p.y) : EYES,
+  };
+  const parts = { g, wheels, rim: sw ? { o: sw, baseQ: sw.quaternion.clone(), axis: new THREE.Vector3(...axis(v.steering?.wheel_axis || '+Y')), ratio: v.steering?.ratio || 15 } : null, rest: phys.rest_m };
+  return { c, parts, g };
+}
 
 function seatMesh(flat, c, x, z) {
   const g = new THREE.Group(), box = (a, b, d, m) => new THREE.Mesh(new THREE.BoxGeometry(a, b, d), m);
@@ -147,13 +181,13 @@ export class Vehicle {
   seatAt(i) {
     if (!this.g) return null;
     this.g.updateMatrixWorld(true);
-    const [x, z] = this.c.seats[i] || this.c.seats[0], e = this.g.matrixWorld.elements;
-    return { pos: this.g.localToWorld(new THREE.Vector3(x, (this.c.deck || 0) + this.c.seat, z)), fwd: new THREE.Vector3(-e[8], 0, -e[10]).normalize() };
+    const [x, z, y] = this.c.seats[i] || this.c.seats[0], e = this.g.matrixWorld.elements;
+    return { pos: this.g.localToWorld(new THREE.Vector3(x, y ?? (this.c.deck || 0) + this.c.seat, z)), fwd: new THREE.Vector3(-e[8], 0, -e[10]).normalize() };
   }
 
-  get c() { return CLASSES[this.cls] || CLASSES.craft; }
+  get c() { return this.cls === 'store' && this.storeC ? this.storeC : CLASSES[this.cls] || CLASSES.craft; }
   get shown() { return !!this.g?.parent; }
-  get craft() { return true; }
+  get craft() { return this.cls !== 'store'; }   // the saucer (its modes); a store vehicle drives only
 
   // The world as the physics asks it, in the space it lives in (his rig's): rays meet solid things only (a lake's
   // sheet is passed through to its bed; leaves and bodies are not met), and the water's top.
@@ -183,13 +217,16 @@ export class Vehicle {
   }
 
   // In front of him, on the ground there, facing the way he looks. The saucer comes 3.5 m off (it is 3.4 m across).
-  spawn(cls = 'craft', ahead = 3.5) {
+  // built: a store vehicle (buildStore), else the saucer.
+  spawn(cls = 'craft', ahead = 3.5, built = null) {
     const sp = this.h.space?.(), cam = this.h.head?.();
     if (!sp || !cam) return false;
     this.away();
-    this.cls = 'craft';
-    this.parts = buildCraft(this.c);
-    this.g = this.parts.g;
+    if (built) { this.cls = 'store'; this.storeC = built.c; this.storeName = cls; this.parts = built.parts; this.g = built.g; } else {
+      this.cls = 'craft'; this.storeName = null;
+      this.parts = buildCraft(this.c);
+      this.g = this.parts.g;
+    }
     this.g.traverse((o) => { o.raycast = () => {}; o.userData.vehicle = true; });
     sp.updateMatrixWorld(true);
     const e = cam.matrixWorld.elements, hp = new THREE.Vector3(e[12], e[13], e[14]), look = new THREE.Vector3(-e[8], 0, -e[10]);
@@ -288,7 +325,7 @@ export class Vehicle {
   // Its lights and the dash for the mode (the wheels and pods move to theirs in step).
   show() {
     const P = this.parts;
-    if (!P) return;
+    if (!P || this.c.store) return;
     P.headL.visible = this.mode === 'drive';
     P.flyL.visible = this.mode === 'fly';
     P.podLight.visible = this.mode === 'water';
@@ -362,14 +399,14 @@ export class Vehicle {
     return true;
   }
 
-  seatLocal() { const [x, z] = this.c.seats[0]; return new THREE.Vector3(x, this.c.deck || 0, z); }
+  seatLocal() { const [x, z, y] = this.c.seats[0]; return new THREE.Vector3(x, y ?? this.c.deck ?? 0, z); }
   // His rig on its seat: where the cushion is now (with its bumps and lean), turned to its heading only.
   place() {
     const rig = this.h.rig(), a = this.anchor, g = this.g;
     rig.rotation.set(0, this.yawNow, 0);
     const off = new THREE.Vector3(a.x, 0, a.z).applyEuler(rig.rotation);
     const cushion = this.seatLocal().add(new THREE.Vector3(0, this.c.seat, 0)).applyQuaternion(g.quaternion).add(g.position);
-    rig.position.set(cushion.x - off.x, cushion.y + EYES - a.eye, cushion.z - off.z);
+    rig.position.set(cushion.x - off.x, cushion.y + (this.c.eyes ?? EYES) - a.eye, cushion.z - off.z);
   }
   seatWorld() {
     if (!this.seatObj || !this.g) return;
@@ -472,6 +509,7 @@ export class Vehicle {
   animate(dt) {
     const P = this.parts, sim = this.sim;
     if (!P || !sim) return;
+    if (this.c.store) { this.animateStore(dt); return; }
     const k = Math.min(1, dt / 0.9);
     const wheelsOut = this.mode === 'drive' || sim.landing;
     this.t.wheels += ((wheelsOut ? 1 : 0) - this.t.wheels) * Math.min(1, k * 3);
@@ -499,6 +537,26 @@ export class Vehicle {
     P.under.material.opacity = 0.35 + 0.25 * Math.sin(this.clock * 3);
   }
 
+  // A store vehicle's moving nodes: each wheel up and down on its spring (from where the model has it, at rest on its
+  // springs), turning as it rolls; each steered wheel's knuckle by its angle; the steering wheel by the road wheels'
+  // angle times the ratio (+ left).
+  animateStore(dt) {
+    const P = this.parts, sim = this.sim, Q = new THREE.Quaternion(), Y = new THREE.Vector3(0, 1, 0);
+    P.wheels.forEach((x, i) => {
+      const w = sim.wheels[i];
+      if (!w || !x.o) return;
+      const lift = THREE.MathUtils.clamp((w.c ?? P.rest) - P.rest, -sim.s.susp.travel, sim.s.susp.travel);
+      x.o.position.copy(x.base).addScaledVector(x.up, lift);
+      x.ang += (w.spin || 0) * dt;
+      x.o.quaternion.copy(x.baseQ).multiply(Q.setFromAxisAngle(x.axis, x.ang));
+      if (x.s) x.s.quaternion.copy(x.sBaseQ).multiply(Q.setFromAxisAngle(x.sUp || Y, w.angle || 0));
+    });
+    if (P.rim) {
+      const a = sim.wheels.find((w, i) => sim.s.wheels[i].steer && sim.s.wheels[i].front)?.angle || 0;
+      P.rim.o.quaternion.copy(P.rim.baseQ).multiply(Q.setFromAxisAngle(P.rim.axis, a * P.rim.ratio));
+    }
+  }
+
   snapshot() {
     if (!this.shown) return { shown: false, driving: false };
     this.g.updateMatrixWorld(true);
@@ -507,7 +565,7 @@ export class Vehicle {
     return { shown: true, driving: this.driving, cls: this.cls, at: w.toArray().map((v) => +v.toFixed(3)), yaw: +this.yawNow.toFixed(3), speed: +this.speed.toFixed(2),
       mode: this.mode, seats: this.c.seats.length, wheels: +this.t.wheels.toFixed(2), pods: +this.t.pods.toFixed(2), depth: +this.sim.depth().toFixed(2),
       above_ground: gy == null ? null : +(w.y - gy).toFixed(2), water_top: wy == null ? null : +wy.toFixed(2),
-      lights: { head: P.headL.visible, fly: P.flyL.visible, pods: P.podLight.visible }, tilt: [+THREE.MathUtils.degToRad(st.pitch).toFixed(3), +THREE.MathUtils.degToRad(st.roll).toFixed(3)],
+      lights: P.headL ? { head: P.headL.visible, fly: P.flyL.visible, pods: P.podLight.visible } : null, store: this.storeName || null, tilt: [+THREE.MathUtils.degToRad(st.pitch).toFixed(3), +THREE.MathUtils.degToRad(st.roll).toFixed(3)],
       springs: st.wheels.map((x) => x.c), space: !!this.g.parent, hold: this.hold, head_steer: this.headSteer, motion: +this.motion.toFixed(2),
       yaw_rate: +this.sim.av.y.toFixed(3), phys: { gear: st.gear, rpm: st.rpm, throttle: st.throttle, brake: st.brake, steer_deg: st.steer, contacts: st.contacts, asleep: st.sleeping, landing: st.landing, skid: Math.max(...st.wheels.map((x) => x.skid)), v: st.v } };
   }

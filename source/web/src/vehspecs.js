@@ -32,3 +32,33 @@ export const SAUCER = {
   },
   modes: ['drive', 'fly', 'water'],
 };
+
+// A store vehicle's spec (its item's components.vehicle, store vehicles v1: SI, its own sources cited) for vehsim.js,
+// in the frame it is drawn in here: the store's model turned half round (its +Z front to our -Z), so x and z change
+// sign. at(name): a node of its model in that frame (null when the model has none).
+export function storeSpec(v, at) {
+  const ph = v.physics || {}, sp = v.suspension || {}, ty = v.tyres || {}, st = v.steering || {}, en = v.engine || {}, gb = v.gearbox || {}, br = v.brakes || {}, mv = v.movement || {};
+  const travel = sp.travel_m ?? 0.15, rest = sp.rest_m ?? travel * 0.4;
+  const [cx, cy, cz] = ph.center_of_mass || [0, (ph.size_m?.[1] || 1.5) * 0.4, 0];
+  const wheels = (v.wheels || []).map((w) => {
+    const p = at(w.node);
+    // The strut's top: the hub where the model has it (sitting on its springs), up by the travel left above it.
+    return p && { at: [p.x, p.y + travel - rest, p.z], radius_m: w.radius_m || 0.35, steer: !!w.steer, driven: w.driven !== false, brake: w.brake !== false, node: w.node };
+  }).filter(Boolean);
+  const electric = /electric/.test(String(en.kind || ''));
+  return {
+    title: v.title, mass_kg: ph.mass_kg || 1500, size_m: ph.size_m || [1.8, 1.5, 4], forward: -1, origin_above_ground_m: 0,
+    center_of_mass: [-cx, cy, -cz], drag_cd: ph.drag_cd, frontal_area_m2: ph.frontal_area_m2, ground_clearance_m: mv.ground_clearance_m,
+    wheels,
+    suspension: { travel_m: travel, spring_n_m: sp.spring_n_m, damper_bump_ns_m: sp.damper_bump_ns_m, damper_rebound_ns_m: sp.damper_rebound_ns_m, anti_roll_n_m: sp.anti_roll_n_m },
+    // One grip for the sim's tyre (it takes one): between its rolling and its sideways figures.
+    tyres: { mu: ((ty.mu_long ?? 0.9) + (ty.mu_lat ?? ty.mu_long ?? 0.9)) / 2, crr: ty.rolling_resistance ?? 0.015 },
+    steering: { max_deg: st.max_deg ?? 32, ackermann: st.ackermann ?? 1 },
+    engine: electric ? { kind: 'electric', torque_nm: en.torque_nm || Math.max(...(en.torque_curve || [[0, 300]]).map((x) => x[1])), power_kw: en.power_kw } :
+      { kind: en.kind || 'gasoline', torque_curve: en.torque_curve, idle_rpm: en.idle_rpm, redline_rpm: en.redline_rpm, power_kw: en.power_kw },
+    gearbox: { ratios: gb.ratios || [3, 1.8, 1.2, 1], final_drive: gb.final_drive || 4, reverse: gb.reverse || 3.5, shift_s: gb.shift_s ?? 0.4 },
+    brakes: { torque_nm: br.torque_nm, front_bias: br.front_bias },
+    max_speed_mps: mv.max_speed_mps || null,
+    modes: ['drive'], rest_m: rest,
+  };
+}

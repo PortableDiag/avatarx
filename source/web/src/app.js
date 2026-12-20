@@ -38,7 +38,7 @@ import { Grenades } from './grenade.js';
 import { Optics } from './optics.js';
 import { Turrets, isTurret } from './turrets.js';
 import { Mods, modsOf, modOn, modKey, modLabel, modOptic, modReflex } from './mods.js';
-import { Vehicle, CLASSES as VEHICLES, MODES as VEHICLE_MODES } from './vehicle.js';
+import { Vehicle, buildStore, CLASSES as VEHICLES, MODES as VEHICLE_MODES } from './vehicle.js';
 import { Patches } from './patch.js';
 import { Fx, muzzleOf, emitterOf, aimOf } from './fx.js';
 import { TOYS, makeToy } from './toys.js';
@@ -4132,9 +4132,24 @@ function vehicleMode(m) {
   if (r.ok) watchNotice('alert', `${VEHICLE_MODES[vehicle.mode]} mode`); else watchNotice('alert', r.why ? `${r.why[0].toUpperCase()}${r.why.slice(1)}` : 'No other mode here');
   return r;
 }
+// His store vehicles (items of kind "vehicle" with the store's figures): each one he can bring out and drive.
+const storeVehicles = () => (state?.props || []).filter((p) => p.item?.kind === 'vehicle' && (p.item.vehicle || p.item.components?.vehicle));
+// One brought out: its model loaded (once, kept), its spec from its figures, put in front of him.
+async function spawnStoreVehicle(name, ahead = 4.5) {
+  const p = (state?.props || []).find((x) => x.name === name);
+  if (!p) return false;
+  try {
+    const m = await loadModel(p.name, p.rev), model = m.root.clone(true);
+    const built = buildStore(p.item, model, propLabel(p));
+    if (!built) { report('vehicle', `${name}: no vehicle figures from the store`); return false; }
+    return vehicle.spawn(name, ahead, built);
+  } catch (e) { report('vehicle', `${name}: ${e.message}`); return false; }
+}
+window.__spawnStoreVehicle = (name, ahead) => spawnStoreVehicle(name, ahead);
 function vehiclePage() {
   const c = VEHICLES[vehicle.cls] || VEHICLES.craft, again = () => { if (onWrist()) showWrist(); };
-  if (!vehicle.shown) return [{ label: VEHICLES.craft.title, icon: 'move', caption: 'drives, flies and swims; put it in front of me', fn: () => { vehicle.spawn('craft'); again(); } }];
+  if (!vehicle.shown) return [{ label: VEHICLES.craft.title, icon: 'move', caption: 'drives, flies and swims; put it in front of me', fn: () => { vehicle.spawn('craft'); again(); } },
+    ...storeVehicles().map((p) => ({ label: propLabel(p), icon: 'move', caption: 'put it in front of me', fn: () => { spawnStoreVehicle(p.name).then(again); } }))];
   const how = { drive: 'left stick drives, either stick steers', fly: 'left stick flies, right stick up and down climbs and dives', water: 'left stick goes, right stick up and down dives and comes up' }[vehicle.mode] || 'left stick drives, either stick steers';
   return [
     vehicle.driving ? { label: 'Get out', icon: 'exit', caption: 'it stays where it is', fn: () => { vehicle.leave(); again(); } }
@@ -4146,7 +4161,7 @@ function vehiclePage() {
     ...(vehicle.driving ? [{ label: vehicle.hold ? 'Go' : 'Hold', icon: 'move', on: vehicle.hold, caption: vehicle.hold ? 'held: the sticks are free; this, or the left stick pushed all the way, takes it again' : 'it stays right here, your hands free', fn: () => { vehicle.setHold(!vehicle.hold); again(); } }] : []),
     { label: 'Comfort ring', icon: 'gear', on: ringOn, caption: ringOn ? 'on: your view narrows while it turns and speeds up' : 'off', fn: () => { setComfortRing(!ringOn); again(); } },
     { label: 'Head steer', icon: 'move', on: vehicle.headSteer, caption: vehicle.headSteer ? 'on: where you look turns it' : 'off: the sticks only', fn: () => { vehicle.setHeadSteer(!vehicle.headSteer); again(); } },
-    ...(vehicle.driving ? [] : [{ label: 'Bring it here', caption: 'in front of me', fn: () => { vehicle.spawn(vehicle.cls); again(); } }]),
+    ...(vehicle.driving ? [] : [{ label: 'Bring it here', caption: 'in front of me', fn: () => { if (vehicle.storeName) spawnStoreVehicle(vehicle.storeName).then(again); else { vehicle.spawn(vehicle.cls); again(); } } }]),
     { label: 'Put it away', fn: () => { unride('the vehicle was put away'); vehicle.away(); again(); } },
   ];
 }
@@ -5141,7 +5156,7 @@ function homeItems(where) {
   ];
 }
 function loadoutPage() {
-  const x = state?.xp, items = (state?.props || []).filter((p) => p.item && !isPart(p)), worn = state?.worn || [];
+  const x = state?.xp, items = (state?.props || []).filter((p) => p.item && !isPart(p) && p.item.kind !== 'vehicle'), worn = state?.worn || [];
   return [
     ...(x && x.enabled !== false ? [{ icon: 'level', label: `Level ${x.level}${x.rank ? ` ${x.rank}` : ''}`, caption: `${x.total} XP${x.xp_to_next_level != null ? ` · ${x.xp_to_next_level} to go` : ''}`, fn: () => {} }] : []),
     ...items.map((p) => ({ icon: 'sword', image: weaponThumb(p), label: propLabel(p), caption: worn.includes(p.name) ? 'held' : '', fn: () => openMenu(() => weaponMenu(p), p.item.name || p.name) })),
@@ -5627,7 +5642,7 @@ window.__fxProps = () => motion?.props;
 window.__heldNode = (i = 1) => hands.held.get(vr.gripOf(i))?.node || null;
 // The Things menu in VR: the page's toys and every store prop this agent has, into the hand that pressed.
 function thingsMenu(page = 0) {
-  const props = (state?.props || []).filter((p) => p.name !== 'chair' && p.name !== 'desk' && !isPart(p));
+  const props = (state?.props || []).filter((p) => p.name !== 'chair' && p.name !== 'desk' && !isPart(p) && p.item?.kind !== 'vehicle');
   const per = onWatchList() ? 999 : 8, pages = Math.max(1, Math.ceil(props.length / per));
   const into = (fn) => () => fn(vr.lastHand ?? 1, vr.gripOf(vr.lastHand ?? 1));
   const items = [

@@ -272,7 +272,11 @@ export class VehSim {
     if (rpm > red) tq = 0;   // the limiter
     // Off the throttle, in gear: the engine brakes it.
     if (this.throttle < 0.02 && wheelRpm > 20) tq = -curveAt(e.torque_curve, this.rpm) * 0.12 * (this.rpm / red);
-    return (tq * ratio * fin * 0.9 / r) * dir * (this.throttle < 0.02 ? Math.sign(wheelSpeed) * dir : 1);
+    // Its engine, flywheel and gears spun up with it: the mass the drive has to move is more than the body's, by the
+    // usual factor (1.04 + 0.0025 x the overall ratio squared: a jeep in first, 13:1, is moved as 1.46 times its mass;
+    // in top, 4.9:1, 1.1). Without it, it outran a real one by half again.
+    const delta = 1.04 + 0.0025 * (ratio * fin) ** 2;
+    return ((tq * ratio * fin * 0.9 / r) * dir * (this.throttle < 0.02 ? Math.sign(wheelSpeed) * dir : 1)) / delta;
   }
 
   wheelForces(add) {

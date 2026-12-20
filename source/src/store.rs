@@ -1600,6 +1600,15 @@ fn parse_item(v: &serde_json::Value) -> Result<serde_json::Value, String> {
         }
         out["turret"] = t;
     }
+    // A vehicle's part (store vehicles v1, kind vehicle): physics, engine, gearbox, suspension, tyres, steering, brakes,
+    // wheels and seats by node; the page drives it on its own rigid-body sim (vehicle.js, vehsim.js).
+    if let Some(v) = o.get("vehicle").filter(|v| v.is_object()) {
+        let v = clean_weapon(v, 0)?;
+        if serde_json::to_vec(&v).map(|b| b.len()).unwrap_or(usize::MAX) > 96 * 1024 {
+            return Err("item vehicle is too big".into());
+        }
+        out["vehicle"] = v;
+    }
     // A shield's block (store 0.111): what share of each kind of hit gets through, {retain: {melee, ballistic, blunt}}.
     if let Some(b) = o.get("block").filter(|b| b.is_object()) {
         let b = clean_weapon(b, 0)?;
@@ -1837,9 +1846,9 @@ pub fn parse_attach(text: &str) -> Result<serde_json::Value, String> {
     let clips = placements(if pack_shape { None } else { o.get("clips") }, o, "clips")?;
     // No clips is allowed only for a prop that is held or worn (keep_on): it shows once given, or in your VR hand;
     // or one that is the owner's own to hold (grabbable, or with optics: the range finder, BnB #3910 9302).
-    // A turret (store 0.119) is put down by him, not held: it needs no clip either.
+    // A turret (store 0.119) is put down by him, not held, and a vehicle is driven: neither needs a clip.
     let own = o.get("optics").is_some_and(|x| x.is_object()) || o.get("grabbable").and_then(|g| g.as_bool()) == Some(true)
-        || o.get("item").and_then(|i| i.get("kind")).and_then(|k| k.as_str()) == Some("turret");
+        || matches!(o.get("item").and_then(|i| i.get("kind")).and_then(|k| k.as_str()), Some("turret" | "vehicle"));
     if clips.is_empty() && o.get("keep_on").is_none_or(|k| k.is_null()) && !own {
         return Err("attach.json names no clips and no keep_on: a prop shows only while a clip it lists plays".into());
     }
@@ -3055,6 +3064,10 @@ mod tests {
         let t = parse_attach(r#"{"clips":{},"item":{"serial":"s1","def":"turret-m2-browning","kind":"turret","turret":{"control":{"manned":{"grip_main":"grip_main","eye_node":"eye"}},"aim":{"yaw_limits_deg":[-180,180]},"ammo":{"capacity":100,"reload_s":8}}}}"#).unwrap();
         assert_eq!(t["item"]["turret"]["control"]["manned"]["grip_main"], "grip_main", "{t}");
         assert_eq!(t["item"]["turret"]["ammo"]["capacity"], 100, "{t}");
+        // A vehicle's part too (store vehicles v1, kind vehicle), with no clips.
+        let v = parse_attach(r#"{"item":{"serial":"s2","def":"vehicle-quarter-ton-4x4","kind":"vehicle","vehicle":{"physics":{"mass_kg":1113},"wheels":[{"node":"wheel_fl","radius_m":0.3575}]}}}"#).unwrap();
+        assert_eq!(v["item"]["vehicle"]["physics"]["mass_kg"], 1113, "{v}");
+        assert_eq!(v["item"]["vehicle"]["wheels"][0]["node"], "wheel_fl", "{v}");
         for bad in [r#"{"clips":{"a":{"show":[3,1]}}}"#, r#"{"clips":{"a":{"show":[1]}}}"#, r#"{"clips":{"a":{"prop_anim":{"name":"x"}}}}"#, r#"{"clips":{"a":{"prop_loop":{}}}}"#] {
             assert!(receive_prop(&d, "book", &mut bad.as_bytes()).is_err(), "{bad}");
         }
