@@ -258,6 +258,7 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
     else if (a === 'park') { this.tap('right', 'a-button'); if (this.grip) { this.grip = false; setTimeout(() => r.updateButtonValue('squeeze', 0), 150); } }
     else if (a === 'fireMode') this.tap('right', 'thumbstick');
     else if (a === 'crouchToggle') this.crouch = !this.crouch;
+    else if (a === 'jump' && this.h.ride?.state?.()?.in) this.h.ride.horn?.();
     else if (a === 'jump') { if (this.jumpY <= 0.001 && this.jumpV === 0) { this.jumpV = JUMP_V; this.count.jumps++; } }
     else if (a === 'flashlight') { this.light = !this.light; this.h.light?.(this.light); this.toast(`Flashlight ${this.light ? 'on' : 'off'}`, 1500); }
     else if (a === 'grenade') this.grenade();
@@ -389,7 +390,7 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
 
   // Third person needs his own body to show: without one chosen it says so and stays in first person.
   setThird(on, quiet = false) {
-    if (on && !this.h.hasBody?.()) {
+    if (on && !this.h.hasBody?.() && !this.h.ride?.state?.()?.in) {
       this.third = false;
       if (!quiet) this.toast('Third person needs your own avatar. Choose one on the watch: Me › My body (Tab, then point and click). Staying in first person.');
     } else this.third = !!on;
@@ -402,14 +403,14 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
   // How a vehicle is driven, by his keys.
   driveHelp() {
     const k = (id) => keyName(this.map[id]);
-    return `${k('forward')} go · ${k('back')} brake, then reverse · ${k('left')} ${k('right')} steer · mouse looks · ${k('use')} gets out`;
+    return `${k('forward')} go · ${k('back')} brake, then reverse · ${k('left')} ${k('right')} steer · ${k('jump')} horn · ${k('view')} chase view · ${k('use')} gets out`;
   }
 
   // The prompt by the cross: beside a vehicle, how to get in; in one, how to drive and get out.
   drawRide() {
     const r = this.h.ride?.state?.(), el = this.el.querySelector('.fps-prompt');
     const text = !r ? '' : r.in ? this.driveHelp() : r.near ? `${keyName(this.map.use)}: get in the ${r.title}` : '';
-    if (text !== this.rideText) { this.rideText = text; el.textContent = text; el.hidden = !text; }
+    if (text !== this.rideText) { this.rideText = text; el.textContent = text; el.hidden = !text; el.classList.toggle('drive', !!r?.in); }
   }
 
   toast(text, ms = 6000) {

@@ -163,6 +163,7 @@ body.render #app, body.render #gate { display: none !important; }
 #fps-hud .fps-ammo span { opacity: .75; text-transform: capitalize; }
 #fps-hud .fps-ammo.low b { color: #f87171; }
 #fps-hud .fps-prompt { position: absolute; left: 50%; top: calc(50% + 34px); transform: translateX(-50%); padding: 5px 12px; border-radius: 6px; background: rgba(0,0,0,.55); color: #fff; font: 14px system-ui, sans-serif; white-space: nowrap; pointer-events: none; }
+#fps-hud .fps-prompt.drive { top: auto; bottom: 64px; font-size: 13px; opacity: .85; }
 #fps-hud .fps-wave { position: absolute; right: 18px; top: 14px; min-width: 180px; padding: 6px 14px 8px; border-radius: 8px; background: rgba(0,0,0,.5); color: #fff; font: 13px system-ui, sans-serif; text-align: center; pointer-events: none; }
 #fps-hud .fps-wave b { display: block; font-size: 22px; letter-spacing: .04em; font-variant-numeric: tabular-nums; }
 #fps-hud .fps-wave b small { font-size: 14px; opacity: .75; }

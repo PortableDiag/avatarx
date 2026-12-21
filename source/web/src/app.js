@@ -38,6 +38,7 @@ import { Grenades } from './grenade.js';
 import { Optics } from './optics.js';
 import { Turrets, isTurret } from './turrets.js';
 import { Mods, modsOf, modOn, modKey, modLabel, modOptic, modReflex } from './mods.js';
+import { VehAudio } from './vehaudio.js';
 import { Vehicle, buildStore, CLASSES as VEHICLES, MODES as VEHICLE_MODES } from './vehicle.js';
 import { Patches } from './patch.js';
 import { Fx, muzzleOf, emitterOf, aimOf } from './fx.js';
@@ -1487,7 +1488,9 @@ function ownerTick() {
   }
   // Stay by my side (#4784 755): on until turned off. When he has got more than a step and a half from it (a walk, a
   // teleport, a new room), or it stands on him, it comes to his side again. Not in a round of a game, where it fights.
-  if (state?.stay_by_side && at.in_vr && stageSet.world && !walking && !game.on && now - followAt > 900 && (at.from_you_m > 1.5 || at.from_you_m < 0.35)) {
+  // Not while he drives: it would run after the vehicle, and each of its steps slides the room under him (it rides
+  // along with Bring agent, or comes to him when he gets out).
+  if (state?.stay_by_side && at.in_vr && stageSet.world && !walking && !game.on && !vehicle.driving && now - followAt > 900 && (at.from_you_m > 1.5 || at.from_you_m < 0.35)) {
     followAt = now;
     // A walk that got it no nearer (a wall between, a floor it cannot cross): it is stood at his side at once.
     const stuck = followFrom != null && at.from_you_m > followFrom - 0.5;
@@ -2931,7 +2934,7 @@ function animate() {
   // A fault in the vehicle never takes his view (#4784 844, the owner: "as soon as I entered the saucer, the screen
   // went black": a call to a function 0.4.285 took out threw every frame, before anything was drawn). Reported once a
   // fault, and the rest of the frame goes on.
-  try { vehicle.step(dt); } catch (e) {
+  try { vehicle.step(dt); if (vehicle.sim && vehicle.c?.store) vehAudio.update(dt, vehicle.sim); } catch (e) {
     const m = String(e?.message || e);
     if (vehicleFault !== m) { vehicleFault = m; report('vehicle', `vehicle step failed: ${m}`); }
   }
@@ -3394,6 +3397,9 @@ function adventurePoint(p) {
 const fx = new Fx({ scene, targets: () => [stageSet.world, vrm?.scene, vr?.world, hands?.room?.(), window.__gameObj?.arena] });
 // A weapon's own sounds (Items v1): every shot from anything held goes through fx.fire, so its fire and casing play there.
 const itemSounds = new ItemSounds(sound, report);
+// A store vehicle's own sound (vehaudio.js): its engine, shifts, tyres, bumps; on while he is in it.
+const vehAudio = new VehAudio(sound, itemSounds, report);
+window.__vehAudio = () => vehAudio.state();
 // Weapons v2: a store weapon whose definition has its fire control and effects fires as that says (weaponfx.js): the
 // owner's trigger in VR, and the agent's clip's fire events, both come here.
 const wfx = new WeaponFx({ scene, fx, items: itemSounds, report, groundBelow: casingGround, buzz: (o) => { const i = [0, 1].find((k) => hands.held.get(vr?.gripOf(k))?.node === o); if (i !== undefined) vr?.buzz?.(i, 0.5, 25); } });
@@ -3938,7 +3944,7 @@ window.__grenades = () => grenades.snapshot();
 // he looks, with his whole body shown (its layer, which his own eyes never draw). Only the draw moves: the headset,
 // his hands, the aim and everything the page reads stay at his head; the camera is put back after the draw.
 const chaseRay = new THREE.Raycaster(), fpsRay = new THREE.Raycaster();
-let chaseAt = null;
+let chaseAt = null, chaseHead = null;
 function drawChase() {
   const xr = renderer.xr, auto = xr.cameraAutoUpdate;
   xr.cameraAutoUpdate = false;
@@ -3952,7 +3958,17 @@ function drawChase() {
     const e = m.elements, look = new THREE.Vector3(-e[8], -e[9], -e[10]).normalize();
     const flat = look.clone().setY(0); if (flat.lengthSq() < 1e-6) flat.set(0, 0, -1); flat.normalize();
     const right = new THREE.Vector3(-flat.z, 0, flat.x);
-    const want = H.clone().addScaledVector(flat, -2.4 * sc).addScaledVector(right, 0.45 * sc).add(new THREE.Vector3(0, 0.45 * sc, 0));
+    let want = H.clone().addScaledVector(flat, -2.4 * sc).addScaledVector(right, 0.45 * sc).add(new THREE.Vector3(0, 0.45 * sc, 0));
+    // Driving: behind the vehicle and over it, along its heading (eased), looking past it down the road.
+    let carT = null;
+    if (vehicle.driving && vehicle.g) {
+      const G = vehicle.g.getWorldPosition(new THREE.Vector3()), f = new THREE.Vector3(0, 0, -1).applyQuaternion(vehicle.g.getWorldQuaternion(new THREE.Quaternion())).setY(0);
+      if (f.lengthSq() > 1e-6) f.normalize(); else f.copy(flat);
+      chaseHead = chaseHead ? chaseHead.lerp(f, 0.12).normalize() : f.clone();
+      const L = vehicle.c.size?.[2] || 3.5, Hh = vehicle.c.size?.[1] || 1.5;
+      want = G.clone().addScaledVector(chaseHead, -(L * 0.9 + 2.6) * sc).add(new THREE.Vector3(0, (Hh + 1.0) * sc, 0));
+      carT = G.clone().addScaledVector(chaseHead, 6 * sc).add(new THREE.Vector3(0, 0.8 * sc, 0));
+    } else chaseHead = null;
     // A wall or a ceiling behind him: the camera comes in front of it.
     const to = want.clone().sub(H), len = to.length();
     let C = want;
@@ -3964,7 +3980,7 @@ function drawChase() {
     }
     // Eased, so it does not jump when a wall comes and goes.
     chaseAt = chaseAt && chaseAt.distanceTo(C) < 3 * sc ? chaseAt.lerp(C, 0.35) : C.clone();
-    const T = H.clone().addScaledVector(look, 25 * sc);
+    const T = carT || H.clone().addScaledVector(look, 25 * sc);
     const cm = new THREE.Matrix4().lookAt(chaseAt, T, new THREE.Vector3(0, 1, 0)).setPosition(chaseAt);
     for (const c of cams) { c.matrixWorld.copy(cm); c.matrixWorldInverse.copy(cm).invert(); }
     window.__chase = { cam: chaseAt.toArray().map((v) => +v.toFixed(2)), head: H.toArray().map((v) => +v.toFixed(2)) };
@@ -4032,6 +4048,15 @@ window.__opticsWhy = () => { const x = hands.held.get(vr.gripOf(1)); const o = x
 // The first vehicle (vehicle.js, #4784 796): a clear cube with a chair, driven with the sticks.
 let vehicleFault = '';
 const vehicle = new Vehicle({
+  // In: a store vehicle's engine starts (its own sounds); out: it stops; put away: silent at once.
+  inOut: (inside, gone) => {
+    if (!inside) { vehAudio.stop(!!gone); return; }
+    const p = vehicle.c?.store ? (state?.props || []).find((x) => x.name === vehicle.storeName) : null;
+    const v = p?.item?.vehicle || p?.item?.components?.vehicle || vehicle.storeFig;
+    if (p) vehAudio.start(p.name, p.item, v?.audio);
+  },
+  // On a screen (FPS) he may drive off a drop as a driver can: the stop short of edges is for the headset.
+  free: () => !!fps,
   space: () => (renderer.xr.isPresenting ? vr?.pivot || null : null),
   rig: () => vr.rig,
   head: () => (renderer.xr.isPresenting ? renderer.xr.getCamera() : null),
@@ -4150,6 +4175,7 @@ async function spawnStoreVehicle(name, ahead = 4.5) {
     if (!item.vehicle && !item.components?.vehicle && item.def) {
       const r = await fetch(`/api/item-vehicle/${encodeURIComponent(item.def)}`).then((x) => x.json()).catch(() => ({}));
       if (r.vehicle) item = { ...item, vehicle: r.vehicle };
+      vehicle.storeFig = r.vehicle || null;
     }
     const m = await loadModel(p.name, p.rev), model = m.root.clone(true);
     const built = buildStore(item, model, propLabel(p));
@@ -7638,6 +7664,7 @@ if (fpsDevice) {
         if (s.near) { vehicle.board(); return vehicle.driving ? { in: true, title: s.title } : null; }
         return null;
       },
+      horn: () => vehAudio.horn(),
     },
   });
   function fpsRide() { return fps?.h?.ride?.state?.() ?? null; }

@@ -280,7 +280,7 @@ export class Vehicle {
     return true;
   }
 
-  away() { if (this.driving) this.leave(); if (this.g) this.g.removeFromParent(); this.g = null; this.sim = null; this.speed = 0; }
+  away() { if (this.driving) this.leave(); this.h.inOut?.(false, true); if (this.g) this.g.removeFromParent(); this.g = null; this.sim = null; this.speed = 0; }
   clear() { this.driving = false; this.seatObj = null; if (this.g) this.g.removeFromParent(); this.g = null; this.sim = null; this.speed = 0; this.anchor = null; }
 
   // The ray on it (asked of its own box: nothing else meets it).
@@ -350,6 +350,7 @@ export class Vehicle {
     this.seatWorld();
     this.h.body?.(this.seatObj);
     this.h.note?.(`${this.c.title}: he got in (front left seat, ${MODES[this.mode]?.toLowerCase() || 'drive'} mode)`);
+    this.h.inOut?.(true);
     return true;
   }
 
@@ -375,6 +376,7 @@ export class Vehicle {
       this.h.put?.(sp.localToWorld(rig.position.clone()).y);
     }
     this.h.note?.(`${this.c.title}: he got out${where === 'side' ? '' : ' (stepped out of it)'}`);
+    this.h.inOut?.(false);
     return true;
   }
 
@@ -475,7 +477,7 @@ export class Vehicle {
     // On its wheels it does not drive into water deeper than its wheels, nor over a drop (a cliff's edge, a ledge over
     // 1.2 m): seen ahead by its stopping distance, its motor lets go and it brakes to stop short (the owner's ride is in
     // VR: a fall off a cliff is not a thing to give him by accident). Water mode floats it; fly mode takes it over.
-    if (this.mode === 'drive' && input.go && !this.sim.landing) {
+    if (this.mode === 'drive' && input.go && !this.sim.landing && !this.h.free?.()) {
       const sp = this.g.parent, sgn = Math.sign(input.go), v = this.speed * sgn;
       const dir = new THREE.Vector3(-Math.sin(this.yawNow), 0, -Math.cos(this.yawNow)).multiplyScalar(sgn);
       const mid = sp.localToWorld(this.g.position.clone()), here = this.h.ground?.(mid.clone().setY(mid.y + 0.8), mid.y + 0.3) ?? null;
