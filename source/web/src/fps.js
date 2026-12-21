@@ -41,7 +41,7 @@ export const ACTIONS = [
   ['sprint', 'Run (hold)', 'ShiftLeft'], ['jump', 'Jump', 'Space'], ['crouch', 'Crouch (hold)', 'ControlLeft'], ['crouchToggle', 'Crouch (on / off)', 'KeyC'],
   ['use', 'Use / pick up / eat', 'KeyE'], ['drop', 'Drop', 'KeyQ'], ['throw', 'Throw', 'KeyT'], ['flashlight', 'Flashlight', 'KeyF'],
   ['reload', 'Reload', 'KeyR'], ['grenade', 'Grenade (again: next kind)', 'KeyG'], ['fireMode', 'Fire mode', 'KeyX'], ['park', 'Park in the air', 'KeyB'], ['turret', 'Turret: put down / take up', 'KeyY'],
-  ['attack', 'Attack: start / stop', 'KeyP'], ['passenger', 'Agent into / out of the vehicle', 'KeyN'], ['watch', 'Menu', 'Tab'], ['view', 'First / third person', 'KeyV'], ['help', 'Show the keys', 'KeyH'], ['keys', 'Key settings', 'KeyK'],
+  ['attack', 'Attack: start / stop', 'KeyP'], ['vmode', 'Vehicle: next mode (drive, fly, water)', 'KeyM'], ['stay', 'Agent: stay by my side on / off', 'KeyJ'], ['passenger', 'Agent into / out of the vehicle', 'KeyN'], ['watch', 'Menu', 'Tab'], ['view', 'First / third person', 'KeyV'], ['help', 'Show the keys', 'KeyH'], ['keys', 'Key settings', 'KeyK'],
   ...Array.from({ length: 9 }, (_, i) => [`slot${i + 1}`, `Weapons ${i + 1}`, `Digit${i + 1}`]),
   ['slot0', '0: Tools', 'Digit0'],
 ];
@@ -123,7 +123,7 @@ export class Fps {
     const m = this.map, k = (id) => `<kbd>${keyName(m[id])}</kbd>`;
     this.el.querySelector('.fps-keys').innerHTML = `${k('forward')}${k('left')}${k('back')}${k('right')} walk · ${k('sprint')} run · ${k('jump')} jump · ${k('crouch')} crouch (${k('crouchToggle')} stays down) · mouse look ·
 click fire / use · right-click aim · <kbd>1</kbd>-<kbd>9</kbd> weapons, melee up to launchers (again: the next of that kind) · <kbd>0</kbd> tools · ${k('use')} use / pick up / eat · ${k('drop')} drop · ${k('throw')} throw ·
-${k('flashlight')} flashlight · ${k('reload')} reload · ${k('grenade')} grenade (again: next kind) · ${k('fireMode')} fire mode · ${k('park')} park in the air · ${k('turret')} turret down / up (${k('use')} at one: man it) · ${k('attack')} attack start / stop ·
+${k('flashlight')} flashlight · ${k('reload')} reload · ${k('grenade')} grenade (again: next kind) · ${k('fireMode')} fire mode · ${k('park')} park in the air · ${k('turret')} turret down / up (${k('use')} at one: man it) · ${k('attack')} attack start / stop · ${k('stay')} agent by your side on / off ·
 wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('keys')} keys · ${k('help')} hide this`;
   }
 
@@ -213,6 +213,8 @@ wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('ke
 
   button(b, down) {
     const r = this.d.controllers.right;
+    // Driving: the click is the vehicle's own gun (none free: nothing; his hands are on the wheel).
+    if (b === 0 && this.h.ride?.state?.()?.in && !this.h.ride.parked?.()) { this.h.ride.fire?.(down); return; }
     // On a turret: the click is its trigger, the hand's own gun left alone.
     if (this.h.turret?.manned?.()) { if (b === 0) this.h.turret.fire(down); return; }
     // A melee weapon in hand: a click swings it (the owner: "no melee swing animation for the user").
@@ -258,6 +260,9 @@ wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('ke
     const r = this.d.controllers.right;
     if (a === 'use') this.use();
     else if (a === 'turret') { const r2 = this.h.turret?.key?.(); if (r2 === 'none') this.toast('No turret: the store sells them', 2000); else if (r2) this.toast(r2 === 'packed' ? 'Turret taken up' : 'Turret down', 1500); }
+    else if (a === 'park' && this.h.ride?.state?.()?.in) { const on = this.h.ride.park?.(); this.toast(on ? 'Parked: hands free, your own weapon fires' : 'Driving again', 1800); }
+    else if (a === 'stay') { const on = this.h.stay?.(); this.toast(on ? 'The agent stays by your side' : 'The agent walks freely', 1800); }
+    else if (a === 'vmode' && this.h.ride?.state?.()?.in) { const m = this.h.ride.next?.(); this.toast(m ? `${m[0].toUpperCase()}${m.slice(1)} mode` : 'This vehicle has one mode', 1500); }
     else if (this.h.turret?.manned?.() && (a === 'drop' || a === 'reload' || a === 'fireMode' || a === 'throw' || a === 'grenade' || a === 'park' || a?.startsWith('slot'))) return;
     else if (a === 'drop') this.dropHeld();
     else if (a === 'throw') { if (this.grip && this.throwT < 0) { this.throwT = 0; this.count.throws++; } }
@@ -265,7 +270,9 @@ wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('ke
     else if (a === 'park') { this.tap('right', 'a-button'); if (this.grip) { this.grip = false; setTimeout(() => r.updateButtonValue('squeeze', 0), 150); } }
     else if (a === 'fireMode') this.tap('right', 'thumbstick');
     else if (a === 'crouchToggle') this.crouch = !this.crouch;
-    else if (a === 'jump' && this.h.ride?.state?.()?.in) this.h.ride.horn?.();
+    // Driving: B steps the saucer through its modes (drive, fly, water); Space is the horn on the ground, and up in
+    // the air and the water (held, below), Control down (the owner: "saucer needs up/down buttons for fps").
+    else if (a === 'jump' && this.h.ride?.state?.()?.in) { if (!this.rideUpDown()) this.h.ride.horn?.(); }
     else if (a === 'jump') { if (this.jumpY <= 0.001 && this.jumpV === 0) { this.jumpV = JUMP_V; this.count.jumps++; } }
     else if (a === 'flashlight') { this.light = !this.light; this.h.light?.(this.light); this.toast(`Flashlight ${this.light ? 'on' : 'off'}`, 1500); }
     else if (a === 'grenade') this.grenade();
@@ -436,9 +443,12 @@ wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('ke
   }
 
   // How a vehicle is driven, by his keys.
+  // Driving a saucer flying or under water: Space and Control take it up and down.
+  rideUpDown() { const m = this.h.ride?.state?.()?.in && this.h.ride.mode?.(); return m === 'fly' || m === 'water'; }
   driveHelp() {
-    const k = (id) => keyName(this.map[id]);
-    return `${k('forward')} go · ${k('back')} brake, then reverse · ${k('left')} ${k('right')} steer · ${k('sprint')} handbrake · ${k('jump')} horn · ${k('passenger')} agent in / out · ${k('view')} chase view · ${k('use')} gets out`;
+    const k = (id) => keyName(this.map[id]), gun = this.h.ride?.gun?.();
+    if (this.h.ride?.parked?.()) return `parked, hands free: click fires your own weapon · ${k('park')} drive again · ${k('use')} gets out`;
+    return `${gun ? `click fires its ${gun.name} gun (look aims) · ` : ''}${k('forward')} go · ${k('back')} brake, then reverse · ${k('left')} ${k('right')} steer · ${k('sprint')} handbrake · ${this.rideUpDown() ? `${k('jump')} up · ${k('crouch')} down` : `${k('jump')} horn`}${this.h.ride?.modes?.() > 1 ? ` · ${k('vmode')} mode` : ''} · ${k('park')} park · ${k('passenger')} agent in / out · ${k('view')} chase view · ${k('use')} gets out`;
   }
 
   // The prompt by the cross: beside a vehicle, how to get in; in one, how to drive and get out.
@@ -498,7 +508,8 @@ wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('ke
     this.h.ride?.hand?.(this.held('sprint') && !!this.h.ride?.state?.()?.in);
     d.controllers.left.updateAxes('thumbstick', mx, my);
     this.wheelT -= dt;
-    d.controllers.right.updateAxes('thumbstick', 0, this.wheelT > 0 ? this.wheelY : 0);
+    const ud = this.rideUpDown() ? (this.held('crouch') ? 1 : 0) - (this.held('jump') ? 1 : 0) : 0;
+    d.controllers.right.updateAxes('thumbstick', 0, ud || (this.wheelT > 0 ? this.wheelY : 0));
     // The right hand: at the hip, or raised to the eye (right-click) with what it holds on his line of sight; with the
     // watch up, pointed by the mouse.
     if (this.lensUp && !this.h.holding?.()?.lens) this.lensUp = false;

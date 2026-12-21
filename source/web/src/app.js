@@ -39,7 +39,7 @@ import { Optics } from './optics.js';
 import { Turrets, isTurret } from './turrets.js';
 import { Mods, modsOf, modOn, modKey, modLabel, modOptic, modReflex } from './mods.js';
 import { VehAudio } from './vehaudio.js';
-import { Vehicle, buildStore, CLASSES as VEHICLES, MODES as VEHICLE_MODES } from './vehicle.js';
+import { Vehicle, buildStore, CLASSES as VEHICLES, MODES as VEHICLE_MODES, CRAFT_GUN } from './vehicle.js';
 import { Patches } from './patch.js';
 import { Fx, muzzleOf, emitterOf, aimOf } from './fx.js';
 import { TOYS, makeToy } from './toys.js';
@@ -569,7 +569,7 @@ function moveRoom(fn) {
   vr.carry(move);
   carryVehicle?.(move);
 }
-let carryVehicle = null;   // set once the vehicle is made (it comes later in this file)
+let carryVehicle = null, vehicleGrips = null;   // set once the vehicle is made (it comes later in this file)
 // Its own way there (nav.js, #4784 764/765): the room's step test is asked, a few milliseconds a frame, while it
 // stands; the way found is walked as a path's points are. The room must not move meanwhile (it is planned in the
 // world as it stands).
@@ -1490,7 +1490,7 @@ function ownerTick() {
   // teleport, a new room), or it stands on him, it comes to his side again. Not in a round of a game, where it fights.
   // Not while he drives: it would run after the vehicle, and each of its steps slides the room under him (it rides
   // along with Bring agent, or comes to him when he gets out).
-  if (state?.stay_by_side && at.in_vr && stageSet.world && !walking && !game.on && !vehicle.driving && now - followAt > 900 && (at.from_you_m > 1.5 || at.from_you_m < 0.35)) {
+  if (staying() && at.in_vr && stageSet.world && !walking && !game.on && !vehicle.driving && now - followAt > 900 && (at.from_you_m > 1.5 || at.from_you_m < 0.35)) {
     followAt = now;
     // A walk that got it no nearer (a wall between, a floor it cannot cross): it is stood at his side at once.
     const stuck = followFrom != null && at.from_you_m > followFrom - 0.5;
@@ -2934,7 +2934,7 @@ function animate() {
   // A fault in the vehicle never takes his view (#4784 844, the owner: "as soon as I entered the saucer, the screen
   // went black": a call to a function 0.4.285 took out threw every frame, before anything was drawn). Reported once a
   // fault, and the rest of the frame goes on.
-  try { vehicle.step(dt); if (vehicle.sim && vehicle.c?.store) vehAudio.update(dt, vehicle.sim); } catch (e) {
+  try { driveHands(); liveGuns(); vehicle.step(dt); if (vehicle.sim && vehicle.c?.store) vehAudio.update(dt, vehicle.sim); } catch (e) {
     const m = String(e?.message || e);
     if (vehicleFault !== m) { vehicleFault = m; report('vehicle', `vehicle step failed: ${m}`); }
   }
@@ -2942,7 +2942,8 @@ function animate() {
   comfortRing(dt);
   groundOwner(dt);
   fallOwner(dt);
-  ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, xrHands());
+  // Driving, his body's hands are on the wheel (the screen's hands are wherever the view keeps them).
+  ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, (fps && vehicleGrips?.()) || xrHands());
   npcTick(dt);  // the enemies, with or without the agent's body
   if (mirrors.length) stepMirrors(head || camera.position);  // a mirror sees the twin: it goes where the body is, every frame (#4784 373: it stood where the last photo was taken)
   if (vrm) {
@@ -4050,6 +4051,7 @@ let vehicleFault = '';
 const vehicle = new Vehicle({
   // In: a store vehicle's engine starts (its own sounds); out: it stops; put away: silent at once.
   inOut: (inside, gone) => {
+    if (!inside) for (const u of liveGuns()) if (u.man?.kind === 'fps') turrets.leave(u);
     // The agent comes along (the owner, 2026-12-20: "it should be easy to add the agent to your vehicle"): in the seat
     // beside him when he gets in, out with him when he gets out; N (or the menu) sends it in or out between.
     if (!inside) { vehAudio.stop(!!gone); if (riding) unride('he got out'); return; }
@@ -4070,11 +4072,26 @@ const vehicle = new Vehicle({
   water: (at, y) => waterTop(at, y),
   // A lake's sheet is marked (its wheels and hull pass it: Water mode floats it on its top).
   cast: (from, dir, far) => { const c = stageSet.world ? stageSet.cast(from, dir, far) : null; if (c) c.water = watery(c.object); return c; },
-  body: (seat) => { if (seat && ownerSeat) takeSeat(null); ownerBody.sit(seat); },
+  // His own body in the driver's seat: seated (the page's seated idle: a vehicle has no clip of its own for him; with
+  // none his body stood there in its rest pose, arms out, the owner 2026-12-20: "the chase view ... in a T pose").
+  body: (seat) => {
+    if (seat && ownerSeat) takeSeat(null);
+    if (seat && !seat.clip) seat.clip = ['seated-idle-loop', 'sitting-idle'].find((n) => (state?.animations || []).includes(n) && !refused(n)) || null;
+    ownerBody.sit(seat);
+  },
   put: (y) => { groundTrust = y; groundAt = performance.now() + 400; },
   note: (t) => vrNote('vehicle', t),
 });
-carryVehicle = (m) => vehicle.carry(m);
+carryVehicle = (m) => vehicle.carry(m); vehicleGrips = () => (vehicle.hold ? null : vehicle.grips());
+// On the screen, what is in his hands is not drawn while he drives (his hands are on the wheel); back as he parks
+// it (B: hands free, his own gun fires) or gets out.
+let handsAway = false;
+function driveHands() {
+  const away = !!fps && vehicle.driving && !vehicle.hold;
+  if (away === handsAway) { if (away) for (const h of hands.held.values()) if (h?.node) h.node.visible = false; return; }
+  handsAway = away;
+  for (const h of hands.held.values()) if (h?.node) { if (away) { h.node.userData.wasShown = h.node.visible; h.node.visible = false; } else { h.node.visible = h.node.userData.wasShown ?? true; delete h.node.userData.wasShown; } }
+}
 
 window.__vehicle = () => vehicle.snapshot();
 window.__vehicleDo = (what, a) => (what === 'spawn' ? vehicle.spawn(a || 'craft') : what === 'board' ? vehicle.board() : what === 'leave' ? vehicle.leave() : what === 'away' ? (vehicle.away(), true)
@@ -4083,7 +4100,8 @@ window.__vehicleDo = (what, a) => (what === 'spawn' ? vehicle.spawn(a || 'craft'
 window.__agentSeatGap = () => { if (!riding || !vrm) return null; const p = vehicle.seatAt(riding.seat).pos; return +Math.hypot(p.x - vrm.scene.position.x, p.y - 0.45 - vrm.scene.position.y, p.z - vrm.scene.position.z).toFixed(3); };
 window.__toRoom = (at) => (stageSet.world ? stageSet.world.worldToLocal(new THREE.Vector3(...at)).toArray() : at);
 window.__fromRoom = (at) => (stageSet.world ? stageSet.world.localToWorld(new THREE.Vector3(...at)).toArray() : at);
-window.__roomAt = () => (stageSet.group ? stageSet.group.position.toArray().map((v) => +v.toFixed(3)) : null);
+// Where the room is in the world (riding moves its world node: shiftRoom).
+window.__roomAt = () => { const w = stageSet.world || stageSet.group; return w ? w.getWorldPosition(new THREE.Vector3()).toArray().map((v) => +v.toFixed(3)) : null; };
 window.__waterTop = (at, y) => waterTop(new THREE.Vector3(...at), y);
 window.__vehicleObj = () => vehicle;
 window.__vehicleTo = (at, yaw) => vehicle.putAt(new THREE.Vector3(...at), yaw);
@@ -4123,6 +4141,19 @@ function comfortRing(dt) {
 }
 window.__comfortRing = () => ({ on: ringOn, at: +ringAt.toFixed(2), shown: !!ring?.visible });
 function setComfortRing(on) { ringOn = !!on; try { localStorage.setItem('avatarx.vehicle.comfort', ringOn ? '1' : '0'); } catch { /* private window */ } vrNote('vehicle', `comfort ring ${ringOn ? 'on' : 'off'}`); return ringOn; }
+// The room moved by -off (world) round the agent's body, as its walking moves it: by the room's own frame
+// (stageSet.world), so where it stands in the room goes with it, and his rig and the vehicle carried along. Moving
+// the outer groups instead left its place in the room where it got in: out of the jeep 83 m on, its follow found it
+// that far behind him and walked it back and forth (the owner, 2026-12-20: "the agent didn't appear where I parked").
+function shiftRoom(off, room) {
+  const w = stageSet.world;
+  if (!w?.parent) { vr.pivot.position.sub(off); vr.pivot.updateMatrixWorld(true); if (room) { room.position.sub(off); room.updateMatrixWorld(true); } return; }
+  moveRoom(() => {
+    w.updateWorldMatrix(true, false);
+    const to = w.getWorldPosition(new THREE.Vector3()).sub(off);
+    w.position.copy(w.parent.worldToLocal(to)); w.updateMatrixWorld(true);
+  });
+}
 function carryAgent() {
   if (!riding) return;
   if (!vehicle.shown || !renderer.xr.isPresenting || !vrm) { unride('the vehicle is gone'); return; }
@@ -4133,7 +4164,7 @@ function carryAgent() {
   const room = stageSet.group;
   vrm.scene.rotation.y = Math.atan2(s.fwd.x, s.fwd.z);
   const p = s.pos, at = vrm.scene.position, off = new THREE.Vector3(p.x - at.x, p.y - 0.45 - at.y, p.z - at.z);
-  if (off.lengthSq() > 1e-10) { vr.pivot.position.sub(off); vr.pivot.updateMatrixWorld(true); if (room) { room.position.sub(off); room.updateMatrixWorld(true); } }
+  if (off.lengthSq() > 1e-10) shiftRoom(off, room);
   if (!riding.sat) { riding.sat = true; pickIdle(); }
 }
 function rideAlong(on) {
@@ -4156,7 +4187,7 @@ function unride(why) {
     const side = new THREE.Vector3(-s.fwd.z, 0, s.fwd.x).multiplyScalar(-2.4), at = s.pos.clone().add(side);
     const g = groundHit(at.clone().setY(at.y + 2), at.y + 1, true)?.point.y ?? vrm.scene.position.y;
     const off = new THREE.Vector3(at.x - vrm.scene.position.x, g - vrm.scene.position.y, at.z - vrm.scene.position.z);
-    vr.pivot.position.sub(off); vr.pivot.updateMatrixWorld(true); stageSet.group?.position.sub(off); stageSet.group?.updateMatrixWorld(true);
+    shiftRoom(off, stageSet.group);
   }
   vrNote('vehicle', `the agent got out (${why})`);
   pickIdle();
@@ -4184,9 +4215,57 @@ async function spawnStoreVehicle(name, ahead = 4.5) {
     const m = await loadModel(p.name, p.rev), model = m.root.clone(true);
     const built = buildStore(item, model, propLabel(p));
     if (!built) { report('vehicle', `${name}: no vehicle figures from the store`); return false; }
+    // Its own guns (the store's mounts: the Opel Blitz's Flak 38), on their nodes of its model: put on as it comes out.
+    const fig = item.vehicle || item.components?.vehicle || vehicle.storeFig;
+    storeMounts = { model, p, mounts: (fig?.mounts || []).filter((mt) => mt?.turret && mt?.weapon) };
     return vehicle.spawn(name, ahead, built);
   } catch (e) { report('vehicle', `${name}: ${e.message}`); return false; }
 }
+// The vehicle's own guns while it is out (a store vehicle's mounts, the saucer's plasma gun); gone with it.
+let vehicleGuns = [], gunsFor = null, storeMounts = null;
+function dropVehicleGuns() { for (const u of vehicleGuns) turrets.remove(u); vehicleGuns = []; }
+function liveGuns() {
+  if (gunsFor === (vehicle.shown ? vehicle.g : null)) return vehicleGuns;
+  dropVehicleGuns(); gunsFor = vehicle.shown ? vehicle.g : null;
+  if (!gunsFor) return vehicleGuns;
+  const sm = storeMounts && isUnder(storeMounts.model, gunsFor) ? storeMounts : null;
+  const list = sm ? sm.mounts.map((mt) => ({ mt, p: sm.p, root: sm.model.getObjectByName(mt.turret.nodes?.root || '') || sm.model }))
+    : vehicle.cls === 'craft' ? [{ mt: CRAFT_GUN, p: { name: 'craft', item: {} }, root: gunsFor.getObjectByName(CRAFT_GUN.turret.nodes.root) }].filter((x) => x.root) : [];
+  for (const { mt, p, root } of list) {
+    const u = turrets.attach({ name: p.name, rev: p.rev, item: { ...p.item, kind: 'turret', turret: mt.turret, weapon: mt.weapon } }, root);
+    u.label = String(mt.id || 'main').replace(/[-_]/g, ' ');
+    vehicleGuns.push(u);
+  }
+  return vehicleGuns;
+}
+const isUnder = (o, top) => { for (let x = o; x; x = x.parent) if (x === top) return true; return false; };
+// Driving on the screen, his click is the vehicle's main gun (the owner, 2026-12-20: "mouse 1 in the car in fps is
+// shooting the held weapon and it should shoot the main vehicle weapon unless the agent or another player is
+// operating it"): he takes the first manned gun nobody else is on, his look aiming it. None free: no shot (his hands
+// are on the wheel). Returns the gun he is on, or null.
+function driverGun() {
+  if (!fps || !vehicle.driving || vehicle.hold) return null;
+  const mine = liveGuns().find((u) => u.man?.kind === 'fps');
+  if (mine) return mine;
+  const u = liveGuns().find((x) => x.t.control?.manned && !x.man);
+  if (!u) return null;
+  turrets.manFps(u, () => {
+    const c = headCam() || camera, o = c.getWorldPosition(new THREE.Vector3()), d = c.getWorldDirection(new THREE.Vector3());
+    const h = fx.cast(o, d, 400, vrm?.scene || u.root);
+    return h && h.distance > 4 ? h.point : o.addScaledVector(d, 200);
+  });
+  return u.man ? u : null;
+}
+// Tests: its i-th gun taken by someone else (as the agent or another player would man it).
+window.__vehicleGunTaken = (i = 0) => { const u = liveGuns()[i]; if (!u) return false; u.man = { kind: 'other', fire: new Set() }; return true; };
+// The mode he is playing in: its name on the menus, and how he leaves it.
+function playMode() {
+  if (fps) return { name: 'FPS', exit: () => setFps(false) };
+  if (vr?.ar) return { name: 'AR', exit: () => vr.exit() };
+  return { name: 'VR', exit: () => vr.exit() };
+}
+window.__playMode = () => playMode().name;
+window.__vehicleGuns = () => liveGuns().map((u) => ({ name: u.p.name, manned: u.man?.kind || null, rounds: u.rounds, shots: u.shots, yaw: +u.yaw.toFixed(3), elev: +u.elev.toFixed(3) }));
 window.__spawnStoreVehicle = (name, ahead) => spawnStoreVehicle(name, ahead);
 function vehiclePage() {
   const c = VEHICLES[vehicle.cls] || VEHICLES.craft, again = () => { if (onWrist()) showWrist(); };
@@ -5157,6 +5236,22 @@ function roomOnly(it) {
   if (!HOLO) return it;
   return { ...it, caption: 'in the AvatarX room', fn: () => watchNotice('alert', `${it.label} works in the AvatarX room: open the AvatarX page in VR`) };
 }
+// Stay by my side (#4784 755), on and off from the home menu in every mode and J in FPS (the owner, 2026-12-20: "i
+// cant disable stay by my side in fps, it should be easy to toggle in all modes"). It changes at once on the menu,
+// not after the server answers; a failed save puts it back.
+let stayLocal = null;
+// His choice stands until the page's state says the same (the save answers before the state comes back with it).
+const staying = () => { if (stayLocal !== null && !!state?.stay_by_side === stayLocal) stayLocal = null; return stayLocal ?? !!state?.stay_by_side; };
+function toggleStay() {
+  const on = !staying(); stayLocal = on;
+  // The watch's items rebuilt (the FPS menu draws from them too), then the FPS menu.
+  const redraw = () => { if (vr) vr.lastDrawn = ''; if (wr()?.wristMenu || fps?.flat?.open) showWrist(); if (fps?.flat?.open) fps.flat.draw(); };
+  redraw();
+  patch({ stay_by_side: on }).then(() => redraw()).catch((e) => { stayLocal = null; redraw(); report('follow', e.message); });
+  return on;
+}
+window.__toggleStay = () => toggleStay();
+function stayItem() { return { label: 'By my side', icon: 'agent', caption: staying() ? 'on: it follows you; tap to let it walk freely' : 'off: it walks freely; tap to keep it by you', on: staying(), fn: () => toggleStay() }; }
 function homeItems(where) {
   const weapons = (state?.props || []).filter((p) => p.item).length;
   return [
@@ -5177,6 +5272,7 @@ function homeItems(where) {
     ...(where === 'wrist' ? [{ label: 'Style', icon: 'gear', caption: styleCaption(), fn: nextStyle }] : []),
     ...(where === 'wrist' ? [{ label: 'Alerts', icon: 'bell', caption: watch.unread ? `${watch.unread} new` : 'all read', badge: watch.unread ? 'new' : '', fn: HOLO ? () => { noticeOpen = null; noticePage = 0; showNotices(); } : toggleNotices }] : []),
     roomOnly({ label: 'Things', icon: 'hand', caption: 'into your hand', fn: () => openMenu(() => thingsMenu(0), 'Things') }),
+    roomOnly(stayItem()),
     ...(weapons || state?.xp ? [{ label: 'Loadout', icon: 'sword', caption: `${weapons} weapon${weapons === 1 ? '' : 's'}${state?.xp ? ` · level ${state.xp.level}` : ''}`, fn: () => openMenu(loadoutPage, 'Loadout') }] : []),
     // Put away, as on the panel (#4784 616): the room's loose things and what the agent wears; shown when there is any.
     ...(hands.loose.length || turrets.list.length || state?.worn?.length ? [{ label: 'Put away', icon: 'trash', caption: 'loose things, its gear', fn: () => { hands.putAway(); turrets.clear(); clearInk(); hushThings(); if (state?.worn?.length) api('POST', '/api/wear', { prop: 'none' }).catch(() => {}); vrNote('watch', 'put away'); if (onWrist()) showWrist(); } }] : []),
@@ -5196,7 +5292,9 @@ function homeItems(where) {
     ...(HOLO ? [roomOnly({ label: 'Move', icon: 'move', caption: 'jump to a spot', fn: () => {} })] : [moveItem(),
     { label: 'Vehicle', icon: 'move', caption: vehicle.driving ? `${VEHICLE_MODES[vehicle.mode]?.toLowerCase() || 'driving'}: modes, get out` : vehicle.shown ? 'get in, modes, bring it, put it away' : 'drives, flies and swims', fn: () => openMenu(vehiclePage, 'Vehicle') },
     ...(where === 'panel' ? [{ label: 'Hide panel', fn: () => setPanel(false) }] : []),
-    { label: 'Exit VR', icon: 'exit', caption: 'back to the page', fn: () => vr.exit() }]),
+    // Named for the mode he is in (the owner: "the fps tab menu says exit vr, it should say exit fps in that mode, and
+    // when we have mobile mode it would say that mode"): a new mode adds its name and its way out to playMode().
+    { label: `Exit ${playMode().name}`, icon: 'exit', caption: 'back to the page', fn: () => playMode().exit() }]),
   ];
 }
 function loadoutPage() {
@@ -5364,7 +5462,7 @@ function agentPage() {
     agentSizeItem(),   // the agent's settings, not the room's (#4784 615)
     ...choiceItem('mood', 'Mood'), ...choiceItem('idle-pick', 'Standing'), ...switchItem('look', 'Look at me'),
     // Stay by my side (#4784 755): it keeps to your side as you move, until turned off here or by word.
-    { label: 'Stay by my side', icon: 'agent', caption: state?.stay_by_side ? 'on: it follows you' : 'off: it walks freely', on: !!state?.stay_by_side, fn: () => { patch({ stay_by_side: !state?.stay_by_side }).then(() => { if (vr) vr.lastDrawn = ''; if (wr()?.wristMenu) showWrist(); }).catch((e) => report('follow', e.message)); } },
+    stayItem(),
     ...choiceItem('voice-pick', 'Voice'), ...choiceItem('voice-model', 'Talking model'),
     { label: 'Nod', fn: () => playGesture('nod') },
   ];
@@ -7276,7 +7374,7 @@ vr = new VR({
   // look for a floor under him then found only the one 900 m down (the Woods, 2026-12-17; "down 898 m" in the log).
   // His own walk steps off a ledge with something under it (he falls: fallOwner).
   walk: (at, step, feet) => {
-    const out = stageSet.walk(at, step, feet, false, null, true);
+    const out = stageSet.walk(at, step, feet, false, null, true, fps?.jumpY || 0);
     if (stageSet.steppedOff && performance.now() - stageSet.steppedOff.at < 50) { groundTrust = null; ownerFall.armed = performance.now(); }
     return out;
   },
@@ -7629,6 +7727,7 @@ if (fpsDevice) {
     watchState: () => (vr ? { menu: vr.wristMenu, nav: vr.wristNav, pj: vr.projection, color: vr.wristColor } : null),
     note: (k, t) => vrNote(k, t),
     leave: () => setFps(false),
+    stay: () => toggleStay(),
     // How far the eye's line goes to what it meets (the room or an enemy), in the headset's metres.
     aimDist: () => {
       const c = headCam(); if (!c) return 25;
@@ -7674,6 +7773,16 @@ if (fpsDevice) {
         return null;
       },
       horn: () => vehAudio.horn(),
+      // Parked (held where it is, hands free: his own gun fires) or driving again (B).
+      park: () => { if (!vehicle.driving) return null; vehicle.setHold(!vehicle.hold); if (vehicle.hold) for (const u of liveGuns()) if (u.man?.kind === 'fps') turrets.leave(u); return vehicle.hold; },
+      parked: () => vehicle.driving && vehicle.hold,
+      // The saucer's mode (drive, fly, water), how many it has, and the next one (M).
+      mode: () => (vehicle.driving ? vehicle.mode : null),
+      modes: () => (vehicle.driving ? vehicle.c.modes?.length || 1 : 0),
+      next: () => (vehicle.driving ? vehicle.nextMode() : null),
+      // His click while he drives: the vehicle's gun, if it has one free (true: handled, the held gun not fired).
+      fire: (on) => { const u = driverGun(); if (u) turrets.fpsFire(on); return true; },
+      gun: () => { const u = liveGuns().find((x) => x.man?.kind === 'fps') || liveGuns().find((x) => x.t.control?.manned && !x.man); return u ? { name: u.label || u.p.name, rounds: u.rounds, cap: Math.round(+u.t.ammo?.capacity || 0) } : null; },
       // The agent in or out of the seat beside him (N).
       agent: () => { if (!vehicle.shown) return 'none'; if (riding) { rideAlong(false); return 'out'; } const r = rideAlong(true); return r.ok ? 'in' : r.why; },
       // The handbrake, held (his sprint key while driving).

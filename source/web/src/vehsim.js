@@ -81,10 +81,15 @@ export function normalize(s) {
 }
 
 // A box's corners and edge middles, its floor at the clearance.
+// Its hull's points: round its sides 0.35 m apart at its bottom edge and at half its height (where a rock meets it),
+// 0.6 m apart under its belly and round its top. Corners and the middles of its edges only (16 points, 1.6 m apart on
+// a jeep's side, none under the middle of its belly) let a rock in between them (the owner, 2026-12-20: "not clip me
+// or the model or vehicles into rocks").
 function boxPoints(w, h, l, clear) {
-  const out = [];
-  for (const y of [clear, h]) for (const x of [-w / 2, 0, w / 2]) for (const z of [-l / 2, 0, l / 2]) if (x || z) out.push([x, y, z]);
-  return out;
+  const span = (len, gap) => { const n = Math.max(2, Math.ceil(len / gap)); return Array.from({ length: n + 1 }, (_, i) => -len / 2 + (len * i) / n); };
+  const ring = (y, gap) => { const out = []; for (const x of span(w, gap)) out.push([x, y, -l / 2], [x, y, l / 2]); for (const z of span(l, gap).slice(1, -1)) out.push([-w / 2, y, z], [w / 2, y, z]); return out; };
+  const belly = []; for (const x of span(w, 0.6).slice(1, -1)) for (const z of span(l, 0.6).slice(1, -1)) if (Math.abs(x) > 1e-6 || Math.abs(z) > 1e-6) belly.push([x, clear, z]);
+  return [...ring(clear, 0.35), ...ring((clear + h) / 2, 0.35), ...ring(h, 0.6), ...belly];
 }
 
 export class VehSim {

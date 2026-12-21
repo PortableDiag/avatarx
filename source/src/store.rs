@@ -1544,11 +1544,19 @@ pub fn vehicle_def(id: &str) -> Result<serde_json::Value, String> {
     if !v.is_object() {
         return Err("the store lists no vehicle figures for it".into());
     }
-    clean_weapon(v, 0)
+    // A vehicle's depth (its mounts carry a whole gun): the weapon limit refused the Opel Blitz's Flak 38, so it
+    // never came out (the owner, 2026-12-20: "the blitz vehicle didn't ever spawn for me either").
+    clean_json(v, 0, 10)
 }
 
 fn clean_weapon(v: &serde_json::Value, depth: usize) -> Result<serde_json::Value, String> {
-    if depth > 7 {
+    clean_json(v, depth, 7)
+}
+
+/// As clean_weapon, `max` levels deep: a vehicle's mounts carry a whole turret and weapon a level or two down (the
+/// Opel Blitz's Flak 38 is 8 deep), so a vehicle is allowed 10.
+fn clean_json(v: &serde_json::Value, depth: usize, max: usize) -> Result<serde_json::Value, String> {
+    if depth > max {
         return Err("item weapon: nested too deep".into());
     }
     Ok(match v {
@@ -1566,11 +1574,11 @@ fn clean_weapon(v: &serde_json::Value, depth: usize) -> Result<serde_json::Value
                     }
                     continue;
                 }
-                out.insert(k.clone(), clean_weapon(x, depth + 1)?);
+                out.insert(k.clone(), clean_json(x, depth + 1, max)?);
             }
             serde_json::Value::Object(out)
         }
-        serde_json::Value::Array(a) => serde_json::Value::Array(a.iter().take(64).map(|x| clean_weapon(x, depth + 1)).collect::<Result<_, _>>()?),
+        serde_json::Value::Array(a) => serde_json::Value::Array(a.iter().take(64).map(|x| clean_json(x, depth + 1, max)).collect::<Result<_, _>>()?),
         serde_json::Value::String(t) => serde_json::json!(t.chars().filter(|c| !c.is_control()).take(240).collect::<String>()),
         serde_json::Value::Number(n) => if n.as_f64().is_some_and(|f| f.is_finite()) { v.clone() } else { serde_json::Value::Null },
         _ => v.clone(),
@@ -1634,7 +1642,7 @@ fn parse_item(v: &serde_json::Value) -> Result<serde_json::Value, String> {
     // A vehicle's part (store vehicles v1, kind vehicle): physics, engine, gearbox, suspension, tyres, steering, brakes,
     // wheels and seats by node; the page drives it on its own rigid-body sim (vehicle.js, vehsim.js).
     if let Some(v) = o.get("vehicle").filter(|v| v.is_object()) {
-        let v = clean_weapon(v, 0)?;
+        let v = clean_json(v, 0, 10)?;
         if serde_json::to_vec(&v).map(|b| b.len()).unwrap_or(usize::MAX) > 96 * 1024 {
             return Err("item vehicle is too big".into());
         }
@@ -3099,6 +3107,12 @@ mod tests {
         let v = parse_attach(r#"{"item":{"serial":"s2","def":"vehicle-quarter-ton-4x4","kind":"vehicle","vehicle":{"physics":{"mass_kg":1113},"wheels":[{"node":"wheel_fl","radius_m":0.3575}]}}}"#).unwrap();
         assert_eq!(v["item"]["vehicle"]["physics"]["mass_kg"], 1113, "{v}");
         assert_eq!(v["item"]["vehicle"]["wheels"][0]["node"], "wheel_fl", "{v}");
+        // A mounted gun nests deeper than a hand-held weapon (the Opel Blitz's Flak 38: mounts > weapon > impact >
+        // surfaces > dirt > decal > glb is 8 levels): a vehicle keeps it; a weapon that deep is still refused.
+        let deep = r#"{"item":{"serial":"s3","def":"vehicle-opel-blitz-flak38","kind":"vehicle","vehicle":{"mounts":[{"weapon":{"impact":{"surfaces":{"dirt":{"decal":{"units":"metres","size_m":0.02}}}}}}]}}}"#;
+        let v = parse_attach(deep).unwrap();
+        assert_eq!(v["item"]["vehicle"]["mounts"][0]["weapon"]["impact"]["surfaces"]["dirt"]["decal"]["units"], "metres", "{v}");
+        assert!(clean_weapon(&serde_json::json!({"a":{"b":{"c":{"d":{"e":{"f":{"g":{"h":{"i":1}}}}}}}}}), 0).is_err());
         for bad in [r#"{"clips":{"a":{"show":[3,1]}}}"#, r#"{"clips":{"a":{"show":[1]}}}"#, r#"{"clips":{"a":{"prop_anim":{"name":"x"}}}}"#, r#"{"clips":{"a":{"prop_loop":{}}}}"#] {
             assert!(receive_prop(&d, "book", &mut bad.as_bytes()).is_err(), "{bad}");
         }

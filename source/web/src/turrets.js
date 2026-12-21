@@ -37,12 +37,24 @@ export class Turrets {
     const t = this.spec(p);
     const root = await this.h.load(p);
     const max = Math.max(1, Math.round(num(t.limits?.max_deployed_per_owner, 1)));
-    const same = this.list.filter((x) => x.p.name === p.name);
+    const same = this.list.filter((x) => x.p.name === p.name && !x.mounted);
     while (same.length >= max) this.remove(same.shift());
     root.position.copy(at); root.rotation.set(0, yaw, 0);
     root.userData.turret = true;
     this.h.scene.add(root);
     root.updateMatrixWorld(true);
+    return this.make(p, root, t);
+  }
+
+  // A vehicle's own gun (its store mount: turret and weapon as a turret item's), on the node of the vehicle's model it
+  // turns on: no deploying, it goes with the vehicle and is taken away with it. p: { name, item: { turret, weapon } }.
+  attach(p, root) {
+    const u = this.make(p, root, this.spec(p), true);
+    u.ready = 0; u.mounted = true; root.scale.setScalar(1);
+    return u;
+  }
+
+  make(p, root, t, mounted = false) {
     const nd = t.nodes || {}, by = (n) => (n ? root.getObjectByName(n) : null);
     const muzzles = (nd.muzzles || []).map(by).filter(Boolean);
     if (!muzzles.length) { const m = by('muzzle_0') || by('muzzle'); if (m) muzzles.push(m); }
@@ -61,8 +73,9 @@ export class Turrets {
     const local = (o) => root.worldToLocal(o.getWorldPosition(new THREE.Vector3()));
     u.pivot = pitchN ? local(pitchN) : new THREE.Vector3(0, num(t.deploy?.height_m, 1), 0);
     u.grip0 = u.grips.length ? u.grips.map(local).reduce((a, b) => a.add(b), new THREE.Vector3()).multiplyScalar(1 / u.grips.length) : null;
-    root.scale.setScalar(0.01);
     this.list.push(u);
+    if (mounted) { this.h.note?.('turret', `${p.name}: its own gun (${t.control?.manned ? 'manned' : 'auto'})`); return u; }
+    root.scale.setScalar(0.01);
     this.count.placed++;
     this.h.sound?.(p.name, ['deploy', 'charge']);
     this.h.note?.('turret', `placed ${p.name}${man ? ' (manned)' : ''}${t.control?.auto ? ' (auto)' : ''}`);
@@ -72,16 +85,16 @@ export class Turrets {
   remove(u) {
     if (!u) return;
     if (u.man) this.leave(u);
-    u.root.parent?.remove(u.root);
+    if (!u.mounted) u.root.parent?.remove(u.root);
     this.list = this.list.filter((x) => x !== u);
   }
 
-  clear() { for (const u of [...this.list]) this.remove(u); }
+  clear() { for (const u of [...this.list]) if (!u.mounted) this.remove(u); }
 
   // The nearest of his turrets within `r` m of a point (world).
   near(at, r = 1.8) {
     let best = null, bd = r;
-    for (const u of this.list) { const d = u.root.getWorldPosition(this.v[0]).setY(at.y).distanceTo(at); if (d < bd) { bd = d; best = u; } }
+    for (const u of this.list) { if (u.mounted) continue; const d = u.root.getWorldPosition(this.v[0]).setY(at.y).distanceTo(at); if (d < bd) { bd = d; best = u; } }
     return best;
   }
 
@@ -153,7 +166,7 @@ export class Turrets {
     let want = null, fire = false, cone = 2;
     const pivotW = u.root.localToWorld(u.pivot.clone());
     // Walked away from it on the screen: off it.
-    if (u.man?.kind === 'fps') { const o = this.h.ownerAt?.(); if (o && u.root.getWorldPosition(this.v[0]).setY(o.y).distanceTo(o) > 2.6) this.leave(u); }
+    if (u.man?.kind === 'fps' && !u.mounted) { const o = this.h.ownerAt?.(); if (o && u.root.getWorldPosition(this.v[0]).setY(o.y).distanceTo(o) > 2.6) this.leave(u); }
     if (u.man) {
       if (u.man.kind === 'vr') {
         const hs = [...u.man.hands].map((i) => this.h.handAt?.(i)).filter(Boolean);

@@ -671,8 +671,12 @@ export class StageSet {
   // fall: his own walk (not an enemy's, not the agent's): over a ledge with ground or water somewhere under it he steps
   // off it and falls (the owner, 2026-12-20: "make sure you can walk off the edge in Big Rock Lake"); this.steppedOff
   // says he did.
-  walk(at, step, feet = 0, plan = false, body = null, fall = false) {   // plan: a question, not a step (nav.js): no sliding, and the true height there
-    const half = body?.half ?? 0.2, heights = body?.heights ?? [1.35, 0.9];
+  // lift: how high a jump has him over his feet (FPS): his body's rays go up with it, and what is under him then (a
+  // rock's top he jumps onto) is where he lands (the owner, 2026-12-20: "standing/jumping on rocks is very glitchy").
+  walk(at, step, feet = 0, plan = false, body = null, fall = false, lift = 0) {   // plan: a question, not a step (nav.js): no sliding, and the true height there
+    // A person's rays: the chest, the waist and just over the step (0.5 m): with the chest and waist only, a rock
+    // 0.45-0.9 m high was under them and over the floor probe, and he (and the agent) walked into it.
+    const half = body?.half ?? 0.2, heights = body?.heights ?? [1.35, 0.9, 0.5];
     if (!this.group || step.lengthSq() < 1e-10) return step;
     const out = step.clone();
     if (this.doc.kind === 'equirect') {
@@ -703,7 +707,7 @@ export class StageSet {
       // A body, not a point: the middle and each shoulder, so the end of a wall is not slipped past.
       const across = new THREE.Vector3(-dir.z, 0, dir.x);
       for (const side of [0, -half, half]) for (const y of heights) {
-        ray.ray.origin.copy(at).addScaledVector(across, side).setY(feet + y);
+        ray.ray.origin.copy(at).addScaledVector(across, side).setY(feet + lift + y);
         const h = ray.intersectObjects(shown, false).find((q) => !this.leafy(q));
         if (h) { hit = h; this.barred = h; return false; }
       }
@@ -711,11 +715,20 @@ export class StageSet {
       // (a little ahead: the head's place is a frame old).
       // A step up of up to 0.45 m (a stair's tread, a kerb) or down of 0.6 m is walked; more is a ledge.
       // Only a surface that faces up is floor (#4784 607): never a branch, a wire or the side of something.
-      const floorHit = (hits) => hits.find((q) => (!q.face || q.face.normal.clone().transformDirection(q.object.matrixWorld).y > 0.6) && !this.leafy(q));
-      const down = new THREE.Raycaster(at.clone().add(v).addScaledVector(v.clone().normalize(), 0.25).setY(feet + 0.45), new THREE.Vector3(0, -1, 0), 0, 1.05);
+      // The first surface met going down is the one stood on: one too steep (a rock's side) is a wall, never looked
+      // through to the ground under the rock (that sank him into it).
+      let steep = null;
+      const floorHit = (hits) => {
+        const q = hits.find((x) => !this.leafy(x));
+        if (!q) return null;
+        if (q.face && q.face.normal.clone().transformDirection(q.object.matrixWorld).y <= 0.6) { steep = q; return null; }
+        return q;
+      };
+      const down = new THREE.Raycaster(at.clone().add(v).addScaledVector(v.clone().normalize(), 0.25).setY(feet + lift + 0.45), new THREE.Vector3(0, -1, 0), 0, 1.05 + lift);
       const g = floorHit(down.intersectObjects(shown, false));
       // Under the step itself too (the probe looks a little ahead): the height to stand at now.
-      const here = floorHit(new THREE.Raycaster(at.clone().add(v).setY(feet + 0.45), new THREE.Vector3(0, -1, 0), 0, 1.05).intersectObjects(shown, false));
+      const here = floorHit(new THREE.Raycaster(at.clone().add(v).setY(feet + lift + 0.45), new THREE.Vector3(0, -1, 0), 0, 1.05 + lift).intersectObjects(shown, false));
+      if (steep && (!g || !here)) { hit = steep; this.barred = steep; return false; }
       ground = here ? here.point.y : g ? g.point.y : null;
       if (!g && fall && !plan) {
         // Off the edge: anything under it to land on (a floor, rocks, a lake's top), 400 m at most.

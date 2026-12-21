@@ -29,6 +29,18 @@ const ease = (t) => t * t * (3 - 2 * t);
 // A store vehicle (an item of kind "vehicle", components.vehicle v1) from its model: the model turned half round so
 // its front is our -Z, its spec from the store's figures with its wheels and seats where its nodes are, and the nodes
 // the drawing moves (each wheel's spin and spring, each steered wheel's knuckle, the steering wheel).
+// The saucer's plasma gun, as a store mount (turret and weapon): bolts of plasma that burst a little where they land.
+export const CRAFT_GUN = {
+  id: 'plasma',
+  turret: {
+    nodes: { root: 'plasma_mount', yaw: 'plasma_yaw', pitch: 'plasma_pitch', recoil: 'plasma_barrel', muzzles: ['plasma_muzzle'] },
+    aim: { yaw_limits_deg: [-120, 120], pitch_limits_deg: [-30, 40], rest_pitch_deg: 0 },
+    control: { manned: {} }, fire: { recoil_s: 0.06 }, heat: { per_shot: 0.035, cool_per_s: 0.25, overheat_lockout_s: 2 },
+  },
+  weapon: { rate: 6, range_m: 300, damage: { type: 'energy', base: 45 }, tracer: { color_rgba: [0.49, 1, 0.6, 1] },
+    projectile: { speed_mps: 140 }, explosive: { blast_radius_m: 1.2 } },
+};
+
 export function buildStore(item, model, label) {
   const v = item?.vehicle || item?.components?.vehicle;
   if (!v || !model) return null;
@@ -56,7 +68,11 @@ export function buildStore(item, model, label) {
     seats: (drv ? [drv, ...seats.filter((x) => x !== drv)] : seats).map((x) => [x.p.x, x.p.z, x.p.y]),
     seat: 0, deck: 0, eyes: drv?.eye ? Math.max(0.5, drv.eye.y - drv.p.y) : EYES,
   };
-  const parts = { g, wheels, rim: sw ? { o: sw, baseQ: sw.quaternion.clone(), axis: new THREE.Vector3(...axis(v.steering?.wheel_axis || '+Y')), ratio: v.steering?.ratio || 15 } : null, rest: phys.rest_m };
+  // The driver's hands on its wheel: the model's grip points for them (the seat's ik: hand_l, hand_r).
+  // The ik's names first, then as the model has them (the jeep's seat says steering_rim_l, its model has rim_l).
+  const grip = (n, side) => node(n) || (n && node(String(n).replace(/^steering_/, ''))) || node(`rim_${side}`) || node(`steering_rim_${side}`);
+  const grips = drv ? [grip(drv.x.ik?.hand_l, 'l'), grip(drv.x.ik?.hand_r, 'r')] : [null, null];
+  const parts = { g, wheels, grips, rim: sw ? { o: sw, baseQ: sw.quaternion.clone(), axis: new THREE.Vector3(...axis(v.steering?.wheel_axis || '+Y')), ratio: v.steering?.ratio || 15 } : null, rest: phys.rest_m };
   return { c, parts, g };
 }
 
@@ -141,6 +157,18 @@ function buildCraft(c) {
     body.add(arm); pods.push(arm);
   }
   const podLight = new THREE.PointLight(0x3fe0ff, 5, 10, 1.5); podLight.position.y = 0.1; body.add(podLight);
+  // Its plasma gun (the owner: "saucer needs a primary laser/plasma gun"): a ball turret on the front of its rim,
+  // turned and tipped by the driver's look; its nodes as a store turret's (CRAFT_GUN below drives it).
+  const gun = new THREE.Group(); gun.name = 'plasma_mount'; gun.position.set(0, 0.3, -(R + 0.02)); gun.rotation.y = Math.PI;
+  const gunYaw = new THREE.Group(); gunYaw.name = 'plasma_yaw';
+  const gunPitch = new THREE.Group(); gunPitch.name = 'plasma_pitch'; gunPitch.position.y = 0.06;
+  const ball = new THREE.Mesh(new THREE.SphereGeometry(0.13, 20, 12), flat(0x2c3950));
+  const barrel = new THREE.Group(); barrel.name = 'plasma_barrel';
+  const tube = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.05, 0.42, 14), flat(0x8a93a6)); tube.rotation.x = Math.PI / 2; tube.position.z = 0.24;
+  const coil = new THREE.Mesh(new THREE.TorusGeometry(0.055, 0.014, 8, 20), glow(0x7dff9a)); coil.position.z = 0.36;
+  const tip = new THREE.Mesh(new THREE.SphereGeometry(0.035, 10, 8), glow(0x7dff9a)); tip.position.z = 0.45;
+  const muzzle = new THREE.Object3D(); muzzle.name = 'plasma_muzzle'; muzzle.position.z = 0.48;
+  barrel.add(tube, coil, tip, muzzle); gunPitch.add(ball, barrel); gunYaw.add(gunPitch); gun.add(gunYaw); body.add(gun);
   g.traverse((o) => { o.frustumCulled = false; });
   return { g, body, wheels, headL, beam, flyL, strobe, under, underLight, pods, podLight, rim, domeRing, dash: { cv, tex: dashTex } };
 }
@@ -183,6 +211,13 @@ export class Vehicle {
     this.g.updateMatrixWorld(true);
     const [x, z, y] = this.c.seats[i] || this.c.seats[0], e = this.g.matrixWorld.elements;
     return { pos: this.g.localToWorld(new THREE.Vector3(x, y ?? (this.c.deck || 0) + this.c.seat, z)), fwd: new THREE.Vector3(-e[8], 0, -e[10]).normalize() };
+  }
+
+  // His hands where the driver's go (the wheel's grip points), world, while he drives a store vehicle; else null.
+  grips() {
+    const G = this.driving && this.parts?.grips;
+    if (!G || !G[0] || !G[1]) return null;
+    return G.map((o) => o.getWorldPosition(new THREE.Vector3()));
   }
 
   get c() { return this.cls === 'store' && this.storeC ? this.storeC : CLASSES[this.cls] || CLASSES.craft; }
