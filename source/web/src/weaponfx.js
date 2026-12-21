@@ -178,6 +178,7 @@ export class WeaponFx {
     // A tube being fed fires what is in it: the pull ends the reload there. Any other reload is waited out.
     if (s.reloading > 0) { if (s.tube && s.rounds > 0) { s.reloading = 0; s.onReloaded = null; s.tube = false; } else return true; }
     if (s.rounds <= 0) { this.h.items.play(wd.prop, ['dry_fire']); this.reload(obj); return true; }
+    if (s.burst > 0) return true;   // a burst still going: this press is part of it
     if (mode.trigger === 'hold' || wd.w.projectile?.kind === 'flame_stream') {
       s.held = true;
       this.firing.add(obj);
@@ -186,6 +187,16 @@ export class WeaponFx {
       return true;
     }
     this.shot(obj);   // semi or a single: one round a press
+    // A burst (the store's 93R: modes.burst {rounds_per_burst: 3, rounds_per_second: 18.33, trigger: press}): the
+    // rest of its rounds follow at its rate from the one press, as many as the magazine still has (the owner,
+    // 2026-12-20: "the 93R is ... semi auto": every press fired one).
+    const per = Math.floor(num(mode.rounds_per_burst, 1));
+    if (per > 1 && s.rounds > 0) {
+      s.burst = Math.min(per - 1, s.rounds);
+      s.burstGap = 1 / Math.max(1, num(mode.rounds_per_second, 15));
+      s.burstNext = (this.clock || 0) + s.burstGap;
+      (this.bursting ||= new Set()).add(obj);
+    }
     return true;
   }
 
@@ -539,6 +550,13 @@ export class WeaponFx {
     // back as if empty while it fired).
     this.clock = (this.clock || 0) + Math.max(0, dt || 0);
     const now = this.clock;
+    // A burst's rounds after the first, at its rate, the trigger up or not (a burst is not cut short by letting go).
+    for (const obj of [...(this.bursting || [])]) {
+      const s = this.state.get(obj);
+      if (!s || !obj.parent || !(s.burst > 0) || s.reloading > 0) { this.bursting.delete(obj); if (s) s.burst = 0; continue; }
+      for (let k = 0; k < 4 && now >= s.burstNext && s.burst > 0 && s.rounds > 0; k++) { s.burstNext += s.burstGap; s.burst--; this.shot(obj); }
+      if (!(s.burst > 0) || s.rounds <= 0) { s.burst = 0; this.bursting.delete(obj); }
+    }
     for (const obj of [...this.firing]) {
       const wd = this.of(obj);
       const s = wd && this.state.get(obj);
