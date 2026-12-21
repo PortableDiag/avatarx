@@ -70,6 +70,8 @@ export function buildStore(item, model, label) {
     // Each seat's role (driver, passenger, gunner, commander...), from the store's seats.
     roles: order.map((x) => String(x.x.role || x.x.id || 'passenger')),
     seat: 0, deck: 0, eyes: drv?.eye ? Math.max(0.5, drv.eye.y - drv.p.y) : EYES,
+    // What it takes (store: health, armor, ram), for crash and attack damage.
+    health: v.health || null, armor: v.armor || null, ram: v.ram || null,
   };
   // The driver's hands on its wheel: the model's grip points for them (the seat's ik: hand_l, hand_r).
   // The ik's names first, then as the model has them (the jeep's seat says steering_rim_l, its model has rim_l).
@@ -175,6 +177,8 @@ function buildCraft(c) {
   g.traverse((o) => { o.frustumCulled = false; });
   return { g, body, wheels, headL, beam, flyL, strobe, under, underLight, pods, podLight, rim, domeRing, dash: { cv, tex: dashTex } };
 }
+
+const num = (x, d) => (Number.isFinite(+x) && x !== null && x !== '' ? +x : d);
 
 export class Vehicle {
   // h: { space() -> the group his rig and the room are in (null out of VR), rig() -> his rig, head() -> his headset's
@@ -305,6 +309,7 @@ export class Vehicle {
     this.mode = 'drive'; this.t = { wheels: 1, pods: 0 };
     this.sim = new VehSim(this.c.phys, this.world());
     this.sim.place(p, yaw);
+    this.hpReset();
     this.sync();
     this.show();
     this.h.note?.(`${this.c.title}: put ${ahead} m in front of him`);
@@ -382,7 +387,7 @@ export class Vehicle {
   // He gets in: his eyes where a seated person's are in the front left seat, facing its front; the sticks drive it.
   board(seat = 0) {
     const rig = this.h.rig?.(), cam = this.h.head?.();
-    if (!this.shown || !rig || !cam || this.driving) return false;
+    if (!this.shown || !rig || !cam || this.driving || this.wrecked) return false;
     this.ownerSeat = Math.min(seat, this.c.seats.length - 1); this.pilot = this.ownerSeat === 0 ? 'owner' : this.pilot;
     const inRig = this.inRig(rig, cam);
     this.anchor = { x: inRig.x, z: inRig.z, eye: inRig.y };
@@ -516,6 +521,7 @@ export class Vehicle {
   step(dt) {
     if (!this.shown || !this.sim) return;
     this.clock += dt;
+    if (this.wrecked) { this.wreckTick(dt); if (!this.shown || !this.sim) return; }
     this.dtLast = Math.min(dt, 0.05);
     const cam = this.h.head?.(), rig = this.h.rig();
     if (this.driving && cam) {
@@ -524,7 +530,7 @@ export class Vehicle {
     }
     const his = this.driving && this.pilot === 'owner' && !this.hold;
     const auto = this.pilot === 'agent' && this.auto && !this.hold ? this.auto(dt) : null;
-    const input = his ? { ...this.in, hand: !!this.hand } : auto ? { go: auto.go || 0, steer: auto.steer || 0, rise: auto.rise || 0, hand: false } : { go: 0, steer: 0, rise: 0, hand: false };
+    const input = this.wrecked ? { go: 0, steer: 0, rise: 0, hand: true } : his ? { ...this.in, hand: !!this.hand } : auto ? { go: auto.go || 0, steer: auto.steer || 0, rise: auto.rise || 0, hand: false } : { go: 0, steer: 0, rise: 0, hand: false };
     // Head steering, when he has turned it on: his look off its front turns it, his look up or down climbs or dives.
     if (his && this.headSteer && cam) {
       const e = cam.matrixWorld.elements, look = new THREE.Vector3(-e[8], -e[9], -e[10]), f = this.seatAt(0).fwd;
@@ -568,6 +574,7 @@ export class Vehicle {
       this.edge = why;
     }
     if (!this.hold) this.sim.update(dt, input);
+    this.crashCheck();
     // Where it last stood or floated still: off the edge of the world (nothing under it, 60 m down) it comes back there.
     const sim = this.sim;
     if (sim.sleeping || (Math.abs(sim.speed) < 0.3 && (sim.contacts >= 3 || this.mode !== 'drive'))) this.safe = { p: sim.p.clone(), q: sim.q.clone() };
@@ -645,6 +652,78 @@ export class Vehicle {
     }
   }
 
+  // --- Damage (the owner, 2026-12-21: "a setting (in ui and watch) to toggle crash and attack damage on vehicles ...
+  // vehicles all need to have hp and certain armor"). The store's health (hp, smoke_at, fire_at, on_destroy, burn,
+  // crew_exposure), armor by facing (rha_mm, slope_deg, ricochet_deg) and ram (hp_per_kj). h.damageOn(kind) says
+  // whether crash or attack damage is on; h.damaged(ev) is told of each step (smoke, fire, wrecked, repaired).
+  hpReset() {
+    const H = this.c.health || {};
+    this.hpMax = Math.max(1, +H.hp || (this.c.store ? 1500 : 2500)); this.hp = this.hpMax;
+    this.wrecked = false; this.wreckT = 0; this.stage = 'ok'; this.dmg = { crash: 0, attack: 0, hits: 0, crashes: 0, ricochets: 0 };
+  }
+  hpInfo() { return this.shown && this.hpMax ? { hp: Math.max(0, Math.round(this.hp)), max: Math.round(this.hpMax), stage: this.stage, wrecked: !!this.wrecked } : null; }
+  // Which face a hit comes in on: from a world direction the hit travels along (into it).
+  face(dir) {
+    const l = dir.clone().normalize().applyAxisAngle(new THREE.Vector3(0, 1, 0), -this.yawNow);   // its own frame: -Z front
+    const ax = Math.abs(l.x), ay = Math.abs(l.y), az = Math.abs(l.z);
+    if (ay > ax && ay > az) return l.y < 0 ? 'top' : 'belly';
+    if (az >= ax) return l.z > 0 ? 'front' : 'rear';   // travelling +Z (towards its back) came in on its front
+    return 'side';
+  }
+  // The share of a hit that gets through its armor there: rha (its slope makes it thicker along the hit) against what
+  // the round goes through (penetration.armor 0-1 as millimetres; a shaped charge, explosive, far more); a glancing
+  // kinetic hit past the ricochet angle bounces off.
+  through(face, pen = 0.3, type = 'ballistic', dir = null) {
+    const A = this.c.armor || {}, f = A[face];
+    const rha = typeof f === 'object' && f ? +f.rha_mm || 0 : +f || 0, slope = typeof f === 'object' && f ? +f.slope_deg || 0 : 0;
+    if (dir && (type === 'ballistic' || type === 'energy') && +A.ricochet_deg) {
+      const l = dir.clone().normalize().applyAxisAngle(new THREE.Vector3(0, 1, 0), -this.yawNow);
+      const n = { front: [0, 0, -1], rear: [0, 0, 1], top: [0, 1, 0], belly: [0, -1, 0] }[face] || [Math.sign(l.x) || 1, 0, 0];
+      const cosI = Math.abs(l.dot(new THREE.Vector3(...n))), ang = THREE.MathUtils.radToDeg(Math.acos(Math.min(1, cosI))) + slope;
+      if (rha > 3 && ang > +A.ricochet_deg) return 0;
+    }
+    const eff = rha / Math.max(0.2, Math.cos(THREE.MathUtils.degToRad(slope)));
+    const goes = 4 + 30 * Math.max(0, Math.min(1, pen)) + (type === 'explosive' ? 60 : 0);
+    return Math.max(eff > goes * 1.5 ? 0 : 0.02, Math.min(1, 1 - eff / goes));
+  }
+  // A hit: hp off, its look and the wreck by what is left.
+  damage(amount, kind = 'attack') {
+    if (!this.shown || this.wrecked || !(amount > 0) || !this.h.damageOn?.(kind)) return 0;
+    this.hp = Math.max(0, this.hp - amount); this.dmg[kind] = (this.dmg[kind] || 0) + amount;
+    const H = this.c.health || {}, f = this.hp / this.hpMax;
+    const stage = this.hp <= 0 ? 'wrecked' : f <= num(H.fire_at, 0.25) ? 'fire' : f <= num(H.smoke_at, 0.5) ? 'smoke' : 'ok';
+    if (stage !== this.stage) { this.stage = stage; this.h.damaged?.({ stage, hp: this.hp, max: this.hpMax }); this.h.note?.(`${this.c.title}: ${stage} (${Math.round(this.hp)}/${this.hpMax} hp)`); }
+    if (this.hp <= 0) this.wreck();
+    return amount;
+  }
+  // A hit from a weapon or an enemy: through its armor on the face it came in on. Returns the hp it took.
+  hit(base, { dir = null, pen = 0.3, type = 'ballistic', face = null } = {}) {
+    const fc = face || (dir ? this.face(dir) : 'side'), k = this.through(fc, pen, type, dir);
+    if (k <= 0) { this.dmg.ricochets++; return 0; }
+    this.dmg.hits++;
+    return this.damage(base * k, 'attack');
+  }
+  // Its own crash: the hardest closing speed since the last frame; the energy over a 4 m/s bump (a drop of 0.8 m),
+  // by its ram's hp_per_kj (all of it its own: a wall does not give).
+  crashCheck() {
+    const sim = this.sim, v = sim.bump || 0; sim.bump = 0;
+    if (v <= 4 || this.wrecked) return;
+    const m = this.c.phys?.mass_kg || 1500, kj = 0.5 * m * (v * v - 16) / 1000, per = num(this.c.ram?.hp_per_kj, 0.5);
+    if (this.damage(kj * per, 'crash')) this.dmg.crashes++;
+  }
+  // Wrecked: everyone out, it burns where it stands for wreck_s, then it is gone.
+  wreck() {
+    const H = this.c.health || {}, od = H.on_destroy || {};
+    this.wrecked = true; this.wreckT = num(od.wreck_s, 90);
+    if (this.driving && od.eject !== false) this.leave('side');
+    this.h.inOut?.(false, true);
+    if (this.g) this.g.traverse((o) => { if (!o.isMesh || !o.material) return; o.material = [].concat(o.material).map((m) => { const c = m.clone(); c.color?.multiplyScalar(0.18); if (c.emissive) c.emissive.setHex(0); return c; }); if (o.material.length === 1) o.material = o.material[0]; });
+    this.h.damaged?.({ stage: 'wrecked', effect: od.effect || 'fire', burn: H.burn || null });
+  }
+  repair() { if (!this.shown) return false; const was = this.wrecked; if (was) return false; this.hp = this.hpMax; this.stage = 'ok'; this.h.damaged?.({ stage: 'ok', hp: this.hp, max: this.hpMax }); return true; }
+  // Each frame, a wreck's time runs out.
+  wreckTick(dt) { if (!this.wrecked) return; this.wreckT -= dt; if (this.wreckT <= 0) { this.away(); this.wrecked = false; this.h.note?.('the wreck is gone'); } }
+
   snapshot() {
     if (!this.shown) return { shown: false, driving: false };
     this.g.updateMatrixWorld(true);
@@ -655,6 +734,6 @@ export class Vehicle {
       above_ground: gy == null ? null : +(w.y - gy).toFixed(2), water_top: wy == null ? null : +wy.toFixed(2),
       lights: P.headL ? { head: P.headL.visible, fly: P.flyL.visible, pods: P.podLight.visible } : null, store: this.storeName || null, tilt: [+THREE.MathUtils.degToRad(st.pitch).toFixed(3), +THREE.MathUtils.degToRad(st.roll).toFixed(3)],
       springs: st.wheels.map((x) => x.c), space: !!this.g.parent, hold: this.hold, head_steer: this.headSteer, motion: +this.motion.toFixed(2),
-      yaw_rate: +this.sim.av.y.toFixed(3), phys: { gear: st.gear, low: st.low, rpm: st.rpm, throttle: st.throttle, brake: st.brake, steer_deg: st.steer, contacts: st.contacts, asleep: st.sleeping, landing: st.landing, skid: Math.max(...st.wheels.map((x) => x.skid)), v: st.v } };
+      hp: this.hpInfo(), dmg: this.dmg, yaw_rate: +this.sim.av.y.toFixed(3), phys: { gear: st.gear, low: st.low, rpm: st.rpm, throttle: st.throttle, brake: st.brake, steer_deg: st.steer, contacts: st.contacts, asleep: st.sleeping, landing: st.landing, skid: Math.max(...st.wheels.map((x) => x.skid)), v: st.v } };
   }
 }

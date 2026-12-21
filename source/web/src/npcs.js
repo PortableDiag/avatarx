@@ -726,7 +726,7 @@ export class Npcs {
   hurt(damage, n) {
     if (this.health <= 0) return;
     // A shield he holds takes the hit, all of it or part (a riot shield lets some of a bullet through).
-    if (n) { const keep = this.h.block?.(n) ?? 1; damage *= keep; if (damage <= 0) return; }
+    if (n) { const keep = this.h.block?.(n, damage) ?? 1; damage *= keep; if (damage <= 0) return; }
     this.health = Math.max(0, this.health - damage);
     this.h.hurt?.(damage, n);
     if (this.health <= 0) {

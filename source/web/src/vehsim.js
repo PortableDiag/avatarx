@@ -123,7 +123,7 @@ export class VehSim {
     this.wheels = s.wheels.map(() => ({ c: 0, cv: 0, len: s.susp.travel, contact: false, plane: null, load: 0, spin: 0, slip: 0, angle: 0, skid: 0, slide: false, locked: false, spinning: false }));
     this.planes = [];
     this.asleep = 0; this.sleeping = false; this.ballast = 0; this.landing = false;
-    this.contacts = 0; this.impact = 0; this.time = 0; this.steps = 0;
+    this.contacts = 0; this.impact = 0; this.bump = 0; this.time = 0; this.steps = 0;
     this.invI = new THREE.Vector3(1 / s.inertia.x, 1 / s.inertia.y, 1 / s.inertia.z);
   }
 
@@ -637,6 +637,8 @@ export class VehSim {
       }
     }
     if (hardest > 1.5) this.impact = Math.max(this.impact, hardest);
+    // The hardest hit since it was last read (vehicle.js: crash damage), by closing speed.
+    if (hardest > this.bump) this.bump = hardest;
   }
   apply(j, at) {
     this.v.addScaledVector(j, 1 / this.s.mass);

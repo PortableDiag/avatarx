@@ -99,6 +99,7 @@ export class Fps {
 <button type="button" id="fps-keyset">Keys</button>
 <button type="button" id="fps-leave">Leave FPS</button></div>
 <div class="fps-health"><b></b><i><u></u></i></div>
+<div class="fps-health fps-veh" hidden><b></b><i><u></u></i></div>
 <div class="fps-stamina"><i></i></div>
 <div class="fps-ammo" hidden><b></b><span></span></div>
 <div class="fps-prompt" hidden></div>
@@ -291,6 +292,19 @@ wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('ke
   // His health bottom left (the owner, 2026-12-20: "the watch and the fps hud need a health indicator"): a heart and
   // the number, a bar green to amber to red, a red flash round the screen when he is hit.
   drawHealth() {
+    // The vehicle he is in, over his own (its health; amber smoke, red fire; WRECKED).
+    const vh = this.h.vehicleHp?.(), ve = this.el.querySelector('.fps-veh');
+    if (ve) {
+      const vk = vh ? `${vh.hp}/${vh.max}/${vh.wrecked}` : '';
+      if (vk !== this.vhKey) {
+        this.vhKey = vk; ve.hidden = !vh;
+        if (vh) {
+          const f = Math.max(0, Math.min(1, vh.hp / vh.max)), c = healthColor(f);
+          ve.querySelector('b').textContent = vh.wrecked ? 'WRECKED' : `\u25A3 ${vh.hp}`; ve.querySelector('b').style.color = c;
+          const u = ve.querySelector('u'); u.style.width = `${f * 100}%`; u.style.background = c;
+        }
+      }
+    }
     const hp = this.h.health?.(); if (!hp) return;
     const key = `${hp.hp}/${hp.max}`;
     if (key === this.hpKey) return;

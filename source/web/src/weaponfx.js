@@ -527,6 +527,28 @@ export class WeaponFx {
     if (!quiet) this.h.onExplode?.(at, rad, tok, e, wd);
   }
 
+  // Fire where something burns (a damaged or wrecked vehicle, BnB health.on_destroy): one puff of flame or smoke,
+  // rising, or (burst) a fireball of them all at once.
+  emitFire(at, { r = 0.4, heat = 1.3, life = 1.2, rise = 1.4, smoke = null, alpha = 0.9 } = {}) {
+    if ((this.firePuffs || 0) > 260) return null;
+    const g = this.spawn(null, null, () => this.fireFx.puff({ r, heat, alpha, rise: smoke ? 0.4 : 1.4, ...(smoke ? { smoke, soft: 1.1 } : {}) }));
+    g.position.copy(at);
+    this.firePuffs = (this.firePuffs || 0) + 1; this.burning = (this.burning || 0) + 1;
+    this.live.push({ obj: g, t: 0, life: life * (0.8 + Math.random() * 0.4), grow: smoke ? 3 : 1.6, fire: g.children[0], cool: 1, fadeIn: smoke ? 0.15 : 0.06, onEnd: () => { this.firePuffs--; },
+      v: new THREE.Vector3((Math.random() - 0.5) * 0.3, rise * (0.7 + Math.random() * 0.6), (Math.random() - 0.5) * 0.3), drag: 0.4 });
+    return g;
+  }
+  burst(at, R = 2) {
+    this.bursts = (this.bursts || 0) + 1;
+    for (let i = 0; i < 10; i++) {
+      const g = this.emitFire(at.clone().add(new THREE.Vector3(Math.random() - 0.5, Math.random() * 0.6, Math.random() - 0.5).multiplyScalar(R)), { r: R * (0.22 + Math.random() * 0.12), heat: 1.6, life: 0.9, rise: R * 0.8 });
+      if (g) { const x = this.live[this.live.length - 1]; x.grow = 2.2; x.cool = 1.05; }
+    }
+    for (let i = 0; i < 8; i++) this.emitFire(at.clone().add(new THREE.Vector3(Math.random() - 0.5, 0.3 + Math.random(), Math.random() - 0.5).multiplyScalar(R)), { r: R * 0.25, heat: 0.06, life: 3.5, rise: 1.2, smoke: 0x3a3632, alpha: 0.8 });
+    const light = new THREE.PointLight(0xff8a30, 60 * R, R * 14, 2); light.position.copy(at).y += 0.5; this.layer.add(light);
+    this.live.push({ obj: light, t: 0, life: 0.5, light: 60 * R });
+  }
+
   plasmaBurst(wd, at, R) {
     const rgba = wd.w.tracer?.color_rgba, col = rgba ? new THREE.Color(...rgba.slice(0, 3)) : new THREE.Color(0x7fe7ff), hex = col.getHex();
     const white = new THREE.Color(0xffffff).lerp(col, 0.2).getHex();
@@ -797,6 +819,6 @@ export class WeaponFx {
 
   snapshot() {
     return { shots: this.shots, tracers: this.tracers, impacts: this.impacts.slice(-10), decals: this.decals.length, casings: this.casings.length,
-      live: this.live.length, explosions: this.explosions, plasmaBursts: this.plasmaBursts || 0, rocketsFired: this.rockets || 0, foeHits: this.foeHits || 0, trailPuffs: this.trailPuffs || 0, blastLights: this.blastLights || 0, blastSparks: this.blastSparks || 0, models: this.loaded || 0, flames: this.flames, waters: this.waters || 0, firing: this.firing.size, lastShot: this.lastShot || null, kicks: this.kicks || 0, pellets: this.pellets || 0, shells: this.shells || 0, kickPeak: +(this.kickPeak || 0).toFixed(4) };
+      live: this.live.length, explosions: this.explosions, plasmaBursts: this.plasmaBursts || 0, burning: this.burning || 0, bursts: this.bursts || 0, rocketsFired: this.rockets || 0, foeHits: this.foeHits || 0, trailPuffs: this.trailPuffs || 0, blastLights: this.blastLights || 0, blastSparks: this.blastSparks || 0, models: this.loaded || 0, flames: this.flames, waters: this.waters || 0, firing: this.firing.size, lastShot: this.lastShot || null, kicks: this.kicks || 0, pellets: this.pellets || 0, shells: this.shells || 0, kickPeak: +(this.kickPeak || 0).toFixed(4) };
   }
 }

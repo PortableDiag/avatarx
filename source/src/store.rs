@@ -108,6 +108,10 @@ pub struct State {
     pub look_at_you: bool,
     /// "Stay by my side" (#4784 755): in VR the agent keeps to the owner's side as he moves, until turned off.
     pub stay_by_side: bool,
+    /// Vehicles take damage from their own crashes / from weapons and enemies (the owner, 2026-12-21: "a setting (in
+    /// ui and watch) to toggle crash and attack damage on vehicles"). On unless he turns them off.
+    pub vehicle_crash_damage: bool,
+    pub vehicle_attack_damage: bool,
     /// A gun's parts the owner switched (#3910 9372: the MAC-10's stock out, its suppressor off): prop -> part -> on.
     /// One not here is as its definition's `default` says.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -179,6 +183,8 @@ impl Default for State {
             zoom: 1.0,
             look_at_you: true,
             stay_by_side: false,
+            vehicle_crash_damage: true,
+            vehicle_attack_damage: true,
             parts: BTreeMap::new(),
             mood: "neutral".into(),
             speak_replies: true,
@@ -266,6 +272,8 @@ pub struct Patch {
     pub zoom: Option<f64>,
     pub look_at_you: Option<bool>,
     pub stay_by_side: Option<bool>,
+    pub vehicle_crash_damage: Option<bool>,
+    pub vehicle_attack_damage: Option<bool>,
     /// One part of one gun, on or off: {"prop": "mac-10", "part": "stock", "on": true}.
     pub part: Option<PartPick>,
     pub mood: Option<String>,
@@ -390,6 +398,12 @@ impl Store {
         }
         if let Some(f) = p.stay_by_side {
             self.state.stay_by_side = f;
+        }
+        if let Some(f) = p.vehicle_crash_damage {
+            self.state.vehicle_crash_damage = f;
+        }
+        if let Some(f) = p.vehicle_attack_damage {
+            self.state.vehicle_attack_damage = f;
         }
         if let Some(k) = p.part {
             let name = |s: &str, most: usize| !s.is_empty() && s.len() <= most && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');

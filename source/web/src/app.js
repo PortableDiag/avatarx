@@ -672,7 +672,8 @@ const npcs = new Npcs({
   tracer: (from, to) => wfx.h.fx.flash(from, 0.06, 0xffc060),
   free: (from, dir, far) => npcFree(from, dir, far),
   // A shield in your hand stops what strikes it (the owner, 2026-12-13): the part of the hit that gets through.
-  block: (n) => ownerBlock(n),
+  // In a vehicle the hit lands on it (through its armor, attack damage on) and his share is its crew exposure.
+  block: (n, dmg) => vehicleShield(n, dmg) * ownerBlock(n),
 });
 // The fight, for the agent (#4784 590): each spawn, hit, kill and going down, with the tally on each side (shots,
 // hits, kills) and the enemies alive, to the page's fight log (GET /agent/v1/npcs/fight). Hits go at most 4 a second.
@@ -3021,6 +3022,7 @@ function animate() {
   fallOwner(dt);
   // Driving, his body's hands are on the wheel (the screen's hands are wherever the view keeps them).
   ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, (fps && vehicleGrips?.()) || xrHands());
+  vehicleFx(dt);
   deathTick();
   npcTick(dt);  // the enemies, with or without the agent's body
   if (mirrors.length) stepMirrors(head || camera.position);  // a mirror sees the twin: it goes where the body is, every frame (#4784 373: it stood where the last photo was taken)
@@ -3158,6 +3160,8 @@ function applyState() {
   $('zoom').value = state.zoom;
   $('look').checked = state.look_at_you;
   if ($('stay')) $('stay').checked = !!state.stay_by_side;
+  if ($('veh-crash')) $('veh-crash').checked = state.vehicle_crash_damage !== false;
+  if ($('veh-attack')) $('veh-attack').checked = state.vehicle_attack_damage !== false;
   $('speak').checked = state.speak_replies;
   $('voice-model').value = state.voice_model || '';
   fillGestures();
@@ -3999,7 +4003,17 @@ wfx.h.foeOnWay = (from, dir, len) => {
   }
   return best;
 };
-wfx.h.onExplode = (at, rad, tok, e, wd) => { npcs.blast(at, Math.max(rad, +e?.blast_radius_m || 0), wd?.blastKey || blastBy || 'rpg grenade', e?.falloff); if (tok) game.blast(tok, at, rad); };
+wfx.h.onExplode = (at, rad, tok, e, wd) => { npcs.blast(at, Math.max(rad, +e?.blast_radius_m || 0), wd?.blastKey || blastBy || 'rpg grenade', e?.falloff); if (tok) game.blast(tok, at, rad); vehicleBlast(at, Math.max(rad, +e?.blast_radius_m || 0), wd); };
+// A blast near the vehicle: its weapon's damage (an anti-armour round, explosive, four times over: an RPG takes a jeep
+// in one), by distance from its hull, through its armor on the side it faces.
+function vehicleBlast(at, rad, wd) {
+  if (!vehicle.shown || vehicle.wrecked || !(rad > 0)) return;
+  const c = vehicle.g.getWorldPosition(new THREE.Vector3()); c.y += (vehicle.c.size?.[1] || 1.5) / 2;
+  const reach = Math.max(...(vehicle.c.size || [2, 1.5, 4])) / 2, d = Math.max(0, c.distanceTo(at) - reach);
+  if (d >= rad) return;
+  const D = wd?.w?.damage || wd?.item?.weapon?.damage || {}, type = D.type || 'explosive', base = (+D.base || 100) * (type === 'explosive' ? 4 : 1);
+  vehicle.hit(base * (1 + (1 - d / rad)) / 2, { dir: c.clone().sub(at), pen: +D.penetration?.armor || 0.6, type });
+}
 // A short made sound where the store sends none for it yet (a grenade's pin, its spoon, its blast).
 function madeSound(kind) {
   const out = sound.sfx(), ctx = sound.ctx;
@@ -4180,7 +4194,52 @@ const vehicle = new Vehicle({
   },
   put: (y) => { groundTrust = y; groundAt = performance.now() + 400; },
   note: (t) => vrNote('vehicle', t),
+  // Damage, crash and attack, each on unless he turned it off (page settings, the watch's vehicle page).
+  damageOn: (kind) => (kind === 'crash' ? state?.vehicle_crash_damage !== false : state?.vehicle_attack_damage !== false),
+  damaged: (ev) => vehicleDamaged(ev),
 });
+function vehicleShield(n, dmg) {
+  if (!vehicle.driving || vehicle.wrecked) return 1;
+  const A = n.def.attack || {}, ranged = A.kind === 'ranged', D = A.damage || {};
+  const from = n.holder.getWorldPosition(new THREE.Vector3()), c = vehicle.g.getWorldPosition(new THREE.Vector3());
+  vehicle.hit(dmg, { dir: c.sub(from).setY(0), pen: +D.penetration?.armor || (ranged ? 0.4 : 0.15), type: D.type || (ranged ? 'ballistic' : 'blunt') });
+  return Math.max(0, Math.min(1, +vehicle.c.health?.crew_exposure || (vehicle.c.store ? 0.5 : 0.3)));
+}
+// Its damage told and shown: a notice at smoke, fire and the wreck (a fireball where it stood).
+function vehicleDamaged(ev) {
+  if (ev.stage === 'wrecked') {
+    vehicle.wreckAt = performance.now();   // (thrown out beside it: 3 s to get clear before its fire burns him)
+    const at = vehicle.g?.getWorldPosition(new THREE.Vector3()); if (at) wfx.burst(at.setY(at.y + 1), Math.max(2, (vehicle.c.size?.[2] || 4) * 0.55));
+    watchNotice('alert', `${vehicle.c.title} is wrecked`);
+  } else if (ev.stage === 'fire') watchNotice('alert', `${vehicle.c.title} is on fire: get out or repair it`);
+  else if (ev.stage === 'smoke') watchNotice('alert', `${vehicle.c.title} is badly damaged`);
+}
+// Each frame: smoke from a damaged one, flames from one on fire or wrecked, and a wreck's fire burns who stands in it.
+let vehFxT = 0;
+function vehicleFx(dt) {
+  if (!vehicle.shown || vehicle.stage === 'ok' || !vehicle.stage) return;
+  vehFxT -= dt; if (vehFxT > 0) return;
+  const st = vehicle.stage, wreck = st === 'wrecked'; vehFxT = wreck ? 0.06 : st === 'fire' ? 0.09 : 0.18;
+  const g = vehicle.g; g.updateMatrixWorld(true);
+  const [w, hgt, d] = vehicle.c.size || [1.8, 1.5, 4];
+  // The engine's end (its front), on top; a wreck burns all over.
+  // (Over its hull's top, not inside it: inside, its own body hid the flames.)
+  const local = wreck ? new THREE.Vector3((Math.random() - 0.5) * w * 0.8, hgt * (0.85 + Math.random() * 0.25), (Math.random() - 0.5) * d * 0.8)
+    : new THREE.Vector3((Math.random() - 0.5) * w * 0.4, hgt * 0.8, -d * 0.32);
+  const at = g.localToWorld(local);
+  const smoke = wreck ? 0x26231f : st === 'fire' ? 0x332f2b : 0x6a6660;
+  wfx.emitFire(at.clone(), { r: wreck ? 0.8 : 0.35, heat: 0.06, life: wreck ? 4.5 : 2.6, rise: 1.4, smoke, alpha: 0.75 });
+  if (st !== 'smoke') wfx.emitFire(at.clone(), { r: wreck ? 0.75 : 0.3, heat: 1.5, life: wreck ? 1.1 : 0.8, rise: 1.6 });
+  // A wreck's fire hurts him within its spread (the store's burn: dps, spread_m), attack damage on.
+  const burn = vehicle.c.health?.burn;
+  if (wreck && burn && state?.vehicle_attack_damage !== false && renderer.xr.isPresenting && performance.now() - (vehicle.wreckAt || 0) > 3000) {
+    const me = npcHead(), c = g.getWorldPosition(new THREE.Vector3());
+    if (Math.hypot(me.x - c.x, me.z - c.z) < (+burn.spread_m || 2.5) + Math.max(w, d) / 2) npcs.hurt((+burn.dps || 25) * Math.max(vehFxT, dt) * 0.5);
+  }
+}
+window.__vehHit = (base, dir, pen, type) => vehicle.hit(base, { dir: dir ? new THREE.Vector3(...dir) : null, pen, type });
+window.__vehShield = (dmg, ranged) => { const o = new THREE.Object3D(); vehicle.g.parent.add(o); o.position.copy(vehicle.g.position).add(new THREE.Vector3(-Math.sin(vehicle.yawNow), 0, -Math.cos(vehicle.yawNow)).multiplyScalar(10)); o.updateMatrixWorld(true); try { return vehicleShield({ def: { attack: { kind: ranged ? 'ranged' : 'melee' } }, holder: o }, dmg); } finally { o.removeFromParent(); } };
+window.__vehCrash = (v) => { vehicle.sim.bump = v; vehicle.crashCheck(); return vehicle.hpInfo(); };
 carryVehicle = (m) => vehicle.carry(m); vehicleGrips = () => (vehicle.hold ? null : vehicle.grips());
 // On the screen, what is in his hands is not drawn while he drives (his hands are on the wheel); back as he parks
 // it (B: hands free, his own gun fires) or gets out.
@@ -4203,6 +4262,7 @@ window.__fromRoom = (at) => (stageSet.world ? stageSet.world.localToWorld(new TH
 window.__roomAt = () => { const w = stageSet.world || stageSet.group; return w ? w.getWorldPosition(new THREE.Vector3()).toArray().map((v) => +v.toFixed(3)) : null; };
 window.__waterTop = (at, y) => waterTop(new THREE.Vector3(...at), y);
 window.__vehicleObj = () => vehicle;
+window.__vehicleMenu = () => vehiclePage().map((x) => ({ label: x.label, caption: x.caption, on: x.on }));
 window.__vehicleTo = (at, yaw) => vehicle.putAt(new THREE.Vector3(...at), yaw);
 window.__groundAt = (at, y) => (stageSet.world ? groundHit(new THREE.Vector3(...at), y, true)?.point.y ?? null : null);
 // Its mode, said on the wrist (a refusal says why).
@@ -4503,11 +4563,19 @@ function playMode() {
 window.__playMode = () => playMode().name;
 window.__vehicleGuns = () => liveGuns().map((u) => ({ name: u.p.name, manned: u.man?.kind || null, rounds: u.rounds, shots: u.shots, yaw: +u.yaw.toFixed(3), elev: +u.elev.toFixed(3) }));
 window.__spawnStoreVehicle = (name, ahead) => spawnStoreVehicle(name, ahead);
+// Its health, and the damage settings (the owner, 2026-12-21: crash and attack damage, each on or off).
+function vehicleDamageItems(again) {
+  return [...(vehicle.hpInfo() ? [{ label: vehicle.wrecked ? 'Wrecked' : `Health ${vehicle.hpInfo().hp}`, icon: 'level', caption: vehicle.wrecked ? 'burning out; bring a new one' : vehicle.hp < vehicle.hpMax ? `of ${vehicle.hpMax}: press to repair` : `of ${vehicle.hpMax}, no damage`,
+      fn: () => { if (vehicle.repair()) watchNotice('alert', `${vehicle.c.title} repaired`); again(); } }] : []),
+    { label: 'Crash damage', icon: 'gear', on: state?.vehicle_crash_damage !== false, caption: state?.vehicle_crash_damage !== false ? 'on: crashes hurt vehicles' : 'off', fn: () => patch({ vehicle_crash_damage: state?.vehicle_crash_damage === false }).then(again).catch((e) => report('vehicle', e.message)) },
+    { label: 'Attack damage', icon: 'gear', on: state?.vehicle_attack_damage !== false, caption: state?.vehicle_attack_damage !== false ? 'on: weapons and enemies hurt vehicles' : 'off', fn: () => patch({ vehicle_attack_damage: state?.vehicle_attack_damage === false }).then(again).catch((e) => report('vehicle', e.message)) }];
+}
 function vehiclePage() {
   const c = VEHICLES[vehicle.cls] || VEHICLES.craft, again = () => { if (onWrist()) showWrist(); };
   if (!vehicle.shown) return [{ label: VEHICLES.craft.title, icon: 'move', caption: 'drives, flies and swims; put it in front of me', fn: () => { vehicle.spawn('craft'); again(); } },
     ...storeVehicles().sort(byName(propLabel)).map((p) => ({ label: propLabel(p), icon: 'move', caption: 'put it in front of me', fn: () => { spawnStoreVehicle(p.name).then(again); } }))];
   const how = { drive: 'left stick drives, either stick steers', fly: 'left stick flies, right stick up and down climbs and dives', water: 'left stick goes, right stick up and down dives and comes up' }[vehicle.mode] || 'left stick drives, either stick steers';
+  if (vehicle.wrecked) return vehicleDamageItems(again).concat([{ label: 'Bring a new one', caption: 'in front of me', fn: () => { if (vehicle.storeName) spawnStoreVehicle(vehicle.storeName).then(again); else { vehicle.spawn(vehicle.cls); again(); } } }, { label: 'Put it away', fn: () => { vehicle.away(); again(); } }]);
   return [
     vehicle.driving ? { label: 'Get out', icon: 'exit', caption: 'it stays where it is', fn: () => { vehicle.leave(); again(); } }
       : { label: 'Get in', icon: 'move', caption: how, fn: () => { vehicle.board(); again(); } },
@@ -4526,6 +4594,7 @@ function vehiclePage() {
     ...(fps ? [] : [{ label: 'Comfort ring', icon: 'gear', on: ringOn, caption: ringOn ? 'on: your view narrows while it turns and speeds up' : 'off', fn: () => { setComfortRing(!ringOn); again(); } }]),
     { label: 'Head steer', icon: 'move', on: vehicle.headSteer, caption: vehicle.headSteer ? 'on: where you look turns it' : 'off: the sticks only', fn: () => { vehicle.setHeadSteer(!vehicle.headSteer); again(); } },
     ...(vehicle.driving ? [] : [{ label: 'Bring it here', caption: 'in front of me', fn: () => { if (vehicle.storeName) spawnStoreVehicle(vehicle.storeName).then(again); else { vehicle.spawn(vehicle.cls); again(); } } }]),
+    ...vehicleDamageItems(again),
     { label: 'Put it away', fn: () => { unride('the vehicle was put away'); vehicle.away(); again(); } },
   ];
 }
@@ -6479,6 +6548,8 @@ $('background').addEventListener('change', () => patch({ background: $('backgrou
 $('mood').addEventListener('change', () => patch({ mood: $('mood').value }));
 $('look').addEventListener('change', () => patch({ look_at_you: $('look').checked }));
 $('stay')?.addEventListener('change', () => patch({ stay_by_side: $('stay').checked }));
+$('veh-crash')?.addEventListener('change', () => patch({ vehicle_crash_damage: $('veh-crash').checked }));
+$('veh-attack')?.addEventListener('change', () => patch({ vehicle_attack_damage: $('veh-attack').checked }));
 $('idle-pick').addEventListener('change', () => patch({ idle: $('idle-pick').value }));
 for (const r of ['public', 'assistant']) $(`role-${r}`).addEventListener('change', () => patch({ roles: { [r]: $(`role-${r}`).value } }));
 $('voice-pick').addEventListener('change', () => { if ($('voice-pick').value) { speech.errored = false; $('voice-pick').classList.remove('wanted'); patch({ voice: $('voice-pick').value }); } });
@@ -7979,6 +8050,7 @@ if (fpsDevice) {
     // flat: the FPS view's 2D menu shows it; the watch and the floating panel stay away.
     toggleWatch: (on, flat) => { if (vr) vr.wristHide = !!(on && flat); if (on) { if (vr && !flat) vr.panelForce = true; openWatchMenu(); } else { watchMenuTo(null); if (vr) vr.projection = null; } },
     health: () => ({ hp: Math.max(0, Math.round(npcs.health)), max: OWNER_HEALTH }),
+    vehicleHp: () => (vehicle.driving || vehicle.wrecked ? vehicle.hpInfo() : null),
     watchState: () => (vr ? { menu: vr.wristMenu, nav: vr.wristNav, pj: vr.projection, color: vr.wristColor } : null),
     note: (k, t) => vrNote(k, t),
     leave: () => setFps(false),
@@ -8018,7 +8090,7 @@ if (fpsDevice) {
         const title = vehicle.c.title || 'vehicle';
         if (vehicle.driving) return { in: true, title };
         const at = vehicle.g.getWorldPosition(new THREE.Vector3()), eye = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
-        const near = Math.hypot(at.x - eye.x, at.z - eye.z) < (vehicle.c.size?.[2] || 3) / 2 + 2 && Math.abs(at.y - eye.y) < 3;
+        const near = !vehicle.wrecked && Math.hypot(at.x - eye.x, at.z - eye.z) < (vehicle.c.size?.[2] || 3) / 2 + 2 && Math.abs(at.y - eye.y) < 3;
         // The seat nearest him (the driver's door, the passenger's, the gun's: the owner, 2026-12-20: "walk up and
         // press E to get in the turret too"), not the agent's.
         const seat = near ? vehicle.nearestSeat(eye, riding ? [riding.seat] : []) : null;

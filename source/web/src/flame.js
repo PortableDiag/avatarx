@@ -5,7 +5,11 @@
 // nothing to fetch and nothing that tiles.
 import * as THREE from 'three';
 
+// (The page draws with a logarithmic depth buffer: these write depth the same way, or the ground in front hid all of a
+// fire but what stood against the sky.)
 const VERT = /* glsl */ `
+#include <common>
+#include <logdepthbuf_pars_vertex>
 uniform float uRot;
 varying vec2 vUv;
 void main() {
@@ -16,9 +20,11 @@ void main() {
   vec2 p = vec2(c * position.x - n * position.y, n * position.x + c * position.y);
   mv.xy += p * s * 2.0;
   gl_Position = projectionMatrix * mv;
+  #include <logdepthbuf_vertex>
 }`;
 
 const FRAG = /* glsl */ `
+#include <logdepthbuf_pars_fragment>
 uniform float uTime, uSeed, uHeat, uAlpha, uRise, uSoft;
 uniform vec3 uSmoke;
 varying vec2 vUv;
@@ -30,6 +36,7 @@ float noise(vec3 x) {
 }
 float fbm(vec3 p) { float v = 0.0, a = 0.5; for (int i = 0; i < OCT; i++) { v += a * noise(p); p = p * 2.03 + 1.7; a *= 0.5; } return v; }
 void main() {
+  #include <logdepthbuf_fragment>
   vec2 p = vUv * 2.0 - 1.0;
   float r = length(p);
   vec3 q = vec3(p * 1.7, uSeed) + vec3(0.0, -uTime * uRise, uTime * 0.4);
