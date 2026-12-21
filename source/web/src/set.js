@@ -711,6 +711,17 @@ export class StageSet {
         const h = ray.intersectObjects(shown, false).find((q) => !this.leafy(q));
         if (h) { hit = h; this.barred = h; return false; }
       }
+      // Head room there: a rock that leans out over the way (a boulder's underside between the rays, 0.9-1.1 m up)
+      // passed under the waist ray and was inside the chest ray's start, and he walked in under it, the rock through
+      // his chest and eyes (the owner on Rock Hill, 2026-12-21: "I walked up to a rock and clipped through it").
+      // Straight up from just over the step at the step's end, each shoulder and the middle, to the top of his head.
+      const low = Math.min(...heights), top = body?.top ?? Math.max(...heights) + 0.35;
+      const upRay = new THREE.Raycaster(at.clone(), new THREE.Vector3(0, 1, 0), 0, top - low);
+      for (const side of [0, -half, half]) {
+        upRay.ray.origin.copy(at).add(v).addScaledVector(across, side).setY(feet + lift + low);
+        const h = upRay.intersectObjects(shown, false).find((q) => !this.leafy(q) && q.face && q.face.normal.clone().transformDirection(q.object.matrixWorld).y < -0.2);
+        if (h) { hit = h; this.barred = h; return false; }
+      }
       // And a floor to stand on there: never out through an open side.
       // (a little ahead: the head's place is a frame old).
       // A step up of up to 0.45 m (a stair's tread, a kerb) or down of 0.6 m is walked; more is a ledge.

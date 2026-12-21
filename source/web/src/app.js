@@ -1842,8 +1842,13 @@ window.__groundTrust = (y) => { groundTrust = y; };
 const groundRay = new THREE.Raycaster();
 function groundHit(head, feet, solid = false) {
   groundRay.set(new THREE.Vector3(head.x, Math.max(head.y, feet + 1.2), head.z), new THREE.Vector3(0, -1, 0)); groundRay.far = 1200;
-  return groundRay.intersectObject(stageSet.world, true).find((q) => q.face && !q.object.isSkinnedMesh && (stageSet.world.userData.colliders ? q.object.userData.collider : q.object.visible)
-    && q.face.normal.clone().transformDirection(q.object.matrixWorld).y > 0.7 && q.point.y <= feet + 0.5 && !(solid && watery(q.object)));
+  // The first solid thing under him (not leaves, grass or a mask cut-out: stageSet.leafy), and only if it faces up
+  // enough to stand on. A steep face first (the side of a boulder he stands on or against) is no floor, and nothing
+  // under it is either: looking past it found the hill's ground under the boulder and put him down there, inside the
+  // rock (the owner on Rock Hill, 2026-12-21: "down 1.35 m onto the floor under you", twice).
+  const first = groundRay.intersectObject(stageSet.world, true).find((q) => q.face && !q.object.isSkinnedMesh && (stageSet.world.userData.colliders ? q.object.userData.collider : q.object.visible)
+    && q.point.y <= feet + 0.5 && !(solid && watery(q.object)) && !stageSet.leafy?.(q) && !q.object.userData?.ui && !q.object.userData?.fx && !q.object.userData?.vehicle);
+  return first && first.face.normal.clone().transformDirection(first.object.matrixWorld).y > 0.6 ? first : null;
 }
 // Water in a room: a mesh named for it (water, lake, sea, ocean, river, pond, lagoon), or under one so named.
 const WATER_NAME = /^(water|lake|sea|ocean|river|pond|lagoon)([_ -]|\d|$)/i;
@@ -1886,6 +1891,10 @@ function fallOwner(dt) {
   if (!renderer.xr.isPresenting || vehicle.driving || ownerSeat) { ownerFall.to = null; ownerFall.v = 0; return; }
   const h = Math.min(dt, 0.1);
   ownerFall.v = Math.min(50, ownerFall.v + 9.8 * h);
+  // What is under him now, not what was under the edge he left: walking on through a fall toward rising ground (a
+  // hill's flank) he lands on it, not on the lower ground he stepped off toward and inside the hill.
+  const head0 = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld), now = groundHit(head0, vr.rig.getWorldPosition(new THREE.Vector3()).y);
+  if (now && now.point.y > ownerFall.to) ownerFall.to = now.point.y;
   const feet = vr.rig.getWorldPosition(new THREE.Vector3()).y, d = Math.min(ownerFall.v * h, feet - ownerFall.to);
   vr.rig.position.y -= Math.max(0, d);
   if (feet - d <= ownerFall.to + 1e-3) {
@@ -4315,6 +4324,7 @@ const autopilot = new Autopilot({
 });
 let aheadName = '';
 window.__autopilot = () => autopilot.snapshot();
+window.__Raycaster = THREE.Raycaster;   // tests: inside-a-mesh checks (both faces)
 // Tests: the vehicle's step test along a line (room frame): each step's ground height or null.
 window.__driveSteps = (x, z, dx, dz, n) => { const out = []; let at = { x, y: autopilot.h.ground(new THREE.Vector3(x, 5, z)) ?? 0, z }; for (let i = 0; i < n; i++) { const y = autopilot.h.step(at, dx, dz); out.push(y == null ? null : +y.toFixed(2)); if (y == null) break; at = { x: at.x + dx, y, z: at.z + dz }; } return out; };
 window.__agentSeatGap = () => { if (!riding || !vrm) return null; const s = vehicle.seatAt(riding.seat); return s ? +s.pos.clone().setY(s.pos.y - 0.45).distanceTo(vrm.scene.position).toFixed(3) : null; };
