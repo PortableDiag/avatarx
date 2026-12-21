@@ -4,6 +4,8 @@
 // head, WASD pushes the walk stick, the buttons press the hands' own buttons, so everything VR does (guns, scopes,
 // grenades, the watch, vehicles, the enemies) works the same, drawn on the screen as one flat view.
 import * as THREE from 'three';
+import { FpsMenu } from './fpsmenu.js';
+import { healthColor } from './watch.js';
 
 const KEY = 'avatarx.fps';
 export const fpsWanted = () => { try { return localStorage.getItem(KEY) === '1'; } catch { return false; } };
@@ -39,7 +41,7 @@ export const ACTIONS = [
   ['sprint', 'Run (hold)', 'ShiftLeft'], ['jump', 'Jump', 'Space'], ['crouch', 'Crouch (hold)', 'ControlLeft'], ['crouchToggle', 'Crouch (on / off)', 'KeyC'],
   ['use', 'Use / pick up / eat', 'KeyE'], ['drop', 'Drop', 'KeyQ'], ['throw', 'Throw', 'KeyT'], ['flashlight', 'Flashlight', 'KeyF'],
   ['reload', 'Reload', 'KeyR'], ['grenade', 'Grenade (again: next kind)', 'KeyG'], ['fireMode', 'Fire mode', 'KeyX'], ['park', 'Park in the air', 'KeyB'], ['turret', 'Turret: put down / take up', 'KeyY'],
-  ['attack', 'Attack: start / stop', 'KeyP'], ['watch', 'Watch', 'Tab'], ['view', 'First / third person', 'KeyV'], ['help', 'Show the keys', 'KeyH'], ['keys', 'Key settings', 'KeyK'],
+  ['attack', 'Attack: start / stop', 'KeyP'], ['passenger', 'Agent into / out of the vehicle', 'KeyN'], ['watch', 'Menu', 'Tab'], ['view', 'First / third person', 'KeyV'], ['help', 'Show the keys', 'KeyH'], ['keys', 'Key settings', 'KeyK'],
   ...Array.from({ length: 9 }, (_, i) => [`slot${i + 1}`, `Weapons ${i + 1}`, `Digit${i + 1}`]),
   ['slot0', '0: Tools', 'Digit0'],
 ];
@@ -96,6 +98,7 @@ export class Fps {
 <button type="button" id="fps-view">Third person</button>
 <button type="button" id="fps-keyset">Keys</button>
 <button type="button" id="fps-leave">Leave FPS</button></div>
+<div class="fps-health"><b></b><i><u></u></i></div>
 <div class="fps-stamina"><i></i></div>
 <div class="fps-ammo" hidden><b></b><span></span></div>
 <div class="fps-prompt" hidden></div>
@@ -110,6 +113,8 @@ export class Fps {
     el.querySelector('#fps-keyset').addEventListener('click', () => this.keyPage(true));
     this.setThird(this.third, true);
     this.helpText();
+    // Tab's menu: flat on the screen, the watch's own (its 3D self and the floating panel kept away meanwhile).
+    this.flat = new FpsMenu(document.body, () => this.h.watchState?.() || null, () => this.openMenu(false));
     // The keys in full for a while, then a line that says where they are (H shows them again).
     setTimeout(() => { if (!this.helpShown) this.help(false); }, 20000);
   }
@@ -119,7 +124,7 @@ export class Fps {
     this.el.querySelector('.fps-keys').innerHTML = `${k('forward')}${k('left')}${k('back')}${k('right')} walk · ${k('sprint')} run · ${k('jump')} jump · ${k('crouch')} crouch (${k('crouchToggle')} stays down) · mouse look ·
 click fire / use · right-click aim · <kbd>1</kbd>-<kbd>9</kbd> weapons, melee up to launchers (again: the next of that kind) · <kbd>0</kbd> tools · ${k('use')} use / pick up / eat · ${k('drop')} drop · ${k('throw')} throw ·
 ${k('flashlight')} flashlight · ${k('reload')} reload · ${k('grenade')} grenade (again: next kind) · ${k('fireMode')} fire mode · ${k('park')} park in the air · ${k('turret')} turret down / up (${k('use')} at one: man it) · ${k('attack')} attack start / stop ·
-wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('keys')} keys · ${k('help')} hide this`;
+wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('keys')} keys · ${k('help')} hide this`;
   }
 
   // The key settings: each action and its key; click one, press the new key (Esc keeps the old one).
@@ -176,6 +181,8 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
       const k = e.code;
       if (this.waiting) { e.preventDefault(); if (k !== 'Escape') this.setKey(this.waiting, SAME[k] || k); this.waiting = null; this.keyPage(true); return; }
       if (this.keysOpen) { if (k === 'Escape') this.keyPage(false); return; }
+      // The menu up: Tab or Esc shuts it; nothing else plays.
+      if (this.flat?.open) { if (k === 'Escape' || this.act(k) === 'watch') { e.preventDefault(); this.openMenu(false); } return; }
       // The browser's own keys left alone (Ctrl+W closes the tab), the game's taken: Tab, Space, Ctrl+key while playing.
       if (k === 'Tab' || (document.pointerLockElement && (k === 'Space' || e.ctrlKey))) e.preventDefault();
       if (e.repeat) return;
@@ -263,14 +270,42 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
     else if (a === 'flashlight') { this.light = !this.light; this.h.light?.(this.light); this.toast(`Flashlight ${this.light ? 'on' : 'off'}`, 1500); }
     else if (a === 'grenade') this.grenade();
     else if (a === 'attack') { const r3 = this.h.attack?.(); this.toast(r3 === 'on' ? 'Attack started: waves come for you' : r3 === 'off' ? 'Attack stopped: enemies cleared' : 'No enemies on this page yet', 2000); }
+    else if (a === 'passenger') { const r = this.h.ride?.agent?.(); this.toast(r === 'in' ? 'The agent gets in beside you' : r === 'out' ? 'The agent gets out' : r === 'none' ? 'No vehicle out' : `The agent stays out: ${r}`, 2500); }
     else if (a === 'view') this.setThird(!this.third);
     else if (a === 'help') { this.helpShown = true; this.help(this.el.classList.contains('fps-short')); }
     else if (a === 'keys') this.keyPage(!this.keysOpen);
     else if (a?.startsWith('slot')) this.slot(+a.slice(4));
-    else if (a === 'watch') {
-      this.menu = !this.menu;
-      this.aimX = 0; this.aimY = 0;
-      this.h.toggleWatch?.(this.menu);
+    else if (a === 'watch') this.openMenu(!this.flat.open);
+  }
+
+  // His health bottom left (the owner, 2026-12-20: "the watch and the fps hud need a health indicator"): a heart and
+  // the number, a bar green to amber to red, a red flash round the screen when he is hit.
+  drawHealth() {
+    const hp = this.h.health?.(); if (!hp) return;
+    const key = `${hp.hp}/${hp.max}`;
+    if (key === this.hpKey) return;
+    const el = this.el.querySelector('.fps-health'), f = Math.max(0, Math.min(1, hp.hp / hp.max)), c = healthColor(f);
+    el.querySelector('b').textContent = `\u2665 ${hp.hp}`; el.querySelector('b').style.color = c;
+    const u = el.querySelector('u'); u.style.width = `${f * 100}%`; u.style.background = c; u.style.boxShadow = `0 0 8px ${c}`;
+    if (this.hpLast != null && hp.hp < this.hpLast) { this.el.classList.remove('fps-hit'); void this.el.offsetWidth; this.el.classList.add('fps-hit'); this.count.hits = (this.count.hits || 0) + 1; }
+    this.hpLast = hp.hp; this.hpKey = key;
+  }
+
+  // The 2D menu open or shut: the mouse freed to click it, the keys let go (he is not walking while he chooses);
+  // shut, the view takes the mouse back.
+  openMenu(on) {
+    if (on === this.flat.open) return;
+    this.keys.clear(); this.button(0, false);
+    this.el.classList.toggle('fps-menu-open', !!on);   // the help box and the cross off the menu
+    if (on) {
+      this.h.toggleWatch?.(true, true);
+      this.flat.show(true);
+      if (document.pointerLockElement) document.exitPointerLock?.();
+      this.count.menus = (this.count.menus || 0) + 1;
+    } else {
+      this.flat.show(false);
+      this.h.toggleWatch?.(false, true);
+      try { const p = this.h.canvas.requestPointerLock?.(); p?.catch?.(() => {}); } catch { /* the next click on the view takes it */ }
     }
   }
 
@@ -392,7 +427,7 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
   setThird(on, quiet = false) {
     if (on && !this.h.hasBody?.() && !this.h.ride?.state?.()?.in) {
       this.third = false;
-      if (!quiet) this.toast('Third person needs your own avatar. Choose one on the watch: Me › My body (Tab, then point and click). Staying in first person.');
+      if (!quiet) this.toast('Third person needs your own avatar. Choose one in the menu: Me › My body (Tab, then click it). Staying in first person.');
     } else this.third = !!on;
     try { localStorage.setItem('avatarx.fps.view', this.third ? 'third' : 'first'); } catch { /* private mode */ }
     const b = this.el.querySelector('#fps-view');
@@ -403,13 +438,13 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
   // How a vehicle is driven, by his keys.
   driveHelp() {
     const k = (id) => keyName(this.map[id]);
-    return `${k('forward')} go · ${k('back')} brake, then reverse · ${k('left')} ${k('right')} steer · ${k('jump')} horn · ${k('view')} chase view · ${k('use')} gets out`;
+    return `${k('forward')} go · ${k('back')} brake, then reverse · ${k('left')} ${k('right')} steer · ${k('sprint')} handbrake · ${k('jump')} horn · ${k('passenger')} agent in / out · ${k('view')} chase view · ${k('use')} gets out`;
   }
 
   // The prompt by the cross: beside a vehicle, how to get in; in one, how to drive and get out.
   drawRide() {
     const r = this.h.ride?.state?.(), el = this.el.querySelector('.fps-prompt');
-    const text = !r ? '' : r.in ? this.driveHelp() : r.near ? `${keyName(this.map.use)}: get in the ${r.title}` : '';
+    const text = !r ? '' : r.in ? this.driveHelp() : r.near ? `${keyName(this.map.use)}: get in the ${r.title} (the agent rides with you)` : '';
     if (text !== this.rideText) { this.rideText = text; el.textContent = text; el.hidden = !text; el.classList.toggle('drive', !!r?.in); }
   }
 
@@ -427,6 +462,8 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
   // Every frame, before the page reads the hands: the head, the hands and the sticks.
   step(dt) {
     dt = Math.min(dt || 0.016, 0.05);
+    this.flat?.draw();
+    this.drawHealth();
     const d = this.d;
     // The head, with a shot's kick on it (recoil(): up and to a side, back over the gun's recovery).
     const rk = this.rk, kf = rk ? kickCurve(Math.min(1, (rk.t += dt) / rk.rec)) : 0;
@@ -457,6 +494,8 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
     const head = new THREE.Vector3(d.position.x, hy, d.position.z);
     // The walk stick (left) by WASD; the right stick by the wheel (zoom, a list's pages).
     const mx = (this.held('right') ? 1 : 0) - (this.held('left') ? 1 : 0), my = (this.held('back') ? 1 : 0) - (this.held('forward') ? 1 : 0);
+    // Driving, the run key is the handbrake.
+    this.h.ride?.hand?.(this.held('sprint') && !!this.h.ride?.state?.()?.in);
     d.controllers.left.updateAxes('thumbstick', mx, my);
     this.wheelT -= dt;
     d.controllers.right.updateAxes('thumbstick', 0, this.wheelT > 0 ? this.wheelY : 0);
@@ -565,7 +604,7 @@ wheel zoom · ${k('watch')} watch · ${k('view')} first / third person · ${k('k
   }
 
   snapshot() {
-    return { ...this.count, third: this.third, chase: this.chase(), toasts: this.toasts || 0, yaw: +this.yaw.toFixed(3), pitch: +this.pitch.toFixed(3), grip: this.grip, ads: +this.ads.toFixed(2), menu: this.menu, crouch: this.crouch, crouching: this.crouch || this.held('crouch'), locked: !!document.pointerLockElement,
+    return { ...this.count, menuOpen: !!this.flat?.open, third: this.third, chase: this.chase(), toasts: this.toasts || 0, yaw: +this.yaw.toFixed(3), pitch: +this.pitch.toFixed(3), grip: this.grip, ads: +this.ads.toFixed(2), menu: this.menu, crouch: this.crouch, crouching: this.crouch || this.held('crouch'), locked: !!document.pointerLockElement,
       stamina: +this.stamina.toFixed(1), running: this.running, winded: this.winded, pace: this.pace, jumpY: +this.jumpY.toFixed(2), light: this.light, drawn: this.drawn?.id || null, map: this.map };
   }
 }

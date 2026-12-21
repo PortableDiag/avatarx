@@ -7,13 +7,27 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 
 const REF_HIPS = 0.8792;
 
+// His health along the face's foot (the owner, 2026-12-20: "the watch and the fps hud need a health indicator"): a bar
+// green to amber to red as it falls, a heart and the number at its left. hp: { hp, max } or null (nothing drawn).
+export const healthColor = (f) => (f > 0.6 ? '#3ddc84' : f > 0.3 ? '#ffb020' : '#ff4d55');
+function healthBar(g, x, y, w, h, hp, fs) {
+  if (!hp || !hp.max) return;
+  const f = Math.max(0, Math.min(1, hp.hp / hp.max)), c = healthColor(f), lw = fs * 3.4;
+  g.save();
+  g.font = `700 ${fs}px system-ui, sans-serif`; g.textAlign = 'left'; g.textBaseline = 'middle'; g.fillStyle = c;
+  g.fillText(`\u2665 ${Math.round(hp.hp)}`, x, y + h / 2 + 1);
+  g.fillStyle = 'rgba(255,255,255,0.12)'; g.beginPath(); g.roundRect(x + lw, y, w - lw, h, h / 2); g.fill();
+  if (f > 0) { g.fillStyle = c; g.shadowColor = c; g.shadowBlur = 10; g.beginPath(); g.roundRect(x + lw, y, Math.max(h, (w - lw) * f), h, h / 2); g.fill(); }
+  g.restore();
+}
+
 export class Watch {
   constructor() {
     this.root = null; this.face = null; this.ctx = null; this.tex = null; this.plain = null; this.drawn = -1;
     this.on = null;  // what it is on: 'body' or 'hand'
     this.loading = null;
     this.settings = { hours: '24', seconds: false, wrist: 'left', wake: 'look', brightness: 1, size: 1, ui: 1, color: '#7fe3ff', style: 'card', body: 'device', trim: 'chrome' };
-    this.unread = 0; this.drawnKey = ''; this.level = 0; this.awake = false;
+    this.unread = 0; this.hp = null; this.drawnKey = ''; this.level = 0; this.awake = false;
   }
   configure(st) { this.settings = { ...this.settings, ...(st || {}) }; this.on = null; this.draw(true); }
   // A clean band round the wrist (#4784 416, the operator: "a clean armband", not a 1900s watch): a slim graphite ring
@@ -97,7 +111,7 @@ export class Watch {
   }
   draw(force = false) {
     if (!this.ctx) return;
-    const d = new Date(), st = this.settings, sec = d.getSeconds(), key = `${d.getHours()}:${d.getMinutes()}:${st.seconds ? sec : ''}:${this.unread}:${st.hours}:${st.color}:${d.getDate()}`;
+    const d = new Date(), st = this.settings, sec = d.getSeconds(), key = `${d.getHours()}:${d.getMinutes()}:${st.seconds ? sec : ''}:${this.unread}:${this.hp ? `${this.hp.hp}/${this.hp.max}` : ''}:${st.hours}:${st.color}:${d.getDate()}`;
     if (!force && key === this.drawnKey) return;
     this.drawnKey = key; this.drawn = sec;
     // The glass, edge to edge (the bezel frames it): a deep tint of the watch's colour, a faint line grid, the time
@@ -139,6 +153,7 @@ export class Watch {
       g.fillText(this.unread > 99 ? '99+' : String(this.unread), bx, y + 135);
       g.textBaseline = 'alphabetic';
     }
+    healthBar(g, 18, 290, Wd - 36, 20, this.hp, 22);
     if (this.edgeMat) this.edgeMat.color.set(st.color);
     this.tex.needsUpdate = true;
     this.drawScreen(d);
@@ -232,6 +247,7 @@ export class Watch {
       g.fillStyle = '#fff'; g.font = 'bold 60px system-ui, sans-serif'; g.textBaseline = 'middle';
       g.fillText(this.unread > 9 ? '9+' : String(this.unread), W - 80, 83); g.textBaseline = 'alphabetic';
     }
+    healthBar(g, 40, 420, W - 80, 30, this.hp, 30);
     this.stex.needsUpdate = true;
   }
   // His colour on the devices' strips, at the watch's brightness.

@@ -4050,7 +4050,10 @@ let vehicleFault = '';
 const vehicle = new Vehicle({
   // In: a store vehicle's engine starts (its own sounds); out: it stops; put away: silent at once.
   inOut: (inside, gone) => {
-    if (!inside) { vehAudio.stop(!!gone); return; }
+    // The agent comes along (the owner, 2026-12-20: "it should be easy to add the agent to your vehicle"): in the seat
+    // beside him when he gets in, out with him when he gets out; N (or the menu) sends it in or out between.
+    if (!inside) { vehAudio.stop(!!gone); if (riding) unride('he got out'); return; }
+    setTimeout(() => { if (vehicle.driving && vehicle.c?.store && !riding && !meeting.on && vehicle.c.seats.length > 1) { const r = rideAlong(true); if (!r.ok) vrNote('vehicle', `the agent stays out: ${r.why}`); } }, 400);
     const p = vehicle.c?.store ? (state?.props || []).find((x) => x.name === vehicle.storeName) : null;
     const v = p?.item?.vehicle || p?.item?.components?.vehicle || vehicle.storeFig;
     if (p) vehAudio.start(p.name, p.item, v?.audio);
@@ -4135,12 +4138,13 @@ function carryAgent() {
 }
 function rideAlong(on) {
   if (!on) { unride('he asked'); return { ok: true }; }
-  if (!vehicle.shown || !vehicle.craft) return { ok: false, why: 'no vehicle out' };
+  if (!vehicle.shown) return { ok: false, why: 'no vehicle out' };
+  if (vehicle.c.seats.length < 2) return { ok: false, why: 'it has no seat for a passenger' };
   if (!renderer.xr.isPresenting) return { ok: false, why: 'in VR only' };
   if (walking) return { ok: false, why: 'it is on its way somewhere: ask again when it gets there' };
   if (roomUse) { roomUse = null; window.__roomUse = null; }
   riding = { seat: 1, sat: false };
-  vrNote('vehicle', `${vehicle.c.title}: the agent rides in the front right seat`);
+  vrNote('vehicle', `${vehicle.c.title}: the agent rides in the passenger seat`);
   return { ok: true };
 }
 function unride(why) {
@@ -4194,7 +4198,7 @@ function vehiclePage() {
       : { label: 'Get in', icon: 'move', caption: how, fn: () => { vehicle.board(); again(); } },
     // Drive, Fly, Water (the saucer): the one it is in lit; B on a controller steps to the next while he drives.
     ...(vehicle.craft ? Object.entries(VEHICLE_MODES).map(([m, label]) => ({ label, icon: 'move', on: vehicle.mode === m, caption: vehicle.mode === m ? `on: ${how}` : { drive: 'wheels out, headlights', fly: 'flying lights, wheels away', water: 'four pods out, floats and dives' }[m], fn: () => { vehicleMode(m); again(); } })) : []),
-    ...(vehicle.craft ? [riding ? { label: 'Agent out', icon: 'exit', caption: 'it gets out beside the vehicle', fn: () => { rideAlong(false); again(); } }
+    ...(vehicle.c.seats.length > 1 ? [riding ? { label: 'Agent out', icon: 'exit', caption: 'it gets out beside the vehicle', fn: () => { rideAlong(false); again(); } }
       : { label: 'Bring agent', icon: 'move', caption: 'it rides in the seat beside you', fn: () => { const r = rideAlong(true); if (!r.ok) watchNotice('alert', r.why); again(); } }] : []),
     ...(vehicle.driving ? [{ label: vehicle.hold ? 'Go' : 'Hold', icon: 'move', on: vehicle.hold, caption: vehicle.hold ? 'held: the sticks are free; this, or the left stick pushed all the way, takes it again' : 'it stays right here, your hands free', fn: () => { vehicle.setHold(!vehicle.hold); again(); } }] : []),
     ...(fps ? [] : [{ label: 'Comfort ring', icon: 'gear', on: ringOn, caption: ringOn ? 'on: your view narrows while it turns and speeds up' : 'off', fn: () => { setComfortRing(!ringOn); again(); } }]),
@@ -4976,6 +4980,7 @@ function stepWatch(dt) {
   if (!watch.root) { watch.load().catch((e) => report('watch', e.message)); if (!watchLoaded) { watchLoaded = true; watchRefresh(); } return; }
   const side = watch.settings.wrist === 'right' ? 'right' : 'left', xc = renderer.xr.getCamera();
   const eye = new THREE.Vector3().setFromMatrixPosition(xc.matrixWorld);
+  watch.hp = { hp: Math.max(0, Math.round(npcs.health)), max: OWNER_HEALTH };   // his health on the face
   watch.step(ownerBody?.vrm || null, vr?.gripOf(handIndex(side)) || null, eye, xc, dt, vr?.gripOf(handIndex(side === 'left' ? 'right' : 'left')) || null);
   // Its HUD rides the watch while the menu shows the watch's own functions.
   if (vr && !vr.wristTitle) vr.wristTitle = () => watch.timeText?.() || '';
@@ -5065,7 +5070,8 @@ function showSide(sd) {
 }
 function showSides() { for (const sd of vr?.sides || []) showSide(sd); }
 function openMenu(items, title = '') {
-  const sd = vr ? sideFor() : null;
+  // The FPS view's flat menu: its pages open in it, never as panels round him.
+  const sd = vr && !vr.wristHide ? sideFor() : null;
   if (sd) {
     const build = asBuild(items), head = firstLabel(forSide(build));
     const at = sd.stack.findIndex((pg) => firstLabel(forSide(pg.build)) === head);
@@ -5074,7 +5080,7 @@ function openMenu(items, title = '') {
     return showSide(sd);
   }
   // One watch: pages pop out of the menu on the SteamVR watch too (up to four, beside it), as on the page's.
-  if (onWrist() && vr && wristStack.length === 1 && (!HOLO || vr.sides.length < 4)) return openSide(title, asBuild(items));
+  if (onWrist() && vr && !vr.wristHide && wristStack.length === 1 && (!HOLO || vr.sides.length < 4)) return openSide(title, asBuild(items));
   if (onWrist()) {
     const build = asBuild(items), head = firstLabel(build());
     // The same page again (a switch flipped, a list re-made): back to it in place, not one more page to step back from.
@@ -7617,7 +7623,10 @@ if (fpsDevice) {
     barrel: () => fpsBarrel(),
     // The headset's space in the world: the rig's turn (a snap turn, a room's) between the hands' own and the world's.
     space: () => (vr?.rig ? vr.rig.getWorldQuaternion(new THREE.Quaternion()) : new THREE.Quaternion()),
-    toggleWatch: (on) => { if (on) { if (vr) vr.panelForce = true; openWatchMenu(); } else watchMenuTo(null); },
+    // flat: the FPS view's 2D menu shows it; the watch and the floating panel stay away.
+    toggleWatch: (on, flat) => { if (vr) vr.wristHide = !!(on && flat); if (on) { if (vr && !flat) vr.panelForce = true; openWatchMenu(); } else { watchMenuTo(null); if (vr) vr.projection = null; } },
+    health: () => ({ hp: Math.max(0, Math.round(npcs.health)), max: OWNER_HEALTH }),
+    watchState: () => (vr ? { menu: vr.wristMenu, nav: vr.wristNav, pj: vr.projection, color: vr.wristColor } : null),
     note: (k, t) => vrNote(k, t),
     leave: () => setFps(false),
     // How far the eye's line goes to what it meets (the room or an enemy), in the headset's metres.
@@ -7665,6 +7674,10 @@ if (fpsDevice) {
         return null;
       },
       horn: () => vehAudio.horn(),
+      // The agent in or out of the seat beside him (N).
+      agent: () => { if (!vehicle.shown) return 'none'; if (riding) { rideAlong(false); return 'out'; } const r = rideAlong(true); return r.ok ? 'in' : r.why; },
+      // The handbrake, held (his sprint key while driving).
+      hand: (on) => { vehicle.hand = !!on && vehicle.driving; },
     },
   });
   function fpsRide() { return fps?.h?.ride?.state?.() ?? null; }

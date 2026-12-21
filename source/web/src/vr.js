@@ -1037,7 +1037,8 @@ export class VR {
     this.stepSides();
     this.stepCards();
     this.stepPick();
-    const on = !!(this.wristMenu && this.wristAnchor);
+    // Hidden while the FPS view's flat menu shows the same thing.
+    const on = !!(this.wristMenu && this.wristAnchor) && !this.wristHide;
     this.wpanel.visible = on;
     // Closed, or another room: the pin is let go (opened again, the menu is over the watch, never left behind).
     if (this.pinned && (!on || (this.around?.() || this.scene) !== this.pinned.room)) { this.pinned = null; this.drawPin(); }

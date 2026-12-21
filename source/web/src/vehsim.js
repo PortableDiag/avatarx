@@ -51,7 +51,7 @@ export function normalize(s) {
   const inertia = s.inertia_kgm2 || [mass * (h * h + l * l) / 12, mass * (w * w + l * l) / 12, mass * (w * w + h * h) / 12];
   const wheels = (s.wheels || []).map((x) => ({
     at: new THREE.Vector3(...x.at), r: x.radius_m, steer: !!x.steer, driven: !!x.driven, brake: x.brake !== false,
-    front: x.at[2] * fwd > 0, side: Math.sign(x.at[0]) || 1,
+    front: x.at[2] * fwd > 0, side: Math.sign(x.at[0]) || 1, hand: x.handbrake ?? !(x.at[2] * fwd > 0),
   }));
   const sp = s.suspension || {};
   const travel = sp.travel_m ?? 0.2;
@@ -65,11 +65,15 @@ export function normalize(s) {
     hull: (s.hull_points || boxPoints(w, h, l, s.ground_clearance_m ?? 0.25)).map((p) => new THREE.Vector3(...p)),
     wheels,
     susp: { travel, k, bump: sp.damper_bump_ns_m ?? crit * 0.25, rebound: sp.damper_rebound_ns_m ?? crit * 0.45, arb: sp.anti_roll_n_m ?? k * 0.5, stop: k * 12 },
-    tyre: { mu: s.tyres?.mu ?? 1.0, B: s.tyres?.B ?? 10, C: s.tyres?.C ?? 1.9, E: s.tyres?.E ?? 0.97, crr: s.tyres?.crr ?? 0.015 },
+    // Static grip along and across (mu_s) and the sliding grip once it breaks loose (mu_k: rubber on a dry road slides
+    // on about three quarters of what holds it).
+    tyre: { mu: s.tyres?.mu ?? 1.0, muL: s.tyres?.mu_long ?? s.tyres?.mu ?? 1.0, muY: s.tyres?.mu_lat ?? s.tyres?.mu ?? 1.0, muK: s.tyres?.mu_kinetic ?? null, B: s.tyres?.B ?? 10, C: s.tyres?.C ?? 1.9, E: s.tyres?.E ?? 0.97, crr: s.tyres?.crr ?? 0.015 },
     steer: { max: THREE.MathUtils.degToRad(s.steering?.max_deg ?? 34), ack: s.steering?.ackermann ?? 1, rate: THREE.MathUtils.degToRad(s.steering?.rate_deg_s ?? 110) },
     engine: s.engine || { kind: 'electric', torque_nm: 300, power_kw: 60 },
     gears: s.gearbox || { ratios: [8], reverse: 8, final_drive: 1, shift_s: 0 },
-    brakes: { torque: s.brakes?.torque_nm ?? (mass * G * 0.9 * (wheels[0]?.r || 0.3)) / Math.max(1, wheels.length), bias: s.brakes?.front_bias ?? 0.6 },
+    // Brakes: the definition's torque, but never less than locks the tyres (a full stop is the grip's, as on any
+    // car on a dry road; the store's jeep, 600 Nm, gave half a g and could not stop rolling back down a steep hill).
+    brakes: { torque: Math.max(s.brakes?.torque_nm ?? 0, (mass * G * (s.tyres?.mu ?? 1.0) * 1.15 * (wheels[0]?.r || 0.3)) / Math.max(1, wheels.length)), bias: s.brakes?.front_bias ?? 0.6 },
     limit: s.max_speed_mps ?? null,
     fly: s.fly || null, water: s.water || null,
     modes: s.modes || ['drive'], lift: s.origin_above_ground_m ?? 0.02,
@@ -93,8 +97,8 @@ export class VehSim {
     this.acc = 0;
     this.mode = s.modes[0];
     this.in = { go: 0, steer: 0, rise: 0 };
-    this.steer = 0; this.gear = 1; this.shiftT = 0; this.rpm = 0; this.throttle = 0; this.brake = 0; this.reverse = false;
-    this.wheels = s.wheels.map(() => ({ c: 0, cv: 0, len: s.susp.travel, contact: false, plane: null, load: 0, spin: 0, slip: 0, angle: 0, skid: 0 }));
+    this.low = false; this.kick = 0; this.lastThrottle = 0; this.steer = 0; this.gear = 1; this.shiftT = 0; this.rpm = 0; this.throttle = 0; this.brake = 0; this.reverse = false;
+    this.wheels = s.wheels.map(() => ({ c: 0, cv: 0, len: s.susp.travel, contact: false, plane: null, load: 0, spin: 0, slip: 0, angle: 0, skid: 0, slide: false, locked: false, spinning: false }));
     this.planes = [];
     this.asleep = 0; this.sleeping = false; this.ballast = 0; this.landing = false;
     this.contacts = 0; this.impact = 0; this.time = 0; this.steps = 0;
@@ -223,14 +227,20 @@ export class VehSim {
   }
 
   // --- the drive train and the stick
-  // Throttle and brake from the left stick, as a two-pedal car is driven: forward goes (and brakes out of reverse),
-  // back brakes, and from standing still back is reverse. Let go at a crawl: it holds on its brakes.
+  // Throttle and brake from the left stick, as a two-pedal car is driven: the stick against the way it is going (its
+  // real way, not the gear it was in) brakes; with it, or from a stop, goes (back from a stop is reverse). Let go at
+  // a crawl: it holds on its brakes. Rolling back down a hill, back once threw it into reverse and drove it on down,
+  // and forward only fought it with the engine (the owner, 2026-12-20: "the brakes ... don't work well").
+  // Pulling away at a crawl it holds on its brakes against rolling back (a hill start, as a driver does with the
+  // handbrake): without it, on a slope first gear let it roll back, the stick braked again, and it dithered at half a
+  // metre a second instead of stopping.
   pedals() {
     const go = this.in.go, v = this.speed;
+    this.hill = 0;
     if (go > 0.02) {
-      if (this.reverse && v < -0.4) { this.throttle = 0; this.brake = go; } else { this.reverse = false; this.throttle = go; this.brake = 0; }
+      if (v < -0.15) { this.throttle = 0; this.brake = go; } else { this.reverse = false; this.throttle = go; this.brake = v < 1 ? 1 : 0; this.hill = v < 1 ? 1 : 0; }
     } else if (go < -0.02) {
-      if (!this.reverse && v > 0.4) { this.throttle = 0; this.brake = -go; } else { this.reverse = true; this.throttle = -go; this.brake = 0; }
+      if (v > 0.15) { this.throttle = 0; this.brake = -go; } else { this.reverse = true; this.throttle = -go; this.brake = v > -1 ? 1 : 0; this.hill = v > -1 ? -1 : 0; }
     } else {
       this.throttle = 0;
       // Let go: an electric drive slows itself on its motor (one-pedal driving, about 0.3 g, more going downhill so it
@@ -255,12 +265,28 @@ export class VehSim {
       return f * dir + regen;
     }
     // An engine through its gears.
-    const ratios = g.ratios, fin = g.final_drive || 1, idle = e.idle_rpm || 800, red = e.redline_rpm || 6000;
+    const ratios = g.ratios, idle = e.idle_rpm || 800, red = e.redline_rpm || 6000;
     if (this.reverse) this.gear = -1; else if (this.gear < 1) this.gear = 1;
+    // The hill it is on, against the way it is driven (N): its weight along its own front.
+    const dir0 = this.reverse ? -1 : 1, fy = new THREE.Vector3(0, 0, s.fwd).applyQuaternion(this.q).y;
+    const climb = s.mass * G * fy * dir0, rr = s.wheels.find((x) => x.driven)?.r || 0.3;
+    // A transfer case's low range (the store's transfer_low: the jeep's 1.97), taken as a driver would: in first, slow,
+    // foot down, on a grade first in high cannot pull up well; back to high once it runs out of revs in low on easier
+    // going. Without it the jeep stalled on Rock Hill (the owner, 2026-12-20: "it can't even climb that rock hill").
+    if (g.low) {
+      const peak = Math.max(...(e.torque_curve || [[0, 150]]).map((x) => x[1])), pullHigh1 = (peak * ratios[0] * (g.final_drive || 1) * 0.9) / rr;
+      if (!this.low && this.throttle > 0.6 && Math.abs(wheelSpeed) < 2.5 && this.gear <= 1 && climb > pullHigh1 * 0.45) { this.low = true; this.gear = this.reverse ? -1 : 1; this.shiftT = g.shift_s ?? 0.5; return 0; }
+      if (this.low && this.gear > 0 && climb < pullHigh1 * 0.3 && Math.abs(wheelSpeed) / rr * 60 / (2 * Math.PI) * ratios[0] * (g.final_drive || 1) * g.low > red * 0.85) { this.low = false; this.gear = 1; this.shiftT = g.shift_s ?? 0.5; return 0; }
+    }
+    const fin = (g.final_drive || 1) * (this.low && g.low ? g.low : 1);
     const ratio = this.gear < 0 ? g.reverse || ratios[0] : ratios[this.gear - 1];
     const wheelRpm = Math.abs(wheelSpeed / r) * 60 / (2 * Math.PI), rpm = wheelRpm * ratio * fin;
     // The clutch lets it pull away: the engine held near its launch speed until the wheels catch up.
-    const launch = idle + (Math.min(red * 0.4, 2500) - idle) * this.throttle;
+    // Floored from a stop a driver revs it to three quarters of the redline and lets the clutch go: the flywheel's
+    // spin is dumped into the wheels for a moment on top of the engine's torque (what peels the tyres out).
+    const launch = idle + (red * 0.75 - idle) * this.throttle;
+    if (this.throttle > 0.8 && (this.lastThrottle ?? 0) < 0.5 && Math.abs(wheelSpeed) < 1.5) this.kick = 0.35;
+    this.lastThrottle = this.throttle;
     this.rpm = Math.max(rpm, this.throttle > 0.02 ? Math.min(launch, red) : idle);
     if (this.shiftT > 0) { this.shiftT -= H; return 0; }
     // Automatic: up near the redline, down when the next one down stays well under it.
@@ -269,14 +295,25 @@ export class VehSim {
       if (this.gear > 1 && wheelRpm * ratios[this.gear - 2] * fin < red * (this.throttle > 0.6 ? 0.78 : 0.6) && rpm < red * 0.45) { this.gear--; this.shiftT = (g.shift_s ?? 0.3) * 0.7; return 0; }
     }
     let tq = curveAt(e.torque_curve, this.rpm) * this.throttle;
+    // The flywheel (about 0.25 kg m2 for an engine this size, by its peak torque) giving up its launch revs over the
+    // clutch's bite: the drop to the wheels' rpm in that time, as torque.
+    if (this.kick > 0) {
+      const J = clamp(Math.max(...(e.torque_curve || [[0, 150]]).map((x) => x[1])) / 500, 0.1, 0.6);
+      const drop = Math.max(0, launch - rpm) * 2 * Math.PI / 60;
+      tq += this.throttle > 0.5 ? (J * drop) / 0.35 : 0;
+      this.kick -= H;
+    }
     if (rpm > red) tq = 0;   // the limiter
     // Off the throttle, in gear: the engine brakes it.
     if (this.throttle < 0.02 && wheelRpm > 20) tq = -curveAt(e.torque_curve, this.rpm) * 0.12 * (this.rpm / red);
-    // Its engine, flywheel and gears spun up with it: the mass the drive has to move is more than the body's, by the
-    // usual factor (1.04 + 0.0025 x the overall ratio squared: a jeep in first, 13:1, is moved as 1.46 times its mass;
-    // in top, 4.9:1, 1.1). Without it, it outran a real one by half again.
-    const delta = 1.04 + 0.0025 * (ratio * fin) ** 2;
-    return ((tq * ratio * fin * 0.9 / r) * dir * (this.throttle < 0.02 ? Math.sign(wheelSpeed) * dir : 1)) / delta;
+    // Its engine, flywheel and gears spun up with it: to speed up, the drive moves more than the body's mass, by the
+    // usual factor (1.04 + 0.0025 x the overall ratio squared: a jeep in first, 13:1, as 1.46 times its mass; in top,
+    // 4.9:1, 1.1). Only the part of the pull that speeds it up: holding a grade at a steady speed takes the full pull
+    // (dividing all of it left the jeep a third short on a climb).
+    const f = (tq * ratio * fin * 0.9 / r) * dir * (this.throttle < 0.02 ? Math.sign(wheelSpeed) * dir : 1);
+    if (this.throttle < 0.02) return f;
+    const delta = 1.04 + 0.0025 * (ratio * fin) ** 2, pull = f * dir, hold = Math.max(0, climb);
+    return (pull > hold ? hold + (pull - hold) / delta : pull) * dir;
   }
 
   wheelForces(add) {
@@ -373,17 +410,52 @@ export class VehSim {
       // stops the wheel's ground speed this step (a brake holds, it does not push back).
       let fx = W.driven && driven.length ? driveF / driven.length : 0;
       const bias = W.front ? s.brakes.bias : 1 - s.brakes.bias, nAxle = s.wheels.filter((x) => x.front === W.front).length || 1;
-      const brakeF = (this.brake * s.brakes.torque * 2 * bias * (4 / s.wheels.length)) / W.r + s.tyre.crr * fz;
-      const holdF = clamp(needLong - fx, -brakeF, brakeF);
+      // Each wheel's brake up to its own grip under its load at the moment (a proportioning valve: the light end does
+      // not lock while the loaded end is left with grip to spare; braking downhill the front of a jeep is light). The
+      // trailing ones (the back going forward, the front rolling backwards) are kept short of locking, as the valve
+      // does (a locked trailing end swaps ends); the leading ones lock with the pedal down hard (no ABS on these: a
+      // hard stop skids it straight on, not steering).
+      let brakeF2 = 0;
+      const brakeF = Math.max((this.brake * s.brakes.torque * 2 * bias * (4 / s.wheels.length)) / W.r, this.brake * s.tyre.muL * fz * ((W.front === this.speed >= 0) ? 1.25 : 0.8)) + s.tyre.crr * fz;
+      // The handbrake on its wheels (the back ones, or the definition's): pulled at speed, it locks them (a handbrake
+      // turn: the back end, locked, loses its hold across and comes round).
+      const hb = !!this.in.hand && W.hand;
+      if (hb) brakeF2 = Math.max(brakeF, s.tyre.muL * fz * 1.5);
+      // A hill hold stops it only going back, never holds it from going on.
+      const bF = Math.max(brakeF, brakeF2);
+      let holdF = clamp(needLong - fx, -bF, bF);
+      if (this.hill && Math.sign(holdF) !== this.hill) holdF = 0;
       fx += holdF * (nAxle ? 1 : 1);
-      // The friction circle: drive or brake and corner together share one grip.
-      const tot = Math.hypot(fx, fy);
-      wh.skid = tot > max ? 1 - max / tot : 0;
-      if (tot > max && tot > 0) { fx *= max / tot; fy *= max / tot; }
+      // The grip: drive or brake and corner together share one, an ellipse of its static grip along (mu_long) and
+      // across (mu_lat). Asked for more, the tyre breaks loose and slides on its sliding grip (mu_k) till what is asked
+      // of it falls back under that: locked under the brakes it slides the way it is going and does not steer; spun
+      // under power it pushes along and loses its hold across (the back steps out); sliding through a turn it scrubs
+      // (the owner, 2026-12-20: "they should be able to peel out and skid, just like real ones, as well as operate
+      // within its mu sub s range").
+      const sL = s.tyre.muL * fz, sY = s.tyre.muY * fz, kR = s.tyre.muK ? s.tyre.muK / s.tyre.mu : 0.8;
+      const ask = sL > 0 && sY > 0 ? Math.hypot(fx / sL, fy / sY) : 0, spd = Math.hypot(vlong, vlat);
+      const braking = (this.brake > 0.05 || hb) && fx * vlong < 0, driving = W.driven && Math.abs(driveF) > 1 && !braking;
+      // Cornering alone holds on its slip-angle curve (it peaks at mu_s and falls away past it); it breaks loose under
+      // the brakes or the power (when they alone ask about all its grip along), or once it is sideways past a drift
+      // (over 17 degrees of slip).
+      if (!wh.slide && ask > 1 && (spd > 0.4 || driving) && (((braking || driving) && Math.abs(fx) > sL * 0.9) || Math.abs(alpha) > 0.3)) wh.slide = true;
+      else if (wh.slide && (ask < kR * 0.95 || (spd < 0.3 && !driving))) wh.slide = false;
+      wh.locked = wh.slide && braking; wh.spinning = wh.slide && driving && !wh.locked;
+      if (wh.locked && spd > 0.05) {
+        // A locked tyre: its sliding grip straight against the way its patch moves.
+        const k = (kR * fz * s.tyre.muL) / spd;
+        fx = -vlong * k; fy = -vlat * k;
+      } else if (wh.spinning) {
+        // A spinning tyre: its sliding grip along, a little across.
+        fx = Math.sign(fx || driveF) * kR * sL * 0.95; fy = clamp(fy, -kR * sY * 0.3, kR * sY * 0.3);
+      } else if (wh.slide) {
+        if (ask > 0) { fx *= kR / ask; fy *= kR / ask; }
+      } else if (ask > 1) { fx /= ask; fy /= ask; }
+      wh.skid = wh.slide ? clamp(0.3 + (wh.spinning ? 0.5 : spd / 12), 0, 1) : ask > 0.9 ? (ask - 0.9) * 2 : 0;
       add(f.clone().multiplyScalar(fx).addScaledVector(l, fy), patch);
-      // The wheel's turn for drawing: rolling, spinning up when it slips under power, locked under hard braking.
+      // The wheel's turn for drawing: rolling, spinning up when it slips under power, locked under the brakes.
       const roll = vlong / W.r;
-      wh.spin = wh.skid > 0.05 && Math.abs(fx) > 1 && this.throttle > 0.3 ? roll + Math.sign(fx) * wh.skid * 30 : this.brake > 0.9 && wh.skid > 0.2 ? 0 : roll;
+      wh.spin = wh.spinning ? roll + Math.sign(fx) * 25 : wh.locked ? 0 : roll;
       wh.slip = alpha;
     }
   }
@@ -539,9 +611,9 @@ export class VehSim {
     const e = new THREE.Euler().setFromQuaternion(this.q, 'YXZ');
     return {
       at: this.p.toArray().map((x) => +x.toFixed(3)), v: +this.v.length().toFixed(3), speed: +this.speed.toFixed(3), yaw: +this.yaw.toFixed(4),
-      pitch: +(THREE.MathUtils.radToDeg(e.x) * -this.s.fwd).toFixed(2), roll: +(THREE.MathUtils.radToDeg(e.z) * -this.s.fwd).toFixed(2), mode: this.mode, gear: this.gear, rpm: Math.round(this.rpm),
+      pitch: +(THREE.MathUtils.radToDeg(e.x) * -this.s.fwd).toFixed(2), roll: +(THREE.MathUtils.radToDeg(e.z) * -this.s.fwd).toFixed(2), mode: this.mode, gear: this.gear, low: !!this.low, rpm: Math.round(this.rpm),
       throttle: +this.throttle.toFixed(2), brake: +this.brake.toFixed(2), steer: +THREE.MathUtils.radToDeg(this.steer).toFixed(1), contacts: this.contacts, sleeping: this.sleeping,
-      wheels: this.wheels.map((w) => ({ c: +w.c.toFixed(3), load: Math.round(w.load), skid: +w.skid.toFixed(2), contact: w.contact })), landing: this.landing,
+      wheels: this.wheels.map((w) => ({ c: +w.c.toFixed(3), load: Math.round(w.load), skid: +w.skid.toFixed(2), slide: w.locked ? 'locked' : w.spinning ? 'spin' : w.slide ? 'slide' : null, contact: w.contact })), landing: this.landing,
     };
   }
 }

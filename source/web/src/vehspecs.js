@@ -43,7 +43,7 @@ export function storeSpec(v, at) {
   const wheels = (v.wheels || []).map((w) => {
     const p = at(w.node);
     // The strut's top: the hub where the model has it (sitting on its springs), up by the travel left above it.
-    return p && { at: [p.x, p.y + travel - rest, p.z], radius_m: w.radius_m || 0.35, steer: !!w.steer, driven: w.driven !== false, brake: w.brake !== false, node: w.node };
+    return p && { at: [p.x, p.y + travel - rest, p.z], radius_m: w.radius_m || 0.35, steer: !!w.steer, driven: w.driven !== false, brake: w.brake !== false, handbrake: w.handbrake ?? null, node: w.node };
   }).filter(Boolean);
   const electric = /electric/.test(String(en.kind || ''));
   return {
@@ -52,11 +52,11 @@ export function storeSpec(v, at) {
     wheels,
     suspension: { travel_m: travel, spring_n_m: sp.spring_n_m, damper_bump_ns_m: sp.damper_bump_ns_m, damper_rebound_ns_m: sp.damper_rebound_ns_m, anti_roll_n_m: sp.anti_roll_n_m },
     // One grip for the sim's tyre (it takes one): between its rolling and its sideways figures.
-    tyres: { mu: ((ty.mu_long ?? 0.9) + (ty.mu_lat ?? ty.mu_long ?? 0.9)) / 2, crr: ty.rolling_resistance ?? 0.015 },
+    tyres: { mu: ((ty.mu_long ?? 0.9) + (ty.mu_lat ?? ty.mu_long ?? 0.9)) / 2, mu_long: ty.mu_long ?? null, mu_lat: ty.mu_lat ?? null, mu_kinetic: ty.mu_kinetic ?? ty.mu_slide ?? null, crr: ty.rolling_resistance ?? 0.015 },
     steering: { max_deg: st.max_deg ?? 32, ackermann: st.ackermann ?? 1 },
     engine: electric ? { kind: 'electric', torque_nm: en.torque_nm || Math.max(...(en.torque_curve || [[0, 300]]).map((x) => x[1])), power_kw: en.power_kw } :
       { kind: en.kind || 'gasoline', torque_curve: en.torque_curve, idle_rpm: en.idle_rpm, redline_rpm: en.redline_rpm, power_kw: en.power_kw },
-    gearbox: { ratios: gb.ratios || [3, 1.8, 1.2, 1], final_drive: gb.final_drive || 4, reverse: gb.reverse || 3.5, shift_s: gb.shift_s ?? 0.4 },
+    gearbox: { ratios: gb.ratios || [3, 1.8, 1.2, 1], final_drive: gb.final_drive || 4, reverse: gb.reverse || 3.5, shift_s: gb.shift_s ?? 0.4, low: gb.transfer_low || null },
     brakes: { torque_nm: br.torque_nm, front_bias: br.front_bias },
     max_speed_mps: mv.max_speed_mps || null,
     modes: ['drive'], rest_m: rest,

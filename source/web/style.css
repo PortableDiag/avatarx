@@ -182,3 +182,44 @@ body.render #app, body.render #gate { display: none !important; }
 #fps-hud .fps-keygrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 6px; margin: 10px 0; }
 #fps-hud .fps-keygrid button { display: flex; justify-content: space-between; align-items: center; padding: 6px 8px; border-radius: 6px; border: 1px solid rgba(255,255,255,.15); background: rgba(255,255,255,.05); color: #fff; cursor: pointer; }
 #fps-hud .fps-keygrid button span { opacity: 1; }
+
+/* The FPS view's menu (Tab): a flat game menu in the watch's own colours (--wc: the watch's colour). */
+.fpsm { position: fixed; inset: 0; z-index: 2147483600; display: flex; align-items: center; justify-content: center; background: rgba(4, 7, 14, 0.55); font: 500 15px system-ui, sans-serif; color: #e6edf7; --wc: #7fe3ff; }
+.fpsm[hidden] { display: none; }
+.fpsm-box { width: min(920px, 92vw); max-height: 86vh; display: flex; flex-direction: column; background: rgba(16, 23, 38, 0.94); border: 2px solid var(--wc); border-radius: 18px; box-shadow: 0 0 28px color-mix(in srgb, var(--wc) 35%, transparent), inset 0 0 40px rgba(0, 0, 0, 0.35); overflow: hidden; }
+.fpsm-head { display: flex; align-items: center; gap: 8px; padding: 12px 14px; border-bottom: 1px solid color-mix(in srgb, var(--wc) 35%, transparent); }
+.fpsm-title { flex: 1; font: 700 20px system-ui, sans-serif; letter-spacing: 0.06em; text-transform: uppercase; color: #e6f6ff; text-shadow: 0 0 10px var(--wc); }
+.fpsm-count { font-size: 13px; color: var(--wc); margin-left: 8px; }
+.fpsm button { font: inherit; color: inherit; cursor: pointer; }
+.fpsm-nav { background: rgba(8, 10, 16, 0.85); border: 1px solid var(--wc); border-radius: 10px; padding: 7px 14px; }
+.fpsm-nav:hover, .fpsm-btn:hover { background: color-mix(in srgb, var(--wc) 25%, rgba(8, 10, 16, 0.85)); }
+.fpsm-x { padding: 7px 12px; }
+.fpsm-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; padding: 14px; overflow-y: auto; }
+.fpsm-tile { position: relative; display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 4px; min-height: 74px; padding: 12px 14px; text-align: left; background: rgba(11, 18, 32, 0.92); border: 1px solid color-mix(in srgb, var(--wc) 40%, transparent); border-radius: 12px; transition: background 0.08s, border-color 0.08s; }
+.fpsm-tile:hover { border-color: var(--wc); background: color-mix(in srgb, var(--wc) 16%, rgba(11, 18, 32, 0.92)); box-shadow: 0 0 12px color-mix(in srgb, var(--wc) 40%, transparent); }
+.fpsm-tile.on { border-color: var(--wc); background: color-mix(in srgb, var(--wc) 28%, rgba(11, 18, 32, 0.92)); }
+.fpsm-tile img { width: 100%; max-height: 90px; object-fit: contain; border-radius: 8px; margin-bottom: 4px; }
+.fpsm-label { font: 650 16px system-ui, sans-serif; color: #f2f8ff; }
+.fpsm-cap { font-size: 13px; color: #94a3b8; }
+.fpsm-badge { position: absolute; top: 8px; right: 8px; padding: 2px 8px; font-size: 12px; font-weight: 600; border-radius: 8px; background: rgba(120, 20, 30, 0.85); color: #fff; }
+.fpsm-rows { display: flex; flex-direction: column; gap: 6px; padding: 14px; overflow-y: auto; }
+.fpsm-row { display: flex; flex-direction: column; gap: 3px; text-align: left; padding: 10px 12px; background: rgba(148, 163, 184, 0.06); border: 1px solid transparent; border-radius: 10px; }
+.fpsm-row.new { background: color-mix(in srgb, var(--wc) 12%, transparent); }
+.fpsm-row:hover { border-color: var(--wc); }
+.fpsm-from { font-size: 12px; color: var(--wc); letter-spacing: 0.04em; text-transform: uppercase; }
+.fpsm-text { color: #e6edf7; white-space: pre-wrap; }
+.fpsm-note { padding: 16px; overflow-y: auto; }
+.fpsm-acts { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 14px 14px; }
+.fpsm-btn { background: rgba(8, 10, 16, 0.85); border: 1px solid var(--wc); border-radius: 10px; padding: 8px 14px; }
+.fpsm-empty { padding: 30px; text-align: center; color: #94a3b8; grid-column: 1 / -1; }
+.fpsm-foot { padding: 8px 14px; font-size: 12px; color: #64748b; text-align: center; border-top: 1px solid rgba(148, 163, 184, 0.12); }
+
+/* His health, bottom left, in the watch's panel look; a red flash round the screen when he is hit. */
+#fps-hud .fps-health { position: absolute; left: 18px; bottom: 18px; display: flex; align-items: center; gap: 10px; padding: 8px 12px; background: rgba(16, 23, 38, 0.82); border: 1px solid rgba(127, 227, 255, 0.55); border-radius: 12px; font: 700 18px system-ui, sans-serif; }
+#fps-hud .fps-health b { min-width: 58px; }
+#fps-hud .fps-health i { display: block; width: 180px; height: 10px; border-radius: 5px; background: rgba(255, 255, 255, 0.12); overflow: hidden; }
+#fps-hud .fps-health u { display: block; height: 100%; border-radius: 5px; transition: width 0.25s, background 0.25s; }
+#fps-hud::after { content: ''; position: fixed; inset: 0; pointer-events: none; box-shadow: inset 0 0 120px rgba(255, 40, 50, 0.75); opacity: 0; }
+#fps-hud.fps-hit::after { animation: fps-hit 0.5s ease-out; }
+@keyframes fps-hit { from { opacity: 1; } to { opacity: 0; } }
+#fps-hud.fps-menu-open .fps-help, #fps-hud.fps-menu-open .fps-cross { visibility: hidden; }

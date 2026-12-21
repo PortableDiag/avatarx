@@ -465,7 +465,7 @@ export class Vehicle {
       const inRig = this.inRig(rig, cam);
       if (Math.hypot(inRig.x - this.anchor.x, inRig.z - this.anchor.z) > 0.9) { this.leave('walked'); }
     }
-    const input = this.driving && !this.hold ? { ...this.in } : { go: 0, steer: 0, rise: 0 };
+    const input = this.driving && !this.hold ? { ...this.in, hand: !!this.hand } : { go: 0, steer: 0, rise: 0, hand: false };
     // Head steering, when he has turned it on: his look off its front turns it, his look up or down climbs or dives.
     if (this.driving && !this.hold && this.headSteer && cam) {
       const e = cam.matrixWorld.elements, look = new THREE.Vector3(-e[8], -e[9], -e[10]), f = this.seatAt(0).fwd;
@@ -595,6 +595,6 @@ export class Vehicle {
       above_ground: gy == null ? null : +(w.y - gy).toFixed(2), water_top: wy == null ? null : +wy.toFixed(2),
       lights: P.headL ? { head: P.headL.visible, fly: P.flyL.visible, pods: P.podLight.visible } : null, store: this.storeName || null, tilt: [+THREE.MathUtils.degToRad(st.pitch).toFixed(3), +THREE.MathUtils.degToRad(st.roll).toFixed(3)],
       springs: st.wheels.map((x) => x.c), space: !!this.g.parent, hold: this.hold, head_steer: this.headSteer, motion: +this.motion.toFixed(2),
-      yaw_rate: +this.sim.av.y.toFixed(3), phys: { gear: st.gear, rpm: st.rpm, throttle: st.throttle, brake: st.brake, steer_deg: st.steer, contacts: st.contacts, asleep: st.sleeping, landing: st.landing, skid: Math.max(...st.wheels.map((x) => x.skid)), v: st.v } };
+      yaw_rate: +this.sim.av.y.toFixed(3), phys: { gear: st.gear, low: st.low, rpm: st.rpm, throttle: st.throttle, brake: st.brake, steer_deg: st.steer, contacts: st.contacts, asleep: st.sleeping, landing: st.landing, skid: Math.max(...st.wheels.map((x) => x.skid)), v: st.v } };
   }
 }
