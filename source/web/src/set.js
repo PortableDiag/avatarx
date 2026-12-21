@@ -673,6 +673,20 @@ export class StageSet {
   // says he did.
   // lift: how high a jump has him over his feet (FPS): his body's rays go up with it, and what is under him then (a
   // rock's top he jumps onto) is where he lands (the owner, 2026-12-20: "standing/jumping on rocks is very glitchy").
+  // Things that move in the room and are walked on and met but are not the room (a vehicle out: the owner, 2026-12-21:
+  // "i cant seem to jump ontop of cars ... i just clip into it"). movers() gives their meshes; they take no part in
+  // anyone's pointing (their own raycast is off), so they are cast here by the mesh's own (bounds-tree) cast.
+  moverHits(ray, list) {
+    const out = [];
+    for (const o of list) { if (!o.geometry.boundsTree && o.geometry.index !== undefined) try { o.geometry.computeBoundsTree(); } catch { /* plain cast */ } THREE.Mesh.prototype.raycast.call(o, ray, out); }
+    return out.sort((a, b) => a.distance - b.distance);
+  }
+  castAll(ray, shown, movers) {
+    const h = ray.intersectObjects(shown, false);
+    if (!movers.length) return h;
+    return h.concat(this.moverHits(ray, movers)).sort((a, b) => a.distance - b.distance);
+  }
+
   walk(at, step, feet = 0, plan = false, body = null, fall = false, lift = 0) {   // plan: a question, not a step (nav.js): no sliding, and the true height there
     // A person's rays: the chest, the waist and just over the step (0.5 m): with the chest and waist only, a rock
     // 0.45-0.9 m high was under them and over the floor probe, and he (and the agent) walked into it.
@@ -699,6 +713,7 @@ export class StageSet {
       if (!o.userData.collider) for (let a = o; a; a = a.parent) if (!a.visible || a.userData?.npc) return false;
       return true;
     });
+    const movers = body?.noMovers ? [] : (this.movers?.() || []);
     let hit = null, ground = null;
     const free = (v) => {
       const len = v.length();
@@ -708,7 +723,7 @@ export class StageSet {
       const across = new THREE.Vector3(-dir.z, 0, dir.x);
       for (const side of [0, -half, half]) for (const y of heights) {
         ray.ray.origin.copy(at).addScaledVector(across, side).setY(feet + lift + y);
-        const h = ray.intersectObjects(shown, false).find((q) => !this.leafy(q));
+        const h = this.castAll(ray, shown, movers).find((q) => !this.leafy(q));
         if (h) { hit = h; this.barred = h; return false; }
       }
       // Head room there: a rock that leans out over the way (a boulder's underside between the rays, 0.9-1.1 m up)
@@ -719,7 +734,7 @@ export class StageSet {
       const upRay = new THREE.Raycaster(at.clone(), new THREE.Vector3(0, 1, 0), 0, top - low);
       for (const side of [0, -half, half]) {
         upRay.ray.origin.copy(at).add(v).addScaledVector(across, side).setY(feet + lift + low);
-        const h = upRay.intersectObjects(shown, false).find((q) => !this.leafy(q) && q.face && q.face.normal.clone().transformDirection(q.object.matrixWorld).y < -0.2);
+        const h = this.castAll(upRay, shown, movers).find((q) => !this.leafy(q) && q.face && q.face.normal.clone().transformDirection(q.object.matrixWorld).y < -0.2);
         if (h) { hit = h; this.barred = h; return false; }
       }
       // And a floor to stand on there: never out through an open side.
@@ -736,9 +751,9 @@ export class StageSet {
         return q;
       };
       const down = new THREE.Raycaster(at.clone().add(v).addScaledVector(v.clone().normalize(), 0.25).setY(feet + lift + 0.45), new THREE.Vector3(0, -1, 0), 0, 1.05 + lift);
-      const g = floorHit(down.intersectObjects(shown, false));
+      const g = floorHit(this.castAll(down, shown, movers));
       // Under the step itself too (the probe looks a little ahead): the height to stand at now.
-      const here = floorHit(new THREE.Raycaster(at.clone().add(v).setY(feet + lift + 0.45), new THREE.Vector3(0, -1, 0), 0, 1.05 + lift).intersectObjects(shown, false));
+      const here = floorHit(this.castAll(new THREE.Raycaster(at.clone().add(v).setY(feet + lift + 0.45), new THREE.Vector3(0, -1, 0), 0, 1.05 + lift), shown, movers));
       if (steep && (!g || !here)) { hit = steep; this.barred = steep; return false; }
       ground = here ? here.point.y : g ? g.point.y : null;
       if (!g && fall && !plan) {
@@ -760,6 +775,29 @@ export class StageSet {
     };
     if (free(out)) return climb(out);
     if (plan) return null;
+    // A jump at something up to 2 m high (a rock's top, a ledge, a car's roof): he climbs onto it, if there is room for
+    // him there (the owner, 2026-12-21: "jumping in general should work well"; vehicles for high ground in an attack).
+    if (lift > 0.25 && hit) {
+      const dir = out.clone().setY(0);
+      if (dir.lengthSq() > 1e-8) {
+        dir.normalize();
+        const top = at.clone().addScaledVector(dir, half + 0.45);
+        const dn = new THREE.Raycaster(top.clone().setY(feet + 2.15), new THREE.Vector3(0, -1, 0), 0, 1.9);
+        const t = this.castAll(dn, shown, movers).find((q) => !this.leafy(q));
+        const tn = t?.face && t.face.normal.clone().transformDirection(t.object.matrixWorld);
+        if (t && tn && tn.y > 0.7 && t.point.y > feet + 0.3 && t.point.y < feet + 2.05) {
+          const roomUp = new THREE.Raycaster(t.point.clone().setY(t.point.y + 0.05), new THREE.Vector3(0, 1, 0), 0, 1.7);
+          // And a way across onto it at his height over it (from out here, where the rock's faces meet the rays): a
+          // boulder taller than the probe's start had it start inside the rock, and a "top" inside it was found.
+          const across = new THREE.Raycaster(at.clone(), dir, 0, half * 2 + 0.45);
+          const blocked = [0.3, 0.9, 1.5].some((y) => { across.ray.origin.copy(at).setY(t.point.y + y); return !!this.castAll(across, shown, movers).find((q) => !this.leafy(q)); });
+          if (!blocked && !this.castAll(roomUp, shown, movers).find((q) => !this.leafy(q))) {
+            this.mantled = { at: performance.now(), up: +(t.point.y - feet).toFixed(2) };
+            return out.copy(top).sub(at).setY(t.point.y - feet);
+          }
+        }
+      }
+    }
     // Along the wall, when straight on is barred: along its own face, so a room turned to face you slides the same
     // (sliding along the world's axes crept into a turned wall a little each step, and then through it).
     const slides = [];

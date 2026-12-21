@@ -647,6 +647,7 @@ const npcs = new Npcs({
   baseDamage: (w) => gunOfLabel(w)?.item.weapon?.damage?.base,
   sound: (w, a) => { const g = gunOfLabel(w); if (g) itemSounds.play(g.prop, [a]); },
   inWater: (at) => { const t = waterTop(at, at.y); return t != null && t > at.y + 0.1; },
+  waterAt: (at) => waterTop(at, at.y + 40),
   owner: npcHead,
   ownerLook: () => (renderer.xr.isPresenting ? lookOf(renderer.xr.getCamera()) : camera.getWorldDirection(new THREE.Vector3())),
   walk: (at, step, feet, body) => (stageSet.world ? stageSet.walk(at, step, feet, false, body) : step),
@@ -666,7 +667,8 @@ const npcs = new Npcs({
   // Down: the wave starts again in 5 s, and he is back where he came in.
   // Down ends the attack (#4784 601: "you can't stop the things from spawning": it came back by itself each time he
   // went down): the enemies gone, attack mode off and not kept for this room; Start attack begins it again.
-  down: () => { fightNote('down', { by: 'npc' }); if (npcHurt) npcHurt.material.opacity = 0.8; vr?.home?.(); setTimeout(() => { npcAttack(false, true); vrNote('npc', 'you went down: attack over, enemies cleared (Start attack on the watch to go again)'); if (onWrist()) showWrist(); }, 0); },
+  // Down: "You Died", bloody and dripping (the owner, 2026-12-21), for DEATH_MS, then home and the attack over.
+  down: () => { fightNote('down', { by: 'npc' }); if (npcHurt) npcHurt.material.opacity = 0.8; showDeath(); setTimeout(() => { vr?.home?.(); npcAttack(false, true); vrNote('npc', 'you went down: attack over, enemies cleared (Start attack on the watch to go again)'); if (onWrist()) showWrist(); }, DEATH_MS); },
   tracer: (from, to) => wfx.h.fx.flash(from, 0.06, 0xffc060),
   free: (from, dir, far) => npcFree(from, dir, far),
   // A shield in your hand stops what strikes it (the owner, 2026-12-13): the part of the hit that gets through.
@@ -1737,7 +1739,9 @@ window.__grip = async (name, seconds = motion?.idleDur || 5, who = 'self') => {
 // A room prop's fit for the page's own body (fit.js; a meeting's guests have their own).
 const ownFit = fitState(), seatFit = ownFit.seat, reachFit = ownFit.reach;
 // On a room's own seat (a mark with a node to sit on, or a seat height): a clip's stand-in chair is not shown there.
-function onRoomSeat() { return !!(roomUse && (roomUse.seat != null || (roomUse.node && /sit|seat|chair|stool|bench|sofa|couch/i.test(`${roomUse.play} ${roomUse.node}`)))); }
+// A vehicle's seat is one too (the owner, 2026-12-21: "a red seat appears that clips over the existing seat" with her
+// beside him in the jeep).
+function onRoomSeat() { return !!riding || !!(roomUse && (roomUse.seat != null || (roomUse.node && /sit|seat|chair|stool|bench|sofa|couch/i.test(`${roomUse.play} ${roomUse.node}`)))); }
 function fitSeat(dt) {
   ownFit.seatObj = roomUse?.node ? stageSet.nodeObject(roomUse.node) : null;
   if (motion?.props) motion.props.roomSeat = onRoomSeat();
@@ -1840,14 +1844,33 @@ let groundAt = 0;
 let groundTrust = null;
 window.__groundTrust = (y) => { groundTrust = y; };
 const groundRay = new THREE.Raycaster();
+// The vehicle's meshes, for walking into and standing on (set.js movers), while it is out.
+let moverCache = { g: null, list: [] };
+function walkMovers() {
+  if (!vehicle?.shown || !vehicle.g) return [];
+  if (moverCache.g !== vehicle.g) {
+    const list = [];
+    vehicle.g.traverse((o) => { if (o.isMesh && !o.isSkinnedMesh && !o.userData.fx && o.geometry?.attributes?.position) { o.userData.mover = true; list.push(o); } });
+    moverCache = { g: vehicle.g, list };
+  }
+  return moverCache.list.filter((o) => { for (let a = o; a; a = a.parent) if (!a.visible) return false; return true; });
+}
+stageSet.movers = () => walkMovers();
+window.__walkMovers = () => walkMovers().length;
+window.__vehicleMesh = () => vehicle?.g || null;
+window.__meshCast = (o, ray, out) => THREE.Mesh.prototype.raycast.call(o, ray, out);
+window.__mantled = () => stageSet.mantled || null;
 function groundHit(head, feet, solid = false) {
   groundRay.set(new THREE.Vector3(head.x, Math.max(head.y, feet + 1.2), head.z), new THREE.Vector3(0, -1, 0)); groundRay.far = 1200;
   // The first solid thing under him (not leaves, grass or a mask cut-out: stageSet.leafy), and only if it faces up
   // enough to stand on. A steep face first (the side of a boulder he stands on or against) is no floor, and nothing
   // under it is either: looking past it found the hill's ground under the boulder and put him down there, inside the
   // rock (the owner on Rock Hill, 2026-12-21: "down 1.35 m onto the floor under you", twice).
-  const first = groundRay.intersectObject(stageSet.world, true).find((q) => q.face && !q.object.isSkinnedMesh && (stageSet.world.userData.colliders ? q.object.userData.collider : q.object.visible)
-    && q.point.y <= feet + 0.5 && !(solid && watery(q.object)) && !stageSet.leafy?.(q) && !q.object.userData?.ui && !q.object.userData?.fx && !q.object.userData?.vehicle);
+  // (A vehicle out is floor for him (its roof, its hood), not for the vehicle's own wheels: solid is theirs.)
+  const all = groundRay.intersectObject(stageSet.world, true), mv = solid ? [] : walkMovers();
+  const hits = mv.length ? all.concat(stageSet.moverHits(groundRay, mv)).sort((a, b) => a.distance - b.distance) : all;
+  const first = hits.find((q) => q.face && !q.object.isSkinnedMesh && (q.object.userData.mover || (stageSet.world.userData.colliders ? q.object.userData.collider : q.object.visible))
+    && q.point.y <= feet + 0.5 && !(solid && watery(q.object)) && !stageSet.leafy?.(q) && !q.object.userData?.ui && !q.object.userData?.fx && (q.object.userData.mover || !q.object.userData?.vehicle));
   return first && first.face.normal.clone().transformDirection(first.object.matrixWorld).y > 0.6 ? first : null;
 }
 // Water in a room: a mesh named for it (water, lake, sea, ocean, river, pond, lagoon), or under one so named.
@@ -2998,6 +3021,7 @@ function animate() {
   fallOwner(dt);
   // Driving, his body's hands are on the wheel (the screen's hands are wherever the view keeps them).
   ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, (fps && vehicleGrips?.()) || xrHands());
+  deathTick();
   npcTick(dt);  // the enemies, with or without the agent's body
   if (mirrors.length) stepMirrors(head || camera.position);  // a mirror sees the twin: it goes where the body is, every frame (#4784 373: it stood where the last photo was taken)
   if (vrm) {
@@ -3253,7 +3277,7 @@ window.__ownerWear = () => ownerProps && [...ownerProps.held].map(([n, h]) => ({
 window.__ownerHead = () => ownerBody.vrm?.humanoid?.getNormalizedBoneNode('head')?.getWorldPosition(new THREE.Vector3()).toArray().map((x) => +x.toFixed(3)) || null;
 function bodiesMenu() {
   const back = { label: 'Back', fn: () => openMenu(() => thingsMenu(0), 'Things') };
-  const list = [...(state?.avatars || [])].sort((x, y) => !!y.link - !!x.link).slice(0, 12);
+  const list = [...(state?.avatars || [])].sort((x, y) => (!!y.link - !!x.link) || byName((a) => a.name)(x, y)).slice(0, onWatchList() ? 999 : 12);
   return [...list.map((a) => ({ label: `${a.id === state.active ? '✓ ' : ''}${a.link ? '★ ' : ''}${a.name.replace(/ — VRM Avatar$/, '')}`, fn: () => { if (a.id !== state.active) patch({ active: a.id }); } })),
     ...(list.some((a) => a.link) ? [] : [{ label: 'Link mine', fn: askLink }]), back];
 }
@@ -4141,7 +4165,7 @@ const vehicle = new Vehicle({
   rig: () => vr.rig,
   head: () => (renderer.xr.isPresenting ? renderer.xr.getCamera() : null),
   headLocal: () => (camera.parent === vr?.rig ? camera.position : null),
-  walk: (at, step, feet) => (stageSet.world ? stageSet.walk(at, step, feet, false, null) : step),
+  walk: (at, step, feet) => (stageSet.world ? stageSet.walk(at, step, feet, false, { half: 0.2, heights: [1.35, 0.9, 0.5], noMovers: true }) : step),
   // Solid ground only: a lake's sheet is not ground for its wheels (Water mode floats it).
   ground: (at, feet) => (stageSet.world ? groundHit(at, feet, true)?.point.y ?? null : null),
   water: (at, y) => waterTop(at, y),
@@ -4482,7 +4506,7 @@ window.__spawnStoreVehicle = (name, ahead) => spawnStoreVehicle(name, ahead);
 function vehiclePage() {
   const c = VEHICLES[vehicle.cls] || VEHICLES.craft, again = () => { if (onWrist()) showWrist(); };
   if (!vehicle.shown) return [{ label: VEHICLES.craft.title, icon: 'move', caption: 'drives, flies and swims; put it in front of me', fn: () => { vehicle.spawn('craft'); again(); } },
-    ...storeVehicles().map((p) => ({ label: propLabel(p), icon: 'move', caption: 'put it in front of me', fn: () => { spawnStoreVehicle(p.name).then(again); } }))];
+    ...storeVehicles().sort(byName(propLabel)).map((p) => ({ label: propLabel(p), icon: 'move', caption: 'put it in front of me', fn: () => { spawnStoreVehicle(p.name).then(again); } }))];
   const how = { drive: 'left stick drives, either stick steers', fly: 'left stick flies, right stick up and down climbs and dives', water: 'left stick goes, right stick up and down dives and comes up' }[vehicle.mode] || 'left stick drives, either stick steers';
   return [
     vehicle.driving ? { label: 'Get out', icon: 'exit', caption: 'it stays where it is', fn: () => { vehicle.leave(); again(); } }
@@ -5517,7 +5541,7 @@ function homeItems(where) {
   ];
 }
 function loadoutPage() {
-  const x = state?.xp, items = (state?.props || []).filter((p) => p.item && !isPart(p) && p.item.kind !== 'vehicle'), worn = state?.worn || [];
+  const x = state?.xp, items = (state?.props || []).filter((p) => p.item && !isPart(p) && p.item.kind !== 'vehicle').sort(byName(propLabel)), worn = state?.worn || [];
   return [
     ...(x && x.enabled !== false ? [{ icon: 'level', label: `Level ${x.level}${x.rank ? ` ${x.rank}` : ''}`, caption: `${x.total} XP${x.xp_to_next_level != null ? ` · ${x.xp_to_next_level} to go` : ''}`, fn: () => {} }] : []),
     ...items.map((p) => ({ icon: 'sword', image: weaponThumb(p), label: propLabel(p), caption: worn.includes(p.name) ? 'held' : '', fn: () => openMenu(() => weaponMenu(p), p.item.name || p.name) })),
@@ -5767,7 +5791,7 @@ function roomTitle(id = state?.background) {
 // Every room, the one he is in first.
 function roomsPage() {
   const ids = [...(state?.sets || []).map((x) => x.id), 'dungeon', 'nebula'], here = state?.background;
-  return [here, ...ids.filter((x) => x !== here)].filter(Boolean).map((id) => ({ label: id === here && id === 'dungeon' ? 'New dungeon' : roomTitle(id), icon: 'room', on: id === here,
+  return [here, ...ids.filter((x) => x !== here).sort(byName((id) => roomTitle(id)))].filter(Boolean).map((id) => ({ label: id === here && id === 'dungeon' ? 'New dungeon' : roomTitle(id), icon: 'room', on: id === here,
     // In the dungeon, pressing it again makes a new one.
     caption: id === here ? (id === 'dungeon' ? 'you are here; press for a new one' : 'you are here') : '', fn: () => { if (id !== state.background || id === 'dungeon') { vrNote('room_by_watch', `${roomTitle(id)} -> ${id}`); patch({ background: id }).catch((e) => addMsg('error', e.message)); } } }));
 }
@@ -5786,7 +5810,7 @@ function goPlace(mark) {
   setTimeout(() => { if (renderer.xr.isPresenting) { const r = walkToOwner(null, false, true); vrNote('walk', r.note); } }, 700);
 }
 function placesPage() {
-  return ownerPlaces().map((p) => ({ label: p.label, on: ownerSeat === p.mark, fn: () => goPlace(p.mark) }));
+  return [...ownerPlaces()].sort(byName((p) => p.label)).map((p) => ({ label: p.label, on: ownerSeat === p.mark, fn: () => goPlace(p.mark) }));
 }
 window.__roomsPage = () => roomsPage().map((x) => ({ label: x.label, on: x.on }));
 window.__roomPage = () => roomPage().map((x) => x.label);
@@ -5938,6 +5962,15 @@ window.__panelItems = () => vr && !vr.panelHidden ? vr.buttons.map((b) => b.labe
 window.__wristMenu = () => vr?.wristMenu && vr.wristMenu.items.map((c) => c.label);
 window.__watch = () => watch.root && { on: watch.on, shown: watch.root.visible, awake: watch.awake, level: +watch.level.toFixed(2), unread: watch.unread, settings: watch.settings, at: watch.root.getWorldPosition(new THREE.Vector3()).toArray().map((x) => +x.toFixed(3)), face: !!watch.face, drawn: watch.drawn };
 window.__ownerBodyVrm = () => ownerBody?.vrm || null;
+// Tests: how a body is posed: its thigh's drop (hip to knee, about 0 seated, -0.4 m standing or in the rest pose) and
+// its upper arm's (about 0 with the arms straight out: the rest pose, a T).
+window.__poseOf = (who) => {
+  const v = who === 'owner' ? ownerBody?.vrm : vrm; if (!v?.humanoid) return null;
+  const P = (n) => v.humanoid.getNormalizedBoneNode(n)?.getWorldPosition(new THREE.Vector3());
+  const hip = P('leftUpperLeg'), knee = P('leftLowerLeg'), sh = P('leftUpperArm'), el = P('leftLowerArm');
+  if (!hip || !knee || !sh || !el) return null;
+  return { thigh: +(knee.y - hip.y).toFixed(2), arm: +(el.y - sh.y).toFixed(2), clip: who === 'owner' ? (ownerBody.seat ? `${ownerBody.seat.clip} mixer ${!!ownerBody.mixer}` : 'not seated') : motion?.idleName || null };
+};
 window.__dropOwnerBody = () => ownerBody?.drop();
 // Tests: a small loose thing let go at a world point (falling from rest), and where it is now.
 window.__dropTest = (at) => {
@@ -6002,12 +6035,14 @@ window.__trigger = (i = 1, on = true) => hands.use(vr.gripOf(i), on);
 window.__fxProps = () => motion?.props;
 window.__heldNode = (i = 1) => hands.held.get(vr.gripOf(i))?.node || null;
 // The Things menu in VR: the page's toys and every store prop this agent has, into the hand that pressed.
+// Lists by name, A to Z (the owner, 2026-12-21: "alphabetize the things and rooms, weapon menus").
+const byName = (f) => (a, b) => String(f(a) || '').localeCompare(String(f(b) || ''), undefined, { sensitivity: 'base', numeric: true });
 function thingsMenu(page = 0) {
-  const props = (state?.props || []).filter((p) => p.name !== 'chair' && p.name !== 'desk' && !isPart(p) && p.item?.kind !== 'vehicle');
+  const props = (state?.props || []).filter((p) => p.name !== 'chair' && p.name !== 'desk' && !isPart(p) && p.item?.kind !== 'vehicle').sort(byName(propLabel));
   const per = onWatchList() ? 999 : 8, pages = Math.max(1, Math.ceil(props.length / per));
   const into = (fn) => () => fn(vr.lastHand ?? 1, vr.gripOf(vr.lastHand ?? 1));
   const items = [
-    ...(page === 0 ? TOYS.map((t) => ({ label: t.label, fn: into((i, grip) => { const toy = makeToy(t.id, toyCtx); if (toy) hands.spawn(i, grip, toy.obj, toy.label, toy); }) })) : []),
+    ...(page === 0 ? [...TOYS].sort(byName((t) => t.label)).map((t) => ({ label: t.label, fn: into((i, grip) => { const toy = makeToy(t.id, toyCtx); if (toy) hands.spawn(i, grip, toy.obj, toy.label, toy); }) })) : []),
     ...props.slice(page * per, page * per + per).map((p) => ({ label: propLabel(p), fn: into((i, grip) => spawnProp(p, i, grip)) })),
     ...(page === 0 ? [{ label: 'You', fn: () => openMenu(youMenu, 'Me') }] : []),
     ...(page === 0 ? [{ label: 'Photos', fn: () => openMenu(() => capturesMenu('things'), 'Photos') }, { label: 'Bodies', fn: () => openMenu(bodiesMenu, 'Bodies') }] : []),
@@ -8227,7 +8262,83 @@ window.__restCheck = () => { if (!vrm) return null; const s0 = vrm.scene.scale.x
   const r = { rest: meeting.restHeight(vrm), head: head ? +head.getWorldPosition(new T()).y.toFixed(3) : null, foot: foot ? +foot.getWorldPosition(new T()).y.toFixed(3) : null, root: +vrm.scene.position.y.toFixed(3) };
   vrm.scene.scale.setScalar(s0); vrm.scene.updateMatrixWorld(true); return r; };
 
+// "You Died" (the owner, 2026-12-21: "a bloody drippy 'You Died' in 2d for fps and 3d for vr, before resetting
+// them"): one drawing, the words in dark red with blood running down from them over a reddening dark; on the screen in
+// FPS, on a panel held in front of his eyes in VR.
+const DEATH_MS = 3800;
+let death = null;
+function deathDrips(n) {
+  const out = [];
+  for (let i = 0; i < n; i++) out.push({ x: Math.random(), w: 0.004 + Math.random() * 0.009, len: 0.12 + Math.random() * 0.45, speed: 0.5 + Math.random() * 0.9, delay: Math.random() * 0.6 });
+  return out;
+}
+function drawDeath(g, W, H, t, d) {
+  const k = Math.min(1, t / 0.9);
+  g.clearRect(0, 0, W, H);
+  const vg = g.createRadialGradient(W / 2, H / 2, H * 0.1, W / 2, H / 2, Math.max(W, H) * 0.75);
+  vg.addColorStop(0, `rgba(30,0,0,${0.45 * k})`); vg.addColorStop(1, `rgba(70,0,0,${0.85 * k})`);
+  g.fillStyle = vg; g.fillRect(0, 0, W, H);
+  const fs = Math.round(Math.min(W / 5.2, H / 3.2)), cy = H * 0.44;
+  g.font = `900 ${fs}px Georgia, "Times New Roman", serif`; g.textAlign = 'center'; g.textBaseline = 'middle';
+  const tw = g.measureText('YOU DIED').width, x0 = W / 2 - tw / 2;
+  g.globalAlpha = Math.min(1, t / 0.5);
+  // The drips first, from the letters' lower edge, each a run and a bead at its end.
+  const red = '#8f0606';
+  for (const dr of d.drips) {
+    const tt = Math.max(0, t - dr.delay), L = dr.len * H * (1 - Math.exp(-tt * dr.speed));
+    if (L < 1) continue;
+    const x = x0 + dr.x * tw, y = cy + fs * 0.28, w = dr.w * W;
+    g.fillStyle = red; g.beginPath(); g.moveTo(x - w, y); g.lineTo(x + w, y); g.lineTo(x + w * 0.6, y + L); g.lineTo(x - w * 0.6, y + L); g.closePath(); g.fill();
+    g.beginPath(); g.arc(x, y + L, w * 1.5, 0, Math.PI * 2); g.fill();
+  }
+  // Spatter.
+  for (const s of d.spat) { g.fillStyle = `rgba(120,4,4,${0.85 * k})`; g.beginPath(); g.arc(W / 2 + s.x * tw * 0.7, cy + s.y * fs, s.r * fs * 0.06, 0, Math.PI * 2); g.fill(); }
+  const tg = g.createLinearGradient(0, cy - fs / 2, 0, cy + fs / 2);
+  tg.addColorStop(0, '#d21010'); tg.addColorStop(0.55, '#9a0707'); tg.addColorStop(1, '#5a0202');
+  g.shadowColor = 'rgba(0,0,0,0.85)'; g.shadowBlur = fs * 0.12; g.shadowOffsetY = fs * 0.04;
+  g.fillStyle = tg; g.fillText('YOU DIED', W / 2, cy);
+  g.shadowBlur = 0; g.shadowOffsetY = 0; g.lineWidth = Math.max(1, fs * 0.015); g.strokeStyle = 'rgba(20,0,0,0.8)'; g.strokeText('YOU DIED', W / 2, cy);
+  g.globalAlpha = 1;
+}
+function showDeath() {
+  endDeath();
+  const d = death = { t0: performance.now(), drips: deathDrips(22), spat: Array.from({ length: 14 }, () => ({ x: (Math.random() - 0.5) * 1.6, y: (Math.random() - 0.5) * 1.4, r: 0.3 + Math.random() })), fps: !!fps };
+  if (fps || !renderer.xr.isPresenting) {
+    const c = d.canvas = document.createElement('canvas'); c.className = 'death-2d';
+    const dpr = Math.min(2, window.devicePixelRatio || 1); c.width = Math.round(innerWidth * dpr); c.height = Math.round(innerHeight * dpr);
+    document.body.appendChild(c);
+  } else {
+    const c = d.canvas = document.createElement('canvas'); c.width = 1024; c.height = 512;
+    d.tex = new THREE.CanvasTexture(c); d.tex.colorSpace = THREE.SRGBColorSpace;
+    d.mesh = new THREE.Mesh(new THREE.PlaneGeometry(1.4, 0.7), new THREE.MeshBasicMaterial({ map: d.tex, transparent: true, depthWrite: false, toneMapped: false }));
+    d.mesh.renderOrder = 9999; d.mesh.userData.fx = true; d.mesh.userData.ui = true; scene.add(d.mesh);
+  }
+  vrNote('npc', 'you died');
+}
+function endDeath() {
+  if (!death) return;
+  death.canvas?.remove?.(); if (death.mesh) { scene.remove(death.mesh); death.mesh.geometry.dispose(); death.mesh.material.dispose(); death.tex.dispose(); }
+  death = null;
+}
+function deathTick() {
+  const d = death; if (!d) return;
+  const t = (performance.now() - d.t0) / 1000;
+  if (t * 1000 > DEATH_MS) { endDeath(); return; }
+  const g = d.canvas.getContext('2d');
+  drawDeath(g, d.canvas.width, d.canvas.height, t, d);
+  if (d.mesh) {
+    const cam = renderer.xr.isPresenting ? renderer.xr.getCamera() : camera;
+    const p = new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld), q = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().extractRotation(cam.matrixWorld));
+    d.mesh.position.copy(p).add(new THREE.Vector3(0, 0, -0.9).applyQuaternion(q));   // near: over the room, about 75 degrees across d.mesh.quaternion.copy(q);
+    d.tex.needsUpdate = true;
+  }
+}
+window.__die = () => npcs.hurt(1e6);
+window.__death = () => (death ? { shown: true, kind: death.mesh ? '3d' : '2d', t: +((performance.now() - death.t0) / 1000).toFixed(2) } : { shown: false });
 const ownerBody = new OwnerBody(scene);
+// His own body's legs on foot: the page's walk (as the agent's) and a calm idle.
+ownerBody.clips = () => { const have = new Set(state?.animations || []); return { walk: walkClip() || null, idle: ['idle-relaxed', 'idle-confident', 'idle-attentive', 'idle'].find((n) => have.has(n) && !refused(n)) || null }; };
+window.__ownerGait = () => ownerBody.gaitNow();
 // A body nobody has seen yet has its textures sent to the graphics chip and its shaders built on the first frame it
 // is drawn: for a big body that froze the page for seconds on Enter VR ("page not responding", 2026-12-03). Done
 // here ahead of time, the shaders without blocking the page where the browser can.

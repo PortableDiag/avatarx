@@ -132,9 +132,28 @@ export class Fx {
   }
 
   // A shot no one sees (Weapons v2 draws its own tracer): it travels and hits as a shot does, then onHit(hit, dir).
-  launch(obj, at, dir, { speed = SPEED, life = LIFE, gravity = GRAVITY, onHit = null } = {}) {
+  // look: { color, kind: 'plasma' | 'tracer', size }: a round that is seen (a vehicle's gun: the saucer's plasma round and
+  // the turrets' tracers were flown unseen, the owner 2026-12-21: "the gun projectile/beam is not visible so i only see
+  // explosions"). Additive glow only, no light of its own (a light per round changes the light count every shot and
+  // has every material rebuilt).
+  launch(obj, at, dir, { speed = SPEED, life = LIFE, gravity = GRAVITY, onHit = null, look = null } = {}) {
     const mesh = new THREE.Object3D();
+    if (look) {
+      const col = new THREE.Color(look.color ?? 0x7fe7ff), k = look.size ?? 1;
+      const glow = (c, o) => new THREE.MeshBasicMaterial({ color: c, transparent: true, opacity: o, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false });
+      if (look.kind === 'plasma') {
+        const core = new THREE.Mesh(this.flashGeo, glow(new THREE.Color(0xffffff).lerp(col, 0.25), 1)); core.scale.set(0.07 * k, 0.07 * k, 0.32 * k);
+        const halo = new THREE.Mesh(this.flashGeo, glow(col, 0.55)); halo.scale.set(0.2 * k, 0.2 * k, 0.55 * k);
+        const tail = new THREE.Mesh(this.flashGeo, glow(col, 0.3)); tail.scale.set(0.12 * k, 0.12 * k, 1.4 * k); tail.position.z = -0.7 * k;
+        for (const m of [core, halo, tail]) { m.userData.fx = true; mesh.add(m); }
+      } else {
+        const streak = new THREE.Mesh(this.flashGeo, glow(col, 0.9)); streak.scale.set(0.025 * k, 0.025 * k, Math.min(2.5, speed * 0.012) * k); streak.position.z = -streak.scale.z * 0.5;
+        streak.userData.fx = true; mesh.add(streak);
+      }
+      this.seenRounds = (this.seenRounds || 0) + 1;
+    }
     mesh.position.copy(at);
+    if (look) mesh.lookAt(at.clone().add(dir));
     mesh.userData.fx = true;
     this.layer.add(mesh);
     const s = { mesh, v: dir.clone().multiplyScalar(speed), life, from: obj, gravity, onHit };
@@ -237,7 +256,7 @@ export class Fx {
 
   snapshot() {
     return {
-      fired: this.fired, hits: this.hits, flying: this.shots.length, lastHit: this.lastHit || null,
+      fired: this.fired, hits: this.hits, flying: this.shots.length, seenRounds: this.seenRounds || 0, lastHit: this.lastHit || null,
       beams: [...this.emitters.values()].filter((b) => b.beam.visible).map((b) => ({ len: +b.len.toFixed(3), hit: b.hit })),
     };
   }

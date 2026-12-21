@@ -4,6 +4,7 @@
 // stream and fuel, the minigun's spin. Each effect is a model the store names by sha256, kept beside the prop
 // (/api/props/<name>/fx?file=<sha>.glb); one that is not here yet is drawn as a plain stand-in. A shot still travels
 // and hits through fx.js (its ray), unseen: this draws what is seen and plays what is heard.
+import { Flames } from './flame.js';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { muzzleOf, aimOf, findNode } from './fx.js';
@@ -73,7 +74,7 @@ export class WeaponFx {
     h.scene.add(this.layer);
     this.models = new Map();   // "prop/sha" -> Promise<Object3D|null>
     this.state = new WeakMap();  // held object -> its weapon state
-    this.live = [];            // short-lived things: { obj, t, life, v?, spin?, grow?, fade?, onEnd? }
+    this.live = []; this.fireFx = new Flames();            // short-lived things: { obj, t, life, v?, spin?, grow?, fade?, onEnd? }
     this.decals = [];
     this.casings = [];
     this.firing = new Set();   // objects with the trigger held
@@ -475,18 +476,28 @@ export class WeaponFx {
     const e = wd.w.explosive || {};
     const fx = e.fx || {};
     this.explosions++;
+    // An energy round (the saucer's plasma gun): a burst of its own colour, no fire and no smoke pall (the owner,
+    // 2026-12-21: its explosions were "kind of meh").
+    if (wd.w.damage?.type === 'energy' && !fx.glb) { this.plasmaBurst(wd, at, 1.5 * Math.max(0.6, num(e.blast_radius_m, 1.2))); this.h.items.play(wd.prop, [e.sound_action || 'explosion', 'impact_stone']); if (!quiet) this.h.onExplode?.(at, num(e.blast_radius_m, 1.2), tok, e, wd); return; }
     const rad = num(fx.radius_m, num(e.blast_radius_m, 2)), R = Math.max(0.4, rad);
-    const flash = this.spawn(wd, null, () => this.ball(0xffffff, R * 0.35, 1, true));
-    flash.position.copy(at);
-    this.live.push({ obj: flash, t: 0, life: 0.12, grow: 2.2, fade: true });
-    const g = this.spawn(wd, fx.glb, () => this.ball(0xff8a2a, R * 0.5, 0.95, true));
-    g.position.copy(at); g.scale.setScalar(0.2);
-    this.live.push({ obj: g, t: 0, life: num(fx.duration_s, 0.8), grow: 1.3, fade: true });
-    for (let i = 0; i < 5; i++) {
-      const c = [0xffd36a, 0xff9a2a, 0xff6a1a, 0xe04a10, 0xffb84a][i];
-      const b = this.spawn(wd, null, () => this.ball(c, R * (0.22 + Math.random() * 0.18), 0.9, true));
-      b.position.copy(at).add(new THREE.Vector3(Math.random() - 0.5, Math.random() * 0.6, Math.random() - 0.5).multiplyScalar(R * 0.6));
-      this.live.push({ obj: b, t: 0, life: 0.45 + Math.random() * 0.4, grow: 2 + Math.random(), fade: true, v: new THREE.Vector3(0, R * 0.8, 0) });
+    // The fireball: puffs of fire round the blast, swelling and rising as they burn down to soot; a white-hot
+    // core for its first instant.
+    const core = this.spawn(wd, null, () => this.fireFx.puff({ r: R * 0.25, heat: 1.9, rise: 1.4 }));
+    core.position.copy(at); const cf = core.children[0];
+    this.live.push({ obj: core, t: 0, life: 0.22, grow: 2.0, fire: cf, cool: 0.6, fadeIn: 0.02 });
+    // (The store's blast and smoke models are balls (the owner, 2026-12-21: "the yellow and orange spheres are not
+    // passable"): drawn here instead, unless the store marks its model use_model.)
+    if (fx.glb && fx.use_model) {
+      const g = this.spawn(wd, fx.glb, null); g.position.copy(at); g.scale.setScalar(0.2);
+      this.live.push({ obj: g, t: 0, life: num(fx.duration_s, 0.8), grow: 1.3, fade: true });
+    }
+    const nFire = Math.min(10, 6 + Math.round(R));
+    for (let i = 0; i < nFire; i++) {
+      const off = new THREE.Vector3(Math.random() - 0.5, Math.random() * 0.7, Math.random() - 0.5).multiplyScalar(R * 0.7);
+      const f = this.spawn(wd, null, () => this.fireFx.puff({ r: R * (0.16 + Math.random() * 0.1), heat: 1.5 + Math.random() * 0.3, rise: 0.9 + Math.random() * 0.6 }));
+      f.position.copy(at).add(off);
+      this.live.push({ obj: f, t: -Math.random() * 0.06, wait: true, life: 0.7 + Math.random() * 0.5, grow: 1.8 + Math.random() * 0.8, fire: f.children[0], cool: 1.05, fadeIn: 0.05,
+        v: off.clone().normalize().multiplyScalar(R * 1.1).add(new THREE.Vector3(0, R * 0.5, 0)), drag: 2.6 });
     }
     const light = new THREE.PointLight(0xffa040, 40 * R, R * 12, 2);
     light.userData.fx = true; light.position.copy(at); this.layer.add(light); this.blastLights = (this.blastLights || 0) + 1;
@@ -502,20 +513,47 @@ export class WeaponFx {
       const d = new THREE.Vector3(Math.random() - 0.5, Math.random() * 0.9 + 0.1, Math.random() - 0.5).normalize();
       this.live.push({ obj: sp, t: 0, life: 0.6 + Math.random() * 0.9, v: d.multiplyScalar((6 + Math.random() * 10) * Math.sqrt(R)), fall: true, fade: hot });
     }
-    for (let i = 0; i < Math.min(num(fx.smoke_count, 14), 32); i++) {
-      const sm = this.spawn(wd, fx.smoke_glb, () => this.ball(i % 2 ? 0x4a4a4a : 0x6a645c, R * 0.22, 0.55), Math.max(1, R * 0.5));
-      sm.position.copy(at).add(new THREE.Vector3(Math.random() - 0.5, Math.random() * 0.5, Math.random() - 0.5).multiplyScalar(R * 0.7));
-      this.live.push({ obj: sm, t: 0.0, life: 2.2 + Math.random() * 1.5, v: new THREE.Vector3((Math.random() - 0.5) * 0.8, 0.8 + Math.random() * 1.2, (Math.random() - 0.5) * 0.8).multiplyScalar(Math.sqrt(R)), grow: 3 + Math.random() * 1.5, fade: true });
-    }
-    // A cloud under the store's smoke: soft grey balls swelling and rising slowly, so the blast leaves a pall that
-    // hangs a few seconds and not a scatter of dots.
-    for (let i = 0; i < 7; i++) {
-      const cl = this.spawn(wd, null, () => this.ball([0x5a5650, 0x6e6a64, 0x45423e][i % 3], R * 0.3, 0.42));
-      cl.position.copy(at).add(new THREE.Vector3(Math.random() - 0.5, 0.2 + Math.random() * 0.4, Math.random() - 0.5).multiplyScalar(R * 0.8));
-      this.live.push({ obj: cl, t: 0, life: 3 + Math.random() * 1.5, v: new THREE.Vector3((Math.random() - 0.5) * 0.5, 0.5 + Math.random() * 0.6, (Math.random() - 0.5) * 0.5).multiplyScalar(Math.sqrt(R)), grow: 2.2 + Math.random(), fade: true });
+    // The smoke it leaves: soot-dark rising into grey, swelling, hanging a few seconds (the store's smoke model when it
+    // has one).
+    const nSmoke = Math.min(num(fx.smoke_count, 8), 10);
+    for (let i = 0; i < nSmoke; i++) {
+      const sm = this.spawn(wd, fx.use_model ? fx.smoke_glb : null, () => this.fireFx.puff({ r: R * (0.14 + Math.random() * 0.1), heat: 0.06, alpha: 0.8, rise: 0.35, smoke: [0x56524e, 0x6e6964, 0x8a847c][i % 3], soft: 1.1 }), Math.max(1, R * 0.5));
+      sm.position.copy(at).add(new THREE.Vector3(Math.random() - 0.5, 0.2 + Math.random() * 0.6, Math.random() - 0.5).multiplyScalar(R * 0.8));
+      const fl = sm.children[0]?.userData?.flame ? sm.children[0] : null;
+      this.live.push({ obj: sm, t: -0.12 - Math.random() * 0.3, wait: true, life: 2.8 + Math.random() * 2, grow: 2.6 + Math.random(), fire: fl, cool: 1, fadeIn: 0.12, fade: !fl,
+        v: new THREE.Vector3((Math.random() - 0.5) * 0.6, 0.7 + Math.random() * 0.9, (Math.random() - 0.5) * 0.6).multiplyScalar(Math.sqrt(R)), drag: 0.35 });
     }
     this.h.items.play(wd.prop, [e.sound_action || 'explosion', 'impact_stone']);
     if (!quiet) this.h.onExplode?.(at, rad, tok, e, wd);
+  }
+
+  plasmaBurst(wd, at, R) {
+    const rgba = wd.w.tracer?.color_rgba, col = rgba ? new THREE.Color(...rgba.slice(0, 3)) : new THREE.Color(0x7fe7ff), hex = col.getHex();
+    const white = new THREE.Color(0xffffff).lerp(col, 0.2).getHex();
+    this.plasmaBursts = (this.plasmaBursts || 0) + 1;
+    const flash = this.spawn(wd, null, () => this.ball(white, R * 0.4, 1, true)); flash.position.copy(at);
+    this.live.push({ obj: flash, t: 0, life: 0.14, grow: 2.6, fade: true });
+    const shell = this.spawn(wd, null, () => this.ball(hex, R * 0.45, 0.7, true)); shell.position.copy(at); shell.scale.setScalar(0.3);
+    this.live.push({ obj: shell, t: 0, life: 0.45, grow: 2.4, fade: true });
+    const light = new THREE.PointLight(hex, 50 * R, R * 10, 2);
+    light.userData.fx = true; light.position.copy(at); this.layer.add(light); this.blastLights = (this.blastLights || 0) + 1;
+    this.live.push({ obj: light, t: 0, life: 0.3, light: 50 * R });
+    for (const tilt of [-Math.PI / 2, Math.random() * Math.PI]) {
+      const ring = new THREE.Mesh(new THREE.RingGeometry(0.85, 1, 48), this.glow(hex, 0.75));
+      ring.material.side = THREE.DoubleSide; ring.material.blending = THREE.AdditiveBlending; ring.rotation.x = tilt; ring.userData.fx = true;
+      const rg = new THREE.Group(); rg.add(ring); rg.position.copy(at); rg.scale.setScalar(R * 0.25); rg.userData.fx = true; this.layer.add(rg);
+      this.live.push({ obj: rg, t: 0, life: 0.35, grow: R * 2.6, fade: true });
+    }
+    for (let i = 0; i < 26; i++) {
+      const sp = this.spawn(wd, null, () => this.ball(i % 4 ? hex : white, 0.035, 1, true)); sp.position.copy(at);
+      const d = new THREE.Vector3(Math.random() - 0.5, Math.random() * 0.8 + 0.05, Math.random() - 0.5).normalize();
+      this.live.push({ obj: sp, t: 0, life: 0.35 + Math.random() * 0.5, v: d.multiplyScalar((5 + Math.random() * 9) * Math.sqrt(R)), fall: true, fade: true });
+    }
+    // A wisp of what it burned: thin, short.
+    for (let i = 0; i < 4; i++) {
+      const sm = this.spawn(wd, null, () => this.ball(0x5a5f66, R * 0.18, 0.35)); sm.position.copy(at).add(new THREE.Vector3(Math.random() - 0.5, 0.1, Math.random() - 0.5).multiplyScalar(R * 0.5));
+      this.live.push({ obj: sm, t: 0, life: 1.2 + Math.random() * 0.6, v: new THREE.Vector3(0, 0.6 + Math.random() * 0.5, 0), grow: 1.8, fade: true });
+    }
   }
 
   backblast(wd, b) {
@@ -558,7 +596,7 @@ export class WeaponFx {
       this.flames++;
       // The stand-in: a small glowing puff, added light (a jet, not a ball), hot near the nozzle and orange out.
       const hot = Math.random();
-      const g = this.spawn(wd, v.glb, () => (water ? this.ball(hot < 0.5 ? 0x8ccfff : 0xd8f1ff, 0.014, 0.7, false) : this.ball(hot < 0.35 ? 0xffe08a : hot < 0.8 ? 0xff8a1c : 0xd8400c, 0.018, 0.55, true)), num(v.scale, 1) * 0.15);
+      const g = this.spawn(wd, v.glb, () => (water ? this.ball(hot < 0.5 ? 0x8ccfff : 0xd8f1ff, 0.014, 0.7, false) : this.fireFx.puff({ r: 0.03, heat: 1.15 + hot * 0.4, alpha: 0.9, rise: 1.6 })), num(v.scale, 1) * 0.15);
       const d = dir.clone().add(new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(spread * 2)).normalize();
       const tur = num(v.turbulence_mps, 0.6);
       const vel = d.multiplyScalar(num(p.speed_mps, 20) * (0.8 + Math.random() * 0.3));
@@ -566,7 +604,7 @@ export class WeaponFx {
       const age = Math.random() * Math.min(dt, 0.1);
       g.position.copy(at).addScaledVector(vel, age);
       this.live.push({ obj: g, t: age, life: num(v.particle_lifetime_s, num(p.lifetime_s, 0.75)), v: vel,
-        tur, from: at.clone(), fade: true, up: water ? num(v.gravity_mps2?.[1], -9.81) : 1.2, flame: !water, water });
+        tur, from: at.clone(), fade: water, up: water ? num(v.gravity_mps2?.[1], -9.81) : 1.2, flame: !water, water, fire: water ? null : g.children[0]?.userData?.flame ? g.children[0] : null, cool: 1.1, fadeIn: 0.04 });
       if (water) this.waters = (this.waters || 0) + 1;
     }
     // The stream's reach: one ray each tick, scorch where it stops.
@@ -639,7 +677,9 @@ export class WeaponFx {
     }
     for (const x of this.live) {
       x.t += dt;
-      const k = Math.min(1, x.t / x.life);
+      const k = Math.min(1, Math.max(0, x.t) / x.life);
+      if (x.wait) { x.obj.visible = x.t >= 0; if (x.t < 0) continue; }
+      if (x.fire) Flames.tick(x.fire, dt, k, x.cool ?? 1, x.fadeIn ?? 0.08);
       if (x.follow) { x.follow.getWorldPosition(x.obj.position); }
       if (x.shot) {
         const m = x.shot.mesh;
@@ -666,9 +706,9 @@ export class WeaponFx {
           if (!n && this.puffs > 500) x.laid.copy(x.obj.position);
           for (let i = 1; i <= n; i++) {
             this.puffs = (this.puffs || 0) + 1; this.trailPuffs = (this.trailPuffs || 0) + 1;
-            const sm = this.spawn(x.wd, tr.smoke_glb, () => this.ball(i === n ? 0xffc27a : 0xb8b8b8, 0.07 * Math.min(3, Math.sqrt(big)), 0.5, i === n), 0.6);
+            const sm = this.spawn(x.wd, tr.smoke_glb, () => this.fireFx.puff({ r: 0.08 * Math.min(3, Math.sqrt(big)), heat: i === n ? 1.1 : 0.12, alpha: 0.7, rise: 0.3, smoke: 0x9a9894, soft: 1.1 }), 0.6);
             sm.position.copy(x.laid).addScaledVector(way, (i * gap) / len);
-            this.live.push({ obj: sm, t: 0, life: num(tr.smoke_lifetime_s, 1.2) * 1.6 + Math.random() * 0.6, grow: 5 + Math.random() * 2, fade: true, puff: true, v: new THREE.Vector3((Math.random() - 0.5) * 0.3, 0.35, (Math.random() - 0.5) * 0.3) });
+            this.live.push({ obj: sm, t: 0, life: num(tr.smoke_lifetime_s, 1.2) * 1.6 + Math.random() * 0.6, grow: 5 + Math.random() * 2, fade: !sm.children[0]?.userData?.flame, fire: sm.children[0]?.userData?.flame ? sm.children[0] : null, cool: 1, fadeIn: 0.05, puff: true, v: new THREE.Vector3((Math.random() - 0.5) * 0.3, 0.35, (Math.random() - 0.5) * 0.3) });
           }
           if (n) x.laid.addScaledVector(way, (n * gap) / len);
         } else x.laid.copy(x.obj.position);
@@ -678,6 +718,7 @@ export class WeaponFx {
         if (x.up) x.v.y += x.up * dt;
         if (x.tur) x.v.add(new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(x.tur * dt * 6));
         if (x.flame) x.v.multiplyScalar(Math.max(0, 1 - dt * 0.9));
+        if (x.drag) x.v.multiplyScalar(Math.max(0, 1 - dt * x.drag));
         x.obj.position.addScaledVector(x.v, dt);
       }
       if (x.light) x.obj.intensity = x.light * (1 - k) * (1 - k);
@@ -756,6 +797,6 @@ export class WeaponFx {
 
   snapshot() {
     return { shots: this.shots, tracers: this.tracers, impacts: this.impacts.slice(-10), decals: this.decals.length, casings: this.casings.length,
-      live: this.live.length, explosions: this.explosions, rocketsFired: this.rockets || 0, foeHits: this.foeHits || 0, trailPuffs: this.trailPuffs || 0, blastLights: this.blastLights || 0, blastSparks: this.blastSparks || 0, models: this.loaded || 0, flames: this.flames, waters: this.waters || 0, firing: this.firing.size, lastShot: this.lastShot || null, kicks: this.kicks || 0, pellets: this.pellets || 0, shells: this.shells || 0, kickPeak: +(this.kickPeak || 0).toFixed(4) };
+      live: this.live.length, explosions: this.explosions, plasmaBursts: this.plasmaBursts || 0, rocketsFired: this.rockets || 0, foeHits: this.foeHits || 0, trailPuffs: this.trailPuffs || 0, blastLights: this.blastLights || 0, blastSparks: this.blastSparks || 0, models: this.loaded || 0, flames: this.flames, waters: this.waters || 0, firing: this.firing.size, lastShot: this.lastShot || null, kicks: this.kicks || 0, pellets: this.pellets || 0, shells: this.shells || 0, kickPeak: +(this.kickPeak || 0).toFixed(4) };
   }
 }

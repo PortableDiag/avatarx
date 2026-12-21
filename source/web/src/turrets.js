@@ -298,13 +298,13 @@ export class Turrets {
     // A rocket (the missile turret): the store's rocket, its motor and trail, its blast (weaponfx, as a launcher's).
     if (w.projectile?.kind === 'rocket' && this.h.rocket) { this.h.rocket(u, at, dir, key); return; }
     if (rad > 0) {
-      this.h.fx.launch(u.root, at, dir, { speed: Math.min(num(w.projectile?.speed_mps, 120), 200), life: range / 120, gravity: 0, onHit: (hit) => { if (this.h.boom) this.h.boom(u, hit.point, rad); else this.h.fx.flash(hit.point, rad * 0.3, 0xff7a2a); this.h.npcs.blast(hit.point, rad, key, w.explosive?.falloff); } });
+      this.h.fx.launch(u.root, at, dir, { speed: Math.min(num(w.projectile?.speed_mps, 120), 200), life: range / 120, gravity: 0, look: { color: col.getHex(), kind: w.damage?.type === 'energy' ? 'plasma' : 'tracer', size: THREE.MathUtils.clamp(Math.sqrt(scale), 0.8, 2) }, onHit: (hit) => { if (this.h.boom) this.h.boom(u, hit.point, rad); else this.h.fx.flash(hit.point, rad * 0.3, 0xff7a2a); this.h.npcs.blast(hit.point, rad, key, w.explosive?.falloff); } });
       return;
     }
     const hit = this.h.fx.cast(at, dir, range, u.root);
     let far = range;
     if (hit) { let isNpc = false; for (let o = hit.object; o; o = o.parent) if (o.userData?.npc) { isNpc = true; break; } if (!isNpc) far = hit.distance; }
-    this.h.fx.launch(u.root, at, dir, { speed: 300, life: Math.min(1.5, far / 300), gravity: 0 });
+    this.h.fx.launch(u.root, at, dir, { speed: 300, life: Math.min(1.5, far / 300), gravity: 0, look: { color: col.getHex(), kind: w.damage?.type === 'energy' ? 'plasma' : 'tracer', size: THREE.MathUtils.clamp(Math.sqrt(scale), 0.8, 2) } });
     if (this.h.npcs.live.some((n) => !n.dead)) this.h.npcs.shot(from, dir, far + back, key, scale, w.damage?.falloff || null);
   }
 

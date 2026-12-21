@@ -15,6 +15,12 @@ const sane = (n) => String(n || '').replace(/\s/g, '_').replace(/[[\].:/]/g, '')
 const FADE_S = 1.2, LIE_S = 5, KNOCK_M = 0.06, KNOCK_S = 0.25, STUCK_S = 4;
 export const OWNER_HEALTH = 100;
 
+// Where an enemy lives (BnB #2119 888): its habitat tag, land, air or water; untagged, air if it flies, else land.
+export function habitatOf(d) {
+  const h = String(d?.habitat || d?.components?.npc?.habitat || d?.npc?.habitat || '').toLowerCase();
+  return h === 'water' || h === 'air' || h === 'land' ? h : d?.flies ? 'air' : 'land';
+}
+
 export class Npcs {
   // h: { world() -> the room's Object3D, owner() -> his head (world), walk(at, step, feet) -> step, report(kind, text),
   //      hurt(damage, from), kill({npc, weapon, headshot}), down() }
@@ -36,7 +42,8 @@ export class Npcs {
   }
 
   setDefs(list) {
-    this.defs = new Map((list || []).filter((d) => d?.id).map((d) => [d.id, d]));
+    // An enemy tagged to live in the air flies (BnB #2119 888), whether or not it says flies.
+    this.defs = new Map((list || []).filter((d) => d?.id).map((d) => [d.id, habitatOf(d) === 'air' && !d.flies ? { ...d, flies: true } : d]));
     for (const [id, m] of this.models) if (this.defs.get(id)?.rev !== m.rev) this.models.delete(id);
   }
 
@@ -310,6 +317,52 @@ export class Npcs {
     return null;
   }
 
+  // The map's water near him (sampled once a room): a ring of points out to 40 m, any with water over ground.
+  hasWater(head) {
+    const w = this.h.world(); if (!w || !this.h.waterAt) return false;
+    if (this.water?.world === w) return this.water.pts.length > 0;
+    const pts = [], me = w.worldToLocal(head.clone());
+    for (const r of [6, 12, 20, 30, 40]) for (let i = 0; i < 16; i++) {
+      const a = (i / 16) * Math.PI * 2, l = new THREE.Vector3(me.x + Math.sin(a) * r, me.y, me.z + Math.cos(a) * r);
+      const top = this.waterAt(l); if (top != null) pts.push(l.setY(top - 0.6));
+    }
+    for (const s of this.attack?.spawns || []) {
+      const l = new THREE.Vector3(num(s.position?.[0], 0), num(s.position?.[1], 0), num(s.position?.[2], 0)), top = this.waterAt(l);
+      if (top != null) pts.push(l.setY(top - 0.6));
+    }
+    this.water = { world: w, pts };
+    return pts.length > 0;
+  }
+  // The water's top over a local point, local y; null where it is dry (water under the ground there does not count).
+  waterAt(l) {
+    const w = this.h.world(), at = w.localToWorld(l.clone()), top = this.h.waterAt?.(at);
+    if (top == null) return null;
+    const g = this.h.cast?.(new THREE.Vector3(at.x, top + 0.05, at.z), new THREE.Vector3(0, -1, 0), 200);
+    if (g && top - g.point.y < 0.8) return null;   // a puddle, not water to swim in
+    return w.worldToLocal(new THREE.Vector3(at.x, top, at.z)).y;
+  }
+  // A spawn point fit for where it lives: water, a point in the water 8 m or more off; land, a spawn point not under
+  // water; air, one with open sky over it.
+  habitatPoint(kind, head) {
+    const w = this.h.world(); if (!w) return null;
+    if (kind === 'water') {
+      if (!this.hasWater(head)) return null;
+      const me = w.worldToLocal(head.clone()), far = this.water.pts.filter((p) => p.distanceTo(me) >= 8);
+      const list = far.length ? far : this.water.pts;
+      return list[Math.floor(Math.random() * list.length)].clone();
+    }
+    for (let i = 0; i < 8; i++) {
+      const p = this.spawnPoint(head); if (!p) return null;
+      if (this.waterAt(p) != null) continue;
+      if (kind === 'air') {
+        const up = this.h.cast?.(w.localToWorld(p.clone().setY(p.y + 3)), new THREE.Vector3(0, 1, 0), 30);
+        if (up && i < 7) continue;
+      }
+      return p;
+    }
+    return null;
+  }
+
   // It sees him: nothing of the room between its eyes and his head (a wall between, in the next corridor, it does
   // not). Looked again at most twice a second.
   sees(n, head) {
@@ -352,9 +405,16 @@ export class Npcs {
       }
       if (a.next <= 0 && alive < a.max && a.made < a.per) {
         a.next = 1.5; a.made++;
-        const chosen = a.forWave?.(a.wave), pool = chosen?.length ? this.pickDefs(chosen) : [], from = pool.length ? pool : a.npcs;
-        const def = from[Math.floor(Math.random() * from.length)], at = this.spawnPoint(head);
-        if (at) this.spawn(def.id, at, Math.atan2(me.x - at.x, me.z - at.z)).catch((e) => this.h.report('npc', e.message));
+        const chosen = a.forWave?.(a.wave), pool = chosen?.length ? this.pickDefs(chosen) : [];
+        // By where each lives (BnB #2119 888, the owner's rule): a swimmer only in water and only on a map with water,
+        // one on land never in water, one in the air under open sky.
+        const can = (list) => list.filter((d) => habitatOf(d) !== 'water' || this.hasWater(head));
+        const from = can(pool).length ? can(pool) : can(a.npcs);
+        if (from.length) {
+          const def = from[Math.floor(Math.random() * from.length)], at = this.habitatPoint(habitatOf(def), head);
+          if (at) this.spawn(def.id, at, Math.atan2(me.x - at.x, me.z - at.z)).catch((e) => this.h.report('npc', e.message));
+          else { a.made--; this.h.report('npc', `${def.id}: no ${habitatOf(def)} spawn point here`); }
+        }
       }
     }
     for (const n of [...this.live]) {

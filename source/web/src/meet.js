@@ -878,6 +878,14 @@ function firstPersonCut(v) {
 
 // The owner's own body in VR: its head goes where the headset is (and is hidden from the owner's own eyes), the
 // body turns with where they face, and the hands reach for the controllers or tracked hands.
+// The head's turn from the body, kept to what a neck does: in the chase view the camera goes round him with the mouse,
+// and the head turned with it all the way round (the owner, 2026-12-21: "moving the mouse in some vehicles seems to
+// spin the driver around").
+function neckTurn(rel) {
+  const e = new THREE.Euler().setFromQuaternion(rel, 'YXZ');
+  e.y = THREE.MathUtils.clamp(e.y, -1.3, 1.3); e.x = THREE.MathUtils.clamp(e.x, -0.8, 0.8); e.z = THREE.MathUtils.clamp(e.z, -0.4, 0.4);
+  return rel.setFromEuler(e);
+}
 export class OwnerBody {
   constructor(scene) { this.scene = scene; this.vrm = null; this.id = ''; }
 
@@ -970,6 +978,35 @@ export class OwnerBody {
 
   // You on a room's seat (#4784 223): the body sits there, facing as the seat does, in the seat's own clip (else the
   // given one); your hands and head still lead its arms and head. null stands you up (the body under the headset).
+  // His legs on foot (the owner, 2026-12-21: "in fps 3rd person doesn't have a walk animation"): the page's own idle and
+  // walk clips (clips() gives their names), the walk's weight and pace by how fast his eyes go across the floor; the
+  // arms are the hands' (ik) over them as before.
+  gaitTick(dt, eye) {
+    const v = this.vrm, names = this.clips?.() || {};
+    if (!this.gait || this.gait.vrm !== v || this.gait.key !== `${names.idle}|${names.walk}`) {
+      this.gait?.mixer?.stopAllAction();
+      const g = this.gait = { vrm: v, key: `${names.idle}|${names.walk}`, mixer: null, idle: null, walk: null, speed: 0, last: null };
+      Promise.all([names.idle, names.walk].map((n) => (n ? loadClip(n).catch(() => null) : null))).then(([ci, cw]) => {
+        if (this.gait !== g || this.vrm !== v) return;
+        g.mixer = new THREE.AnimationMixer(v.scene);
+        if (ci?.vrma) { g.idle = g.mixer.clipAction(createVRMAnimationClip(ci.vrma, v)); g.idle.play(); }
+        if (cw?.vrma) { g.walk = g.mixer.clipAction(createVRMAnimationClip(cw.vrma, v)); g.walk.play(); g.walk.weight = 0; }
+      });
+    }
+    const g = this.gait, h = Math.min(dt, 0.1);
+    if (g.last && h > 0) {
+      const sp = Math.hypot(eye.x - g.last.x, eye.z - g.last.z) / h;
+      g.speed += (Math.min(sp, 8) - g.speed) * Math.min(1, h * 8);
+    }
+    g.last = eye.clone();
+    if (!g.mixer) return;
+    const w = g.walk ? THREE.MathUtils.clamp((g.speed - 0.2) / 0.6, 0, 1) : 0;
+    if (g.walk) { g.walk.weight = w; g.walk.timeScale = THREE.MathUtils.clamp(g.speed / 1.25, 0.7, 2.4); }
+    if (g.idle) g.idle.weight = 1 - w;
+    g.mixer.update(h);
+  }
+  gaitNow() { const g = this.gait; return g ? { speed: +g.speed.toFixed(2), walk: +(g.walk?.weight ?? 0).toFixed(2), idle: +(g.idle?.weight ?? 0).toFixed(2), loaded: !!g.mixer } : null; }
+
   async sit(seat) {
     this.mixer?.stopAllAction(); this.mixer = null;
     this.seat = seat || null;
@@ -1006,7 +1043,7 @@ export class OwnerBody {
     }
     const bodyQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, st.yaw, 0));
     const flip = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, Math.PI, 0));
-    this.head.quaternion.copy(bodyQ.invert().multiply(q).multiply(flip)).multiply(this.headRest);
+    this.head.quaternion.copy(neckTurn(bodyQ.invert().multiply(q).multiply(flip))).multiply(this.headRest);
     if (!this.split) this.head.scale.setScalar(0.001);
     ['left', 'right'].forEach((side, i) => {
       const at = hands?.[i];
@@ -1046,12 +1083,13 @@ export class OwnerBody {
     this.armStretch = f;
     v.scene.position.set(eye.x + back.x, 0, eye.z + back.z);
     v.scene.rotation.set(0, yaw, 0);
+    if (!this.acting) this.gaitTick(dt, eye);
     v.scene.updateMatrixWorld(true);
     // The head follows the headset's nod and tilt; it is shrunk away so it never blocks the view.
     // The headset looks down -z and a VRM head down +z: the head's turn from the body is the headset's, half-turned.
     const bodyQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, yaw, 0));
     const flip = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, Math.PI, 0));
-    this.head.quaternion.copy(bodyQ.invert().multiply(q).multiply(flip)).multiply(this.headRest);
+    this.head.quaternion.copy(neckTurn(bodyQ.invert().multiply(q).multiply(flip))).multiply(this.headRest);
     // Your eyes see a copy with nothing above the neck (firstPersonCut); a body that could not be cut has its head shrunk.
     if (!this.split) this.head.scale.setScalar(0.001);
     if (this.acting) { this.actMixer.update(dt); v.update(dt); return; }

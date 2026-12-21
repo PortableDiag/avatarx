@@ -24,10 +24,31 @@ export class FpsMenu {
     });
     this.el.addEventListener('mousedown', (e) => e.stopPropagation());
     this.el.addEventListener('wheel', (e) => e.stopPropagation(), { passive: true });
+    // Search (the owner, 2026-12-21: "add a search in the menu so i can search whatever im looking at in long lists"):
+    // a box over the list; typing anywhere while the menu is up goes into it. Every word typed must be in the item's
+    // name or its line; Enter takes the first found, Esc clears it (then closes as before).
+    this.q = ''; this.qFor = null;
+    this.el.innerHTML = '<div class="fpsm-box"><div class="fpsm-body"></div><label class="fpsm-search" hidden><input class="fpsm-q" type="search" placeholder="Search this list (type)" autocomplete="off" spellcheck="false"></label><div class="fpsm-list"></div><div class="fpsm-foot">Click to choose · type to search · Tab or Esc closes</div></div>';
+    this.body = this.el.querySelector('.fpsm-body'); this.list = this.el.querySelector('.fpsm-list');
+    this.search = this.el.querySelector('.fpsm-search'); this.input = this.el.querySelector('.fpsm-q');
+    this.input.addEventListener('input', () => { this.q = this.input.value; this.stamp = ''; this.draw(); });
+    this.input.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && this.q) { e.preventDefault(); e.stopPropagation(); this.setQ(''); return; }
+      if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); this.list.querySelector('[data-i]')?.click(); return; }
+      if (e.key === 'Tab' || e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); this.input.blur(); this.onClose?.(); return; }   // the menu's own close
+      e.stopPropagation();   // letters are the search's, not WASD's
+    });
+    window.addEventListener('keydown', (e) => {
+      if (this.el.hidden || this.search.hidden || document.activeElement === this.input || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key.length === 1 && e.key !== ' ') { e.stopPropagation(); this.input.focus(); }
+      else if (e.key === 'Backspace' && this.q) { e.stopPropagation(); this.input.focus(); }
+    }, true);
   }
 
+  setQ(q) { this.q = q; this.input.value = q; this.stamp = ''; this.draw(); }
+
   get open() { return !this.el.hidden; }
-  show(on) { this.el.hidden = !on; this.stamp = ''; if (on) this.draw(); }
+  show(on) { this.el.hidden = !on; this.stamp = ''; if (!on) { this.input.blur(); this.setQ(''); } if (on) this.draw(); }
 
   // An item's picture as an image source (a canvas drawn once into one).
   src(im) {
@@ -46,8 +67,11 @@ export class FpsMenu {
     const color = st.color || '#7fe3ff';
     const stamp = JSON.stringify([color, m?.title, (m?.items || []).map((a) => [a.label, a.caption, a.badge, a.on, !!this.src(a.image)]), !!nav.back,
       pj && [pj.title, pj.count, pj.page, (pj.rows || []).map((r) => [r.id, r.unread]), pj.open?.id, (pj.actions || []).map((a) => a.label)]]);
-    if (stamp === this.stamp) return;
-    this.stamp = stamp;
+    // A different page (another menu opened): its own search, empty.
+    const page = pj ? `pj:${pj.title}` : `m:${m?.title || ''}:${(m?.items || [])[0]?.label || ''}`;
+    if (this.qFor !== page) { this.qFor = page; if (this.q) { this.q = ''; this.input.value = ''; } }
+    if (JSON.stringify([stamp, this.q]) === this.stamp) return;
+    this.stamp = JSON.stringify([stamp, this.q]);
     this.acts = [];
     const act = (fn) => { this.acts.push(fn); return this.acts.length - 1; };
     this.el.style.setProperty('--wc', color);
@@ -63,12 +87,18 @@ export class FpsMenu {
       body = `${head}${rows}${acts ? `<div class="fpsm-acts">${acts}</div>` : ''}`;
     } else {
       const head = `<div class="fpsm-head">${nav.back ? `<button class="fpsm-nav" data-i="${act(nav.back)}">‹ Back</button>` : ''}${nav.back ? `<button class="fpsm-nav" data-i="${act(nav.home)}">Home</button>` : ''}<div class="fpsm-title">${esc(m.title || 'Menu')}</div><button class="fpsm-nav fpsm-x" data-i="${act(nav.close || this.onClose)}" title="Close">✕</button></div>`;
-      const tiles = (m.items || []).map((a) => {
+      const words = this.q.toLowerCase().split(/\s+/).filter(Boolean);
+      const all = m.items || [], shown = words.length ? all.filter((a) => { const t = `${a.label || ''} ${a.caption || ''}`.toLowerCase(); return words.every((w) => t.includes(w)); }) : all;
+      this.search.hidden = all.length < 7;
+      const tiles = shown.map((a) => {
         const img = this.src(a.image);
         return `<button class="fpsm-tile${a.on ? ' on' : ''}" data-i="${act(a.fn)}">${img ? `<img src="${esc(img)}" alt="">` : ''}<span class="fpsm-label">${esc(a.label)}</span>${a.caption ? `<span class="fpsm-cap">${esc(a.caption)}</span>` : ''}${a.badge ? `<span class="fpsm-badge">${esc(a.badge)}</span>` : ''}</button>`;
       }).join('');
-      body = `${head}<div class="fpsm-grid">${tiles || '<div class="fpsm-empty">Nothing here</div>'}</div>`;
+      this.body.innerHTML = head;
+      this.list.innerHTML = `<div class="fpsm-grid">${tiles || `<div class="fpsm-empty">${words.length ? `Nothing matches "${esc(this.q)}"` : 'Nothing here'}</div>`}</div>${words.length ? `<div class="fpsm-found">${shown.length} of ${all.length}</div>` : ''}`;
+      return;
     }
-    this.el.innerHTML = `<div class="fpsm-box">${body}<div class="fpsm-foot">Click to choose · Tab or Esc closes</div></div>`;
+    this.search.hidden = true;
+    this.body.innerHTML = body; this.list.innerHTML = '';
   }
 }

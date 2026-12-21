@@ -34,8 +34,8 @@ export class Autopilot {
   get on() { return !!this.goal; }
 
   // Drive to a point (room frame), or about the room (roam: one place after another).
-  goTo(p, say = '') { this.goal = { p: p.clone(), roam: false, say }; this.replan(); }
-  roam() { this.goal = { p: null, roam: true, say: 'about the room' }; this.pickRoam(); }
+  goTo(p, say = '') { this.goal = { p: p.clone(), roam: false, say }; this.avoid = []; this.replan(); }
+  roam() { this.goal = { p: null, roam: true, say: 'about the room' }; this.avoid = []; this.pickRoam(); }
   stop(why = 'stopped') { this.goal = null; this.path = null; this.plan = null; this.state = 'idle'; this.why = why; }
 
   pickRoam() {
@@ -56,9 +56,11 @@ export class Autopilot {
   replan() {
     const at = this.h.at();
     if (!at || !this.goal?.p) return;
-    this.path = null; this.i = 0; this.count.plans++;
+    this.path = null; this.i = 0; this.prog = null; this.count.plans++;
     if (this.h.mode() !== 'drive') { this.path = [this.goal.p.clone()]; this.state = 'driving'; return; }
-    this.plan = new Planner({ step: this.h.step, from: { x: at.p.x, y: at.p.y, z: at.p.z }, to: { x: this.goal.p.x, y: this.goal.p.y, z: this.goal.p.z }, cell: 1, maxNodes: 2500, greed: 1.6, partial: true });
+    // Round the places it got stuck at (what is there the step's probes do not see): no way within 2 m of them.
+    const avoid = this.avoid || [], step = avoid.length ? (q, dx, dz) => (avoid.some((m) => Math.hypot(q.x + dx - m.x, q.z + dz - m.z) < 2) ? null : this.h.step(q, dx, dz)) : this.h.step;
+    this.plan = new Planner({ step, from: { x: at.p.x, y: at.p.y, z: at.p.z }, to: { x: this.goal.p.x, y: this.goal.p.y, z: this.goal.p.z }, cell: 1, maxNodes: 2500, greed: 1.6, partial: true });
     this.state = 'planning';
   }
 
@@ -125,6 +127,16 @@ export class Autopilot {
       out.rise = THREE.MathUtils.clamp((gy + FLY_UP - at.p.y) * 0.6, -1, 1);
     }
     this.stuck(dt, ang, out.go > 0.3 && Math.abs(v) < 0.25);
+    // Not getting anywhere: rocking against something it cannot see (a rock under a corner of it, past the look
+    // ahead's ray), its wheels at 0.2-1 m/s and its place the same for a minute (the crew test's way round the row's
+    // end, 2026-12-21). Under 0.8 m in 4 s while it means to go is stuck as well.
+    if (this.state === 'driving') {
+      if (!this.prog || out.go <= 0.3) this.prog = { p: at.p.clone(), t: 0 };
+      else if ((this.prog.t += dt) > 4) {
+        const moved = flat(this.prog.p, at.p); this.prog = null;
+        if (moved < 0.8) { this.count.noHeadway = (this.count.noHeadway || 0) + 1; (this.avoid ||= []).push(at.p.clone().addScaledVector(at.fwd, 2.5)); if (this.avoid.length > 12) this.avoid.shift(); this.state = 'backing'; this.backT = 2.2; this.backSteer = -Math.sign(ang) || 1; this.count.backed++; }
+      }
+    }
     return out;
   }
 

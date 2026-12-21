@@ -224,3 +224,13 @@ body.render #app, body.render #gate { display: none !important; }
 #fps-hud.fps-hit::after { animation: fps-hit 0.5s ease-out; }
 @keyframes fps-hit { from { opacity: 1; } to { opacity: 0; } }
 #fps-hud.fps-menu-open .fps-help, #fps-hud.fps-menu-open .fps-cross { visibility: hidden; }
+
+/* "You Died" over the screen (FPS) */
+.death-2d { position: fixed; inset: 0; width: 100vw; height: 100vh; pointer-events: none; z-index: 10000; }
+.fpsm-search { display: block; padding: 10px 14px 0; }
+.fpsm-list { flex: 1; min-height: 0; overflow-y: auto; }
+.fpsm-found { padding: 0 14px 10px; }
+.fpsm-search[hidden] { display: none; }
+.fpsm-q { width: 100%; box-sizing: border-box; padding: 9px 12px; font: inherit; font-size: 15px; color: #e8f6ff; background: rgba(8, 14, 24, 0.9); border: 1px solid var(--wc, #7fe3ff); border-radius: 8px; outline: none; }
+.fpsm-q:focus { box-shadow: 0 0 0 2px color-mix(in srgb, var(--wc, #7fe3ff) 40%, transparent); }
+.fpsm-found { margin-top: 8px; font-size: 12px; opacity: 0.7; }
