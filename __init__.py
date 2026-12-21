@@ -967,6 +967,33 @@ SPOT = {"name": "avatar_spot",
             "words": {"type": "string", "description": "refine: everything the owner said is wrong with this part, in his own words, verbatim (all of it, not only his go-ahead such as 'submit it'); the maker reads only this"}}, "required": ["action"]}}
 
 
+VEHICLE = {"name": "avatar_vehicle",
+           "description": "You in the vehicle with the owner (his 3D room, VR or first person): you can drive it, with "
+                          "him riding (he may want to look round, film, or shoot), and man its gun. action=drive: you take "
+                          "the wheel and he moves to the next seat; to: a thing in the room by name ('the lake', 'the "
+                          "tower'), 'here' for where he is looking, or leave it out to drive about the room. You find your "
+                          "own way round rocks, walls, drops and deep water, slow for bends and slopes, brake for what is "
+                          "in the way and back out when stuck; say where you are going. action=stop: you stop where you "
+                          "are, still at the wheel. action=wheel: you give him the wheel back. action=gun: you man its "
+                          "main gun and fire at enemies yourself (he can still drive); gun_off: off it. action=status: "
+                          "who drives, who has the gun, where you are going. You drive only with him aboard; he can also "
+                          "hand you the wheel himself (L in first person).",
+           "parameters": {"type": "object", "properties": {
+               "action": {"type": "string", "enum": ["status", "drive", "stop", "wheel", "gun", "gun_off"]},
+               "to": {"type": "string", "description": "drive: where to, a thing in the room by name, or 'here' (where he looks); empty: about the room"},
+           }, "required": ["action"]}}
+
+
+def avatar_vehicle(args: dict, **kw) -> str:
+    body = {"action": str(args.get("action") or "status").strip().lower()}
+    if args.get("to"):
+        body["to"] = str(args["to"]).strip()
+    try:
+        return _call("POST", "/agent/v1/vehicle", body, timeout=15)
+    except Exception as e:
+        return json.dumps({"error": str(e)})
+
+
 ROOMS = {"name": "avatar_rooms",
          "description": "The rooms (sets) you and the owner have been in: per room, visits, minutes spent (counted only "
                         "while a page was open), the longest stay, first and last seen, and his favourite marks. "
@@ -1726,5 +1753,5 @@ def register(ctx) -> None:
                                "your page's address and the phone app. Read it when the owner asks about any of these.")
         except Exception as e:  # an older Hermes, or a clash: the tools still work without it
             print(f"avatarx: skill not registered: {e}", file=sys.stderr)
-    for schema, fn, emoji in ((CLIP_GAPS, avatar_clip_gaps, "🎬"), (BACKPACK, avatar_backpack, "🎒"), (MEET_INVITE, avatar_meet_invite, "🤝"), (NOTIFY, avatar_notify, "⌚"), (PATCH, avatar_patch, "🪖"), (NOTICES, avatar_notices, "📬"), (DETAIL, avatar_detail, "🔒"), (SPOT, avatar_spot, "🔴"), (ROOMS, avatar_rooms, "🗺"), (RESET, avatar_reset, "↩"), (SIZE, avatar_size, "📏"), (PICTURE, avatar_picture, "🖼"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (GAME, avatar_game, "🎮"), (ENEMIES, avatar_enemies, "🧟"), (CAPTURE, avatar_capture, "📷"), (VIDEO, avatar_video, "🎬")):
+    for schema, fn, emoji in ((CLIP_GAPS, avatar_clip_gaps, "🎬"), (VEHICLE, avatar_vehicle, "🚙"), (BACKPACK, avatar_backpack, "🎒"), (MEET_INVITE, avatar_meet_invite, "🤝"), (NOTIFY, avatar_notify, "⌚"), (PATCH, avatar_patch, "🪖"), (NOTICES, avatar_notices, "📬"), (DETAIL, avatar_detail, "🔒"), (SPOT, avatar_spot, "🔴"), (ROOMS, avatar_rooms, "🗺"), (RESET, avatar_reset, "↩"), (SIZE, avatar_size, "📏"), (PICTURE, avatar_picture, "🖼"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (GAME, avatar_game, "🎮"), (ENEMIES, avatar_enemies, "🧟"), (CAPTURE, avatar_capture, "📷"), (VIDEO, avatar_video, "🎬")):
         ctx.register_tool(name=schema["name"], toolset="avatarx", schema=schema, handler=fn, check_fn=_available, emoji=emoji)

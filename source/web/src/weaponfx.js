@@ -453,27 +453,69 @@ export class WeaponFx {
     const g = this.spawn(wd, p.glb, () => new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.5, 8).rotateX(Math.PI / 2), new THREE.MeshStandardMaterial({ color: 0x4b5320 })));
     g.position.copy(at);
     g.quaternion.setFromUnitVectors(axisOf(p.forward_axis), dir);
-    const r = { obj: g, t: 0, life: Math.min(6, rangeOf(wd, 500) / num(p.cruise_speed_mps, 200)), dir: dir.clone(), speed: num(p.speed_mps, 115), cruise: num(p.cruise_speed_mps, 295), wd, smoke: 0, rocket: true };
+    // Its motor burning (the owner, 2026-12-20: "I don't see any missiles or rockets"): a white-hot core and a flame
+    // behind it, added light, so a rocket at 300 m/s reads as a streak and not as nothing.
+    const back = axisOf(p.forward_axis).clone().negate();
+    const core = this.ball(0xfff2c0, 0.09, 1, true), flame = this.ball(0xff9a2a, 0.07, 0.85, true);
+    core.userData.fx = flame.userData.fx = true;
+    core.position.copy(back).multiplyScalar(0.3); flame.position.copy(back).multiplyScalar(0.55); flame.scale.set(0.07, 0.07, 0.07);
+    flame.lookAt(back.clone().multiplyScalar(2)); flame.scale.z = 0.35;
+    g.add(core, flame);
+    const r = { obj: g, t: 0, life: Math.min(6, rangeOf(wd, 500) / num(p.cruise_speed_mps, 200)), dir: dir.clone(), speed: num(p.speed_mps, 115), cruise: num(p.cruise_speed_mps, 295), wd, smoke: 0, rocket: true, motor: flame, laid: at.clone() };
+    this.rockets = (this.rockets || 0) + 1;
     r.onEnd = (at2) => this.explode(wd, at2 || g.position.clone(), tok);
     this.live.push(r);
   }
 
-  explode(wd, at, tok = null) {
+  // A blast (the owner, 2026-12-20: "good explosions"): a white flash, a fireball of several hot balls swelling and
+  // going dark, a flash of light on all round it, a ring running out along the ground, sparks and bits thrown out and
+  // falling, then smoke rising and spreading. The store's own fireball and smoke models in place of the balls when it
+  // has them. Sized by its blast. quiet: the look alone (its damage is someone else's).
+  explode(wd, at, tok = null, quiet = false) {
     const e = wd.w.explosive || {};
     const fx = e.fx || {};
     this.explosions++;
-    const rad = num(fx.radius_m, num(e.blast_radius_m, 2));
-    const g = this.spawn(wd, fx.glb, () => this.ball(0xff8a2a, rad * 0.5, 0.9, true));
-    g.position.copy(at);
-    g.scale.setScalar(0.2);
-    this.live.push({ obj: g, t: 0, life: num(fx.duration_s, 0.8), grow: 1, fade: true });
-    for (let i = 0; i < Math.min(num(fx.smoke_count, 12), 32); i++) {
-      const sm = this.spawn(wd, fx.smoke_glb, () => this.ball(0x555555, 0.3, 0.5));
-      sm.position.copy(at).add(new THREE.Vector3(Math.random() - 0.5, Math.random() * 0.5, Math.random() - 0.5).multiplyScalar(rad * 0.5));
-      this.live.push({ obj: sm, t: 0, life: 1.5 + Math.random(), v: new THREE.Vector3(0, 0.6 + Math.random(), 0), grow: 2.5, fade: true });
+    const rad = num(fx.radius_m, num(e.blast_radius_m, 2)), R = Math.max(0.4, rad);
+    const flash = this.spawn(wd, null, () => this.ball(0xffffff, R * 0.35, 1, true));
+    flash.position.copy(at);
+    this.live.push({ obj: flash, t: 0, life: 0.12, grow: 2.2, fade: true });
+    const g = this.spawn(wd, fx.glb, () => this.ball(0xff8a2a, R * 0.5, 0.95, true));
+    g.position.copy(at); g.scale.setScalar(0.2);
+    this.live.push({ obj: g, t: 0, life: num(fx.duration_s, 0.8), grow: 1.3, fade: true });
+    for (let i = 0; i < 5; i++) {
+      const c = [0xffd36a, 0xff9a2a, 0xff6a1a, 0xe04a10, 0xffb84a][i];
+      const b = this.spawn(wd, null, () => this.ball(c, R * (0.22 + Math.random() * 0.18), 0.9, true));
+      b.position.copy(at).add(new THREE.Vector3(Math.random() - 0.5, Math.random() * 0.6, Math.random() - 0.5).multiplyScalar(R * 0.6));
+      this.live.push({ obj: b, t: 0, life: 0.45 + Math.random() * 0.4, grow: 2 + Math.random(), fade: true, v: new THREE.Vector3(0, R * 0.8, 0) });
+    }
+    const light = new THREE.PointLight(0xffa040, 40 * R, R * 12, 2);
+    light.userData.fx = true; light.position.copy(at); this.layer.add(light); this.blastLights = (this.blastLights || 0) + 1;
+    this.live.push({ obj: light, t: 0, life: 0.35, light: 40 * R });
+    const ring = new THREE.Mesh(new THREE.RingGeometry(0.8, 1, 48), this.glow(0xffd9a0, 0.6));
+    ring.material.side = THREE.DoubleSide; ring.material.blending = THREE.AdditiveBlending; ring.rotation.x = -Math.PI / 2; ring.userData.fx = true;
+    const rg = new THREE.Group(); rg.add(ring); rg.position.copy(at).add(new THREE.Vector3(0, 0.1, 0)); rg.scale.setScalar(R * 0.3); rg.userData.fx = true; this.layer.add(rg);
+    this.live.push({ obj: rg, t: 0, life: 0.4, grow: R * 2.2, fade: true });
+    for (let i = 0; i < Math.min(18 + Math.round(R * 4), 40); i++) {
+      const hot = i % 3 !== 0; this.blastSparks = (this.blastSparks || 0) + 1;
+      const sp = this.spawn(wd, null, () => this.ball(hot ? 0xffcf70 : 0x3a3228, hot ? 0.03 : 0.05, 1, hot));
+      sp.position.copy(at);
+      const d = new THREE.Vector3(Math.random() - 0.5, Math.random() * 0.9 + 0.1, Math.random() - 0.5).normalize();
+      this.live.push({ obj: sp, t: 0, life: 0.6 + Math.random() * 0.9, v: d.multiplyScalar((6 + Math.random() * 10) * Math.sqrt(R)), fall: true, fade: hot });
+    }
+    for (let i = 0; i < Math.min(num(fx.smoke_count, 14), 32); i++) {
+      const sm = this.spawn(wd, fx.smoke_glb, () => this.ball(i % 2 ? 0x4a4a4a : 0x6a645c, R * 0.22, 0.55), Math.max(1, R * 0.5));
+      sm.position.copy(at).add(new THREE.Vector3(Math.random() - 0.5, Math.random() * 0.5, Math.random() - 0.5).multiplyScalar(R * 0.7));
+      this.live.push({ obj: sm, t: 0.0, life: 2.2 + Math.random() * 1.5, v: new THREE.Vector3((Math.random() - 0.5) * 0.8, 0.8 + Math.random() * 1.2, (Math.random() - 0.5) * 0.8).multiplyScalar(Math.sqrt(R)), grow: 3 + Math.random() * 1.5, fade: true });
+    }
+    // A cloud under the store's smoke: soft grey balls swelling and rising slowly, so the blast leaves a pall that
+    // hangs a few seconds and not a scatter of dots.
+    for (let i = 0; i < 7; i++) {
+      const cl = this.spawn(wd, null, () => this.ball([0x5a5650, 0x6e6a64, 0x45423e][i % 3], R * 0.3, 0.42));
+      cl.position.copy(at).add(new THREE.Vector3(Math.random() - 0.5, 0.2 + Math.random() * 0.4, Math.random() - 0.5).multiplyScalar(R * 0.8));
+      this.live.push({ obj: cl, t: 0, life: 3 + Math.random() * 1.5, v: new THREE.Vector3((Math.random() - 0.5) * 0.5, 0.5 + Math.random() * 0.6, (Math.random() - 0.5) * 0.5).multiplyScalar(Math.sqrt(R)), grow: 2.2 + Math.random(), fade: true });
     }
     this.h.items.play(wd.prop, [e.sound_action || 'explosion', 'impact_stone']);
-    this.h.onExplode?.(at, rad, tok, e);
+    if (!quiet) this.h.onExplode?.(at, rad, tok, e, wd);
   }
 
   backblast(wd, b) {
@@ -608,16 +650,28 @@ export class WeaponFx {
       if (x.rocket) {
         x.speed = Math.min(x.cruise, x.speed + (x.cruise - x.speed) * dt * 3);
         const from = x.obj.position.clone(), step = x.dir.clone().multiplyScalar(x.speed * dt);
-        const hit = this.h.fx.cast(from, x.dir, step.length(), x.wd.root);
-        if (hit) { x.t = x.life; x.at = hit.point.clone(); this.h.fx.hits++; } else x.obj.position.add(step);
-        x.smoke += dt;
+        // What it meets on this step: the room, or an enemy's body (bodies are not in the room's cast: without this a
+        // rocket flew through the zombie it was fired at and went off on the ground behind it).
+        const hit = this.h.fx.cast(from, x.dir, step.length(), x.wd.root), foe = this.h.foeOnWay?.(from, x.dir, hit ? hit.distance : step.length());
+        if (foe) { x.t = x.life; x.at = foe; this.h.fx.hits++; this.foeHits = (this.foeHits || 0) + 1; }
+        else if (hit) { x.t = x.life; x.at = hit.point.clone(); this.h.fx.hits++; } else x.obj.position.add(step);
+        x.motor.scale.z = 0.25 + Math.random() * 0.25;   // its flame flickers
+        // Its trail: a puff every 35 cm of the way it has come (by time, at its speed they were 12 m apart), bright near
+        // the motor and grey as it spreads; no more than 40 a frame.
         const tr = x.wd.w.projectile.trail || {};
-        if (x.t > num(tr.starts_after_s, 0.05) && x.smoke > 1 / num(tr.smoke_rate_hz, 24)) {
-          x.smoke = 0;
-          const sm = this.spawn(x.wd, tr.smoke_glb, () => this.ball(0x8a8a8a, 0.05, 0.45), 0.6);
-          sm.position.copy(x.obj.position);
-          this.live.push({ obj: sm, t: 0, life: num(tr.smoke_lifetime_s, 1.2), grow: 4, fade: true, v: new THREE.Vector3(0, 0.3, 0) });
-        }
+        if (x.t > num(tr.starts_after_s, 0.03)) {
+          // At most 8 a frame (a slow frame at 300 m/s is 15 m of way: spaced out then, and each puff the bigger), and
+          // never over 500 trail puffs in the air at once.
+          const way = x.obj.position.clone().sub(x.laid), len = way.length(), gap = Math.max(0.35, len / 8), n = this.puffs > 500 ? 0 : Math.floor(len / gap), big = gap / 0.35;
+          if (!n && this.puffs > 500) x.laid.copy(x.obj.position);
+          for (let i = 1; i <= n; i++) {
+            this.puffs = (this.puffs || 0) + 1; this.trailPuffs = (this.trailPuffs || 0) + 1;
+            const sm = this.spawn(x.wd, tr.smoke_glb, () => this.ball(i === n ? 0xffc27a : 0xb8b8b8, 0.07 * Math.min(3, Math.sqrt(big)), 0.5, i === n), 0.6);
+            sm.position.copy(x.laid).addScaledVector(way, (i * gap) / len);
+            this.live.push({ obj: sm, t: 0, life: num(tr.smoke_lifetime_s, 1.2) * 1.6 + Math.random() * 0.6, grow: 5 + Math.random() * 2, fade: true, puff: true, v: new THREE.Vector3((Math.random() - 0.5) * 0.3, 0.35, (Math.random() - 0.5) * 0.3) });
+          }
+          if (n) x.laid.addScaledVector(way, (n * gap) / len);
+        } else x.laid.copy(x.obj.position);
       }
       if (x.v) {
         if (x.fall) x.v.y -= GRAVITY * 0.3 * dt;
@@ -626,6 +680,7 @@ export class WeaponFx {
         if (x.flame) x.v.multiplyScalar(Math.max(0, 1 - dt * 0.9));
         x.obj.position.addScaledVector(x.v, dt);
       }
+      if (x.light) x.obj.intensity = x.light * (1 - k) * (1 - k);
       if (x.grow) { const s0 = x.s0 ?? (x.s0 = x.obj.scale.x); x.obj.scale.setScalar(s0 + (x.grow - s0) * k); }
       // A flame widens with the way it has come, not with time: thin at the nozzle, a broad tongue metres out.
       if (x.flame) {
@@ -636,7 +691,7 @@ export class WeaponFx {
       }
       if (x.fade) x.obj.traverse((o) => { for (const m of [].concat(o.material || [])) if (m) { m.transparent = true; m.opacity = (m.userData.o0 ??= m.opacity) * (1 - k); } });
     }
-    for (const x of this.live) if (x.t >= x.life) { x.onEnd?.(x.at); this.layer.remove(x.obj); }
+    for (const x of this.live) if (x.t >= x.life) { x.onEnd?.(x.at); this.layer.remove(x.obj); if (x.puff) this.puffs--; }
     this.live = this.live.filter((x) => x.t < x.life);
     for (const c of this.casings) {
       c.t += dt;
@@ -701,6 +756,6 @@ export class WeaponFx {
 
   snapshot() {
     return { shots: this.shots, tracers: this.tracers, impacts: this.impacts.slice(-10), decals: this.decals.length, casings: this.casings.length,
-      live: this.live.length, explosions: this.explosions, models: this.loaded || 0, flames: this.flames, waters: this.waters || 0, firing: this.firing.size, lastShot: this.lastShot || null, kicks: this.kicks || 0, pellets: this.pellets || 0, shells: this.shells || 0, kickPeak: +(this.kickPeak || 0).toFixed(4) };
+      live: this.live.length, explosions: this.explosions, rocketsFired: this.rockets || 0, foeHits: this.foeHits || 0, trailPuffs: this.trailPuffs || 0, blastLights: this.blastLights || 0, blastSparks: this.blastSparks || 0, models: this.loaded || 0, flames: this.flames, waters: this.waters || 0, firing: this.firing.size, lastShot: this.lastShot || null, kicks: this.kicks || 0, pellets: this.pellets || 0, shells: this.shells || 0, kickPeak: +(this.kickPeak || 0).toFixed(4) };
   }
 }

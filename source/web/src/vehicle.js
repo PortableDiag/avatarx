@@ -19,7 +19,7 @@ import { SAUCER, storeSpec } from './vehspecs.js';
 export const CLASSES = {
   // Seats: [x, z] on its deck, he drives from the first (front left). deck: the deck's height over its hull's bottom.
   craft: { title: 'Saucer', max: 10, reverse: 3, accel: 4, brake: 7, turn: 1.2, seat: 0.42, deck: 0.55, size: [3.4, 2.2, 3.4],
-    seats: [[-0.42, -0.3], [0.42, -0.3], [-0.42, 0.55], [0.42, 0.55]], modes: ['drive', 'fly', 'water'], phys: SAUCER,
+    seats: [[-0.42, -0.3], [0.42, -0.3], [-0.42, 0.55], [0.42, 0.55]], roles: ['driver', 'passenger', 'passenger', 'passenger'], modes: ['drive', 'fly', 'water'], phys: SAUCER,
     ride: 0.58, wheel: 0.3, strut: 0.4 },
 };
 export const MODES = { drive: 'Drive', fly: 'Fly', water: 'Water' };
@@ -61,11 +61,14 @@ export function buildStore(item, model, label) {
   const sw = node(v.steering?.wheel_node);
   const seats = (v.seats || []).map((x) => ({ x, p: at(x.node), eye: at(x.eye_node) })).filter((x) => x.p);
   const drv = seats.find((x) => x.x.role === 'driver') || seats[0];
+  const order = drv ? [drv, ...seats.filter((x) => x !== drv)] : seats;
   const d = phys.size_m;
   const c = {
     title: label, store: true, size: [d[0], d[1], d[2]], modes: ['drive'], phys,
     // [x, z, y] of each seat's cushion; his eyes over it by the model's own eye node.
-    seats: (drv ? [drv, ...seats.filter((x) => x !== drv)] : seats).map((x) => [x.p.x, x.p.z, x.p.y]),
+    seats: order.map((x) => [x.p.x, x.p.z, x.p.y]),
+    // Each seat's role (driver, passenger, gunner, commander...), from the store's seats.
+    roles: order.map((x) => String(x.x.role || x.x.id || 'passenger')),
     seat: 0, deck: 0, eyes: drv?.eye ? Math.max(0.5, drv.eye.y - drv.p.y) : EYES,
   };
   // The driver's hands on its wheel: the model's grip points for them (the seat's ik: hand_l, hand_r).
@@ -189,6 +192,9 @@ export class Vehicle {
     // How much it is turning, speeding up or slowing, climbing or diving now (0-1): the comfort ring closes with it.
     this.motion = 0; this.lastYaw = 0; this.lastSpeed = 0; this.lastY = 0;
     this._p = new THREE.Vector3(); this._q = new THREE.Quaternion();
+    // Who has the wheel: 'owner' (his sticks, his keys) or 'agent' (auto(dt) -> { go, steer, rise }: autopilot.js), and
+    // the seat he sits in (0 the driver's; the agent at the wheel puts him in the next).
+    this.pilot = 'owner'; this.ownerSeat = 0; this.auto = null;
     try { this.headSteer = localStorage.getItem('avatarx.vehicle.headSteer') === '1'; } catch { this.headSteer = false; }
   }
 
@@ -215,7 +221,7 @@ export class Vehicle {
 
   // His hands where the driver's go (the wheel's grip points), world, while he drives a store vehicle; else null.
   grips() {
-    const G = this.driving && this.parts?.grips;
+    const G = this.driving && this.pilot === 'owner' && this.parts?.grips;
     if (!G || !G[0] || !G[1]) return null;
     return G.map((o) => o.getWorldPosition(new THREE.Vector3()));
   }
@@ -374,9 +380,10 @@ export class Vehicle {
   }
 
   // He gets in: his eyes where a seated person's are in the front left seat, facing its front; the sticks drive it.
-  board() {
+  board(seat = 0) {
     const rig = this.h.rig?.(), cam = this.h.head?.();
     if (!this.shown || !rig || !cam || this.driving) return false;
+    this.ownerSeat = Math.min(seat, this.c.seats.length - 1); this.pilot = this.ownerSeat === 0 ? 'owner' : this.pilot;
     const inRig = this.inRig(rig, cam);
     this.anchor = { x: inRig.x, z: inRig.z, eye: inRig.y };
     this.driving = true;
@@ -384,7 +391,7 @@ export class Vehicle {
     this.seatObj = { pos: new THREE.Vector3(), yaw: 0, height: this.c.seat, top: null, clip: null };
     this.seatWorld();
     this.h.body?.(this.seatObj);
-    this.h.note?.(`${this.c.title}: he got in (front left seat, ${MODES[this.mode]?.toLowerCase() || 'drive'} mode)`);
+    this.h.note?.(`${this.c.title}: he got in (${this.ownerSeat ? `seat ${this.ownerSeat + 1}` : 'the driver\'s seat'}, ${MODES[this.mode]?.toLowerCase() || 'drive'} mode)`);
     this.h.inOut?.(true);
     return true;
   }
@@ -393,7 +400,7 @@ export class Vehicle {
   leave(where = 'side') {
     const rig = this.h.rig?.();
     if (!this.driving) return false;
-    this.driving = false; this.seatObj = null;
+    this.driving = false; this.seatObj = null; this.pilot = 'owner'; this.ownerSeat = 0; this.auto = null;
     this.h.body?.(null);
     if (rig && this.g) {
       if (where === 'side') {
@@ -426,6 +433,7 @@ export class Vehicle {
   // climbs and dives in the air and dives and comes up in the water. True while he drives.
   stick(hand, x, y) {
     if (!this.driving) return false;
+    if (this.pilot !== 'owner') return true;   // a passenger: the sticks are not his to drive with (nor to walk off)
     if (this.hold) {
       // Held: nothing reaches it but the left stick pushed all the way, kept there 0.4 s.
       if (hand === 'left') { this.holdPush = Math.hypot(x, y) > 0.9 ? this.holdPush + (this.dtLast || 0.016) : 0; if (this.holdPush > 0.4) this.setHold(false); }
@@ -436,7 +444,21 @@ export class Vehicle {
     return true;
   }
 
-  seatLocal() { const [x, z, y] = this.c.seats[0]; return new THREE.Vector3(x, y ?? this.c.deck ?? 0, z); }
+  // The seat nearest a point (world), skipping those in `taken`: where E at its side puts him (the driver's door,
+  // the passenger's, the gun's).
+  nearestSeat(at, taken = []) {
+    let best = null, bd = Infinity;
+    for (let i = 0; i < this.c.seats.length; i++) {
+      if (taken.includes(i)) continue;
+      const s = this.seatAt(i), d = Math.hypot(s.pos.x - at.x, s.pos.z - at.z);
+      if (d < bd) { bd = d; best = i; }
+    }
+    return best;
+  }
+  role(i) { return this.c.roles?.[i] || (i === 0 ? 'driver' : 'passenger'); }
+  // Moved to another seat while in it (the agent takes the wheel; he takes it back): his rig goes there.
+  setSeat(i) { this.ownerSeat = Math.max(0, Math.min(i, this.c.seats.length - 1)); if (this.driving) { this.place(); this.seatWorld(); } }
+  seatLocal() { const [x, z, y] = this.c.seats[this.ownerSeat] || this.c.seats[0]; return new THREE.Vector3(x, y ?? this.c.deck ?? 0, z); }
   // His rig on its seat: where the cushion is now (with its bumps and lean), turned to its heading only.
   place() {
     const rig = this.h.rig(), a = this.anchor, g = this.g;
@@ -500,9 +522,11 @@ export class Vehicle {
       const inRig = this.inRig(rig, cam);
       if (Math.hypot(inRig.x - this.anchor.x, inRig.z - this.anchor.z) > 0.9) { this.leave('walked'); }
     }
-    const input = this.driving && !this.hold ? { ...this.in, hand: !!this.hand } : { go: 0, steer: 0, rise: 0, hand: false };
+    const his = this.driving && this.pilot === 'owner' && !this.hold;
+    const auto = this.pilot === 'agent' && this.auto && !this.hold ? this.auto(dt) : null;
+    const input = his ? { ...this.in, hand: !!this.hand } : auto ? { go: auto.go || 0, steer: auto.steer || 0, rise: auto.rise || 0, hand: false } : { go: 0, steer: 0, rise: 0, hand: false };
     // Head steering, when he has turned it on: his look off its front turns it, his look up or down climbs or dives.
-    if (this.driving && !this.hold && this.headSteer && cam) {
+    if (his && this.headSteer && cam) {
       const e = cam.matrixWorld.elements, look = new THREE.Vector3(-e[8], -e[9], -e[10]), f = this.seatAt(0).fwd;
       const off = Math.atan2(f.x * look.z - f.z * look.x, f.x * look.x + f.z * look.z);
       if (Math.abs(off) > 0.25 && !input.steer) input.steer = THREE.MathUtils.clamp((Math.abs(off) - 0.25) * Math.sign(off) * 1.6, -1, 1);
@@ -512,7 +536,8 @@ export class Vehicle {
     // On its wheels it does not drive into water deeper than its wheels, nor over a drop (a cliff's edge, a ledge over
     // 1.2 m): seen ahead by its stopping distance, its motor lets go and it brakes to stop short (the owner's ride is in
     // VR: a fall off a cliff is not a thing to give him by accident). Water mode floats it; fly mode takes it over.
-    if (this.mode === 'drive' && input.go && !this.sim.landing && !this.h.free?.()) {
+    // (The agent at the wheel always: free on the screen is his to drive off an edge, not its.)
+    if (this.mode === 'drive' && input.go && !this.sim.landing && (auto || !this.h.free?.())) {
       const sp = this.g.parent, sgn = Math.sign(input.go), v = this.speed * sgn;
       const dir = new THREE.Vector3(-Math.sin(this.yawNow), 0, -Math.cos(this.yawNow)).multiplyScalar(sgn);
       const mid = sp.localToWorld(this.g.position.clone()), here = this.h.ground?.(mid.clone().setY(mid.y + 0.8), mid.y + 0.3) ?? null;
@@ -626,7 +651,7 @@ export class Vehicle {
     const w = this.g.getWorldPosition(new THREE.Vector3()), P = this.parts, st = this.sim.state();
     const gy = this.h.ground?.(w.clone().setY(w.y + 0.5), w.y), wy = this.h.water?.(w, w.y + 2);
     return { shown: true, driving: this.driving, cls: this.cls, at: w.toArray().map((v) => +v.toFixed(3)), yaw: +this.yawNow.toFixed(3), speed: +this.speed.toFixed(2),
-      mode: this.mode, seats: this.c.seats.length, wheels: +this.t.wheels.toFixed(2), pods: +this.t.pods.toFixed(2), depth: +this.sim.depth().toFixed(2),
+      mode: this.mode, pilot: this.pilot, seat: this.ownerSeat, seats: this.c.seats.length, wheels: +this.t.wheels.toFixed(2), pods: +this.t.pods.toFixed(2), depth: +this.sim.depth().toFixed(2),
       above_ground: gy == null ? null : +(w.y - gy).toFixed(2), water_top: wy == null ? null : +wy.toFixed(2),
       lights: P.headL ? { head: P.headL.visible, fly: P.flyL.visible, pods: P.podLight.visible } : null, store: this.storeName || null, tilt: [+THREE.MathUtils.degToRad(st.pitch).toFixed(3), +THREE.MathUtils.degToRad(st.roll).toFixed(3)],
       springs: st.wheels.map((x) => x.c), space: !!this.g.parent, hold: this.hold, head_steer: this.headSteer, motion: +this.motion.toFixed(2),

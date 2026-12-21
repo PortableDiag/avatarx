@@ -1,0 +1,143 @@
+// The agent at the wheel (the owner, 2026-12-20: "if I ask the agent to drive or shoot, can it drive around and not
+// crash ... I might want to be a passenger and film"). It drives the vehicle through the same controls he does (go,
+// steer, rise into the same physics: its tyres, engine, brakes), so it can do no more than he could:
+//  - its way: nav.js's search, asked of the room's vehicle step test (set.js driveStepper: its width clear, no slope
+//    past what it climbs, no ledge, no deep water), a metre a square; straight where the way is clear;
+//  - on it: a point ahead on the way (further the faster), steered to; its speed held under what the bend, the
+//    distance left and anything in its path ahead allow (each a real deceleration: no stop it could not make);
+//  - stuck (pushing and not moving): it backs off, turned the other way, and finds a way again;
+//  - in the air (the saucer's fly mode) it holds a height over the ground and goes straight, over what is in the way;
+//    on the water, straight.
+// All of it in the room's own frame: the vehicle's place and heading are given in it (h.at).
+//
+// h: { at() -> { p: Vector3, fwd: Vector3 (unit, flat) } | null, speed() (m/s, + forward), mode() ('drive'|'fly'|'water'),
+//      step: the vehicle step test, ground(p) -> y | null, ahead(p, dir, far) -> distance to a wall | null,
+//      size: [w, h, l], note(text) }
+import * as THREE from 'three';
+import { Planner } from './nav.js';
+
+const LAT_G = 3.2;     // the sideways pull it allows itself in a bend (m/s^2): well inside its tyres' grip
+const BRAKE = 3.5;     // the deceleration it plans its stops on (m/s^2): a firm stop, not a lock-up
+const FLY_UP = 5;      // in the air: its height over the ground (m)
+
+export class Autopilot {
+  constructor(h) {
+    this.h = h;
+    this.goal = null;      // { p: Vector3 (room), roam: bool, say: text }
+    this.path = null;      // [Vector3...] the way, ending at the goal
+    this.plan = null;      // the search running
+    this.state = 'idle';   // idle | planning | driving | backing | arrived | blocked
+    this.stuckT = 0; this.backT = 0; this.tries = 0; this.i = 0; this.why = '';
+    this.count = { plans: 0, arrived: 0, backed: 0, blocked: 0, braked: 0 };
+  }
+
+  get on() { return !!this.goal; }
+
+  // Drive to a point (room frame), or about the room (roam: one place after another).
+  goTo(p, say = '') { this.goal = { p: p.clone(), roam: false, say }; this.replan(); }
+  roam() { this.goal = { p: null, roam: true, say: 'about the room' }; this.pickRoam(); }
+  stop(why = 'stopped') { this.goal = null; this.path = null; this.plan = null; this.state = 'idle'; this.why = why; }
+
+  pickRoam() {
+    const at = this.h.at();
+    if (!at) return;
+    // A place 15-40 m off with ground under it, not straight behind (it would turn on the spot); the way to it is
+    // found next; a place it cannot reach is given up for another (pickRoam again).
+    for (let k = 0; k < 12; k++) {
+      const a = Math.atan2(at.fwd.x, at.fwd.z) + (Math.random() - 0.5) * Math.PI * 1.3, d = 15 + Math.random() * 25;
+      const p = at.p.clone().add(new THREE.Vector3(Math.sin(a) * d, 0, Math.cos(a) * d));
+      const y = this.h.ground(p);
+      if (y == null) continue;
+      p.y = y; this.goal.p = p; this.replan(); return;
+    }
+    this.state = 'blocked'; this.why = 'no ground about it to drive to';
+  }
+
+  replan() {
+    const at = this.h.at();
+    if (!at || !this.goal?.p) return;
+    this.path = null; this.i = 0; this.count.plans++;
+    if (this.h.mode() !== 'drive') { this.path = [this.goal.p.clone()]; this.state = 'driving'; return; }
+    this.plan = new Planner({ step: this.h.step, from: { x: at.p.x, y: at.p.y, z: at.p.z }, to: { x: this.goal.p.x, y: this.goal.p.y, z: this.goal.p.z }, cell: 1, maxNodes: 2500, greed: 1.6, partial: true });
+    this.state = 'planning';
+  }
+
+  // This frame's controls: { go, steer, rise } (each -1..1), the same as his sticks give.
+  update(dt) {
+    const out = { go: 0, steer: 0, rise: 0 };
+    if (!this.goal) return out;
+    const at = this.h.at();
+    if (!at) return out;
+    const v = this.h.speed(), mode = this.h.mode();
+    if (this.state === 'planning') {
+      const r = this.plan.run(4);
+      if (r === 'busy') return this.hold(out, v);
+      this.plan = null;
+      if (r == null) {
+        this.count.blocked++;
+        if (this.goal.roam && this.tries++ < 6) { this.pickRoam(); return this.hold(out, v); }
+        this.state = 'blocked'; this.why = 'no way there it can drive'; this.h.note?.(`autopilot: ${this.why}`);
+        this.goal = null; return this.hold(out, v);
+      }
+      this.tries = 0;
+      this.path = [...r.map((q) => new THREE.Vector3(q.x, q.y, q.z)), this.goal.p.clone()];
+      this.state = 'driving'; this.stuckT = 0;
+    }
+    if (this.state === 'backing') {
+      this.backT -= dt;
+      out.go = -0.6; out.steer = -this.backSteer;
+      if (this.backT <= 0) this.replan();
+      return out;
+    }
+    if (this.state !== 'driving' || !this.path?.length) return this.hold(out, v);
+    // The point to steer for: along the way, further on the faster it goes.
+    const look = THREE.MathUtils.clamp(3 + Math.abs(v) * 0.7, 3.5, 12);
+    while (this.i < this.path.length - 1 && flat(this.path[this.i], at.p) < look) this.i++;
+    const tgt = this.path[this.i], d = tgt.clone().sub(at.p).setY(0), dist = d.length();
+    const left = flat(this.path[this.path.length - 1], at.p) + 0;
+    if (left < 2.2) {
+      if (Math.abs(v) < 0.5) {
+        this.count.arrived++;
+        if (this.goal.roam) { this.pickRoam(); return this.hold(out, v); }
+        this.h.note?.(`autopilot: there${this.goal.say ? ` (${this.goal.say})` : ''}`);
+        this.state = 'arrived'; this.goal = null;
+      }
+      return this.hold(out, v);
+    }
+    const right = new THREE.Vector3(-at.fwd.z, 0, at.fwd.x);
+    const ang = Math.atan2(d.dot(right), d.dot(at.fwd));
+    // Behind it and near: back round (a three-point turn's first leg) rather than a circle into what is beside it.
+    if (Math.abs(ang) > 2.0 && dist < 10) { this.state = 'backing'; this.backT = 1.6; this.backSteer = Math.sign(ang); this.count.backed++; return out; }
+    out.steer = THREE.MathUtils.clamp(ang / 0.55, -1, 1);
+    // Its speed: the most the bend (pure pursuit's curvature, 2 sin a / L), the way left and the way clear allow.
+    const k = (2 * Math.abs(Math.sin(ang))) / Math.max(1, dist);
+    let vt = this.goal.roam ? 7 : 9;
+    if (k > 1e-3) vt = Math.min(vt, Math.sqrt(LAT_G / k));
+    vt = Math.min(vt, Math.sqrt(2 * BRAKE * Math.max(0, left - 1.5)));
+    if (mode === 'drive') {
+      const clear = this.h.ahead(at.p, at.fwd, Math.max(6, (v * v) / (2 * BRAKE) + 4)); this.clear = clear;
+      if (clear != null) { vt = Math.min(vt, Math.sqrt(2 * BRAKE * Math.max(0, clear - 2.5))); if (clear < 3 && Math.abs(v) < 0.5) { this.count.braked++; this.stuck(dt, ang, true); return this.hold(out, v); } }
+    }
+    out.go = THREE.MathUtils.clamp((vt - v) * 0.5 + (vt > 0.5 ? 0.25 : 0), -1, 1);
+    if (vt < 0.3 && v < 0.4) out.go = 0;
+    if (mode === 'fly') {
+      const gy = this.h.ground(at.p.clone().setY(at.p.y + 1)) ?? at.p.y - FLY_UP;
+      out.rise = THREE.MathUtils.clamp((gy + FLY_UP - at.p.y) * 0.6, -1, 1);
+    }
+    this.stuck(dt, ang, out.go > 0.3 && Math.abs(v) < 0.25);
+    return out;
+  }
+
+  hold(out, v) { out.go = Math.abs(v) > 0.3 ? -Math.sign(v) : 0; return out; }
+
+  stuck(dt, ang, pushing) {
+    this.stuckT = pushing ? this.stuckT + dt : 0;
+    if (this.stuckT > 2) { this.stuckT = 0; this.state = 'backing'; this.backT = 1.6; this.backSteer = Math.sign(ang) || 1; this.count.backed++; }
+  }
+
+  snapshot() {
+    return { state: this.state, goal: this.goal?.p ? this.goal.p.toArray().map((x) => +x.toFixed(1)) : null, roam: !!this.goal?.roam, way: this.path?.length || 0, at: this.i, route: (this.path || []).map((q) => [+q.x.toFixed(1), +q.z.toFixed(1)]), clear: this.clear == null ? null : +this.clear.toFixed(2), aheadOf: this.h.aheadName?.() || '', why: this.why, ...this.count };
+  }
+}
+
+const flat = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);

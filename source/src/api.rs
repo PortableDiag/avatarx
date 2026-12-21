@@ -754,6 +754,7 @@ fn handle(app: &App, req: tiny_http::Request) {
             }
         }
         ("POST", "/agent/v1/point") => agent_point(app, req),
+        ("POST", "/agent/v1/vehicle") => agent_vehicle(app, req),
         // Rooms been in (#4784 335/338): time and visits per room, and the owner's favourites.
         ("GET", "/agent/v1/rooms") => send(req, 200, rooms_report(app)),
         ("POST", "/agent/v1/rooms/favourite") => rooms_favourite(app, req),
@@ -2476,6 +2477,36 @@ fn agent_point(app: &App, mut req: tiny_http::Request) {
         }
     }
     send(req, 200, json!({ "ok": false, "at": at, "error": "the page did not answer in 8 s" }))
+}
+
+/// The agent in the vehicle with him (the crew): status, drive (to: a thing in the room by name, "here" for where he
+/// looks, or nothing to drive about), stop, wheel (gives it back to him), gun, gun_off. The open page does it and
+/// answers what came of it.
+fn agent_vehicle(app: &App, mut req: tiny_http::Request) {
+    let v = read_json(&mut req).unwrap_or_default();
+    let action = v["action"].as_str().unwrap_or("status").trim().to_lowercase();
+    if !["status", "drive", "stop", "wheel", "gun", "gun_off"].contains(&action.as_str()) {
+        return err(req, 400, "action: status, drive, stop, wheel, gun or gun_off");
+    }
+    let to = v["to"].as_str().unwrap_or("").trim().chars().take(120).collect::<String>();
+    if app.subs.lock().unwrap().is_empty() {
+        return send(req, 200, json!({ "ok": false, "error": "no page is open" }));
+    }
+    let ask = crate::config::random_hex(6).unwrap_or_default();
+    log("vehicle", &format!("{action} {to}"));
+    broadcast(app, json!({ "type": "agent_vehicle", "action": action, "to": to, "ask": ask }));
+    for _ in 0..80 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Some(a) = point_answers().lock().unwrap().remove(&ask) {
+            let mut out = a.clone();
+            if let Some(o) = out.as_object_mut() {
+                o.remove("ask");
+                o.entry("ok").or_insert(json!(a.get("error").is_none()));
+            }
+            return send(req, 200, out);
+        }
+    }
+    send(req, 200, json!({ "ok": false, "error": "the page did not answer in 8 s" }))
 }
 
 fn spot_add(app: &App, mut req: tiny_http::Request) {

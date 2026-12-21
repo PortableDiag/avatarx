@@ -779,6 +779,59 @@ export class StageSet {
     };
   }
 
+  /** "May a vehicle go from here to there", in the room's own frame, for its driver's way (autopilot.js): (at {x, y, z},
+   *  dx, dz) -> the height of the ground after, or null. A vehicle is not a walker: no step up over a kerb's height,
+   *  no slope steeper than it climbs, its whole width clear from just over its belly to its roof, ground under both
+   *  its sides (not half over a ledge), no deep water (water: (world point, y) -> the water's top or null; isWater(mesh):
+   *  a water surface, never driven on).
+   *  o: { half (m, half its width, with a margin), clear (its belly over the ground), top (its roof), slope (the rise
+   *  it takes a metre: tan of its steepest grade), water }. */
+  driveStepper(o = {}) {
+    const half = o.half ?? 1, clear = o.clear ?? 0.35, top = o.top ?? 1.6, slope = o.slope ?? 0.47, w = this.world;
+    const A = new THREE.Vector3(), DOWN = new THREE.Vector3(0, -1, 0);
+    const groundW = (p) => {
+      // The first surface under a point (world): its height, if it faces up enough to drive on.
+      // Water (o.isWater(mesh)) is no ground to a wheel.
+      const h = this.cast(p.clone().setY(p.y + 2.5), DOWN, 8);
+      return h && h.normal.y > 0.6 && !o.isWater?.(h.object) ? h.point.y : null;
+    };
+    return (at, dx, dz) => {
+      if (!this.group) return null;
+      const from = w.localToWorld(A.set(at.x, at.y, at.z)).clone(), to = w.localToWorld(A.set(at.x + dx, at.y, at.z + dz)).clone();
+      const step = to.clone().sub(from).setY(0), len = step.length();
+      if (len < 1e-6) return at.y;
+      const dir = step.clone().divideScalar(len), side = new THREE.Vector3(-dir.z, 0, dir.x);
+      const g = groundW(to);
+      if (g == null) return null;
+      const rise = g - from.y;
+      if (Math.abs(rise) > len * slope + 0.12) return null;
+      // The ground along the way every 25 cm: a slope it climbs, not a wall's height in one stride (a 1.4 m diagonal
+      // step took a 0.7 m block's side for a slope, and over it the way went).
+      let prev = from.y;
+      for (let d = 0.25; d < len + 1e-6; d += 0.25) {
+        const gy = groundW(from.clone().addScaledVector(dir, Math.min(d, len)));
+        if (gy == null || Math.abs(gy - prev) > 0.25 * slope + 0.15) return null;
+        prev = gy;
+      }
+      // Ground under its whole width, at the step's middle and its end, near the ground under its middle: nothing
+      // over a kerb's height under any part of it (a rock beside the way it fits between: the side rays start inside
+      // it there and never see it), no drop under a side (a ledge tips it).
+      const mid = from.clone().add(to).multiplyScalar(0.5);
+      for (const c of [mid, to]) for (const k of [-1, -0.5, 0.5, 1]) {
+        const gs = groundW(c.clone().addScaledVector(side, k * half));
+        if (gs == null || gs - g > 0.35 + Math.abs(k) * half * 0.25 || g - gs > 0.6 + Math.abs(k) * half * 0.25) return null;
+      }
+      // Its whole width clear along the step, from over its belly to near its roof.
+      for (const lat of [-half, 0, half]) for (const y of [clear, (clear + top) / 2, top * 0.9]) {
+        const o2 = from.clone().addScaledVector(side, lat).setY(from.y + y);
+        const h = this.cast(o2, dir, len + 0.4);
+        if (h && h.normal.y < 0.6) return null;
+      }
+      if (o.water) { const t = o.water(to, g + 3); if (t != null && t - g > 0.5) return null; }
+      return w.worldToLocal(to.setY(g)).y;
+    };
+  }
+
   /** Room at its sides: how far to move something off a wall it walks along, so half its body is not in the wall
    *  (the step test looks ahead only; an enemy slid along a wall with its middle 2 cm from it, #4784 767). `dir` is
    *  the way it goes; the answer is a move across that, in the world, zero when both sides are clear or both shut. */

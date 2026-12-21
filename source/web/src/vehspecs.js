@@ -56,7 +56,9 @@ export function storeSpec(v, at) {
     steering: { max_deg: st.max_deg ?? 32, ackermann: st.ackermann ?? 1 },
     engine: electric ? { kind: 'electric', torque_nm: en.torque_nm || Math.max(...(en.torque_curve || [[0, 300]]).map((x) => x[1])), power_kw: en.power_kw } :
       { kind: en.kind || 'gasoline', torque_curve: en.torque_curve, idle_rpm: en.idle_rpm, redline_rpm: en.redline_rpm, power_kw: en.power_kw },
-    gearbox: { ratios: gb.ratios || [3, 1.8, 1.2, 1], final_drive: gb.final_drive || 4, reverse: gb.reverse || 3.5, shift_s: gb.shift_s ?? 0.4, low: gb.transfer_low || null },
+    gearbox: { ratios: gb.ratios || [3, 1.8, 1.2, 1], final_drive: gb.final_drive || 4, reverse: gb.reverse || 3.5, shift_s: gb.shift_s ?? 0.4, low: gb.transfer_low || null,
+      // An automatic's torque converter (its stall ratio: the store's, else a heavy-duty one's 2.0).
+      converter: gb.automatic ? gb.converter_stall_ratio ?? gb.stall_ratio ?? 2.0 : null },
     brakes: { torque_nm: br.torque_nm, front_bias: br.front_bias },
     max_speed_mps: mv.max_speed_mps || null,
     modes: ['drive'], rest_m: rest,

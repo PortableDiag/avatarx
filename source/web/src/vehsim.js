@@ -62,7 +62,7 @@ export function normalize(s) {
   return {
     mass, inertia: new THREE.Vector3(...inertia), com: new THREE.Vector3(...(s.center_of_mass || [0, h * 0.35, 0])), size: [w, h, l], fwd,
     cdA: (s.drag_cd ?? 0.5) * (s.frontal_area_m2 ?? w * h * 0.8),
-    hull: (s.hull_points || boxPoints(w, h, l, s.ground_clearance_m ?? 0.25)).map((p) => new THREE.Vector3(...p)),
+    hull: (s.hull_points || shapeUnder(boxPoints(w, h, l, s.ground_clearance_m ?? 0.25), wheels, s.ground_clearance_m ?? 0.25, h, s.approach_deg ?? 38, s.departure_deg ?? 34, fwd)).map((p) => new THREE.Vector3(...p)),
     wheels,
     susp: { travel, k, bump: sp.damper_bump_ns_m ?? crit * 0.25, rebound: sp.damper_rebound_ns_m ?? crit * 0.45, arb: sp.anti_roll_n_m ?? k * 0.5, stop: k * 12 },
     // Static grip along and across (mu_s) and the sliding grip once it breaks loose (mu_k: rubber on a dry road slides
@@ -85,6 +85,23 @@ export function normalize(s) {
 // 0.6 m apart under its belly and round its top. Corners and the middles of its edges only (16 points, 1.6 m apart on
 // a jeep's side, none under the middle of its belly) let a rock in between them (the owner, 2026-12-20: "not clip me
 // or the model or vehicles into rocks").
+// Its underside past its axles: not flat at the belly's clearance to its bumpers (its nose would dig into any slope
+// steeper than clearance over overhang, a few degrees), but rising from where the end tyres meet the ground at its
+// approach angle in front and its departure angle behind (a real truck's 35-45 degrees), never over its middle height.
+// (The owner, 2026-12-20: "all the vehicles should at least be powerful enough to get to the top of the hill".)
+function shapeUnder(pts, wheels, clear, h, approach, departure, fwd) {
+  if (!wheels.length) return pts;
+  const zs = wheels.map((x) => x.at.z), lo = Math.min(...zs), hi = Math.max(...zs), mid = (clear + h) / 2;
+  const ground = Math.min(...wheels.map((x) => x.at.y - x.r));
+  const ta = Math.tan(THREE.MathUtils.degToRad(approach)), td = Math.tan(THREE.MathUtils.degToRad(departure));
+  return pts.map(([x, y, z]) => {
+    if (y > clear + 1e-6) return [x, y, z];
+    const past = z > hi ? z - hi : z < lo ? lo - z : 0;
+    if (!past) return [x, y, z];
+    const front = (z > hi) === (fwd > 0), rise = ground + past * (front ? ta : td);
+    return [x, Math.min(mid, Math.max(y, rise)), z];
+  });
+}
 function boxPoints(w, h, l, clear) {
   const span = (len, gap) => { const n = Math.max(2, Math.ceil(len / gap)); return Array.from({ length: n + 1 }, (_, i) => -len / 2 + (len * i) / n); };
   const ring = (y, gap) => { const out = []; for (const x of span(w, gap)) out.push([x, y, -l / 2], [x, y, l / 2]); for (const z of span(l, gap).slice(1, -1)) out.push([-w / 2, y, z], [w / 2, y, z]); return out; };
@@ -296,10 +313,23 @@ export class VehSim {
     if (this.shiftT > 0) { this.shiftT -= H; return 0; }
     // Automatic: up near the redline, down when the next one down stays well under it.
     if (this.gear > 0 && !g.manual) {
-      if (rpm > red * 0.92 && this.gear < ratios.length) { this.gear++; this.shiftT = g.shift_s ?? 0.3; return 0; }
+      if (rpm > red * 0.92 && this.gear < ratios.length && !(climb > 0 && (curveAt(e.torque_curve, rpm * ratios[this.gear] / ratio) * ratios[this.gear] * fin * 0.9) / r < climb * 1.05)) { this.gear++; this.shiftT = g.shift_s ?? 0.3; return 0; }
       if (this.gear > 1 && wheelRpm * ratios[this.gear - 2] * fin < red * (this.throttle > 0.6 ? 0.78 : 0.6) && rpm < red * 0.45) { this.gear--; this.shiftT = (g.shift_s ?? 0.3) * 0.7; return 0; }
+      // Down one on a hill this gear cannot hold (its pull at these revs under the grade's), while the one under
+      // still has revs to spare: as a driver does on the way up, before it bogs down, not after it has stopped.
+      if (this.gear > 1 && this.throttle > 0.6 && climb > 0 && wheelRpm * ratios[this.gear - 2] * fin < red * 0.9) {
+        const pullNow = (curveAt(e.torque_curve, Math.max(rpm, idle)) * ratio * fin * 0.9) / r;
+        if (pullNow < climb * 1.05) { this.gear--; this.shiftT = (g.shift_s ?? 0.3) * 0.7; return 0; }
+      }
     }
     let tq = curveAt(e.torque_curve, this.rpm) * this.throttle;
+    // An automatic pulls away through its torque converter, not a clutch: the engine at its stall speed and the
+    // converter multiplying its torque (its stall ratio at a standstill, falling to 1 as the wheels catch up with the
+    // engine: coupled at 85%). What gives a heavy truck its 60% grade from a stop (the M-ATV, the Stryker: 31 degrees).
+    if (g.converter && this.gear > 0 && this.throttle > 0.02) {
+      const sr = Math.min(1, rpm / Math.max(1, this.rpm));
+      tq *= 1 + (g.converter - 1) * Math.max(0, 1 - sr / 0.85);
+    }
     // The flywheel (about 0.25 kg m2 for an engine this size, by its peak torque) giving up its launch revs over the
     // clutch's bite: the drop to the wheels' rpm in that time, as torque.
     if (this.kick > 0) {
@@ -335,6 +365,9 @@ export class VehSim {
     for (const i of driven) wheelSpeed += this.wheels[i].vlong || 0;
     wheelSpeed = driven.length ? wheelSpeed / driven.length : this.speed;
     const driveF = this.mode === 'drive' ? this.drive(wheelSpeed) : 0;
+    for (const w of this.wheels) w.lastLoad = w.load;
+    const pitchUp = new THREE.Vector3(0, 0, s.fwd).applyQuaternion(this.q).y * Math.sign(driveF || 1);
+    this.climbing = pitchUp > Math.sin(THREE.MathUtils.degToRad(10)) && Math.abs(this.speed) < 5 && Math.abs(driveF) > 1;
     // Each wheel: its strut's length to the ground, the load, then the tyre.
     const loads = [];
     const track = Math.abs(s.wheels[0].at.x * 2) || 1.6;
@@ -413,7 +446,15 @@ export class VehSim {
       let fy = lerp(clamp(needLat, -max, max), Math.sign(mf) * Math.min(Math.abs(mf), Math.abs(needLat)), blend);
       // Along: the drive (its share), the brakes (by torque, front biased), rolling resistance; never more than
       // stops the wheel's ground speed this step (a brake holds, it does not push back).
-      let fx = W.driven && driven.length ? driveF / driven.length : 0;
+      // Its share of the drive, climbing: by the load on it (a driver locks its differentials for a hill: the pull goes
+      // where the grip is), not evenly (up a steep grade the light front tyres were given the same push as the loaded back ones,
+      // broke loose and slid while the back ones had grip to spare).
+      const loadSum = driven.reduce((t, j) => t + Math.max(0, this.wheels[j].load || 0), 0);
+      let fx = W.driven && driven.length ? (loadSum > 1 && this.climbing ? (driveF * Math.max(0, this.wheels[i].lastLoad ?? fz)) / Math.max(1, driven.reduce((t, j) => t + Math.max(0, this.wheels[j].lastLoad ?? this.wheels[j].load ?? 0), 0)) : driveF / driven.length) : 0;
+      // Climbing slowly (a grade steeper than 10 degrees, under 5 m/s) the drive on each tyre is held just under its
+      // grip: a driver feathering the throttle up a hill, or the traction control these trucks have; spun, a tyre slides
+      // on its sliding grip and the climb stalls. On the flat it still peels out floored from a stop.
+      if (W.driven && this.climbing && Math.abs(fx) > 0.98 * s.tyre.muL * fz) fx = Math.sign(fx) * 0.98 * s.tyre.muL * fz;
       const bias = W.front ? s.brakes.bias : 1 - s.brakes.bias, nAxle = s.wheels.filter((x) => x.front === W.front).length || 1;
       // Each wheel's brake up to its own grip under its load at the moment (a proportioning valve: the light end does
       // not lock while the loaded end is left with grip to spare; braking downhill the front of a jeep is light). The

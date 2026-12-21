@@ -167,7 +167,10 @@ export class Turrets {
     const pivotW = u.root.localToWorld(u.pivot.clone());
     // Walked away from it on the screen: off it.
     if (u.man?.kind === 'fps' && !u.mounted) { const o = this.h.ownerAt?.(); if (o && u.root.getWorldPosition(this.v[0]).setY(o.y).distanceTo(o) > 2.6) this.leave(u); }
-    if (u.man) {
+    // The agent on it (a vehicle's gun it mans, #crew): it finds its own targets, as an auto turret does, with the
+    // gun's own reach.
+    const agentAuto = u.man?.kind === 'agent' ? (t.control?.auto || { range_m: num(u.w.range_m, 150), reaction_s: 0.5, fire_cone_deg: 4 }) : null;
+    if (u.man && !agentAuto) {
       if (u.man.kind === 'vr') {
         const hs = [...u.man.hands].map((i) => this.h.handAt?.(i)).filter(Boolean);
         if (hs.length && u.grip0) {
@@ -182,8 +185,8 @@ export class Turrets {
       }
       fire = u.man.fire.size > 0;
       cone = 180;
-    } else if (t.control?.auto) {
-      const a = t.control.auto;
+    } else if (agentAuto || t.control?.auto) {
+      const a = agentAuto || t.control.auto;
       if (u.target && (u.target.dead || this.dist(u, u.target) > num(a.lose_range_m, num(a.range_m, 50) * 1.2) || !this.sees(u, u.target))) u.target = null;
       if (!u.target) { u.target = this.pick(u, a); u.seenT = 0; }
       if (u.target) { u.seenT += dt; want = this.anglesTo(u, this.chest(u.target)); fire = u.seenT >= num(a.reaction_s, 0.3); cone = num(a.fire_cone_deg, 3); }
@@ -195,7 +198,7 @@ export class Turrets {
     let wy = want.yaw;
     if (full) { while (wy - u.yaw > Math.PI) wy -= 2 * Math.PI; while (wy - u.yaw < -Math.PI) wy += 2 * Math.PI; } else wy = clampA(wy, yl);
     // Manned, the gun goes where the hands put it (a man swings it faster than its motor); auto, at its speeds.
-    const ys = u.man ? 6 : D(num(aim.yaw_speed_dps, 90)), ps = u.man ? 6 : D(num(aim.pitch_speed_dps, 60));
+    const byHand = u.man && !agentAuto, ys = byHand ? 6 : D(num(aim.yaw_speed_dps, 90)), ps = byHand ? 6 : D(num(aim.pitch_speed_dps, 60));
     u.yaw = toward(u.yaw, wy, ys * dt);
     u.elev = toward(u.elev, clampA(want.elev, pl), ps * dt);
     this.pose(u, dt);
@@ -292,8 +295,10 @@ export class Turrets {
     this.h.fx.flash(at, 0.12, col.getHex());
     // From the pivot behind the barrel: an enemy at the muzzle is still met.
     const back = Math.min(2, Math.max(0, at.clone().sub(pivotW).dot(dir)) + 0.1), from = at.clone().addScaledVector(dir, -back);
+    // A rocket (the missile turret): the store's rocket, its motor and trail, its blast (weaponfx, as a launcher's).
+    if (w.projectile?.kind === 'rocket' && this.h.rocket) { this.h.rocket(u, at, dir, key); return; }
     if (rad > 0) {
-      this.h.fx.launch(u.root, at, dir, { speed: Math.min(num(w.projectile?.speed_mps, 120), 200), life: range / 120, gravity: 0, onHit: (hit) => { this.h.fx.flash(hit.point, rad * 0.3, 0xff7a2a); this.h.npcs.blast(hit.point, rad, key, w.explosive?.falloff); } });
+      this.h.fx.launch(u.root, at, dir, { speed: Math.min(num(w.projectile?.speed_mps, 120), 200), life: range / 120, gravity: 0, onHit: (hit) => { if (this.h.boom) this.h.boom(u, hit.point, rad); else this.h.fx.flash(hit.point, rad * 0.3, 0xff7a2a); this.h.npcs.blast(hit.point, rad, key, w.explosive?.falloff); } });
       return;
     }
     const hit = this.h.fx.cast(at, dir, range, u.root);
