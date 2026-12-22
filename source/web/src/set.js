@@ -745,7 +745,11 @@ export class StageSet {
     return h.concat(this.moverHits(ray, movers)).sort((a, b) => a.distance - b.distance);
   }
 
-  walk(at, step, feet = 0, plan = false, body = null, fall = false, lift = 0) {   // plan: a question, not a step (nav.js): no sliding, and the true height there
+  walk(at, step, feet = 0, plan = false, body = null, fall = false, lift = 0) {
+    // A face's slope as the ray met it (dy: the ray's way, 1 up or -1 down): a collider is met from either side
+    // (gltf.js), and the Proving Ground's terrain faces down: read as its back, every step there was a cliff and he
+    // could not walk at all (the owner, 2026-12-22: "i cant seem to walk around in the vehicle proving ground").
+    const seenY = (q, dy) => { const y = q.face.normal.clone().transformDirection(q.object.matrixWorld).y; return y * dy > 0 ? -y : y; };   // plan: a question, not a step (nav.js): no sliding, and the true height there
     // A person's rays: the chest, the waist and just over the step (0.5 m): with the chest and waist only, a rock
     // 0.45-0.9 m high was under them and over the floor probe, and he (and the agent) walked into it.
     const half = body?.half ?? 0.2, heights = body?.heights ?? [1.35, 0.9, 0.5];
@@ -792,7 +796,7 @@ export class StageSet {
       const upRay = new THREE.Raycaster(at.clone(), new THREE.Vector3(0, 1, 0), 0, top - low);
       for (const side of [0, -half, half]) {
         upRay.ray.origin.copy(at).add(v).addScaledVector(across, side).setY(feet + lift + low);
-        const h = this.castAll(upRay, shown, movers).find((q) => !this.leafy(q) && q.face && q.face.normal.clone().transformDirection(q.object.matrixWorld).y < -0.2);
+        const h = this.castAll(upRay, shown, movers).find((q) => !this.leafy(q) && q.face && seenY(q, 1) < -0.2);
         if (h) { hit = h; this.barred = h; return false; }
       }
       // And a floor to stand on there: never out through an open side.
@@ -805,7 +809,7 @@ export class StageSet {
       const floorHit = (hits) => {
         const q = hits.find((x) => !this.leafy(x));
         if (!q) return null;
-        if (q.face && q.face.normal.clone().transformDirection(q.object.matrixWorld).y <= 0.6) { steep = q; return null; }
+        if (q.face && seenY(q, -1) <= 0.6) { steep = q; return null; }
         return q;
       };
       const down = new THREE.Raycaster(at.clone().add(v).addScaledVector(v.clone().normalize(), 0.25).setY(feet + lift + 0.45), new THREE.Vector3(0, -1, 0), 0, 1.05 + lift);
@@ -842,8 +846,7 @@ export class StageSet {
         const top = at.clone().addScaledVector(dir, half + 0.45);
         const dn = new THREE.Raycaster(top.clone().setY(feet + 2.15), new THREE.Vector3(0, -1, 0), 0, 1.9);
         const t = this.castAll(dn, shown, movers).find((q) => !this.leafy(q));
-        const tn = t?.face && t.face.normal.clone().transformDirection(t.object.matrixWorld);
-        if (t && tn && tn.y > 0.7 && t.point.y > feet + 0.3 && t.point.y < feet + 2.05) {
+        if (t?.face && seenY(t, -1) > 0.7 && t.point.y > feet + 0.3 && t.point.y < feet + 2.05) {
           const roomUp = new THREE.Raycaster(t.point.clone().setY(t.point.y + 0.05), new THREE.Vector3(0, 1, 0), 0, 1.7);
           // And a way across onto it at his height over it (from out here, where the rock's faces meet the rays): a
           // boulder taller than the probe's start had it start inside the rock, and a "top" inside it was found.

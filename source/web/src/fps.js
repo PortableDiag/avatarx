@@ -41,7 +41,8 @@ export const ACTIONS = [
   ['sprint', 'Run (hold)', 'ShiftLeft'], ['jump', 'Jump', 'Space'], ['crouch', 'Crouch (hold)', 'ControlLeft'], ['crouchToggle', 'Crouch (on / off)', 'KeyC'],
   ['use', 'Use / pick up / eat', 'KeyE'], ['drop', 'Drop', 'KeyQ'], ['throw', 'Throw', 'KeyT'], ['flashlight', 'Flashlight', 'KeyF'],
   ['reload', 'Reload', 'KeyR'], ['grenade', 'Grenade (again: next kind)', 'KeyG'], ['fireMode', 'Fire mode', 'KeyX'], ['park', 'Park in the air', 'KeyB'], ['turret', 'Turret: put down / take up', 'KeyY'],
-  ['attack', 'Attack: start / stop', 'KeyP'], ['vmode', 'Vehicle: next mode (drive, fly, water)', 'KeyM'], ['stay', 'Agent: stay by my side on / off', 'KeyJ'], ['pilot', 'Vehicle: the agent drives / you drive', 'KeyL'], ['gunner', 'Vehicle: the agent on its gun / off it', 'KeyU'], ['passenger', 'Agent into / out of the vehicle', 'KeyN'], ['watch', 'Menu', 'Tab'], ['view', 'First / third person', 'KeyV'], ['help', 'Show the keys', 'KeyH'], ['keys', 'Key settings', 'KeyK'],
+  ['attack', 'Attack: start / stop', 'KeyP'], ['vmode', 'Vehicle: next mode (drive, fly, water)', 'KeyM'], ['stay', 'Agent: stay by my side on / off', 'KeyJ'], ['pilot', 'Vehicle: the agent drives / you drive', 'KeyL'], ['recover', 'Vehicle: reset upright (stuck, flipped)', 'KeyO'],
+  ['photo', 'Photo of your view', 'F8'], ['record', 'Record your view (again: stop)', 'F9'], ['gunner', 'Vehicle: the agent on its gun / off it', 'KeyU'], ['passenger', 'Agent into / out of the vehicle', 'KeyN'], ['watch', 'Menu', 'Tab'], ['view', 'First / third person', 'KeyV'], ['help', 'Show the keys', 'KeyH'], ['keys', 'Key settings', 'KeyK'],
   ...Array.from({ length: 9 }, (_, i) => [`slot${i + 1}`, `Weapons ${i + 1}`, `Digit${i + 1}`]),
   ['slot0', '0: Tools', 'Digit0'],
 ];
@@ -267,6 +268,9 @@ wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('ke
     else if (a === 'pilot' && this.h.ride?.state?.()?.in) { const r = this.h.ride.pilot?.(); this.toast(!r?.ok ? `The agent can't drive: ${r?.why}` : r.pilot === 'agent' ? 'The agent drives: G sends it where you look, L takes the wheel back' : 'You have the wheel', 2400); }
     else if (a === 'gunner' && this.h.ride?.state?.()?.in) { const r = this.h.ride.gunner?.(); this.toast(!r?.ok ? `No: ${r?.why}` : r.gun === 'agent' ? 'The agent mans the gun' : 'The agent is off the gun', 2000); }
     else if (a === 'grenade' && this.h.ride?.state?.()?.in && this.h.ride.crew?.().pilot === 'agent') { const r = this.h.ride.there?.(); this.toast(r?.ok ? 'The agent drives there' : r?.why, 1800); }
+    else if (a === 'recover' && this.h.ride?.state?.()?.in) { const r = this.h.recover?.(); this.toast(r?.ok ? 'Reset upright' : `Can't reset: ${r?.why}`, 1500); }
+    else if (a === 'photo') { this.h.photo?.(); this.toast('Photo saved to your captures', 1500); }
+    else if (a === 'record') { const on = this.h.record?.(); this.toast(on ? 'Recording your view (again to stop, 60 s at most)' : 'Recording stopped: saved to your captures', 2000); }
     else if (a === 'stay') { const on = this.h.stay?.(); this.toast(on ? 'The agent stays by your side' : 'The agent walks freely', 1800); }
     else if (a === 'vmode' && this.h.ride?.state?.()?.in) { const m = this.h.ride.next?.(); this.toast(m ? `${m[0].toUpperCase()}${m.slice(1)} mode` : 'This vehicle has one mode', 1500); }
     else if (this.h.turret?.manned?.() && (a === 'drop' || a === 'reload' || a === 'fireMode' || a === 'throw' || a === 'grenade' || a === 'park' || a?.startsWith('slot'))) return;

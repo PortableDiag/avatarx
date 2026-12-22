@@ -1892,7 +1892,15 @@ function groundHit(head, feet, solid = false) {
 }
 // Water in a room: a mesh named for it (water, lake, sea, ocean, river, pond, lagoon), or under one so named.
 const WATER_NAME = /^(water|lake|sea|ocean|river|pond|lagoon)([_ -]|\d|$)/i;
-function watery(o) { for (let q = o; q; q = q.parent) if (WATER_NAME.test(q.name || '')) return true; return false; }
+// And a room's water colliders (collision_water_lake, _river, the fords) and the nodes its drive.water names: the
+// Proving Ground's were ground to the wheels, and trucks drove over its lake and river as on asphalt (the owner,
+// 2026-12-22: "the water ... lets you drive trucks on it like its asphalt").
+const WATER_COL = /^(collision|collider|col)[_ -]water/i;
+function watery(o) {
+  const named = new Set((stageSet.doc?.drive?.water || []).map((w) => w?.node).filter(Boolean));
+  for (let q = o; q; q = q.parent) { const n = q.name || ''; if (WATER_NAME.test(n) || WATER_COL.test(n) || named.has(n)) return true; }
+  return false;
+}
 // The top of the water at a world point, looked for from 60 m over y down (so from under it too), or null. Only water
 // that is the first thing seen from above: a sheet under the ground (the lake room keeps one 200 m down) is no water.
 const waterRay = new THREE.Raycaster();
@@ -1902,9 +1910,10 @@ let waterList = null, waterOf = null;
 function waterSheets() {
   if (waterOf !== stageSet.world) {
     waterOf = stageSet.world; waterList = [];
-    stageSet.world?.traverse((o) => { if (o.isMesh && !o.isSkinnedMesh && !o.userData?.collider && watery(o)) waterList.push(o); });
+    // Drawn water, and a water collider (unseen, but the water's true top where a room has them).
+    stageSet.world?.traverse((o) => { if (o.isMesh && !o.isSkinnedMesh && watery(o)) waterList.push(o); });
   }
-  return waterList.filter((o) => { for (let q = o; q; q = q.parent) if (!q.visible) return false; return true; });
+  return waterList.filter((o) => { if (o.userData?.collider) return true; for (let q = o; q; q = q.parent) if (!q.visible) return false; return true; });
 }
 function waterTop(at, y) {
   if (!stageSet.world) return null;
@@ -4310,9 +4319,12 @@ const ramTmp = new THREE.Vector3();
 // current position recent history"): a sample a second while he is in it, the last two minutes; top speed and
 // distance since he got in.
 const drive = { t: 0, log: [], top: 0, dist: 0, last: null, since: 0 };
+// The vehicle's speed, m/s: its body's velocity (a vector; read as a number it was always 0, the speedometer stood at
+// 0 km/h, the owner 2026-12-22: "the speedometer doesnt seem to work"), else a craft's own speed.
+function vehSpeed() { const v = vehicle.sim?.v; return v?.isVector3 ? v.length() : Math.abs(+vehicle.speed || 0); }
 function driveLog(dt) {
   if (!vehicle.driving || !vehicle.g || !stageSet.world) { drive.log.length = 0; drive.top = 0; drive.dist = 0; drive.last = null; drive.since = 0; return; }
-  const kmh = Math.abs(+vehicle.sim?.v || 0) * 3.6;
+  const kmh = vehSpeed() * 3.6;
   drive.top = Math.max(drive.top, kmh); drive.since += dt;
   drive.t += dt; if (drive.t < 1) return; drive.t = 0;
   const p = stageSet.world.worldToLocal(vehicle.g.getWorldPosition(new THREE.Vector3()));
@@ -4760,6 +4772,8 @@ function vehiclePage() {
       ...(liveGuns()[0] ? [agentOnGun() ? { label: 'Agent off gun', icon: 'exit', caption: 'the gun is free for you', fn: () => { agentGun(false); again(); } }
         : { label: 'Agent on gun', icon: 'sword', caption: 'it fires at enemies itself', fn: () => { const r = agentGun(true); if (!r.ok) watchNotice('alert', r.why); again(); } }] : [])] : []),
     ...(vehicle.driving ? [{ label: vehicle.hold ? 'Go' : 'Hold', icon: 'move', on: vehicle.hold, caption: vehicle.hold ? 'held: the sticks are free; this, or the left stick pushed all the way, takes it again' : 'it stays right here, your hands free', fn: () => { vehicle.setHold(!vehicle.hold); again(); } }] : []),
+    // Stuck, on its side or roof: set upright and let fall from just above where it is.
+    ...(vehicle.shown && !vehicle.wrecked ? [{ label: 'Reset upright', icon: 'move', caption: 'stuck, tipped or flipped: drops it back on its wheels here', fn: () => { const r = vehicle.recover(); if (!r.ok) watchNotice('alert', r.why); again(); } }] : []),
     // Its doors, hatches and the jeep's windshield, each open or shut from here.
     ...vehicle.hatches().map((x) => ({ label: hatchLabel(x), icon: 'move', on: x.open, caption: x.id === 'windshield' ? (x.open ? 'folded flat on the hood: tap to raise it' : 'up: tap to fold it flat') : x.open ? 'open: tap to shut it' : 'shut: tap to open it', fn: () => { vehicle.hatch(x.id); again(); } })),
     ...(fps ? [] : [{ label: 'Comfort ring', icon: 'gear', on: ringOn, caption: ringOn ? 'on: your view narrows while it turns and speeds up' : 'off', fn: () => { setComfortRing(!ringOn); again(); } }]),
@@ -5685,6 +5699,36 @@ function showWrist() {
 function watchMenuTo(items) { const vr = wr(); if (!items) { wristStack.length = 0; if (vr) { vr.wristMenu = null; vr.wDrawn = ''; vr.projection = null; } return; } wristStack.length = 0; wristStack.push({ title: '', build: asBuild(items) }); if (vr) vr.wPage = 0; showWrist(); }
 function setPanel(on) { if (!vr) return; vr.setPanelShown(on); if (on) vrMenu = null; if (vr.wristMenu) showWrist(); report('vr_panel', on ? 'shown' : 'hidden'); }
 // The menu stays open (the owner, 2026-12-12: a photo collapsed it; he photographs the menu to go over it).
+// His recording of his view on or off (60 s at most): true when it started.
+function ownerRecord(on = !shooter.rec) {
+  if (!on) { if (shooter.rec) { shooter.stopClip()?.then(() => watchNotice('alert', 'Video saved to your captures')); vrNote('capture', 'his recording stopped'); } return false; }
+  const ok = shooter.startClip(viewCamera, { by: 'owner' }, 60);
+  if (ok) vrNote('capture', 'his recording started'); else report('capture_failed', 'already recording');
+  return ok;
+}
+window.__ownerRecord = (on) => ownerRecord(on);
+window.__recording = () => !!shooter.rec;
+// The voice's take_capture: a photo of his view now, or his view recorded (until stop, or `seconds`), or stopped.
+function voiceCapture(kind, seconds) {
+  try {
+    if (kind === 'stop') {
+      if (!shooter.rec) return 'Nothing was recording.';
+      shooter.stopClip()?.then(() => watchNotice('alert', 'Video saved to your captures'));
+      vrNote('capture', 'video stopped by voice'); return 'Stopped recording; the video is in their captures.';
+    }
+    if (kind === 'video') {
+      const s = Math.max(2, Math.min(60, +seconds || 60));
+      if (shooter.rec) return 'Already recording; say stop to end it.';
+      if (!shooter.startClip(viewCamera, { by: 'agent', request: 'voice' }, s)) return 'Recording could not start.';
+      vrNote('capture', `video by voice, up to ${s} s`); watchNotice('alert', `Recording (${seconds ? `${s} s` : 'until you say stop'})`);
+      return seconds ? `Recording their view for ${s} seconds.` : 'Recording their view now, until they say stop (60 seconds at most).';
+    }
+    shooter.photo(viewCamera(), { by: 'agent', request: 'voice' }).then(() => watchNotice('alert', 'Photo saved to your captures')).catch((err) => report('capture_failed', err.message));
+    vrNote('capture', 'photo by voice');
+    return 'Took a photo of their view; it is in their captures.';
+  } catch (err) { report('capture_failed', err.message); return `It did not work: ${err.message}`; }
+}
+window.__voiceCapture = voiceCapture;
 function quickPhoto() { photos++; shooter.photo(viewCamera(), { by: 'owner' }).then(() => watchNotice('alert', 'Photo saved to your captures')).catch((e) => report('capture_failed', e.message)); }
 // The settings panel's own controls, driven from the menu: the same thing happens as when the page's control is used.
 const fire = (el, ...kinds) => { for (const k of kinds) el.dispatchEvent(new Event(k, { bubbles: true })); };
@@ -7372,6 +7416,14 @@ async function onVoiceEvent(e) {
     if (call?.dc?.readyState === 'open') voiceSay(call, { type: 'function_call_output', call_id: e.call_id, output: out }, { type: 'response.create', response: { instructions: 'In a few words, say what you just did.' } });
     return;
   }
+  // A photo or video of his view is the page's own too: at once, not a minute later through the agent's turn.
+  if (e.type === 'response.function_call_arguments.done' && e.name === 'take_capture') {
+    let a = {};
+    try { a = JSON.parse(e.arguments || '{}') || {}; } catch { /* a photo then */ }
+    const out = voiceCapture(a.kind, a.seconds);
+    if (call?.dc?.readyState === 'open') voiceSay(call, { type: 'function_call_output', call_id: e.call_id, output: out }, { type: 'response.create', response: { instructions: 'In a few words, say what you just did.' } });
+    return;
+  }
   if (e.type === 'response.function_call_arguments.done' && e.name === 'ask_agent') {
     lastVoice = performance.now();
     let text = '';
@@ -8234,7 +8286,12 @@ if (fpsDevice) {
     toggleWatch: (on, flat) => { if (vr) vr.wristHide = !!(on && flat); if (on) { if (vr && !flat) vr.panelForce = true; openWatchMenu(); } else { watchMenuTo(null); if (vr) vr.projection = null; } },
     health: () => ({ hp: Math.max(0, Math.round(npcs.health)), max: OWNER_HEALTH }),
     vehicleHp: () => (vehicle.driving || vehicle.wrecked ? vehicle.hpInfo() : null),
-    vehicleSpeed: () => { if (!vehicle.driving || !vehicle.sim) return null; const g = vehicle.sim.gear; return { mps: Math.abs(+vehicle.sim.v || 0), gear: g == null ? '' : g < 0 ? 'R' : g === 0 ? 'N' : String(g) }; },
+    recover: () => vehicle.recover(),
+    // His own photo and video of his view, by key (the owner, 2026-12-22: "a record or a snapshot hotkey and record what
+    // im doing and looking at"): as he sees it, first or third person, in his captures.
+    photo: () => quickPhoto(),
+    record: () => ownerRecord(),
+    vehicleSpeed: () => { if (!vehicle.driving) return null; const g = vehicle.sim?.gear; return { mps: vehSpeed(), gear: g == null ? '' : g < 0 ? 'R' : g === 0 ? 'N' : String(g) }; },
     watchState: () => (vr ? { menu: vr.wristMenu, nav: vr.wristNav, pj: vr.projection, color: vr.wristColor } : null),
     note: (k, t) => vrNote(k, t),
     leave: () => setFps(false),

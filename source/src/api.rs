@@ -3419,6 +3419,7 @@ fn voice_session_for(app: &App, req: tiny_http::Request, note: Option<String>) {
     };
     let mut body = voice_body(&app.cfg, &voice, &moves);
     add_come_tool(&mut body);
+    add_capture_tool(&mut body);
     let guns: Vec<String> = weapon_mags(&app.data).into_iter().map(|(n, _)| n.replace('-', " ")).collect();
     add_game(&mut body, &guns);
     // The owner's pick in Settings › Voice model, else the server's realtime_model.
@@ -3672,6 +3673,28 @@ pub fn add_come_tool(body: &mut Value) {
                 "where": { "type": "string", "enum": ["front", "side", "left", "right"], "description": "front: a step in front of them, facing them (come here, get over here). side: at their side (come to my side, next to me). left or right: that side of them, when they name it" },
                 "stay": { "type": "boolean", "description": "true only when they ask you to keep following or stay with them as they move; false only when they tell you to stop following; left out otherwise" } },
                 "required": ["where"] },
+        }));
+    }
+}
+
+/// A photo or a video of what the owner sees is the page's own too (the owner, 2026-12-22: "if im driving and say hey
+/// record this or take a pic, it should be able to"): through the agent's turn it came a minute late, the moment gone.
+pub fn add_capture_tool(body: &mut Value) {
+    let i = body["session"]["instructions"].as_str().unwrap_or("").to_string();
+    body["session"]["instructions"] = json!(format!(
+        "{i}When they ask for a picture or a video of what they see (take a pic, snap this, screenshot, record this, film \
+         this, start recording, stop recording), call take_capture at once (never ask_agent for that): it is taken from \
+         their view right then and kept in their captures; you can send it to them later when they ask. "
+    ));
+    if let Some(t) = body["session"]["tools"].as_array_mut() {
+        t.push(json!({
+            "type": "function",
+            "name": "take_capture",
+            "description": "Take a photo, or start or stop a video, of what your owner sees now (their view, first or third person, driving too). Returns what was done.",
+            "parameters": { "type": "object", "properties": {
+                "kind": { "type": "string", "enum": ["photo", "video", "stop"], "description": "photo: a picture now. video: start recording (until stop, or seconds). stop: end the recording." },
+                "seconds": { "type": "number", "description": "video: how long, 2 to 60, only when they said a length; left out it records until they say stop (60 s at most)" } },
+                "required": ["kind"] },
         }));
     }
 }
@@ -3942,6 +3965,13 @@ mod tests {
         assert_eq!(t["name"], "come_to_me");
         assert_eq!(t["parameters"]["required"][0], "where");
         assert!(c["session"]["instructions"].as_str().unwrap().contains("come_to_me at once (never ask_agent"));
+        // A picture or a video of his view is the page's own, at once.
+        let mut k = v.clone();
+        add_capture_tool(&mut k);
+        let t = k["session"]["tools"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(t["name"], "take_capture");
+        assert_eq!(t["parameters"]["properties"]["kind"]["enum"][2], "stop");
+        assert!(k["session"]["instructions"].as_str().unwrap().contains("take_capture at once (never ask_agent"));
         add_room_tool(&mut v, &["Night Train".into(), "Board Room".into()]);
         let t = &v["session"]["tools"][1];
         assert_eq!((t["name"].as_str(), t["parameters"]["properties"]["room"]["enum"].as_array().unwrap().len()), (Some("go_to_room"), 3));

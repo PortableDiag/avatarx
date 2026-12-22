@@ -677,6 +677,28 @@ export class Vehicle {
     }
   }
 
+  // Reset (the owner, 2026-12-22: "a reset button to drop the vehicle upright from above like games do when you get
+  // stuck/flip/crash"): where it is, its heading kept, level, still, and let fall from a little over the ground there.
+  recover() {
+    const sim = this.sim;
+    if (!this.shown || !sim || !this.g) return { ok: false, why: 'no vehicle out' };
+    if (this.wrecked) return { ok: false, why: 'it is wrecked: repair it first' };
+    const e = new THREE.Euler().setFromQuaternion(sim.q, 'YXZ');
+    const fwd = new THREE.Vector3(0, 0, 1).applyQuaternion(sim.q); fwd.y = 0;
+    const yaw = fwd.lengthSq() > 1e-4 ? Math.atan2(fwd.x, fwd.z) : e.y;
+    const box = new THREE.Box3().setFromObject(this.g), tall = Math.max(1, box.max.y - box.min.y);
+    const down = this.world().ray(sim.p.clone().setY(sim.p.y + 60), new THREE.Vector3(0, -1, 0), 400);
+    const ground = down ? down.point.y : sim.p.y;
+    sim.q.setFromEuler(new THREE.Euler(0, yaw, 0, 'YXZ'));
+    sim.p.y = ground + tall + 1.2;
+    sim.v.set(0, 0, 0); sim.av.set(0, 0, 0);
+    sim.prev.p.copy(sim.p); sim.prev.q.copy(sim.q); sim.sleeping = false; sim.asleep = 0;
+    this.recovered = (this.recovered || 0) + 1;
+    this.sync();
+    this.h.note?.(`${this.c.title}: reset upright, dropped from ${(tall + 1.2).toFixed(1)} m over the ground`);
+    return { ok: true, drop: +(tall + 1.2).toFixed(2) };
+  }
+
   // Its hatches: [{ id, kind, open }]; hatch(id, open) opens or shuts one (open omitted: the other way), its sound with it.
   hatches() { return (this.shown && this.parts?.hatches || []).map((x) => ({ id: x.id, kind: x.kind, open: x.want > 0.5 })); }
   hatch(id, open) {
