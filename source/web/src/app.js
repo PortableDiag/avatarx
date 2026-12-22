@@ -8129,7 +8129,9 @@ if (fpsDevice) {
       fpsAimAt = performance.now();
       return hit ? hit.distance / sc : 25;
     },
-    hasBody: () => !!(ownerBody.vrm || ownerBody.id || localStorage.getItem('avatarx.ownerBody')),
+    // (First person can start, third person saved, before his body's loader is made further down this file: the
+    // owner's page, 2026-12-21, "fps isnt working for me": reading it then threw and the page stopped.)
+    hasBody: () => { let b = null; try { b = ownerBody; } catch { /* not made yet */ } return !!(b?.vrm || b?.id || localStorage.getItem('avatarx.ownerBody')); },
     // The hotbar (1 to 9): his weapons as the Loadout lists them, then his tools (a lens: the rangefinder), the Camera.
     hotbar: () => fpsHotbar(),
     grenades: () => (state?.props || []).filter(isGrenadeProp).map((p) => ({ id: `prop:${p.name}`, label: propLabel(p), kind: 'prop', name: p.name })),
