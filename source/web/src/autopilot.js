@@ -34,23 +34,39 @@ export class Autopilot {
   get on() { return !!this.goal; }
 
   // Drive to a point (room frame), or about the room (roam: one place after another).
-  goTo(p, say = '') { this.goal = { p: p.clone(), roam: false, say }; this.avoid = []; this.replan(); }
+  goTo(p, say = '') { this.cands = null; this.goal = { p: p.clone(), roam: false, say }; this.avoid = []; this.replan(); }
   roam() { this.goal = { p: null, roam: true, say: 'about the room' }; this.avoid = []; this.pickRoam(); }
-  stop(why = 'stopped') { this.goal = null; this.path = null; this.plan = null; this.state = 'idle'; this.why = why; }
+  stop(why = 'stopped') { this.cands = null; this.goal = null; this.path = null; this.plan = null; this.state = 'idle'; this.why = why; }
 
   pickRoam() {
     const at = this.h.at();
     if (!at) return;
-    // A place 15-40 m off with ground under it, not straight behind (it would turn on the spot); the way to it is
-    // found next; a place it cannot reach is given up for another (pickRoam again).
-    for (let k = 0; k < 12; k++) {
-      const a = Math.atan2(at.fwd.x, at.fwd.z) + (Math.random() - 0.5) * Math.PI * 1.3, d = 15 + Math.random() * 25;
+    // Places 12-30 m off with ground under them, mostly ahead (not straight behind: it would turn on the spot). Each is
+    // tried in turn by a straight line only (a few frames each); the first clear is where it goes. Only with none clear
+    // does it search for a way (a short one). A search for each place on Rock Hill's rough ground (0.6 ms a step test,
+    // thousands of them) held the truck still 15-25 s at a time (the owner, 2026-12-21: "the agent took the wheel and
+    // then didnt really drive").
+    const cands = [];
+    for (let k = 0; k < 24 && cands.length < 10; k++) {
+      const a = Math.atan2(at.fwd.x, at.fwd.z) + (Math.random() - 0.5) * Math.PI * (k < 12 ? 0.9 : 1.5), d = 12 + Math.random() * 18;
       const p = at.p.clone().add(new THREE.Vector3(Math.sin(a) * d, 0, Math.cos(a) * d));
       const y = this.h.ground(p);
       if (y == null) continue;
-      p.y = y; this.goal.p = p; this.replan(); return;
+      p.y = y; cands.push(p);
     }
-    this.state = 'blocked'; this.why = 'no ground about it to drive to';
+    if (!cands.length) { this.state = 'blocked'; this.why = 'no ground about it to drive to'; return; }
+    this.cands = cands; this.cand = 0; this.goal.p = cands[0];
+    if (this.h.mode() !== 'drive') { this.cands = null; this.replan(); return; }
+    this.lineTry(); this.planT0 = performance.now(); this.count.plans++; this.state = 'planning';
+  }
+  // The straight line to the candidate in hand: a search of one square (none past the line).
+  lineTry() {
+    const at = this.h.at(), q = this.cands[this.cand];
+    this.plan = new Planner({ step: this.stepFn(), from: { x: at.p.x, y: at.p.y, z: at.p.z }, to: { x: q.x, y: q.y, z: q.z }, cell: 1, maxNodes: 1, greed: 1.6, partial: false });
+  }
+  stepFn() {
+    const avoid = this.avoid || [];
+    return avoid.length ? (q, dx, dz) => (avoid.some((m) => Math.hypot(q.x + dx - m.x, q.z + dz - m.z) < 2) ? null : this.h.step(q, dx, dz)) : this.h.step;
   }
 
   replan() {
@@ -59,8 +75,12 @@ export class Autopilot {
     this.path = null; this.i = 0; this.prog = null; this.count.plans++;
     if (this.h.mode() !== 'drive') { this.path = [this.goal.p.clone()]; this.state = 'driving'; return; }
     // Round the places it got stuck at (what is there the step's probes do not see): no way within 2 m of them.
-    const avoid = this.avoid || [], step = avoid.length ? (q, dx, dz) => (avoid.some((m) => Math.hypot(q.x + dx - m.x, q.z + dz - m.z) < 2) ? null : this.h.step(q, dx, dz)) : this.h.step;
-    this.plan = new Planner({ step, from: { x: at.p.x, y: at.p.y, z: at.p.z }, to: { x: this.goal.p.x, y: this.goal.p.y, z: this.goal.p.z }, cell: 1, maxNodes: 2500, greed: 1.6, partial: true });
+    const step = this.stepFn();
+    // Driving about, any way on will do: the best of 120 squares, found in a few frames. With 2500 on Rock Hill's rough
+    // ground (no straight line clear) it searched for over 12 s at 4 ms a frame (minutes at a headset's 20 fps) while
+    // the truck stood (the owner, 2026-12-21: "it needed me to actually drive it").
+    this.plan = new Planner({ step, from: { x: at.p.x, y: at.p.y, z: at.p.z }, to: { x: this.goal.p.x, y: this.goal.p.y, z: this.goal.p.z }, cell: 1, maxNodes: this.goal.roam ? 120 : 2500, greed: 1.6, partial: true });
+    this.planT0 = performance.now();
     this.state = 'planning';
   }
 
@@ -75,20 +95,31 @@ export class Autopilot {
       const r = this.plan.run(4);
       if (r === 'busy') return this.hold(out, v);
       this.plan = null;
+      // Roaming: the next candidate's line, or (none clear) a short search to the first.
+      if (this.cands) {
+        if (r == null) {
+          if (++this.cand < this.cands.length) { this.goal.p = this.cands[this.cand]; this.lineTry(); return this.hold(out, v); }
+          this.goal.p = this.cands[0]; this.cands = null; this.replan(); this.count.plans--; return this.hold(out, v);
+        }
+        this.cands = null;
+      }
       if (r == null) {
         this.count.blocked++;
         if (this.goal.roam && this.tries++ < 6) { this.pickRoam(); return this.hold(out, v); }
+        // Roaming with no way found from here (a steep hillside's every square failed its test): it goes for the place
+        // straight, to get off it, rather than stand there for good (its motor, grip and the cliff guard still rule).
+        if (this.goal.roam) { this.tries = 0; this.path = [this.goal.p.clone()]; this.i = 0; this.state = 'driving'; this.stuckT = 0; this.count.straight = (this.count.straight || 0) + 1; return this.hold(out, v); }
         this.state = 'blocked'; this.why = 'no way there it can drive'; this.h.note?.(`autopilot: ${this.why}`);
         this.goal = null; return this.hold(out, v);
       }
-      this.tries = 0;
+      this.tries = 0; this.planMs = Math.round(performance.now() - this.planT0);
       this.path = [...r.map((q) => new THREE.Vector3(q.x, q.y, q.z)), this.goal.p.clone()];
       this.state = 'driving'; this.stuckT = 0;
     }
     if (this.state === 'backing') {
       this.backT -= dt;
       out.go = -0.6; out.steer = -this.backSteer;
-      if (this.backT <= 0) this.replan();
+      if (this.backT <= 0) { if (this.goal.roam) this.pickRoam(); else this.replan(); }
       return out;
     }
     if (this.state !== 'driving' || !this.path?.length) return this.hold(out, v);
@@ -148,7 +179,7 @@ export class Autopilot {
   }
 
   snapshot() {
-    return { state: this.state, goal: this.goal?.p ? this.goal.p.toArray().map((x) => +x.toFixed(1)) : null, roam: !!this.goal?.roam, way: this.path?.length || 0, at: this.i, route: (this.path || []).map((q) => [+q.x.toFixed(1), +q.z.toFixed(1)]), clear: this.clear == null ? null : +this.clear.toFixed(2), aheadOf: this.h.aheadName?.() || '', why: this.why, ...this.count };
+    return { state: this.state, planMs: this.planMs ?? null, goal: this.goal?.p ? this.goal.p.toArray().map((x) => +x.toFixed(1)) : null, roam: !!this.goal?.roam, way: this.path?.length || 0, at: this.i, route: (this.path || []).map((q) => [+q.x.toFixed(1), +q.z.toFixed(1)]), clear: this.clear == null ? null : +this.clear.toFixed(2), aheadOf: this.h.aheadName?.() || '', why: this.why, ...this.count };
   }
 }
 

@@ -1090,7 +1090,10 @@ function flatRadar(dt, foes) {
   if (!foes || !hud) { if (flatR.el) flatR.el.hidden = true; flatR.shown = []; return; }
   if (!flatR.el || !flatR.el.isConnected) { const c = document.createElement('canvas'); c.className = 'fps-radar'; c.width = c.height = 300; hud.appendChild(c); flatR.el = c; }
   const c = flatR.el; c.hidden = false; flatR.t += dt;
-  const cam = renderer.xr.getCamera(), head = new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld), look = lookOf(cam);
+  const cam = renderer.xr.getCamera(), head = new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld);
+  // In third person the screen shows the chase view: at the wheel that looks along the vehicle, so the radar turns with
+  // it, not with his head (the owner, 2026-12-21: "moving my mouse while driving left or right makes my radar spin").
+  const look = fps?.chase() && chaseLook && performance.now() - chaseLook.at < 500 ? chaseLook.dir : lookOf(cam);
   const sc = (stageSet.world || npcHome).getWorldScale(new THREE.Vector3()).x || 1;
   const yaw = Math.atan2(look.x, look.z);
   const pts = foes.map((n) => { const p = n.holder.getWorldPosition(new THREE.Vector3()); if (n.def.flies) p.y += n.flyY || 0; return { p, kind: n.def.boss ? 'boss' : 'enemy' }; });
@@ -3023,6 +3026,7 @@ function animate() {
   // Driving, his body's hands are on the wheel (the screen's hands are wherever the view keeps them).
   ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, (fps && vehicleGrips?.()) || xrHands());
   vehicleFx(dt);
+  vehicleRam(dt);
   deathTick();
   npcTick(dt);  // the enemies, with or without the agent's body
   if (mirrors.length) stepMirrors(head || camera.position);  // a mirror sees the twin: it goes where the body is, every frame (#4784 373: it stood where the last photo was taken)
@@ -4057,6 +4061,8 @@ window.__grenades = () => grenades.snapshot();
 // his hands, the aim and everything the page reads stay at his head; the camera is put back after the draw.
 const chaseRay = new THREE.Raycaster(), fpsRay = new THREE.Raycaster();
 let chaseAt = null, chaseHead = null;
+// The way the chase view looks (third person), for the radar: up its screen is what the view shows.
+let chaseLook = null;
 function drawChase() {
   const xr = renderer.xr, auto = xr.cameraAutoUpdate;
   xr.cameraAutoUpdate = false;
@@ -4078,8 +4084,14 @@ function drawChase() {
       if (f.lengthSq() > 1e-6) f.normalize(); else f.copy(flat);
       chaseHead = chaseHead ? chaseHead.lerp(f, 0.12).normalize() : f.clone();
       const L = vehicle.c.size?.[2] || 3.5, Hh = vehicle.c.size?.[1] || 1.5;
-      want = G.clone().addScaledVector(chaseHead, -(L * 0.9 + 2.6) * sc).add(new THREE.Vector3(0, (Hh + 1.0) * sc, 0));
-      carT = G.clone().addScaledVector(chaseHead, 6 * sc).add(new THREE.Vector3(0, 0.8 * sc, 0));
+      // Riding (the agent at the wheel, or he is in a passenger's or a gunner's seat): round it the way he looks, to
+      // see and aim all about; along its heading the view was fixed whatever he did with the mouse (the owner,
+      // 2026-12-21: "my view in 3rd person was stuck so i couldnt move around to aim or see").
+      const riding3 = vehicle.pilot === 'agent' || vehicle.ownerSeat !== 0;
+      const dir = riding3 ? flat : chaseHead;
+      want = G.clone().addScaledVector(dir, -(L * 0.9 + 2.6) * sc).add(new THREE.Vector3(0, (Hh + 1.0) * sc, 0));
+      carT = riding3 ? G.clone().add(new THREE.Vector3(0, (Hh * 0.6 + 0.4) * sc, 0)).addScaledVector(look, 25 * sc)
+        : G.clone().addScaledVector(chaseHead, 6 * sc).add(new THREE.Vector3(0, 0.8 * sc, 0));
     } else chaseHead = null;
     // A wall or a ceiling behind him: the camera comes in front of it.
     const to = want.clone().sub(H), len = to.length();
@@ -4094,6 +4106,7 @@ function drawChase() {
     chaseAt = chaseAt && chaseAt.distanceTo(C) < 3 * sc ? chaseAt.lerp(C, 0.35) : C.clone();
     const T = carT || H.clone().addScaledVector(look, 25 * sc);
     const cm = new THREE.Matrix4().lookAt(chaseAt, T, new THREE.Vector3(0, 1, 0)).setPosition(chaseAt);
+    chaseLook = { dir: T.clone().sub(chaseAt).normalize(), at: performance.now() };
     for (const c of cams) { c.matrixWorld.copy(cm); c.matrixWorldInverse.copy(cm).invert(); }
     window.__chase = { cam: chaseAt.toArray().map((v) => +v.toFixed(2)), head: H.toArray().map((v) => +v.toFixed(2)) };
     renderer.render(scene, camera);
@@ -4202,8 +4215,13 @@ function vehicleShield(n, dmg) {
   if (!vehicle.driving || vehicle.wrecked) return 1;
   const A = n.def.attack || {}, ranged = A.kind === 'ranged', D = A.damage || {};
   const from = n.holder.getWorldPosition(new THREE.Vector3()), c = vehicle.g.getWorldPosition(new THREE.Vector3());
-  vehicle.hit(dmg, { dir: c.sub(from).setY(0), pen: +D.penetration?.armor || (ranged ? 0.4 : 0.15), type: D.type || (ranged ? 'ballistic' : 'blunt') });
-  return Math.max(0, Math.min(1, +vehicle.c.health?.crew_exposure || (vehicle.c.store ? 0.5 : 0.3)));
+  const dir = c.sub(from).setY(0), pen = +D.penetration?.armor || (ranged ? 0.4 : 0.15), type = D.type || (ranged ? 'ballistic' : 'blunt');
+  const face = vehicle.face(dir), k = Math.max(0, Math.min(1, vehicle.through(face, pen, type, dir)));
+  vehicle.hit(dmg, { dir, pen, type, face });
+  // He takes his seat's exposure of what gets through its armour: in an armoured hull a round it stops does not reach
+  // him (the owner, 2026-12-21: "i seem to be taking damage, despite being in an armored vehicle, before the vehicle
+  // does"; the crew's share had been taken of every hit, the armour's or not). An open jeep's sheet steel lets all through.
+  return Math.max(0, Math.min(1, +vehicle.c.health?.crew_exposure || (vehicle.c.store ? 0.5 : 0.3))) * k;
 }
 // Its damage told and shown: a notice at smoke, fire and the wreck (a fireball where it stood).
 function vehicleDamaged(ev) {
@@ -4216,6 +4234,40 @@ function vehicleDamaged(ev) {
 }
 // Each frame: smoke from a damaged one, flames from one on fire or wrecked, and a wreck's fire burns who stands in it.
 let vehFxT = 0;
+// A vehicle meets the enemies in its way (the owner, 2026-12-21: "i just drove it right into an enemy and instead of
+// having impact it just drove through them"). One inside its footprint (its box and their 0.35 m) is put out at its
+// nearest side and struck by its closing speed: a shove under 2 m/s, a kill from about 6 m/s (speed squared, as the
+// energy goes; a boss takes a quarter); the vehicle gives up the speed the body's weight takes from it.
+const ramTmp = new THREE.Vector3();
+function vehicleRam(dt) {
+  if (!vehicle.shown || !vehicle.g || !vehicle.sim || !npcs.live.length) return;
+  const g = vehicle.g; g.updateMatrixWorld(true);
+  const [w, hgt, l] = vehicle.c.size || [1.8, 1.5, 4], R = 0.35, mass = vehicle.sim.s?.mass || 1500;
+  const fwdW = new THREE.Vector3(0, 0, -1).transformDirection(g.matrixWorld);
+  for (const n of npcs.live) {
+    if (n.dead || n.def.flies) continue;
+    n.ramT = Math.max(0, (n.ramT || 0) - dt);
+    const loc = g.worldToLocal(n.holder.getWorldPosition(ramTmp));
+    if (loc.y > hgt + 0.3 || loc.y < -1) continue;
+    const ox = w / 2 + R - Math.abs(loc.x), oz = l / 2 + R - Math.abs(loc.z);
+    if (ox <= 0 || oz <= 0) continue;
+    // Out the nearest side: across its width, or off its nose or tail.
+    if (ox < oz) loc.x = Math.sign(loc.x || 1) * (w / 2 + R); else loc.z = Math.sign(loc.z || 1) * (l / 2 + R);
+    const out = g.localToWorld(loc.clone()), par = n.holder.parent;
+    if (par) n.holder.position.copy(par.worldToLocal(out.clone()));
+    const v = Math.abs(vehicle.speed || 0);
+    if (v < 2 || n.ramT > 0) continue;
+    n.ramT = 0.6;
+    const hits = Math.max(1, +n.def.health?.vehicle || +n.def.health?.default || 5);
+    const mult = hits * (v / 6) ** 2 * (n.def.boss ? 0.25 : 1);
+    const dir = fwdW.clone().multiplyScalar(Math.sign(vehicle.speed || 1)).setY(0).normalize();
+    npcs.by = vehicle.pilot === 'agent' ? 'agent' : 'owner';
+    try { npcs.damage(n, 'vehicle', mult, dir, false); } finally { npcs.by = 'owner'; }
+    const m = +n.def.mass_kg || (n.def.boss ? 600 : 90);
+    vehicle.sim.v.multiplyScalar(mass / (mass + m));
+    window.__rams = (window.__rams || 0) + 1;
+  }
+}
 function vehicleFx(dt) {
   if (!vehicle.shown || vehicle.stage === 'ok' || !vehicle.stage) return;
   vehFxT -= dt; if (vehFxT > 0) return;

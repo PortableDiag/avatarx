@@ -562,9 +562,17 @@ export class Vehicle {
         if (top != null && (bed == null || top - bed > 0.5)) { why = 'water'; break; }
         // An edge is ground that falls away steeper than a wheel can go down (over 42 degrees from here), or none: a
         // hillside is driven down (Rock Hill's top, 2026-12-20: every slope off it read as a drop and it would not go).
+        // Looked for from over a 45 degree rise ahead, and a steep face there (a rock, a bank) is in the way, not a drop:
+        // from 1.5 m over it alone, Rock Hill's slopes up from its hollows found no ground and read as an edge, its motor
+        // let go and the agent could not drive the truck off (the owner, 2026-12-21: "it needed me to actually drive it").
         if (here != null) {
-          const gy = this.h.ground?.(front.clone().setY(here + 1.5), here + 1), run = Math.hypot(pt.x - this.g.position.x, pt.z - this.g.position.z) - this.c.size[2] / 2 + 0.6;
-          if (gy == null || here - gy > Math.max(1.2, run * 0.9)) { why = 'edge'; break; }
+          const run = Math.hypot(pt.x - this.g.position.x, pt.z - this.g.position.z) - this.c.size[2] / 2 + 0.6;
+          let gy = this.h.ground?.(front.clone().setY(here + run + 1.5), here + run);
+          if (gy == null) { const c = this.h.cast?.(front.clone().setY(here + run + 40), new THREE.Vector3(0, -1, 0), 400); gy = c && !c.water ? c.point.y : null; }
+          // The agent's way is already tested for ledges a square at a time (set.js driveStepper); for it only a cliff
+          // (over 2.5 m, or nothing under) stops it: Rock Hill's lumps read as edges and cut its motor on a way it had
+          // found clear, ahead and backing, so it rocked where it stood.
+          if (gy == null || here - gy > (auto ? Math.max(2.5, run * 1.4) : Math.max(1.2, run * 0.9))) { why = 'edge'; break; }
         }
       }
       if (why) {

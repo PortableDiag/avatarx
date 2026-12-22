@@ -102,6 +102,7 @@ export class Fps {
 <div class="fps-health fps-veh" hidden><b></b><i><u></u></i></div>
 <div class="fps-stamina"><i></i></div>
 <div class="fps-ammo" hidden><b></b><span></span></div>
+<div class="fps-rate" aria-hidden="true"></div>
 <div class="fps-prompt" hidden></div>
 <div class="fps-wave" hidden><b></b><span></span><i><u></u></i></div>
 <div class="fps-bar"></div>
@@ -495,6 +496,10 @@ wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('ke
 
   // Every frame, before the page reads the hands: the head, the hands and the sticks.
   step(dt) {
+    // Frames a second, bottom right in red (the owner, 2026-12-21): counted over half a second of real time.
+    const fr = this.rate || (this.rate = { n: 0, t0: performance.now(), el: null });
+    fr.n++; const now = performance.now();
+    if (now - fr.t0 >= 500) { (fr.el ||= this.el?.querySelector('.fps-rate')) && (fr.el.textContent = `${Math.round((fr.n * 1000) / (now - fr.t0))} fps`); fr.n = 0; fr.t0 = now; }
     dt = Math.min(dt || 0.016, 0.05);
     this.flat?.draw();
     this.drawHealth();
