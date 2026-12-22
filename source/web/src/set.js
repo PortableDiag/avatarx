@@ -53,6 +53,18 @@ export function loopAt(l, t) {
 // Above or below the room's floor (BnB #3910 9018: levels under the Farmhouse, marks at -4.2, -9.4, -20.5 m).
 export function raised(m, floor) { const up = (m.position?.[1] ?? floor) - floor; return Math.abs(up) > 0.05 ? up : 0; }
 
+/** A mark's camera limits, its heights over the room's floor. A set on raised ground (the owner, 2026-12-22: the
+ *  Proving Ground, its floor at 5.65 m, gave 6.85 to 8.05 m: his own feet's height and a bit, and the page put the
+ *  camera 7 m over him looking straight down, "only a birds eye view") may give them as heights in the set's own
+ *  frame: a low end from the mark's own height to 3 m over it is read that way. */
+export function camLimits(doc, m) {
+  const c = m && doc?.camera?.[m.id];
+  if (!c?.height_m) return c || null;
+  const floor = +doc.floor_y || 0, y = m.position?.[1] ?? floor, [lo, hi] = c.height_m;
+  if (Math.abs(floor) > 0.5 && lo >= y - 0.05 && lo - y <= 3) return { ...c, height_m: [lo - floor, hi - floor], absolute: true };
+  return c;
+}
+
 /** A set's floors (#4784 508: storeys inside its buildings) as marks to stand on, apart from its own marks: each
  *  with its name (building, label) and a camera framing for indoors unless it brings its own. */
 // A path loop's course (BnB #4784 524): a closed uniform Catmull-Rom curve through its points, walked by the share of
@@ -371,7 +383,7 @@ export class StageSet {
     const old = this.group;
     if (!wanted()) { this.drop(group); dropShaders(shaders); return false; }
     if (old) this.clear();
-    Object.assign(this, { doc, group, hide, loops, shaders, shaderNotes, turnNodes, t: 0, mark, shadow, limits: doc.camera[mark.id], solid: null, world, turn, floor, raise });
+    Object.assign(this, { doc, group, hide, loops, shaders, shaderNotes, turnNodes, t: 0, mark, shadow, limits: camLimits(doc, mark), solid: null, world, turn, floor, raise });
     // The ray index, once the room is up and drawn (a big room's takes a moment: not in the frame it appears in).
     setTimeout(() => { if (this.doc === doc) try { this.index(); } catch { /* left to the first step */ } }, 400);
     this.pageLights.forEach((l, i) => { l.intensity = lights.length ? 0 : this.usual[i]; });
@@ -405,7 +417,7 @@ export class StageSet {
     this.world.position.set(-m.position[0], -(this.floor + this.raise), -m.position[2]);
     this.turn.rotation.y = -m.facing_deg * RAD;
     this.mark = m;
-    this.limits = this.doc.camera[m.id] || this.doc.camera[mainMark(this.doc).id];
+    this.limits = camLimits(this.doc, m) || camLimits(this.doc, mainMark(this.doc));
     return m;
   }
 
