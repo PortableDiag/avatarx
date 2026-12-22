@@ -3619,7 +3619,7 @@ pub fn receive_npc(dir: &std::path::Path, body: &mut dyn Read) -> Result<serde_j
     if data.len() as u64 > MAX_NPC {
         return Err(format!("the npc pack is over {} MB", MAX_NPC / 1024 / 1024));
     }
-    let files = stored_zip_max(&data, 1 + 2 * 200).map_err(|e| e.replace("set's", "npc pack's"))?;
+    let files = stored_zip_max(&data, 1 + 64 * 200).map_err(|e| e.replace("set's", "npc pack's"))?;
     // A pack of them (BnB #3910 9038: bnb-npc-pack/1, pack.json and one folder per npc): each one put in as a single
     // npc is, tagged with its pack so the watch can list the pack as one.
     if let Some((_, pj)) = files.iter().find(|(n, b)| n == "pack.json" && b.len() <= 64 * 1024) {
@@ -3648,6 +3648,7 @@ pub fn receive_npc(dir: &std::path::Path, body: &mut dyn Read) -> Result<serde_j
             v["pack"] = serde_json::json!({ "id": pid, "title": title });
             let json = serde_json::to_vec(&v).map_err(|e| e.to_string())?;
             write_npc(dir, id, glb, &json)?;
+            write_npc_sounds(dir, id, &npc_sounds(&files, &format!("{id}/sounds/")))?;
             done.push(id.clone());
         }
         return Ok(serde_json::json!({ "pack": pid, "title": title, "npcs": done }));
@@ -3664,7 +3665,49 @@ pub fn receive_npc(dir: &std::path::Path, body: &mut dyn Read) -> Result<serde_j
         return Err("the npc's model is not a glb".into());
     }
     write_npc(dir, &id, glb, text)?;
-    Ok(serde_json::json!({ "id": id, "title": v["title"] }))
+    let sounds = npc_sounds(&files, "sounds/");
+    write_npc_sounds(dir, &id, &sounds)?;
+    Ok(serde_json::json!({ "id": id, "title": v["title"], "sounds": sounds.len() }))
+}
+
+/// Its sounds (bnb-npc/1 `sounds`, BnB #2119 901): the Ogg files and the credits under its sounds/ folder, by their
+/// own names (a-z, 0-9, ., _ and -; 8 MB each, 200 of them at most).
+fn npc_sounds<'a>(files: &'a [(String, &'a [u8])], prefix: &str) -> Vec<(String, &'a [u8])> {
+    files
+        .iter()
+        .filter_map(|(n, b)| {
+            let f = n.strip_prefix(prefix)?;
+            let ok = !f.is_empty() && f.len() <= 80 && f.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) && !f.starts_with('.');
+            let kind = f.ends_with(".ogg") && b.starts_with(b"OggS") || f.ends_with(".txt");
+            (ok && kind && b.len() <= 8 * 1024 * 1024).then(|| (f.to_string(), *b))
+        })
+        .take(200)
+        .collect()
+}
+
+/// Its sounds' folder, put in whole in place of the last (none: the last one goes).
+fn write_npc_sounds(dir: &std::path::Path, id: &str, files: &[(String, &[u8])]) -> Result<(), String> {
+    let folder = dir.join("npcs");
+    let (to, tmp) = (folder.join(format!("{id}.sounds")), folder.join(format!("{id}.sounds.part")));
+    let _ = std::fs::remove_dir_all(&tmp);
+    if !files.is_empty() {
+        std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+        for (n, b) in files {
+            std::fs::write(tmp.join(n), b).map_err(|e| e.to_string())?;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&to);
+    if !files.is_empty() {
+        std::fs::rename(&tmp, &to).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// One of an NPC's sounds, by its file name.
+pub fn npc_sound(dir: &std::path::Path, id: &str, file: &str) -> Option<std::path::PathBuf> {
+    let ok = !file.is_empty() && file.len() <= 80 && file.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) && !file.starts_with('.');
+    let i = set_id(id)?;
+    ok.then(|| dir.join("npcs").join(format!("{i}.sounds")).join(file)).filter(|p| p.is_file())
 }
 
 fn write_npc(dir: &std::path::Path, id: &str, glb: &[u8], text: &[u8]) -> Result<(), String> {
@@ -3708,6 +3751,7 @@ pub fn remove_npc(dir: &std::path::Path, id: &str) -> bool {
     let had = f.join(format!("{i}.json")).is_file();
     let _ = std::fs::remove_file(f.join(format!("{i}.json")));
     let _ = std::fs::remove_file(f.join(format!("{i}.glb")));
+    let _ = std::fs::remove_dir_all(f.join(format!("{i}.sounds")));
     had
 }
 

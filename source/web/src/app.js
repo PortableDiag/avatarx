@@ -22,6 +22,7 @@ import { routeOn } from './paths.js';
 import { Planner } from './nav.js';
 import { Autopilot } from './autopilot.js';
 import { Radar } from './radar.js';
+import { NpcAudio } from './npcaudio.js';
 import { PlacedSounds } from './placesound.js';
 import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { faceShot } from './face.js';
@@ -758,6 +759,14 @@ function npcFree(from, dir, far) {
   for (let x = hit.object; x; x = x.parent) if (x.userData?.npc) return far;
   return hit.distance;
 }
+// The enemies' own sounds (npcaudio.js): heard where they are, from his head (in VR, first or third person alike).
+const npcAudio = new NpcAudio(sound, {
+  world: () => stageSet.world || npcHome,
+  ear: () => { const c = renderer.xr.isPresenting ? renderer.xr.getCamera() : camera; c.updateMatrixWorld?.(); const e = c.matrixWorld.elements; return { p: new THREE.Vector3(e[12], e[13], e[14]), fwd: new THREE.Vector3(-e[8], -e[9], -e[10]).normalize(), up: new THREE.Vector3(e[4], e[5], e[6]).normalize() }; },
+  surface: () => null,
+  report: (k, t) => report(k, t),
+});
+window.__npcAudio = () => npcAudio.snapshot();
 window.__npcs = () => npcs.view();
 window.__npcObj = () => npcs;
 // Tests: each live one's lowest drawn point against the ground (or water) under it, world metres.
@@ -807,6 +816,7 @@ function npcTick(dt) {
     else if (npcAttackKept()) npcAttack(true, true);
   }
   npcs.update(dt);
+  try { npcAudio.update(dt, npcs.live); } catch (e) { if (!npcAudio.fault) { npcAudio.fault = true; report('npc_sound', `failed: ${e.message}`); } }
   npcAgentFight(dt);
   if (npcHurt) { npcHurt.position.copy(npcHead()); npcHurt.material.opacity = Math.max(0, npcHurt.material.opacity - dt * 1.6); npcHurt.visible = npcHurt.material.opacity > 0.01; }
 }

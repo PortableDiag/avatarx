@@ -922,6 +922,19 @@ fn handle(app: &App, req: tiny_http::Request) {
                 Err(e) => err(req, 400, &e),
             }
         }
+        // An NPC's sound: /api/npcs/<id>/sounds/<file> (an Ogg, or its credits).
+        ("GET", p) if p.starts_with("/api/npcs/") && p.contains("/sounds/") => {
+            let rest = p.trim_start_matches("/api/npcs/");
+            let (n, f) = rest.split_once("/sounds/").unwrap_or(("", ""));
+            match store::npc_sound(&app.data, n, f).and_then(|p| std::fs::File::open(p).ok()) {
+                Some(file) => {
+                    let ct = if f.ends_with(".ogg") { "audio/ogg" } else { "text/plain; charset=utf-8" };
+                    let r = with_security(tiny_http::Response::from_file(file)).with_header(h("Content-Type", ct)).with_header(h("Cache-Control", "max-age=86400"));
+                    let _ = req.respond(r);
+                }
+                None => err(req, 404, "no such npc sound"),
+            }
+        }
         ("GET", p) if p.starts_with("/api/npcs/") && p.ends_with("/file") => {
             let n = p.trim_start_matches("/api/npcs/").trim_end_matches("/file");
             match store::npc_model(&app.data, n).and_then(|p| std::fs::File::open(p).ok()) {
