@@ -376,7 +376,25 @@ export class StageSet {
     setTimeout(() => { if (this.doc === doc) try { this.index(); } catch { /* left to the first step */ } }, 400);
     this.pageLights.forEach((l, i) => { l.intensity = lights.length ? 0 : this.usual[i]; });
     this.scene.add(group);
+    this.setFog(doc, world);
     return true;
+  }
+
+  /** The set's own distance fog (bnb-set `fog`: { color sRGB hex, near_m, far_m }, #2119 914): linear, in the room's
+   *  metres; its sky and anything marked bnb_nobake are not fogged. None given: no fog, as before. */
+  setFog(doc, world) {
+    if (this.ownFog && this.scene.fog === this.ownFog) this.scene.fog = null;
+    this.ownFog = null;
+    const f = doc?.fog, near = Number(f?.near_m), far = Number(f?.far_m), view = Number(doc?.view_distance_m) || Infinity;
+    if (!f || !/^#?[0-9a-f]{6}$/i.test(String(f.color || '')) || !(near >= 0) || !(far > near) || far > view + 1e-6) return;
+    const sc = world?.getWorldScale(new THREE.Vector3()).x || 1;
+    this.ownFog = new THREE.Fog(new THREE.Color(String(f.color).replace(/^#?/, '#')), near * sc, far * sc);
+    this.scene.fog = this.ownFog;
+    this.group?.traverse((o) => {
+      if (!o.isMesh) return;
+      const sky = o.userData?.bnb_nobake || /^sky(box|dome)?(_|$)/i.test(o.name || o.parent?.name || '');
+      for (const m of [].concat(o.material)) if (m && (sky || m.userData?.bnb_nobake)) m.fog = false;
+    });
   }
 
   /** Stand at another mark (a room prop's: the chair, the deck): the room moves so that mark is where the body is. */
@@ -521,6 +539,8 @@ export class StageSet {
   clear() {
     if (!this.group) return;
     this.scene.remove(this.group);
+    if (this.ownFog && this.scene.fog === this.ownFog) this.scene.fog = null;
+    this.ownFog = null;
     this.drop(this.group);
     dropShaders(this.shaders);
     Object.assign(this, { doc: null, group: null, hide: [], loops: [], shaders: [], shaderNotes: [], limits: null, shadow: null });
