@@ -59,10 +59,14 @@ export function normalize(s) {
   const share = wheels.length ? mass / wheels.length : mass;
   const k = sp.spring_n_m ?? (share * G) / (0.4 * travel);
   const crit = 2 * Math.sqrt(k * share);
+  // How far below its strut's top its tyre meets the ground at rest: the strut out by its travel less its sag, then
+  // the wheel, then the tyre's squash. The ends' slopes start there (from the strut's top they started 10 cm high on
+  // the store's jeep with 18 cm of travel, 2026-12-21, and a 0.6 m rock went in under its nose).
+  const restDrop = travel - Math.min(travel, (share * G) / k) - (share * G) / (s.tyres?.vertical_stiffness_n_m ?? k * 3.5);
   return {
     mass, inertia: new THREE.Vector3(...inertia), com: new THREE.Vector3(...(s.center_of_mass || [0, h * 0.35, 0])), size: [w, h, l], fwd,
     cdA: (s.drag_cd ?? 0.5) * (s.frontal_area_m2 ?? w * h * 0.8),
-    hull: (s.hull_points || shapeUnder(boxPoints(w, h, l, s.ground_clearance_m ?? 0.25), wheels, s.ground_clearance_m ?? 0.25, h, s.approach_deg ?? 38, s.departure_deg ?? 34, fwd)).map((p) => new THREE.Vector3(...p)),
+    hull: (s.hull_points || shapeUnder(boxPoints(w, h, l, s.ground_clearance_m ?? 0.25), wheels, s.ground_clearance_m ?? 0.25, h, s.approach_deg ?? 38, s.departure_deg ?? 34, fwd, restDrop)).map((p) => new THREE.Vector3(...p)),
     wheels,
     // The tyre in series with the spring (the store's tyres.vertical_stiffness_n_m, else 3.5 times the spring, a
     // light truck's): the pair is softer (kEff), and a wheel past its strut's droop keeps the ground as long as its tyre
@@ -92,10 +96,10 @@ export function normalize(s) {
 // steeper than clearance over overhang, a few degrees), but rising from where the end tyres meet the ground at its
 // approach angle in front and its departure angle behind (a real truck's 35-45 degrees), never over its middle height.
 // (The owner, 2026-12-20: "all the vehicles should at least be powerful enough to get to the top of the hill".)
-function shapeUnder(pts, wheels, clear, h, approach, departure, fwd) {
+function shapeUnder(pts, wheels, clear, h, approach, departure, fwd, restDrop = 0) {
   if (!wheels.length) return pts;
   const zs = wheels.map((x) => x.at.z), lo = Math.min(...zs), hi = Math.max(...zs), mid = (clear + h) / 2;
-  const ground = Math.min(...wheels.map((x) => x.at.y - x.r));
+  const ground = Math.min(...wheels.map((x) => x.at.y - x.r)) - restDrop;
   const ta = Math.tan(THREE.MathUtils.degToRad(approach)), td = Math.tan(THREE.MathUtils.degToRad(departure));
   return pts.map(([x, y, z]) => {
     if (y > clear + 1e-6) return [x, y, z];
@@ -109,7 +113,11 @@ function boxPoints(w, h, l, clear) {
   const span = (len, gap) => { const n = Math.max(2, Math.ceil(len / gap)); return Array.from({ length: n + 1 }, (_, i) => -len / 2 + (len * i) / n); };
   const ring = (y, gap) => { const out = []; for (const x of span(w, gap)) out.push([x, y, -l / 2], [x, y, l / 2]); for (const z of span(l, gap).slice(1, -1)) out.push([-w / 2, y, z], [w / 2, y, z]); return out; };
   const belly = []; for (const x of span(w, 0.6).slice(1, -1)) for (const z of span(l, 0.6).slice(1, -1)) if (Math.abs(x) > 1e-6 || Math.abs(z) > 1e-6) belly.push([x, clear, z]);
-  return [...ring(clear, 0.35), ...ring((clear + h) / 2, 0.35), ...ring(h, 0.6), ...belly];
+  // Its ends' undersides, 0.35 m across and 0.2 m back from each bumper (shapeUnder lays them on its approach and
+  // departure slopes). With the belly's 0.6 m alone the slope under its nose had points only at its sides: on the store's
+  // jeep with 18 cm of travel (2026-12-21) its nose stood above a 0.6 m rock, which went in under it between them.
+  const ends = []; for (const x of span(w, 0.35).slice(1, -1)) for (const k of [1, 2, 3]) for (const e of [-1, 1]) ends.push([x, clear, e * (l / 2 - 0.2 * k)]);
+  return [...ring(clear, 0.35), ...ring((clear + h) / 2, 0.35), ...ring(h, 0.6), ...belly, ...ends];
 }
 
 export class VehSim {
