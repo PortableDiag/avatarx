@@ -80,7 +80,7 @@ export function buildStore(item, model, label) {
   // Its doors, hatches and the jeep's windshield (the store's hatches: node, axis, open_deg, open_s): each turns on its
   // own hinge (the node is at the hinge) from shut to open (the owner, 2026-12-21: "be able to drop the windshield on
   // this jeep").
-  const hatches = (v.hatches || []).map((x) => { const o = node(x.node); return o && { id: String(x.id), kind: String(x.kind || 'hatch'), o, baseQ: o.quaternion.clone(), axis: new THREE.Vector3(...axis(x.axis)), deg: Number(x.open_deg) || 90, s: Math.max(0.1, Number(x.open_s) || 0.6), k: 0, want: 0 }; }).filter(Boolean);
+  const hatches = (v.hatches || []).map((x) => { const o = node(x.node); return o && { id: String(x.id), kind: String(x.kind || 'hatch'), o, baseQ: o.quaternion.clone(), axis: new THREE.Vector3(...axis(x.axis)), deg: Number(x.open_deg) || 90, s: Math.max(0.1, Number(x.open_s) || 0.6), lift: Math.min(0.5, Math.max(0, Number(x.lift_m) || 0)), basePos: o.position.clone(), k: 0, want: 0 }; }).filter(Boolean);
   const parts = { g, wheels, grips, hatches, rim: sw ? { o: sw, baseQ: sw.quaternion.clone(), axis: new THREE.Vector3(...axis(v.steering?.wheel_axis || '+Y')), ratio: v.steering?.ratio || 15 } : null, rest: phys.rest_m };
   return { c, parts, g };
 }
@@ -668,7 +668,22 @@ export class Vehicle {
     for (const x of P.hatches || []) {
       if (x.k === x.want) continue;
       x.k = x.want > x.k ? Math.min(x.want, x.k + dt / x.s) : Math.max(x.want, x.k - dt / x.s);
-      const e = x.k * x.k * (3 - 2 * x.k);
+      const ease = (t) => t * t * (3 - 2 * t);
+      // A lift-and-swing hatch (the store's lift_m, a tank's driver lid: up 75 mm, then 56 deg): the first third of its
+      // time it rises along the hull's up, then it turns; shutting, it turns back, then lowers.
+      let turn = x.k;
+      if (x.lift > 0) {
+        if (!x.liftV) {
+          // The hull's up by lift_m (the model's metres), in the hatch's parent's own frame.
+          const par = x.o.parent || this.g; this.g.updateMatrixWorld(true);
+          const a0 = this.g.localToWorld(new THREE.Vector3()), a1 = this.g.localToWorld(new THREE.Vector3(0, x.lift, 0));
+          x.liftV = par.worldToLocal(a1).sub(par.worldToLocal(a0));
+        }
+        const L = 1 / 3, up = ease(Math.min(1, x.k / L));
+        turn = Math.max(0, (x.k - L) / (1 - L));
+        x.o.position.copy(x.basePos).addScaledVector(x.liftV, up);
+      }
+      const e = ease(turn);
       x.o.quaternion.copy(x.baseQ).multiply(Q.setFromAxisAngle(x.axis, THREE.MathUtils.degToRad(x.deg) * e));
     }
     if (P.rim) {
@@ -700,7 +715,7 @@ export class Vehicle {
   }
 
   // Its hatches: [{ id, kind, open }]; hatch(id, open) opens or shuts one (open omitted: the other way), its sound with it.
-  hatches() { return (this.shown && this.parts?.hatches || []).map((x) => ({ id: x.id, kind: x.kind, open: x.want > 0.5 })); }
+  hatches() { return (this.shown && this.parts?.hatches || []).map((x) => ({ id: x.id, kind: x.kind, open: x.want > 0.5, ...(x.lift ? { lift_m: x.lift } : {}) })); }
   hatch(id, open) {
     const x = (this.shown && this.parts?.hatches || []).find((h) => h.id === id);
     if (!x) return null;

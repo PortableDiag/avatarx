@@ -137,6 +137,14 @@
       <textarea id="meet-invite-code" rows="3" readonly hidden></textarea>
     </details>
     <p id="meet-note" class="note" role="status"></p>
+    <h3>Games</h3>
+    <p class="note">Play in this room with a friend and their agent. Host gives you an invite to send them; on their page, Join takes it from what they copied (or they tap the link their agent sends).</p>
+    <div class="row"><select id="play-mode"><option value="coop">Co-op</option><option value="pvp">Versus</option><option value="free">Free roam</option></select><button id="play-host" type="button">Host here</button><button id="play-join" type="button">Join from copied invite</button><button id="play-leave" type="button" hidden>Leave game</button></div>
+    <div id="play-box" hidden>
+      <canvas id="play-qr" width="344" height="344" style="max-width: 100%" aria-label="The game's invite"></canvas>
+      <button id="play-copy" type="button">Copy invite</button>
+    </div>
+    <p id="play-note" class="note" role="status"></p>
     <h3>Lull</h3>
     <p class="note">Lull, the music player on your phone, shows this agent dancing to your music. Scan the code with Lull (Dancers, Add agent, Scan its code), or on this phone tap Open in Lull.</p>
     <button id="pair-lull" type="button">Pair Lull</button>

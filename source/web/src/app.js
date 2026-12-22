@@ -57,6 +57,7 @@ import { Npcs, OWNER_HEALTH } from './npcs.js';
 import { cast as dungeonCast, doc as dungeonDoc } from './dungeon.js';
 import { wearLook, closeOpenShells } from './look.js';
 import { Fps, fpsWanted, installFps, setFps } from './fps.js';
+import { Play } from './mp.js';
 // First person on the screen (fps.js): the headset emulator goes in before anything asks the browser for VR.
 const fpsDevice = fpsWanted() ? await installFps().catch((e) => { console.error(`first person: ${e.message}`); return null; }) : null;
 let fps = null;
@@ -669,7 +670,7 @@ const npcs = new Npcs({
   // Down ends the attack (#4784 601: "you can't stop the things from spawning": it came back by itself each time he
   // went down): the enemies gone, attack mode off and not kept for this room; Start attack begins it again.
   // Down: "You Died", bloody and dripping (the owner, 2026-12-21), for DEATH_MS, then home and the attack over.
-  down: () => { fightNote('down', { by: 'npc' }); if (npcHurt) npcHurt.material.opacity = 0.8; showDeath(); setTimeout(() => { vr?.home?.(); npcAttack(false, true); vrNote('npc', 'you went down: attack over, enemies cleared (Start attack on the watch to go again)'); if (onWrist()) showWrist(); }, DEATH_MS); },
+  down: () => { if (play.on) play.send({ type: 'down' }); fightNote('down', { by: 'npc' }); if (npcHurt) npcHurt.material.opacity = 0.8; showDeath(); setTimeout(() => { vr?.home?.(); npcAttack(false, true); vrNote('npc', 'you went down: attack over, enemies cleared (Start attack on the watch to go again)'); if (onWrist()) showWrist(); }, DEATH_MS); },
   tracer: (from, to) => wfx.h.fx.flash(from, 0.06, 0xffc060),
   free: (from, dir, far) => npcFree(from, dir, far),
   // A shield in your hand stops what strikes it (the owner, 2026-12-13): the part of the hit that gets through.
@@ -3052,6 +3053,7 @@ function animate() {
   // A fault in the vehicle never takes his view (#4784 844, the owner: "as soon as I entered the saucer, the screen
   // went black": a call to a function 0.4.285 took out threw every frame, before anything was drawn). Reported once a
   // fault, and the rest of the frame goes on.
+  try { play.step(dt); } catch (e) { if (!play.fault) { play.fault = true; report('play', `the shared game's step failed: ${e.message}`); } }
   try { driveHands(); liveGuns(); vehicle.step(dt); if (vehicle.sim && vehicle.c?.store) vehAudio.update(dt, vehicle.sim); } catch (e) {
     const m = String(e?.message || e);
     if (vehicleFault !== m) { vehicleFault = m; report('vehicle', `vehicle step failed: ${m}`); }
@@ -3987,7 +3989,7 @@ function gameAimAt(at, done) {
   }
   faceTo(yaw);
 }
-window.__gameAimAt = (x, y, z, done = false) => { gameAimAt(new THREE.Vector3(x, y, z), done); return { clip: gameAim?.clip || null, idle: motion?.idleName || null }; };
+window.__gameAimAt = (x, y, z, done = false) => { gameAimAt(done ? null : new THREE.Vector3(x, y, z), done); return { clip: gameAim?.clip || null, idle: motion?.idleName || null }; };
 window.__gameAimLean = () => gameAim && { yaw: gameAim.yaw, pitch: gameAim.pitch, clip: gameAim.clip || null, lean: motion?.aimPitch || 0, headYaw: motion?.headYaw || 0, at: npcFight?.aim?.toArray() || null };
 // Turn the body toward a yaw, eased (a new aim retargets it).
 function faceTo(want) {
@@ -6936,6 +6938,8 @@ function connectEvents() {
     if (e.type === 'give') { const r = hands.giveToOwner(e.thing || ''); vrNote('give', r ? `${r.gave}: ${r.how}` : `nothing like ${e.thing || 'that'} in hand`); window.__lastGive = r; if (r) postHeld(); }
     if (e.type === 'capture') captureFor(e);
     if (e.type === 'captures') { capturesChanged(); }
+    // The agent hosts a game for him (its tool): this page, in the room, starts it.
+    if (e.type === 'play_host' && !play.on) play.host(e.mode || 'coop').then(() => playUi()).catch((x) => vrNote('play_failed', x.message));
     // The agent sets its size in VR on his ask ("make your size 1x", #4784 613).
     if (e.type === 'vr_size' && VR_SIZES.includes(+e.size)) { setVrSize(+e.size); vrNote('vr_size', `${e.size}x (the agent)`); }
     // The agent picked up a picture it was asked to send (#4784 605): the watch says it is on its way.
@@ -7788,6 +7792,7 @@ async function start() {
   if (!status.voice) { $('talk').disabled = true; $('talk').title = 'Voice is off on this server'; }
   if (!HOLO) offerWatch();
   await refresh();
+  setTimeout(joinPlayLink, 1500);
   const { lines } = await api('GET', '/api/chat');
   $('log').replaceChildren();
   lines.forEach((l) => addMsg(l.role, l.text));
@@ -7816,6 +7821,111 @@ async function offerWatch() {
     location.href = v.link;
   } catch (e) { alert(`The watch could not be added: ${e.message}`); }
 }
+
+// --- Shared worlds (mp.js): this page hosts a game in its room, or joins a friend's from an invite.
+const vehSize = new Map();
+const play = new Play({
+  api,
+  room: () => stageSet.world || null,
+  roomId: () => stageSet.doc?.id || null,
+  // Into the game's room: this page's own copy of it, by id (the store's session pass brings one it lacks).
+  goRoom: async (id) => {
+    if (stageSet.doc?.id === id) return true;
+    if (!(state?.sets || []).some((x) => x.id === id)) return false;
+    await patch({ background: id }).catch((e) => addMsg('error', e.message));
+    for (let i = 0; i < 240 && stageSet.doc?.id !== id; i++) await new Promise((r) => setTimeout(r, 250));
+    return stageSet.doc?.id === id;
+  },
+  me: () => {
+    const xr = renderer.xr.isPresenting, m = (xr ? renderer.xr.getCamera() : camera).matrixWorld;
+    const p = new THREE.Vector3(), q = new THREE.Quaternion(), sc = new THREE.Vector3(); m.decompose(p, q, sc);
+    return { head: [p, q], feet: xr && vr?.rig ? vr.rig.getWorldPosition(new THREE.Vector3()).y : p.y - 1.6 };
+  },
+  agent: () => {
+    if (!vrm) return null;
+    return { p: vrm.scene.getWorldPosition(new THREE.Vector3()), q: vrm.scene.getWorldQuaternion(new THREE.Quaternion()), clip: motion?.clip?.name || motion?.idleName || '' };
+  },
+  vehicle: () => {
+    if (!vehicle.shown || !vehicle.g) return null;
+    const name = vehicle.storeName || vehicle.cls || 'vehicle';
+    if (!vehSize.has(name)) { const q0 = vehicle.g.quaternion.clone(); vehicle.g.quaternion.identity(); vehicle.g.updateMatrixWorld(true); const b = new THREE.Box3().setFromObject(vehicle.g); vehicle.g.quaternion.copy(q0); vehicle.g.updateMatrixWorld(true); const sz = b.getSize(new THREE.Vector3()); vehSize.set(name, [sz.x, sz.y, sz.z].map((v) => +v.toFixed(2))); }
+    return { p: vehicle.g.getWorldPosition(new THREE.Vector3()), q: vehicle.g.getWorldQuaternion(new THREE.Quaternion()), size: vehSize.get(name), name };
+  },
+  name: () => localStorage.getItem('avatarx.play.name') || (state?.agent_name ? `${state.agent_name}'s owner` : 'Player'),
+  note: (k, t) => vrNote(k, t),
+  npcState: () => npcs.shareState(),
+  mirror: (list) => npcs.mirror(list, () => { const g = new THREE.Group(), m = new THREE.Mesh(new THREE.CapsuleGeometry(0.3, 1.1, 4, 10), new THREE.MeshStandardMaterial({ color: 0xb91c1c, roughness: 0.7 })); m.position.y = 0.85; g.add(m); return g; }),
+  // In a friend's game the friend's page runs the enemies: this page's own fight stops.
+  joined: () => { if (npcs.attack) npcAttack(false, true); npcs.clear(); },
+  onEvent: (p, ev) => {
+    window.__playEvents = (window.__playEvents || []).concat([{ from: p.id, ...ev }]).slice(-50);
+    // Host: a friend's shot on one of the room's enemies, checked here (it is still up), applied by its weapon.
+    if (ev.type === 'hit' && play.role === 'host') { const ok = npcs.hitFromFriend(ev.k, ev, `friend:${p.id}`); vrNote('play_hit', `${p.name} hit ${ev.k}: ${ok ? 'landed' : 'gone'}`); }
+    // Guest: the host's enemy went for this page's owner.
+    if (ev.type === 'hurt' && play.role === 'guest') npcs.hurt(+ev.dmg || 0, null);
+    // Versus: a friend's round, taken only where he was.
+    if (ev.type === 'pvp_hit' && play.session?.mode === 'pvp') {
+      const ok = play.taken(ev);
+      vrNote('pvp', `${p.name} ${ok ? 'hit you' : 'claimed a hit where you were not'}${ok && ev.head ? ' in the head' : ''}`);
+      if (ok) { const was = npcs.health; npcs.hurt(Math.max(0, Math.min(200, +ev.dmg || 0)), null); if (npcs.health > was) play.sendTo(p.id, { type: 'pvp_down', name: play.h.name() }); }
+      window.__pvpTaken = (window.__pvpTaken || []).concat([{ ok, dmg: ev.dmg }]);
+    }
+    if (ev.type === 'pvp_down') { addMsg('note', `You took down ${ev.name || p.name}.`); window.__pvpKills = (window.__pvpKills || 0) + 1; }
+    // A friend went down: the host's enemies leave them be till they are back.
+    if (ev.type === 'down') { p.down = true; setTimeout(() => { p.down = false; }, 5000); }
+  },
+});
+// Versus: his own rounds meet a friend's body before any enemy behind it; the friend's page checks and takes the hit.
+{
+  const shot0 = npcs.shot.bind(npcs);
+  npcs.shot = (from, dir, far, weapon, scale = 1, falloff = null) => {
+    if (play.on && (npcs.by || 'owner') === 'owner') {
+      const f = play.shotAtFriends(from, dir, far);
+      if (f) {
+        const room = stageSet.world, dmg = +(((+npcs.h.baseDamage?.(weapon) || 25) * scale * (f.head ? 2 : 1)) * 0.5).toFixed(1);
+        play.sendTo(f.p.id, { type: 'pvp_hit', dmg, head: f.head, weapon: String(weapon || ''), at: room.worldToLocal(f.at.clone()).toArray() });
+        vrNote('pvp', `hit ${f.p.name}${f.head ? ' in the head' : ''} for ${dmg}`);
+        window.__pvpShots = (window.__pvpShots || 0) + 1;
+        return true;
+      }
+    }
+    return shot0(from, dir, far, weapon, scale, falloff);
+  };
+}
+// The room's enemies go for whoever is nearest, him or a friend, in a game this page hosts.
+npcs.h.targetOf = (n, head) => {
+  n.target = 'me';
+  if (play.role !== 'host') return head;
+  const at = n.holder.getWorldPosition(new THREE.Vector3());
+  let best = head, d = at.distanceToSquared(head);
+  for (const f of play.friendHeads()) { const e = at.distanceToSquared(f.p); if (e < d) { d = e; best = f.p; n.target = f.id; } }
+  return best;
+};
+npcs.h.hurtFriend = (id, dmg) => play.sendTo(id, { type: 'hurt', dmg });
+npcs.h.remoteHit = (n, hit) => play.sendTo('host', { type: 'hit', k: n.rk, ...hit });
+window.__play = () => play.snapshot();
+window.__playObj = () => play;
+window.__vrmScene = () => vrm?.scene || null;
+window.__playHost = (mode) => play.host(mode);
+window.__playJoin = (code) => play.join(code);
+window.__playLeave = () => play.leave();
+window.__playSend = (ev) => play.send(ev);
+// A game invite opened as a link (#play=…): out of the address at once, then joined once the page is up.
+const PLAY_JOIN = 'avatarx.playJoin';
+function takePlay() {
+  if (!location.hash.startsWith('#play=')) return false;
+  sessionStorage.setItem(PLAY_JOIN, decodeURIComponent(location.hash.slice(6)));
+  history.replaceState(null, '', location.pathname + location.search);
+  return true;
+}
+takePlay();
+function joinPlayLink() {
+  const code = sessionStorage.getItem(PLAY_JOIN);
+  if (!code) return;
+  sessionStorage.removeItem(PLAY_JOIN);
+  play.join(code).then((r) => addMsg('note', `Joined ${r.host}'s game.`)).catch((e) => addMsg('error', `Could not join the game: ${e.message}`));
+}
+addEventListener('hashchange', () => { if (takePlay() && !$('app').hidden) joinPlayLink(); });
 
 // A meeting invite opened as a link (#meet=…): taken out of the address at once (history, bookmarks), kept for this
 // tab until the owner answers, even across the login.
@@ -8802,6 +8912,34 @@ async function loadMeetGuests() {
   sel.value = localStorage.getItem('avatarx.ownerBody') || '';
 }
 $('owner-body').addEventListener('change', () => { localStorage.setItem('avatarx.ownerBody', $('owner-body').value); if (renderer.xr.isPresenting && !vr.ar) loadOwnerBody(); });
+// Games (mp.js): host in this room, join a friend's from a copied invite, leave.
+function playUi() {
+  const on = play.on;
+  $('play-leave').hidden = !on; $('play-host').hidden = on; $('play-join').hidden = on;
+  if (!on) $('play-box').hidden = true;
+}
+$('play-host').addEventListener('click', async () => {
+  try {
+    const r = await play.host($('play-mode').value);
+    playInvite = r.code;
+    if (r.qr) { drawQr(r.qr, $('play-qr')); $('play-box').hidden = false; }
+    navigator.clipboard?.writeText(r.code).catch(() => {});
+    $('play-note').textContent = `Hosting in ${r.set}. The invite is copied: send it to your friend (or their agent).`;
+  } catch (e) { $('play-note').textContent = e.message; }
+  playUi();
+});
+let playInvite = '';
+$('play-copy').addEventListener('click', () => { navigator.clipboard?.writeText(playInvite).then(() => { $('play-note').textContent = 'Invite copied.'; }).catch((e) => { $('play-note').textContent = e.message; }); });
+$('play-join').addEventListener('click', async () => {
+  try {
+    const code = ((await navigator.clipboard.readText()) || '').trim().match(/avatarx-play:[A-Za-z0-9_-]+/)?.[0];
+    if (!code) { $('play-note').textContent = 'Nothing copied looks like a game invite (avatarx-play:…).'; return; }
+    const r = await play.join(code);
+    $('play-note').textContent = `In ${r.host}'s game.`;
+  } catch (e) { $('play-note').textContent = e.message; }
+  playUi();
+});
+$('play-leave').addEventListener('click', async () => { await play.leave(); $('play-note').textContent = 'Left the game.'; playUi(); });
 $('meet-add').addEventListener('click', async () => {
   const code = $('meet-code').value.trim();
   if (!code) return;

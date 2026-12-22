@@ -182,6 +182,42 @@ def avatar_meet_invite(args: dict, **kw) -> str:
     return json.dumps(res)
 
 
+def avatar_play(args: dict, **kw) -> str:
+    """Shared games: host one in the owner's room (an invite to hand his friend), or turn a friend's invite into a link he taps."""
+    if not _owner_turn(kw.get("turn_id", "")):
+        return json.dumps({"error": "refused: only the owner's own turn can start or join a game"})
+    action = str(args.get("action") or "")
+    if action == "status":
+        return _call("GET", "/agent/v1/play")
+    if action == "host":
+        out = json.loads(_call("POST", "/agent/v1/play-host", {"mode": str(args.get("mode") or "coop")}) or "{}")
+        if out.get("error"):
+            return json.dumps(out)
+        import time
+        for _ in range(20):
+            time.sleep(0.5)
+            st = json.loads(_call("GET", "/agent/v1/play") or "{}")
+            if st.get("code"):
+                return json.dumps({"invite": st["code"], "room": (st.get("hosting") or {}).get("set"),
+                                   "how": "Give the owner this invite exactly as given, on a line by itself, to send to his friend (or the friend's agent). The friend copies it and taps Join from copied invite in Settings, Games, or their agent turns it into a link. It lets that friend into this game only, and ends when he leaves or the page closes."})
+        return json.dumps({"error": "his page did not start the game: it has to be open, in a room"})
+    if action == "join":
+        out = _call("POST", "/agent/v1/play-link", {"code": str(args.get("invite") or "").strip()})
+        try:
+            v = json.loads(out)
+        except ValueError:
+            return out
+        if v.get("error") or not v.get("link"):
+            return out
+        res = {"link": v["link"], "how": "Send the owner this link in this chat, on a line by itself, every character exactly as given. He taps it where he is logged in to his page and he is in his friend's game, in the same room."}
+        try:
+            res["send"] = f"MEDIA:{_qr_png(v.get('qr') or [], 'play-join.png')}"
+        except (OSError, ValueError):
+            pass
+        return json.dumps(res)
+    return json.dumps({"error": "action is host, join or status"})
+
+
 def _qr_png(rows: list, name: str = "pair-lull.png") -> str:
     """The pairing code as a PNG (black on white, 8 px a module, a quiet zone of 4), in Hermes's own image cache."""
     import struct
@@ -1503,6 +1539,14 @@ GAME = {"name": "avatar_game",
 PAIR_LULL = {"name": "avatar_pair_lull", "description": "When the owner asks to dance in Lull, pair with Lull, or see you in their music player: a link to send them, as it is, in this chat. They tap it on their phone and Lull shows you dancing to their music. Owner's own turn only.",
              "parameters": {"type": "object", "properties": {}}}
 
+PLAY = {"name": "avatar_play",
+        "description": "Shared games: the owner and a friend (each with their own agent) in one room. action=host when the owner asks to host or start a game with a friend: his page starts it in the room he is in and you get an invite (avatarx-play:...) to give him for his friend. action=join when the owner gives you a friend's invite (avatarx-play:...): a link for him to tap that takes him into that game. action=status: whether a game is on and who is in it. Owner's own turn only.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["host", "join", "status"]},
+            "mode": {"type": "string", "enum": ["coop", "pvp", "free"], "description": "host: co-op (together against the room's enemies), pvp (against each other) or free roam"},
+            "invite": {"type": "string", "description": "join: the friend's invite, exactly as given"}},
+            "required": ["action"]}}
+
 MEET_INVITE = {"name": "avatar_meet_invite", "description": "When the owner asks you to join their meetings, meet them in VR or AR with their other agents, or be added to a meeting page: a short link to send them, exactly as given, in this chat. They tap it, tap Add, and their page adds you. `page`: which of their pages hosts (e.g. juno); leave it out when there is one. Owner's own turn only. When the owner asks YOU to add ANOTHER agent to a meeting on your page, you cannot: tell them to ask that agent, in its own chat, to join their meetings; it sends a link to tap. Never tell them to invite it from the page or the app: neither has a way.",
                "parameters": {"type": "object", "properties": {"page": {"type": "string", "description": "the hosting page's name, if the owner said one"}}}}
 
@@ -1758,5 +1802,5 @@ def register(ctx) -> None:
                                "your page's address and the phone app. Read it when the owner asks about any of these.")
         except Exception as e:  # an older Hermes, or a clash: the tools still work without it
             print(f"avatarx: skill not registered: {e}", file=sys.stderr)
-    for schema, fn, emoji in ((CLIP_GAPS, avatar_clip_gaps, "🎬"), (VEHICLE, avatar_vehicle, "🚙"), (BACKPACK, avatar_backpack, "🎒"), (MEET_INVITE, avatar_meet_invite, "🤝"), (NOTIFY, avatar_notify, "⌚"), (PATCH, avatar_patch, "🪖"), (NOTICES, avatar_notices, "📬"), (DETAIL, avatar_detail, "🔒"), (SPOT, avatar_spot, "🔴"), (ROOMS, avatar_rooms, "🗺"), (RESET, avatar_reset, "↩"), (SIZE, avatar_size, "📏"), (PICTURE, avatar_picture, "🖼"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (GAME, avatar_game, "🎮"), (ENEMIES, avatar_enemies, "🧟"), (CAPTURE, avatar_capture, "📷"), (VIDEO, avatar_video, "🎬")):
+    for schema, fn, emoji in ((CLIP_GAPS, avatar_clip_gaps, "🎬"), (VEHICLE, avatar_vehicle, "🚙"), (BACKPACK, avatar_backpack, "🎒"), (MEET_INVITE, avatar_meet_invite, "🤝"), (PLAY, avatar_play, "🎲"), (NOTIFY, avatar_notify, "⌚"), (PATCH, avatar_patch, "🪖"), (NOTICES, avatar_notices, "📬"), (DETAIL, avatar_detail, "🔒"), (SPOT, avatar_spot, "🔴"), (ROOMS, avatar_rooms, "🗺"), (RESET, avatar_reset, "↩"), (SIZE, avatar_size, "📏"), (PICTURE, avatar_picture, "🖼"), (PAIR_LULL, avatar_pair_lull, "🎵"), (STATE, avatar_state, "🧍"), (SET, avatar_set, "🧍"), (EXPRESSION, avatar_expression, "🙂"), (GESTURE, avatar_gesture, "👋"), (USE, avatar_use, "🪑"), (WEAR, avatar_wear, "👑"), (GRAB, avatar_grab, "✋"), (GAME, avatar_game, "🎮"), (ENEMIES, avatar_enemies, "🧟"), (CAPTURE, avatar_capture, "📷"), (VIDEO, avatar_video, "🎬")):
         ctx.register_tool(name=schema["name"], toolset="avatarx", schema=schema, handler=fn, check_fn=_available, emoji=emoji)

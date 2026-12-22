@@ -18,6 +18,7 @@ mod pictures;
 mod relay;
 mod render;
 mod rooms;
+mod session;
 mod spots;
 mod stage;
 mod store;

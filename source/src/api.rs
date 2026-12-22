@@ -32,6 +32,8 @@ pub enum Access {
     StageKey,
     /// A meet key of src/meet.rs: a meeting host, for one guest agent. The owner's own key, made on their page.
     MeetKey,
+    /// The key of the game this sidecar hosts (src/session.rs): a friend's sidecar, joining and handshaking.
+    PlayKey,
 }
 
 /// Who may call this route. Anything not named here needs a session, so a new route is closed
@@ -50,6 +52,7 @@ pub fn access(method: &str, path: &str) -> Access {
         _ if path.starts_with("/agent/v1/") => Access::AgentKey,
         ("GET", p) if p.starts_with("/stage/v1/") => Access::StageKey,
         _ if path.starts_with("/meet/v1/") => Access::MeetKey,
+        _ if path.starts_with("/play/v1/") => Access::PlayKey,
         _ => Access::Session,
     }
 }
@@ -451,6 +454,11 @@ fn handle(app: &App, req: tiny_http::Request) {
             match header(&req, "authorization").and_then(|a| a.strip_prefix("Bearer ").map(String::from)).and_then(|k| crate::stage::who(&app.data, &k)) {
                 Some(n) => stage_for = n,
                 None => return err(req, 401, "missing or invalid stage key"),
+            }
+        }
+        Access::PlayKey => {
+            if !header(&req, "authorization").and_then(|a| a.strip_prefix("Bearer ").map(String::from)).is_some_and(|k| crate::session::key_ok(&k)) {
+                return err(req, 401, "missing or invalid game key");
             }
         }
         Access::MeetKey => {
@@ -1342,6 +1350,77 @@ fn handle(app: &App, req: tiny_http::Request) {
             match crate::meet::drop_key(&app.data, &host) {
                 Ok(()) => { log("meet key removed", &host); send(req, 200, json!({ "ok": true })) }
                 Err(e) => err(req, 400, &e),
+            }
+        }
+        // Shared worlds (src/session.rs): this page hosts a game or joins a friend's; the pages' WebRTC handshake goes
+        // through the sidecars, the game itself page to page.
+        // The agent hosts a game for its owner: the page in the room does it (it holds the game), the agent reads the
+        // invite back from GET /agent/v1/play.
+        ("POST", "/agent/v1/play-host") => {
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            let mode = v["mode"].as_str().unwrap_or("coop");
+            if !crate::session::ok_mode(mode) { return err(req, 400, "mode is coop, pvp or free"); }
+            broadcast(app, json!({ "type": "play_host", "mode": mode }));
+            send(req, 200, json!({ "asked": true }))
+        }
+        ("GET", "/agent/v1/play") => {
+            let mut st = crate::session::status();
+            if let Some(c) = crate::session::hosted_code() { st["code"] = json!(c); }
+            send(req, 200, st)
+        }
+        // A friend's game invite came to the agent: the link to tap on its owner's own page.
+        ("POST", "/agent/v1/play-link") => {
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            match crate::session::join_link(&app.cfg, v["code"].as_str().unwrap_or("")) {
+                Ok(link) => { let qr = crate::stage::qr_rows(&link).ok(); send(req, 200, json!({ "link": link, "qr": qr })) }
+                Err(e) => err(req, 400, &e),
+            }
+        }
+        ("GET", "/api/play") => send(req, 200, crate::session::status()),
+        ("POST", "/api/play/host") => {
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            match crate::session::host(&app.cfg, &app.data, v["set"].as_str().unwrap_or(""), v["mode"].as_str().unwrap_or("coop"), v["name"].as_str().unwrap_or("")) {
+                Ok(out) => { log("game hosted", out["set"].as_str().unwrap_or("")); broadcast(app, json!({ "type": "play", "what": "hosting" })); send(req, 200, out) }
+                Err(e) => err(req, 400, &e),
+            }
+        }
+        ("DELETE", "/api/play/host") => { let was = crate::session::end_hosted(); if was { log("game ended", ""); broadcast(app, json!({ "type": "play", "what": "ended" })); } send(req, 200, json!({ "ended": was })) }
+        ("POST", "/api/play/join") => {
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            match crate::session::join_remote(v["code"].as_str().unwrap_or(""), v["name"].as_str().unwrap_or("")) {
+                Ok(out) => { log("joined a friend's game", out["host"].as_str().unwrap_or("")); broadcast(app, json!({ "type": "play", "what": "joined" })); send(req, 200, out) }
+                Err(e) => err(req, 400, &e),
+            }
+        }
+        ("DELETE", "/api/play/join") => { let was = crate::session::remote_leave(); if was { broadcast(app, json!({ "type": "play", "what": "left" })); } send(req, 200, json!({ "left": was })) }
+        ("GET", "/api/play/signal") => {
+            let r = if crate::session::hosted().is_some() { crate::session::take("host") } else { crate::session::remote_take() };
+            match r { Ok(v) => send(req, 200, v), Err(e) => err(req, 409, &e) }
+        }
+        ("POST", "/api/play/signal") => {
+            let mut req = req;
+            let v = read_json_max(&mut req, 80 * 1024).unwrap_or_default();
+            let to = v["to"].as_str().unwrap_or("").to_string();
+            let r = if crate::session::hosted().is_some() { crate::session::post("host", &to, v["data"].clone()) } else { crate::session::remote_post(&to, v["data"].clone()) };
+            match r { Ok(()) => send(req, 200, json!({ "ok": true })), Err(e) => err(req, 409, &e) }
+        }
+        (m, p) if p.starts_with("/play/v1/") => {
+            let rest = &p["/play/v1/".len()..];
+            let (id, what) = rest.split_once('/').unwrap_or((rest, ""));
+            if !crate::session::is_hosted(id) {
+                return err(req, 404, "no such game here (it ended)");
+            }
+            let mut req = req;
+            match (m, what) {
+                ("POST", "join") => { let v = read_json(&mut req).unwrap_or_default(); match crate::session::join(v["name"].as_str().unwrap_or("")) { Ok(o) => { log("a friend joined the game", o["you"].as_str().unwrap_or("")); send(req, 200, o) } Err(e) => err(req, 409, &e) } }
+                ("POST", "signal") => { let v = read_json_max(&mut req, 80 * 1024).unwrap_or_default(); match crate::session::post(v["from"].as_str().unwrap_or(""), v["to"].as_str().unwrap_or(""), v["data"].clone()) { Ok(()) => send(req, 200, json!({ "ok": true })), Err(e) => err(req, 409, &e) } }
+                ("GET", "signal") => match crate::session::take(&query_param(&url, "who").unwrap_or_default()) { Ok(v) => send(req, 200, v), Err(e) => err(req, 409, &e) },
+                ("POST", "leave") => { let v = read_json(&mut req).unwrap_or_default(); crate::session::leave(v["who"].as_str().unwrap_or("")); send(req, 200, json!({ "ok": true })) }
+                _ => err(req, 404, "no such game route"),
             }
         }
         // A meeting, host side: the guests, and everything the page asks of one, through this server.

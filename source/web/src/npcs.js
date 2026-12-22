@@ -216,6 +216,8 @@ export class Npcs {
   }
 
   damage(n, weapon, mult, dir, head = mult > 1.5) {
+    // One the host's page runs: the hit goes to the host, which says what it did; here only the flash.
+    if (n?.remote) { n.flash = 0.18; this.h.remoteHit?.(n, { weapon: String(weapon || ''), mult, dir: dir.toArray(), head: !!head }); return; }
     if (n) n.hurtBy = weapon || 'hit';
     const hp = n.def.health || {}, key = Object.keys(hp).find((k) => k !== 'default' && String(weapon || '').toLowerCase().includes(k));
     const hits = Math.max(1, num(hp[key ?? 'default'], 5));
@@ -250,6 +252,73 @@ export class Npcs {
     this.kills++;
     this.h.kill?.({ by: this.by || 'owner', npc: n.def.id, weapon: String(weapon || ''), headshot: !!headshot, ...(this.hitInfo || {}) });
     if (this.attack) this.attack.dead++;
+  }
+
+  // --- shared games (mp.js) --------------------------------------------------------------------------------------
+  // Where every live one is, for the friends' pages: the room's frame, its clip and how far into it.
+  shareState() {
+    return this.live.filter((n) => !n.remote).map((n) => ({ k: n.id, d: n.def.id, p: n.holder.position.toArray().map((v) => +v.toFixed(2)), r: +n.holder.rotation.y.toFixed(3),
+      c: n.actName, ct: +(n.act?.time || 0).toFixed(2), x: n.dead ? 1 : 0, l: +n.body.position.y.toFixed(2) }));
+  }
+
+  // The host's list, on a friend's page: each it has not got is made (its own copy of that enemy: the store's session
+  // pass gives one it lacks), each gone goes, each moves toward where the host says.
+  async mirror(list, standIn) {
+    const seen = new Set();
+    for (const s of list) {
+      seen.add(s.k);
+      let n = this.live.find((x) => x.remote && x.rk === s.k);
+      if (!n) {
+        if (this.pending?.has(s.k)) continue;
+        (this.pending ||= new Set()).add(s.k);
+        const p = new THREE.Vector3(...s.p);
+        const made = this.defs.has(s.d) ? this.spawn(s.d, p, s.r).catch(() => null) : Promise.resolve(this.standIn(s, p, standIn));
+        made.then((m) => { this.pending.delete(s.k); if (!m) return; m.remote = true; m.rk = s.k; m.goal = s; if (!m.mixer) return; }).catch(() => this.pending.delete(s.k));
+        continue;
+      }
+      n.goal = s;
+    }
+    for (const n of [...this.live]) if (n.remote && !seen.has(n.rk)) { n.mixer?.stopAllAction(); n.holder.removeFromParent(); this.live.splice(this.live.indexOf(n), 1); }
+  }
+
+  // One this page has no copy of: a plain red figure its size, that can be shot (never the host's file).
+  standIn(s, p, make) {
+    const w = this.h.world();
+    if (!w || !make) return null;
+    const holder = make(s);
+    holder.position.copy(p); holder.rotation.y = s.r; holder.userData.npc = true; w.add(holder);
+    const n = { def: { id: s.d, clips: {} }, holder, body: holder.children[0] || holder, mixer: null, clips: null, hit: [{ o: holder, r: 0.4, mult: 1, up: 0.9 }], hp: 1, state: 'idle', act: null, actName: '', t: 0,
+      from: p.clone(), cool: 0, flash: 0, stuck: 0, dead: 0, id: ++this.spawned, flyY: 0, baseY: p.y, standIn: true };
+    this.live.push(n);
+    return n;
+  }
+
+  ghostTick(n, dt) {
+    const s = n.goal;
+    n.mixer?.update(dt);
+    if (n.flash > 0 || n.flashOn) {
+      n.flash -= dt; const on = n.flash > 0;
+      if (on !== !!n.flashOn) { n.flashOn = on; n.body.traverse((o) => { if (o.isMesh) for (const m of [].concat(o.material)) if (m.emissive) { if (on) { m.userData.e0 ??= m.emissive.getHex(); m.emissive.setHex(0x991111); } else m.emissive.setHex(m.userData.e0 ?? 0); } }); }
+    }
+    if (!s) return;
+    const k = 1 - Math.exp(-dt * 12), H = n.holder;
+    H.position.lerp(new THREE.Vector3(...s.p), k);
+    let dr = s.r - H.rotation.y; dr = Math.atan2(Math.sin(dr), Math.cos(dr)); H.rotation.y += dr * k;
+    if (n.clips && s.c && n.actName !== s.c && n.clips.get(s.c)) {
+      const a = n.mixer.clipAction(n.clips.get(s.c)); a.reset(); a.setLoop(s.x ? THREE.LoopOnce : THREE.LoopRepeat, Infinity); a.clampWhenFinished = !!s.x;
+      if (n.act && n.act !== a) a.crossFadeFrom(n.act, 0.2, false);
+      a.play(); a.time = s.ct; n.act = a; n.actName = s.c;
+    }
+    if (s.x && !n.dead) { n.dead = 0.0001; n.state = 'dead'; }
+  }
+
+  // A friend's shot on one this page runs, as the host checks it: by its id, the friend's weapon, from the friend.
+  hitFromFriend(k, hit, by) {
+    const n = this.live.find((x) => x.id === k && !x.dead && !x.remote);
+    if (!n) return false;
+    const was = this.by; this.by = by;
+    try { this.damage(n, hit.weapon, +hit.mult || 1, new THREE.Vector3(...(hit.dir || [0, 0, 1])), !!hit.head); } finally { this.by = was; }
+    return true;
   }
 
   // Everything gone (he went down, the room changed, attack mode off).
@@ -390,9 +459,9 @@ export class Npcs {
     const w = this.h.world();
     if (!w) { if (this.live.length) this.clear(); return; }
     w.updateMatrixWorld(true);
-    const head = this.h.owner(), inv = new THREE.Matrix4().copy(w.matrixWorld).invert();
-    const me = head.clone().applyMatrix4(inv);
+    const head0 = this.h.owner(), inv = new THREE.Matrix4().copy(w.matrixWorld).invert();
     const a = this.attack;
+    { const head = head0, me = head0.clone().applyMatrix4(inv);
     if (a && (a.waves === 0 || a.wave <= a.waves)) {
       a.next -= dt;
       const alive = this.live.filter((n) => !n.dead).length;
@@ -417,7 +486,12 @@ export class Npcs {
         }
       }
     }
+    }
     for (const n of [...this.live]) {
+      // A friend's game hosts it (mp.js): it goes where the host's page says, by its clip, and thinks nothing itself.
+      if (n.remote) { this.ghostTick(n, dtAll); continue; }
+      // Whom it goes for: the nearest player in a shared game (mp.js), else him.
+      const head = this.h.targetOf ? this.h.targetOf(n, head0) : head0, me = head.clone().applyMatrix4(inv);
       // Slowed by a freeze, held still frozen solid or stunned: it moves and acts by its own dt.
       const dt = this.status.step(n, dtAll);
       if (!this.live.includes(n)) continue;
@@ -724,6 +798,8 @@ export class Npcs {
 
 
   hurt(damage, n) {
+    // It went for a friend (a shared game): the friend's page takes the hit.
+    if (n?.target && n.target !== 'me') { this.h.hurtFriend?.(n.target, damage, n); return; }
     if (this.health <= 0) return;
     // A shield he holds takes the hit, all of it or part (a riot shield lets some of a bullet through).
     if (n) { const keep = this.h.block?.(n, damage) ?? 1; damage *= keep; if (damage <= 0) return; }
