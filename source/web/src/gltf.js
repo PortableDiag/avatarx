@@ -89,7 +89,9 @@ export async function prepRoom(gltf) {
   // Colliders: never drawn (not visible), still met by rays: set.js and the ground check take them by their flag.
   room.traverse((o) => {
     for (let q = o; q; q = q.parent) if (COLLIDER.test(nameOf(q))) {
-      if (o.isMesh) { o.userData.collider = true; did.colliders++; }
+      // Met from either side: a collider is never drawn, and the Proving Ground's terrain faces down (a ray from above
+      // went through it: no ground, vehicles fell through, the owner 2026-12-21).
+      if (o.isMesh) { o.userData.collider = true; did.colliders++; o.material = [].concat(o.material).map((m) => { const c = m.clone(); c.side = THREE.DoubleSide; return c; }); if (o.material.length === 1) o.material = o.material[0]; }
       o.visible = false;
       break;
     }

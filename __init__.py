@@ -976,11 +976,14 @@ VEHICLE = {"name": "avatar_vehicle",
                           "in the way and back out when stuck; say where you are going. action=stop: you stop where you "
                           "are, still at the wheel. action=wheel: you give him the wheel back. action=gun: you man its "
                           "main gun and fire at enemies yourself (he can still drive); gun_off: off it. action=status: "
-                          "who drives, who has the gun, where you are going. You drive only with him aboard; he can also "
-                          "hand you the wheel himself (L in first person).",
+                          "who drives, who has the gun, where you are going, the drive (speed, top speed, place, recent history) and its "
+                          "hatches. action=hatch_open / hatch_close with hatch=<id from status>: open or shut a door, a "
+                          "hatch or the windshield (the jeep's folds flat onto the hood). You drive only with him aboard; "
+                          "he can also hand you the wheel himself (L in first person).",
            "parameters": {"type": "object", "properties": {
-               "action": {"type": "string", "enum": ["status", "drive", "stop", "wheel", "gun", "gun_off"]},
+               "action": {"type": "string", "enum": ["status", "drive", "stop", "wheel", "gun", "gun_off", "hatch_open", "hatch_close"]},
                "to": {"type": "string", "description": "drive: where to, a thing in the room by name, or 'here' (where he looks); empty: about the room"},
+               "hatch": {"type": "string", "description": "hatch_open / hatch_close: which (status lists them: windshield, door_fl, hatch_driver...)"},
            }, "required": ["action"]}}
 
 
@@ -988,6 +991,8 @@ def avatar_vehicle(args: dict, **kw) -> str:
     body = {"action": str(args.get("action") or "status").strip().lower()}
     if args.get("to"):
         body["to"] = str(args["to"]).strip()
+    if args.get("hatch"):
+        body["hatch"] = str(args["hatch"]).strip()
     try:
         return _call("POST", "/agent/v1/vehicle", body, timeout=15)
     except Exception as e:

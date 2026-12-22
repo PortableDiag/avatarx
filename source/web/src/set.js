@@ -11,6 +11,21 @@ import { computeBoundsTree, disposeBoundsTree, acceleratedRaycast } from 'three-
 THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
 THREE.BufferGeometry.prototype.disposeBoundsTree = disposeBoundsTree;
 THREE.Mesh.prototype.raycast = acceleratedRaycast;
+// A bounds tree over packed positions (interleaved, or quantized int16 normalized: KHR_mesh_quantization) came out
+// wrong, and a ray through it met nothing: the Proving Ground's terrain was no ground, its vehicles fell through and
+// the agent could not drive off the garage floor (the owner, 2026-12-21, "fell off the edge of the room"). Such a
+// geometry's positions are made plain floats first (a copy; the shape is the same).
+function bvh(geo) {
+  if (!geo || geo.boundsTree || geo.index === undefined) return;
+  const pa = geo.attributes.position;
+  if (pa && (pa.isInterleavedBufferAttribute || pa.normalized || !(pa.array instanceof Float32Array))) {
+    const f = new Float32Array(pa.count * 3);
+    for (let i = 0; i < pa.count; i++) { f[i * 3] = pa.getX(i); f[i * 3 + 1] = pa.getY(i); f[i * 3 + 2] = pa.getZ(i); }
+    geo.setAttribute('position', new THREE.BufferAttribute(f, 3));
+    geo.computeBoundingBox(); geo.computeBoundingSphere();
+  }
+  try { geo.computeBoundsTree(); } catch { /* left to the plain cast */ }
+}
 
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { roomLoader, prepRoom } from './gltf.js';
@@ -662,7 +677,7 @@ export class StageSet {
     this.group.traverse((o) => { if (o.isMesh && o !== this.shadow && !o.userData.beam) this.solid.push(o); });
     // A room with collision meshes (collision_*): they alone are walked on and met, its drawn meshes are not.
     if (this.solid.some((o) => o.userData.collider)) this.solid = this.solid.filter((o) => o.userData.collider || o.userData.solidAnyway);
-    for (const o of this.solid) if (!o.isSkinnedMesh && !o.geometry.boundsTree && o.geometry.index !== undefined) try { o.geometry.computeBoundsTree(); } catch { /* left to the plain cast */ }
+    for (const o of this.solid) if (!o.isSkinnedMesh) bvh(o.geometry);
     // A room with colliders: its drawn meshes (what the eye, the pointer and the chase camera meet) get their bounds
     // trees too, a few at a time after it is up, so a cast at them is no walk over every triangle (the Vehicle Proving
     // Ground, 1.26 M triangles: his aim line and the camera each went over all of them a frame, 3-4 fps, the owner
@@ -673,7 +688,7 @@ export class StageSet {
       const seen = new Set(), step = () => {
         if (this.group !== g) return;
         const t0 = performance.now();
-        while (todo.length && performance.now() - t0 < 8) { const o = todo.shift(), geo = o.geometry; if (seen.has(geo) || geo.boundsTree) continue; seen.add(geo); try { geo.computeBoundsTree(); } catch { /* plain cast */ } }
+        while (todo.length && performance.now() - t0 < 8) { const o = todo.shift(), geo = o.geometry; if (seen.has(geo) || geo.boundsTree) continue; seen.add(geo); bvh(geo); }
         if (todo.length) setTimeout(step, 30);
       };
       setTimeout(step, 500);
@@ -701,7 +716,7 @@ export class StageSet {
   // anyone's pointing (their own raycast is off), so they are cast here by the mesh's own (bounds-tree) cast.
   moverHits(ray, list) {
     const out = [];
-    for (const o of list) { if (!o.geometry.boundsTree && o.geometry.index !== undefined) try { o.geometry.computeBoundsTree(); } catch { /* plain cast */ } THREE.Mesh.prototype.raycast.call(o, ray, out); }
+    for (const o of list) { bvh(o.geometry); THREE.Mesh.prototype.raycast.call(o, ray, out); }
     return out.sort((a, b) => a.distance - b.distance);
   }
   castAll(ray, shown, movers) {

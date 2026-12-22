@@ -77,7 +77,11 @@ export function buildStore(item, model, label) {
   // The ik's names first, then as the model has them (the jeep's seat says steering_rim_l, its model has rim_l).
   const grip = (n, side) => node(n) || (n && node(String(n).replace(/^steering_/, ''))) || node(`rim_${side}`) || node(`steering_rim_${side}`);
   const grips = drv ? [grip(drv.x.ik?.hand_l, 'l'), grip(drv.x.ik?.hand_r, 'r')] : [null, null];
-  const parts = { g, wheels, grips, rim: sw ? { o: sw, baseQ: sw.quaternion.clone(), axis: new THREE.Vector3(...axis(v.steering?.wheel_axis || '+Y')), ratio: v.steering?.ratio || 15 } : null, rest: phys.rest_m };
+  // Its doors, hatches and the jeep's windshield (the store's hatches: node, axis, open_deg, open_s): each turns on its
+  // own hinge (the node is at the hinge) from shut to open (the owner, 2026-12-21: "be able to drop the windshield on
+  // this jeep").
+  const hatches = (v.hatches || []).map((x) => { const o = node(x.node); return o && { id: String(x.id), kind: String(x.kind || 'hatch'), o, baseQ: o.quaternion.clone(), axis: new THREE.Vector3(...axis(x.axis)), deg: Number(x.open_deg) || 90, s: Math.max(0.1, Number(x.open_s) || 0.6), k: 0, want: 0 }; }).filter(Boolean);
+  const parts = { g, wheels, grips, hatches, rim: sw ? { o: sw, baseQ: sw.quaternion.clone(), axis: new THREE.Vector3(...axis(v.steering?.wheel_axis || '+Y')), ratio: v.steering?.ratio || 15 } : null, rest: phys.rest_m };
   return { c, parts, g };
 }
 
@@ -661,10 +665,27 @@ export class Vehicle {
       x.o.quaternion.copy(x.baseQ).multiply(Q.setFromAxisAngle(x.axis, x.ang));
       if (x.s) x.s.quaternion.copy(x.sBaseQ).multiply(Q.setFromAxisAngle(x.sUp || Y, w.angle || 0));
     });
+    for (const x of P.hatches || []) {
+      if (x.k === x.want) continue;
+      x.k = x.want > x.k ? Math.min(x.want, x.k + dt / x.s) : Math.max(x.want, x.k - dt / x.s);
+      const e = x.k * x.k * (3 - 2 * x.k);
+      x.o.quaternion.copy(x.baseQ).multiply(Q.setFromAxisAngle(x.axis, THREE.MathUtils.degToRad(x.deg) * e));
+    }
     if (P.rim) {
       const a = sim.wheels.find((w, i) => sim.s.wheels[i].steer && sim.s.wheels[i].front)?.angle || 0;
       P.rim.o.quaternion.copy(P.rim.baseQ).multiply(Q.setFromAxisAngle(P.rim.axis, a * P.rim.ratio));
     }
+  }
+
+  // Its hatches: [{ id, kind, open }]; hatch(id, open) opens or shuts one (open omitted: the other way), its sound with it.
+  hatches() { return (this.shown && this.parts?.hatches || []).map((x) => ({ id: x.id, kind: x.kind, open: x.want > 0.5 })); }
+  hatch(id, open) {
+    const x = (this.shown && this.parts?.hatches || []).find((h) => h.id === id);
+    if (!x) return null;
+    x.want = (open ?? x.want < 0.5) ? 1 : 0;
+    this.h.hatchSound?.(x.id, x.kind);
+    this.h.note?.(`${this.c.title}: ${x.id} ${x.want ? 'opened' : 'shut'}`);
+    return x.want > 0.5;
   }
 
   // --- Damage (the owner, 2026-12-21: "a setting (in ui and watch) to toggle crash and attack damage on vehicles ...

@@ -1887,7 +1887,8 @@ function groundHit(head, feet, solid = false) {
   const hits = mv.length ? all.concat(stageSet.moverHits(groundRay, mv)).sort((a, b) => a.distance - b.distance) : all;
   const first = hits.find((q) => q.face && !q.object.isSkinnedMesh && (q.object.userData.mover || (stageSet.world.userData.colliders ? q.object.userData.collider : q.object.visible))
     && q.point.y <= feet + 0.5 && !(solid && watery(q.object)) && !stageSet.leafy?.(q) && !q.object.userData?.ui && !q.object.userData?.fx && (q.object.userData.mover || !q.object.userData?.vehicle));
-  return first && first.face.normal.clone().transformDirection(first.object.matrixWorld).y > 0.6 ? first : null;
+  // The face's normal toward the ray (a collider met from its back: the Proving Ground's terrain faces down).
+  return first && Math.abs(first.face.normal.clone().transformDirection(first.object.matrixWorld).y) > 0.6 ? first : null;
 }
 // Water in a room: a mesh named for it (water, lake, sea, ocean, river, pond, lagoon), or under one so named.
 const WATER_NAME = /^(water|lake|sea|ocean|river|pond|lagoon)([_ -]|\d|$)/i;
@@ -1895,11 +1896,26 @@ function watery(o) { for (let q = o; q; q = q.parent) if (WATER_NAME.test(q.name
 // The top of the water at a world point, looked for from 60 m over y down (so from under it too), or null. Only water
 // that is the first thing seen from above: a sheet under the ground (the lake room keeps one 200 m down) is no water.
 const waterRay = new THREE.Raycaster();
+// The room's water sheets, found once a room (a cast at every mesh of a big set, a vehicle's every wheel, every frame,
+// was a seventh of a frame on the Proving Ground: the owner, 2026-12-21, "this map is too laggy").
+let waterList = null, waterOf = null;
+function waterSheets() {
+  if (waterOf !== stageSet.world) {
+    waterOf = stageSet.world; waterList = [];
+    stageSet.world?.traverse((o) => { if (o.isMesh && !o.isSkinnedMesh && !o.userData?.collider && watery(o)) waterList.push(o); });
+  }
+  return waterList.filter((o) => { for (let q = o; q; q = q.parent) if (!q.visible) return false; return true; });
+}
 function waterTop(at, y) {
   if (!stageSet.world) return null;
+  const sheets = waterSheets();
+  if (!sheets.length) return null;
   waterRay.set(new THREE.Vector3(at.x, y + 60, at.z), new THREE.Vector3(0, -1, 0)); waterRay.far = 1300;
-  const h = waterRay.intersectObject(stageSet.world, true).find((q) => q.object.visible && !q.object.isSkinnedMesh && !q.object.userData?.ui && !q.object.userData?.vehicle);
-  return h && watery(h.object) ? h.point.y : null;
+  const h = waterRay.intersectObjects(sheets, false)[0];
+  if (!h) return null;
+  // Only water that is the first solid thing seen from above (a sheet kept under the ground is no water).
+  const over = stageSet.cast(waterRay.ray.origin, waterRay.ray.direction, Math.max(0.1, h.distance - 0.05));
+  return over && !watery(over.object) && !over.object.userData?.vehicle ? null : h.point.y;
 }
 function groundOwner(dt) {
   if (!renderer.xr.isPresenting || !vr?.rig || !stageSet.world || !stageSet.doc || (ownerSeat && seatEyes != null) || vehicle.driving) return;
@@ -4235,6 +4251,8 @@ const vehicle = new Vehicle({
   cast: (from, dir, far) => { const c = stageSet.world ? stageSet.cast(from, dir, far) : null; if (c) c.water = watery(c.object); return c; },
   // His own body in the driver's seat: seated (the page's seated idle: a vehicle has no clip of its own for him; with
   // none his body stood there in its rest pose, arms out, the owner 2026-12-20: "the chase view ... in a T pose").
+  // A hatch, door or windshield moved: the store's recorded sound for it (its audio action, else a hatch's).
+  hatchSound: (id) => { try { vehAudio.once(id) || vehAudio.once('hatch'); } catch { /* no sound then */ } },
   body: (seat) => {
     if (seat && ownerSeat) takeSeat(null);
     if (seat && !seat.clip) seat.clip = ['seated-idle-loop', 'sitting-idle'].find((n) => (state?.animations || []).includes(n) && !refused(n)) || null;
@@ -4289,6 +4307,12 @@ function driveLog(dt) {
   const e = vehicle.g.matrixWorld.elements, tilt = Math.acos(Math.min(1, new THREE.Vector3(e[4], e[5], e[6]).normalize().y)) * 180 / Math.PI;
   drive.log.push({ at: [+p.x.toFixed(1), +p.y.toFixed(1), +p.z.toFixed(1)], kmh: Math.round(kmh), heading_deg: Math.round(((-vehicle.yawNow * 180 / Math.PI) % 360 + 360) % 360), tilt_deg: Math.round(tilt), gear: vehicle.sim?.gear ?? null, by: vehicle.pilot, ms: Date.now() });
   while (drive.log.length > 120) drive.log.shift();
+}
+function hatchLabel(x) {
+  if (x.id === 'windshield') return x.open ? 'Raise windshield' : 'Fold windshield';
+  const n = x.id.replace(/^(door|hatch)_?/, '').replace(/_/g, ' ').toUpperCase(), what = x.kind === 'door' ? 'door' : 'hatch';
+  const side = { FL: 'front left', FR: 'front right', RL: 'rear left', RR: 'rear right', L: 'left', R: 'right' }[n] || n.toLowerCase();
+  return `${x.open ? 'Shut' : 'Open'} ${side ? `${side} ` : ''}${what}`;
 }
 function driveStatus() {
   if (!vehicle.driving || !drive.log.length) return null;
@@ -4595,7 +4619,7 @@ function driveTarget(to) {
 function agentVehicle(e) {
   const answer = (b) => pointAnswer(e.ask, b);
   const status = () => ({ vehicle: vehicle.shown ? vehicle.c.title : null, he_is_in: !!vehicle.driving, pilot: vehicle.shown ? vehicle.pilot : null, agent_aboard: !!riding,
-    gun: liveGuns()[0] ? (liveGuns()[0].man?.kind === 'agent' ? 'you' : liveGuns()[0].man ? 'him' : 'free') : 'none', mode: vehicle.shown ? vehicle.mode : null, drive: driveStatus(), autopilot: autopilot.snapshot() });
+    gun: liveGuns()[0] ? (liveGuns()[0].man?.kind === 'agent' ? 'you' : liveGuns()[0].man ? 'him' : 'free') : 'none', mode: vehicle.shown ? vehicle.mode : null, hatches: vehicle.hatches(), drive: driveStatus(), autopilot: autopilot.snapshot() });
   const a = String(e.action || 'status');
   if (a === 'status') return answer({ ...status() });
   if (a === 'drive') {
@@ -4606,6 +4630,12 @@ function agentVehicle(e) {
   }
   if (a === 'stop') { if (vehicle.pilot === 'agent') autopilot.stop('asked to stop'); return answer({ ok: true, ...status() }); }
   if (a === 'wheel') { const r = agentDrive(false); return answer({ ...r, ...status() }); }
+  if (a === 'hatch_open' || a === 'hatch_close') {
+    const hs = vehicle.hatches(), id = String(e.hatch || '').trim() || (hs.length === 1 ? hs[0].id : '');
+    if (!vehicle.shown) return answer({ ok: false, error: 'no vehicle is out' });
+    const r = vehicle.hatch(id, a === 'hatch_open');
+    return r == null ? answer({ ok: false, error: `no hatch "${id}" on it`, hatches: hs }) : answer({ ok: true, hatch: id, open: r, ...status() });
+  }
   if (a === 'gun' || a === 'gun_off') { const r = agentGun(a === 'gun'); return answer(r.ok ? { ...r, ...status() } : { error: r.why, ...status() }); }
   return answer({ error: `no action ${a}: status, drive, stop, wheel, gun, gun_off` });
 }
@@ -4716,6 +4746,8 @@ function vehiclePage() {
       ...(liveGuns()[0] ? [agentOnGun() ? { label: 'Agent off gun', icon: 'exit', caption: 'the gun is free for you', fn: () => { agentGun(false); again(); } }
         : { label: 'Agent on gun', icon: 'sword', caption: 'it fires at enemies itself', fn: () => { const r = agentGun(true); if (!r.ok) watchNotice('alert', r.why); again(); } }] : [])] : []),
     ...(vehicle.driving ? [{ label: vehicle.hold ? 'Go' : 'Hold', icon: 'move', on: vehicle.hold, caption: vehicle.hold ? 'held: the sticks are free; this, or the left stick pushed all the way, takes it again' : 'it stays right here, your hands free', fn: () => { vehicle.setHold(!vehicle.hold); again(); } }] : []),
+    // Its doors, hatches and the jeep's windshield, each open or shut from here.
+    ...vehicle.hatches().map((x) => ({ label: hatchLabel(x), icon: 'move', on: x.open, caption: x.id === 'windshield' ? (x.open ? 'folded flat on the hood: tap to raise it' : 'up: tap to fold it flat') : x.open ? 'open: tap to shut it' : 'shut: tap to open it', fn: () => { vehicle.hatch(x.id); again(); } })),
     ...(fps ? [] : [{ label: 'Comfort ring', icon: 'gear', on: ringOn, caption: ringOn ? 'on: your view narrows while it turns and speeds up' : 'off', fn: () => { setComfortRing(!ringOn); again(); } }]),
     { label: 'Head steer', icon: 'move', on: vehicle.headSteer, caption: vehicle.headSteer ? 'on: where you look turns it' : 'off: the sticks only', fn: () => { vehicle.setHeadSteer(!vehicle.headSteer); again(); } },
     ...(vehicle.driving ? [] : [{ label: 'Bring it here', caption: 'in front of me', fn: () => { if (vehicle.storeName) spawnStoreVehicle(vehicle.storeName).then(again); else { vehicle.spawn(vehicle.cls); again(); } } }]),
