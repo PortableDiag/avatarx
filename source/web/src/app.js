@@ -3500,7 +3500,9 @@ window.__carryIdle = carryIdle;
 function pickIdle() {
   // A spun gun's trigger down: its firing loop holds over the carry (spinBody).
   // In a fight, its gun's aim (or firing) clip stays over the carry: a worn shield's pair carry had taken it back.
-  const sitClip = riding && (/-seated-(aim|fire)$/.test(gameAim?.clip || '') ? gameAim.clip : ['seated-idle-loop', 'sitting-idle'].find((n) => (state?.animations || []).includes(n)));
+  // Riding with a gun worn: its own seated idle (the store's low ready, #4784 925) over the plain seated one.
+  const gunSit = riding && (state?.worn || []).map((w) => `weapon-${w}-seated-idle`).find((n) => (state?.animations || []).includes(n) && !refused(n));
+  const sitClip = riding && (/-seated-(aim|fire)$/.test(gameAim?.clip || '') ? gameAim.clip : gunSit || ['seated-idle-loop', 'sitting-idle'].find((n) => (state?.animations || []).includes(n)));
   const idle = sitClip ? sitClip : spinWas?.looping ? `${spinWas.base}fire_loop` : gameAim?.clip ? gameAim.clip : walking ? walking.clip : roomUse?.play ? roomUse.play : carryIdle() || (refused(state?.idle || '') ? '' : state?.idle || '');
   pickTalk(idle);
   if (!motion || motion.idleName === idle) return;
