@@ -64,6 +64,38 @@ export function decalOf(surfaces, kind) {
   return { size_m: like.size_m, lifetime_s: kind === 'water' ? 1.5 : like.lifetime_s, normal_axis: '+Z', depth_bias_m: like.depth_bias_m, tint, opacity, named: sf.decal };
 }
 
+// A rail gun: an energy weapon whose round leaves faster than 1.5 km/s.
+const isRail = (w) => w?.damage?.type === 'energy' && num(w?.projectile?.speed_mps, 0) >= 1500;
+// Its fire takes are some other gun's (the same files as a ballistic gun's): the store has given it no sound of its own.
+function genericFire(items, prop) {
+  const mine = (items.itemOf(prop)?.sounds?.fire || []).map((t) => t.ogg);
+  if (!mine.length) return true;
+  for (const [n, it] of items.items) if (n !== prop && it?.weapon?.damage?.type === 'ballistic' && (it.sounds?.fire || []).some((t) => mine.includes(t.ogg))) return true;
+  return false;
+}
+// The rail's discharge, made here: a capacitor whine rising, a sharp crack, a low thump under it.
+function railZap(sound) {
+  if (!sound?.start?.()) return;
+  const ctx = sound.ctx, out = sound.sfx(), t = ctx.currentTime;
+  const whine = ctx.createOscillator(), wg = ctx.createGain();
+  whine.type = 'sawtooth'; whine.frequency.setValueAtTime(500, t); whine.frequency.exponentialRampToValueAtTime(3200, t + 0.09);
+  wg.gain.setValueAtTime(0.0001, t); wg.gain.exponentialRampToValueAtTime(0.18, t + 0.07); wg.gain.exponentialRampToValueAtTime(0.0001, t + 0.12);
+  whine.connect(wg).connect(out); whine.start(t); whine.stop(t + 0.13);
+  const n = Math.floor(ctx.sampleRate * 0.45), buf = ctx.createBuffer(1, n, ctx.sampleRate), d = buf.getChannelData(0);
+  for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * 0.06));
+  const crack = ctx.createBufferSource(), hp = ctx.createBiquadFilter(), cg = ctx.createGain();
+  crack.buffer = buf; hp.type = 'highpass'; hp.frequency.value = 1800; cg.gain.value = 0.9;
+  crack.connect(hp).connect(cg).connect(out); crack.start(t + 0.1);
+  const ring = ctx.createOscillator(), rg = ctx.createGain();
+  ring.type = 'sine'; ring.frequency.setValueAtTime(5200, t + 0.1); ring.frequency.exponentialRampToValueAtTime(1400, t + 0.5);
+  rg.gain.setValueAtTime(0.12, t + 0.1); rg.gain.exponentialRampToValueAtTime(0.0001, t + 0.55);
+  ring.connect(rg).connect(out); ring.start(t + 0.1); ring.stop(t + 0.56);
+  const thump = ctx.createOscillator(), tg = ctx.createGain();
+  thump.type = 'sine'; thump.frequency.setValueAtTime(110, t + 0.1); thump.frequency.exponentialRampToValueAtTime(38, t + 0.4);
+  tg.gain.setValueAtTime(0.7, t + 0.1); tg.gain.exponentialRampToValueAtTime(0.0001, t + 0.45);
+  thump.connect(tg).connect(out); thump.start(t + 0.1); thump.stop(t + 0.46);
+}
+
 export class WeaponFx {
   // h: { scene, fx (fx.js), items (items.js ItemSounds), buzz?(obj), report? }
   constructor(h) {
@@ -337,6 +369,9 @@ export class WeaponFx {
         shot ||= one;
         if (pellets > 1) { this.pellets = (this.pellets || 0) + 1; this.h.onPellet?.(obj, wd, at, d, pellets); }
       }
+      // A rail gun (an energy round faster than 1.5 km/s): its slug is unseen at that speed, so its path is drawn as the
+      // rail's discharge, a white-blue line to what it hit that fades (the owner, 2026-12-21: "the rail gun shows no rail").
+      if (isRail(w)) this.rail(wd, at, dir, obj);
       const t = w.tracer;
       if (t && num(t.every_nth_round, 1) > 0 && (s.n - 1 - num(t.first_round, 0)) % Math.max(1, num(t.every_nth_round, 1)) === 0) this.tracer(wd, shot, t);
       // Its action runs after each shell while there is another to feed.
@@ -345,7 +380,11 @@ export class WeaponFx {
     this.flash(wd, muzzle, w.muzzle_flash);
     if (w.casing) this.casing(wd, w.casing);
     this.kick(obj, wd, s);
-    this.h.items.fired(obj, !!s.loopH);
+    // A rail gun the store sounds as an ordinary rifle (its fire takes are the AKM's): its own discharge instead, an
+    // electric whine into a crack and a thump (the owner, 2026-12-21: the rail gun "sounds like the pistol").
+    const railed = isRail(w) && genericFire(this.h.items, wd.prop);
+    this.h.items.fired(obj, !!s.loopH || railed);
+    if (railed) railZap(this.h.items.sound);
     this.h.fx.fired++;
     if (p.kind === 'rocket' && p.hide_loaded_on_fire) { const l = findNode(wd.root, new RegExp(p.loaded_node || 'loaded', 'i')); if (l) l.visible = false; }
     if (w.backblast) this.backblast(wd, w.backblast);
@@ -360,6 +399,28 @@ export class WeaponFx {
     g.quaternion.copy(muzzle.getWorldQuaternion(new THREE.Quaternion()));
     if (f?.random_roll) g.rotateOnAxis(axisOf(f.forward_axis), Math.random() * Math.PI * 2);
     this.live.push({ obj: g, t: 0, life: num(f?.duration_s, 0.05), follow: muzzle, fade: true });
+  }
+
+  rail(wd, at, dir, skip) {
+    const far = rangeOf(wd, 900), hit = this.h.fx.cast?.(at, dir, far, skip);
+    const end = hit?.point ? hit.point.clone() : at.clone().addScaledVector(dir, far), len = Math.max(0.1, end.distanceTo(at));
+    const sc = 1;
+    const g = new THREE.Group(); g.userData.fx = true; g.name = 'rail';
+    const rgba = wd.w.tracer?.color_rgba, col = rgba ? new THREE.Color(...rgba.slice(0, 3)) : new THREE.Color(0x9fd8ff);
+    const core = new THREE.Mesh(new THREE.CylinderGeometry(0.006 * sc, 0.006 * sc, 1, 6, 1, true).rotateX(Math.PI / 2).translate(0, 0, -0.5), this.glow(new THREE.Color(0xffffff), 1));
+    const halo = new THREE.Mesh(new THREE.CylinderGeometry(0.03 * sc, 0.03 * sc, 1, 10, 1, true).rotateX(Math.PI / 2).translate(0, 0, -0.5), this.glow(col, 0.45));
+    halo.material.blending = THREE.AdditiveBlending;
+    for (const m of [core, halo]) { m.scale.set(1, 1, len); g.add(m); }
+    // Its spiral round the line, as a rail's slug ionises the air (a ring of glow every 0.6 m along it).
+    const rings = Math.min(80, Math.floor(len / (0.6 * sc)));
+    const ringGeo = new THREE.TorusGeometry(0.035 * sc, 0.006 * sc, 4, 12), ringMat = this.glow(col, 0.5); ringMat.blending = THREE.AdditiveBlending;
+    for (let i = 1; i <= rings; i++) { const r = new THREE.Mesh(ringGeo, ringMat); r.position.z = -i * 0.6 * sc; r.rotation.z = i * 0.7; g.add(r); }
+    this.layer.add(g); this.layer.worldToLocal?.(g.position.copy(at));
+    const lq = this.layer.getWorldQuaternion?.(new THREE.Quaternion()).invert() || new THREE.Quaternion();
+    g.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, -1), dir.clone().normalize()).premultiply(lq);
+    this.rails = (this.rails || 0) + 1;
+    this.lastRail = { at: at.toArray().map((v) => +v.toFixed(2)), len: +len.toFixed(1), hit: !!hit };
+    this.live.push({ obj: g, t: 0, life: 0.6, beam: [core, halo, ringMat] });
   }
 
   tracer(wd, shot, t) {
@@ -698,11 +759,14 @@ export class WeaponFx {
       if (s.reloading <= 0) { s.reloading = 0; const f = s.onReloaded; s.onReloaded = null; f?.(); }   // (it may set the next shell's)
     }
     for (const x of this.live) {
-      x.t += dt;
+      // A rail's line ages at most 1/20 s a frame: at a slow frame (his headset's 5-7 s hitches) it is seen, not gone
+      // before it was ever drawn.
+      x.t += x.beam ? Math.min(dt, 0.05) : dt;
       const k = Math.min(1, Math.max(0, x.t) / x.life);
       if (x.wait) { x.obj.visible = x.t >= 0; if (x.t < 0) continue; }
       if (x.fire) Flames.tick(x.fire, dt, k, x.cool ?? 1, x.fadeIn ?? 0.08);
       if (x.follow) { x.follow.getWorldPosition(x.obj.position); }
+      if (x.beam) { const f = k < 0.35 ? 1 : (1 - (k - 0.35) / 0.65) ** 1.5; x.beam[0].material.opacity = f; x.beam[1].material.opacity = 0.45 * f; x.beam[2].opacity = 0.5 * f; x.beam[1].scale.x = x.beam[1].scale.y = 1 + 2 * k; }
       if (x.shot) {
         const m = x.shot.mesh;
         x.obj.position.copy(m.position);
@@ -818,7 +882,7 @@ export class WeaponFx {
   }
 
   snapshot() {
-    return { shots: this.shots, tracers: this.tracers, impacts: this.impacts.slice(-10), decals: this.decals.length, casings: this.casings.length,
+    return { shots: this.shots, tracers: this.tracers, rails: this.rails || 0, lastRail: this.lastRail || null, impacts: this.impacts.slice(-10), decals: this.decals.length, casings: this.casings.length,
       live: this.live.length, explosions: this.explosions, plasmaBursts: this.plasmaBursts || 0, burning: this.burning || 0, bursts: this.bursts || 0, rocketsFired: this.rockets || 0, foeHits: this.foeHits || 0, trailPuffs: this.trailPuffs || 0, blastLights: this.blastLights || 0, blastSparks: this.blastSparks || 0, models: this.loaded || 0, flames: this.flames, waters: this.waters || 0, firing: this.firing.size, lastShot: this.lastShot || null, kicks: this.kicks || 0, pellets: this.pellets || 0, shells: this.shells || 0, kickPeak: +(this.kickPeak || 0).toFixed(4) };
   }
 }

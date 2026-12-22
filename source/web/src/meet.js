@@ -1028,7 +1028,11 @@ export class OwnerBody {
     const scale = this.seatScale || (this.seatScale = v.scene.scale.x || 1);
     v.scene.scale.setScalar(scale);
     v.scene.position.copy(st.pos);
-    v.scene.rotation.set(0, st.yaw, 0);
+    // A vehicle's seat tilts with it on a slope: his body leans with it (st.up, the vehicle's own up).
+    const tilt = st.up ? new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), st.up) : null;
+    const bodyQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, st.yaw, 0));
+    if (tilt) bodyQ.premultiply(tilt);
+    v.scene.quaternion.copy(bodyQ);
     this.mixer?.update(dt);
     v.scene.updateMatrixWorld(true);
     // The hips on the cushion: the clip's hips height is for its own seat; this one's is st.height.
@@ -1038,10 +1042,11 @@ export class OwnerBody {
       // On the cushion as the room has it (#4784 232: the declared height put him inside a booth's cushion); the
       // declared height only when nothing is under the seat.
       const top = st.top ?? st.pos.y + st.height;
-      v.scene.position.y += top + 0.09 * scale - hy;
+      // Along the seat's own up (tilted, his hips move with the cushion, not straight up out of it).
+      const lift = top + 0.09 * scale - hy;
+      if (st.up && st.up.y > 0.3) v.scene.position.addScaledVector(st.up, lift / st.up.y); else v.scene.position.y += lift;
       v.scene.updateMatrixWorld(true);
     }
-    const bodyQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, st.yaw, 0));
     const flip = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, Math.PI, 0));
     this.head.quaternion.copy(neckTurn(bodyQ.invert().multiply(q).multiply(flip))).multiply(this.headRest);
     if (!this.split) this.head.scale.setScalar(0.001);

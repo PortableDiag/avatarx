@@ -54,7 +54,7 @@ export function pathPose(c, at, t, node) {
   const u = (((t / c.period + c.phase) % 1) + 1) % 1;
   const turn = c.yaw(u) - c.yaw0;
   node.quaternion.setFromAxisAngle(UP, turn);
-  node.position.copy(at).sub(c.p0).applyAxisAngle(UP, turn).add(c.curve.getPointAt(u));
+  node.matrixAutoUpdate = true; node.position.copy(at).sub(c.p0).applyAxisAngle(UP, turn).add(c.curve.getPointAt(u));
   return u;
 }
 
@@ -244,6 +244,14 @@ export class StageSet {
       const gltf = await roomLoader().loadAsync(url), room = gltf.scene;
       this.prep = await prepRoom(gltf);
       world.userData.colliders = room.userData.colliders;
+      // Its pieces never move in it (a set has no animation; the room moves as a whole): each one's matrix made once,
+      // not again every frame for every node (the Proving Ground: 17% of a frame went on that, the owner 2026-12-21).
+      // A node set.json names anywhere (a grabbable, a door, a loop, a game's piece) and all under it stay live.
+      room.updateMatrixWorld(true);
+      const named = new Set(), names = (v) => { if (typeof v === 'string') named.add(v); else if (v && typeof v === 'object') for (const x of Object.values(v)) names(x); };
+      names(doc);
+      const freeze = (o, live) => { live ||= named.has(o.name) || named.has(o.userData?.name); if (o !== room && !live) o.matrixAutoUpdate = false; for (const c of o.children) freeze(c, live); };
+      freeze(room, false);
       for (const h of doc.hide || []) {
         const nodes = [];
         // The loader rewrites a node's name (spaces, dots) and keeps the true one in userData.
@@ -406,14 +414,14 @@ export class StageSet {
     const [x, y, z] = g.grip?.position || [0, 0, 0];
     const [rx, ry, rz] = g.grip?.rotation_deg || [0, 0, 0];
     frame.add(node);
-    node.position.set(x, y, z);
+    node.matrixAutoUpdate = true; node.position.set(x, y, z);
     node.rotation.set(rx * RAD, ry * RAD, rz * RAD, 'XYZ');
     frame.updateMatrixWorld(true);
     const fs = frame.getWorldScale(new THREE.Vector3());
     node.scale.set(ws.x / fs.x, ws.y / fs.y, ws.z / fs.z);
     const release = () => {
       if (g.home === false) { node.updateMatrixWorld(true); home.parent.attach(node); } else {
-        home.parent.add(node); node.position.copy(home.pos); node.quaternion.copy(home.quat); node.scale.copy(home.scale);
+        node.matrixAutoUpdate = true; home.parent.add(node); node.position.copy(home.pos); node.quaternion.copy(home.quat); node.scale.copy(home.scale);
       }
       frame.parent?.remove(frame);
     };
@@ -432,7 +440,7 @@ export class StageSet {
     const k = this.turnNodes?.find((x) => x.t.node === name);
     if (!k) return false;
     const q = new THREE.Quaternion().setFromAxisAngle(k.axis, (k.t.step_deg || 0) * at * RAD);
-    k.node.position.copy(k.pos).sub(k.pivot).applyQuaternion(q).add(k.pivot);
+    k.node.matrixAutoUpdate = true; k.node.position.copy(k.pos).sub(k.pivot).applyQuaternion(q).add(k.pivot);
     k.node.quaternion.copy(q).multiply(k.quat);
     return true;
   }
@@ -554,7 +562,7 @@ export class StageSet {
       // As it was made it is right from the room's middle: it goes as far from there as he has.
       o.parent.updateWorldMatrix(true, false); this.world.updateWorldMatrix(true, false);
       const at = o.parent.worldToLocal(eye.clone()), mid = o.parent.worldToLocal(this.world.localToWorld(new THREE.Vector3()));
-      o.position.copy(home).add(at.sub(mid)); o.updateMatrixWorld(true);
+      o.matrixAutoUpdate = true; o.position.copy(home).add(at.sub(mid)); o.updateMatrixWorld(true);
     }
   }
 
@@ -587,13 +595,13 @@ export class StageSet {
         // About its pivot; the node itself has no turn of its own.
         x.node.quaternion.setFromAxisAngle(x.axis, v);
         x.moved = x.at.clone().sub(x.pivot).applyQuaternion(x.node.quaternion).add(x.pivot);
-        x.node.position.copy(x.moved);
+        x.node.matrixAutoUpdate = true; x.node.position.copy(x.moved);
       }
     }
     // After any turn of the same node: turn first, then move.
     if (!this.still) for (const x of this.loops) if (x.l.type === 'sway') {
       const turned = this.loops.find((y) => y.node === x.node && y.l.type === 'swing');
-      x.node.position.copy(turned?.moved || x.at).addScaledVector(x.axis, loopAt(x.l, this.t) * audioGain(x.l.audio, this.bands));
+      x.node.matrixAutoUpdate = true; x.node.position.copy(turned?.moved || x.at).addScaledVector(x.axis, loopAt(x.l, this.t) * audioGain(x.l.audio, this.bands));
     }
     // World positions: in VR the camera rides a rig.
     const at = new THREE.Vector3().setFromMatrixPosition(camera.matrixWorld);   // never getWorldPosition on the headset camera: it drops the rig (vr.js lookOf)
@@ -655,6 +663,21 @@ export class StageSet {
     // A room with collision meshes (collision_*): they alone are walked on and met, its drawn meshes are not.
     if (this.solid.some((o) => o.userData.collider)) this.solid = this.solid.filter((o) => o.userData.collider || o.userData.solidAnyway);
     for (const o of this.solid) if (!o.isSkinnedMesh && !o.geometry.boundsTree && o.geometry.index !== undefined) try { o.geometry.computeBoundsTree(); } catch { /* left to the plain cast */ }
+    // A room with colliders: its drawn meshes (what the eye, the pointer and the chase camera meet) get their bounds
+    // trees too, a few at a time after it is up, so a cast at them is no walk over every triangle (the Vehicle Proving
+    // Ground, 1.26 M triangles: his aim line and the camera each went over all of them a frame, 3-4 fps, the owner
+    // 2026-12-21: "this map is too laggy to use right now").
+    if (this.solid.length && this.solid.some((o) => o.userData.collider)) {
+      const todo = [], g = this.group;
+      g.traverse((o) => { if (o.isMesh && !o.isSkinnedMesh && !o.userData.collider && o.geometry?.attributes?.position && !o.geometry.boundsTree) todo.push(o); });
+      const seen = new Set(), step = () => {
+        if (this.group !== g) return;
+        const t0 = performance.now();
+        while (todo.length && performance.now() - t0 < 8) { const o = todo.shift(), geo = o.geometry; if (seen.has(geo) || geo.boundsTree) continue; seen.add(geo); try { geo.computeBoundsTree(); } catch { /* plain cast */ } }
+        if (todo.length) setTimeout(step, 30);
+      };
+      setTimeout(step, 500);
+    }
     // Each surface's box in the room's own frame (the room moves round the body, its pieces do not move in it): a
     // step only looks at the pieces near it. Every piece cast at every step set six enemies in attack mode at 8%
     // idle in Pripyat Courtyard (#4784 647: "when you turn on attack mode it gets really laggy").

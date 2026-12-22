@@ -478,6 +478,9 @@ export class Vehicle {
     const e = this.g.matrixWorld.elements;
     this.seatObj.pos.copy(this.g.localToWorld(this.seatLocal()));
     this.seatObj.yaw = Math.atan2(-e[8], -e[10]);
+    // Its tilt too: on a hill an upright body went through the side and the roof (the owner, 2026-12-21: "my avatar
+    // clips out of vehicles when on hills").
+    (this.seatObj.up ||= new THREE.Vector3()).set(e[4], e[5], e[6]).normalize();
   }
 
   // Water's top under it now (world), else null.
@@ -597,8 +600,12 @@ export class Vehicle {
       const d = Math.max(dt, 1e-3);
       const yawRate = Math.abs(Math.atan2(Math.sin(this.yawNow - this.lastYaw), Math.cos(this.yawNow - this.lastYaw))) / d;
       const accel = Math.abs(this.speed - this.lastSpeed) / d, climb = Math.abs(this.g.position.y - this.lastY) / d;
-      const want = Math.min(1, yawRate / 0.9 + accel / 8 + climb / 5);
-      this.motion += (want - this.motion) * Math.min(1, d * (want > this.motion ? 8 : 3));
+      // Turning, a change of speed, a climb that is kept up: a bump, a jolt or a slow frame is none of them (the owner,
+      // 2026-12-21, on the Proving Ground's rough ground: "a keyhole view when driving the vehicle ... your viewpoint
+      // gets smaller": every bump closed it). Each past a dead zone, the climb smoothed over half a second.
+      this.climbF = (this.climbF || 0) + (climb - (this.climbF || 0)) * Math.min(1, d * 2);
+      const want = Math.min(1, Math.max(0, yawRate - 0.3) / 0.9 + Math.max(0, accel - 2) / 8 + Math.max(0, this.climbF - 1.2) / 5);
+      this.motion += (want - this.motion) * Math.min(1, d * (want > this.motion ? 3 : 3));
       this.place();
       this.seatWorld();
     } else this.motion = 0;

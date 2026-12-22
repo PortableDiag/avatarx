@@ -1881,7 +1881,9 @@ function groundHit(head, feet, solid = false) {
   // under it is either: looking past it found the hill's ground under the boulder and put him down there, inside the
   // rock (the owner on Rock Hill, 2026-12-21: "down 1.35 m onto the floor under you", twice).
   // (A vehicle out is floor for him (its roof, its hood), not for the vehicle's own wheels: solid is theirs.)
-  const all = groundRay.intersectObject(stageSet.world, true), mv = solid ? [] : walkMovers();
+  // A room with colliders: only they are ground (the filter below), so only they are cast, by their bounds trees.
+  const cols = stageSet.world.userData.colliders ? (stageSet.index(), stageSet.solid?.filter((o) => o.userData.collider && !o.isSkinnedMesh)) : null;
+  const all = cols?.length ? groundRay.intersectObjects(cols, false) : groundRay.intersectObject(stageSet.world, true), mv = solid ? [] : walkMovers();
   const hits = mv.length ? all.concat(stageSet.moverHits(groundRay, mv)).sort((a, b) => a.distance - b.distance) : all;
   const first = hits.find((q) => q.face && !q.object.isSkinnedMesh && (q.object.userData.mover || (stageSet.world.userData.colliders ? q.object.userData.collider : q.object.visible))
     && q.point.y <= feet + 0.5 && !(solid && watery(q.object)) && !stageSet.leafy?.(q) && !q.object.userData?.ui && !q.object.userData?.fx && (q.object.userData.mover || !q.object.userData?.vehicle));
@@ -3037,6 +3039,7 @@ function animate() {
   ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, (fps && vehicleGrips?.()) || xrHands());
   vehicleFx(dt);
   vehicleRam(dt);
+  driveLog(dt);
   deathTick();
   npcTick(dt);  // the enemies, with or without the agent's body
   if (mirrors.length) stepMirrors(head || camera.position);  // a mirror sees the twin: it goes where the body is, every frame (#4784 373: it stood where the last photo was taken)
@@ -3400,7 +3403,20 @@ function pickTalk(idle = motion?.idleName) {
   try { aiming = !!gameAim || !!spinWas || !!npcFight || FIRING.test(idle || '') || FIRING.test(motion.clip?.name || ''); } catch { /* before the fight code loads */ }
   // With its own aim-talk or fire-talk loop for the stance (#4784 728), that loop: the gun stays up and the body talks.
   const upTalk = aiming ? gunUpTalk(motion.clip?.name && FIRING.test(motion.clip.name) ? motion.clip.name : idle) : '';
-  const name = aiming ? upTalk : gun || (want === 'standing' ? (names.find((n) => n === 'talk-loop') || names.find((n) => n.endsWith('-talk-loop') && !n.startsWith('weapon-') && postureOf(n) === 'standing') || '')
+  // Seated with a gun in hand (riding in a vehicle): the gun's own seated talk loop, one of its variants (the owner,
+  // 2026-12-21, #4784 920: "you're not using the sitting with a pistol in hand and talking animation because the grip's
+  // all wrong"); never a standing one over a seated body.
+  if (want === 'seated') {
+    const sat = [];
+    for (const w of state?.worn || []) for (const n of names) if (new RegExp(`^(bnb-)?weapon-${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-seated-talk-loop(-\\d+)?$`).test(n)) sat.push(n);
+    if (sat.length) {
+      const pick = sat.includes(motion.talkName) ? motion.talkName : sat[Math.floor(Math.random() * sat.length)];
+      window.__talkPick = { idle: idle || '', posture: want, talk: pick };
+      if (motion.talkName !== pick) { vrNote('talk_loop', pick); motion.useTalk(pick).catch((err) => report('motion_failed', `talk loop ${pick}: ${err.message}`)); }
+      return;
+    }
+  }
+  const name = aiming && want !== 'seated' ? upTalk : aiming ? has(TALK_FOR[want] || '') : gun || (want === 'standing' ? (names.find((n) => n === 'talk-loop') || names.find((n) => n.endsWith('-talk-loop') && !n.startsWith('weapon-') && postureOf(n) === 'standing') || '')
     : has(TALK_FOR[want] || ''));
   window.__talkPick = { idle: idle || '', posture: want, talk: name };
   if (motion.talkName === name) return;
@@ -4073,6 +4089,7 @@ const chaseRay = new THREE.Raycaster(), fpsRay = new THREE.Raycaster();
 let chaseAt = null, chaseHead = null;
 // The way the chase view looks (third person), for the radar: up its screen is what the view shows.
 let chaseLook = null;
+const chaseTmp = new THREE.Vector3();
 function drawChase() {
   const xr = renderer.xr, auto = xr.cameraAutoUpdate;
   xr.cameraAutoUpdate = false;
@@ -4109,11 +4126,16 @@ function drawChase() {
     const room = stageSet.world;
     if (room && len > 0) {
       chaseRay.set(H, to.clone().divideScalar(len)); chaseRay.far = len + 0.25;
-      const hit = chaseRay.intersectObject(room, true).find((h) => { for (let o = h.object; o; o = o.parent) if (!o.visible) return false; return true; });
+      // Leaves and a tree's trunk between are looked through: in a vehicle through a forest each trunk it passed pulled
+      // the view in front of it and let it go a moment later (the owner, 2026-12-21: "driving through the forest makes the
+      // third person view flash in and out"). A wall, a rock or the ground still bring it in.
+      const thin = (h) => { if (stageSet.leafy?.(h)) return true; const g = h.object.geometry; if (!g) return false; g.boundingSphere || g.computeBoundingSphere(); const r = (g.boundingSphere?.radius || 0) * h.object.getWorldScale(chaseTmp).x; return r < 1.2 * sc || /trunk|tree|branch|bush|leaf|leaves|fol/i.test(`${h.object.name} ${h.object.parent?.name || ''}`); };
+      const hit = chaseRay.intersectObject(room, true).find((h) => { for (let o = h.object; o; o = o.parent) if (!o.visible) return false; return !(vehicle.driving && thin(h)) && !stageSet.leafy?.(h); });
       if (hit) C = H.clone().addScaledVector(to, Math.max(0.15, (hit.distance - 0.25)) / len);
     }
-    // Eased, so it does not jump when a wall comes and goes.
-    chaseAt = chaseAt && chaseAt.distanceTo(C) < 3 * sc ? chaseAt.lerp(C, 0.35) : C.clone();
+    // Eased, both ways: in fast (a wall behind him), out slowly; never a jump (a jump was a flash).
+    const nearer = chaseAt && C.distanceTo(H) < chaseAt.distanceTo(H);
+    chaseAt = chaseAt && chaseAt.distanceTo(C) < 12 * sc ? chaseAt.lerp(C, nearer ? 0.35 : 0.08) : C.clone();
     const T = carT || H.clone().addScaledVector(look, 25 * sc);
     const cm = new THREE.Matrix4().lookAt(chaseAt, T, new THREE.Vector3(0, 1, 0)).setPosition(chaseAt);
     chaseLook = { dir: T.clone().sub(chaseAt).normalize(), at: performance.now() };
@@ -4164,8 +4186,11 @@ const optics = new Optics({
     // A red dot on it (a reflex sight, the owner: "aiming will also depend on which mods the gun has"): looked through
     // as it is, not the long gun's magnified sight.
     if (modReflex(wd.root, wd.item)) return null;
-    if (!sight || !muzzle || reach < 300) return null;
-    return { eye: sight, from: () => muzzle.getWorldPosition(new THREE.Vector3()), dir: () => aimOf(muzzle, wd.root).normalize(), zoom: reach >= 1000 ? [4, 8, 16] : [2, 4], range_m: reach };
+    // A sniper's rifle (its slot, 7) has a sniper's scope whatever range the store gives it (the owner, 2026-12-21: "the
+    // spr-4 scope should go further than 4x": its .338 Lapua is listed at 350 m, so it had the carbine's 2x and 4x).
+    const pp = (state?.props || []).find((q) => q.name === x.prop), sniper = !!pp && fpsKindOf(pp) === 7;
+    if (!sight || !muzzle || (reach < 300 && !sniper)) return null;
+    return { eye: sight, from: () => muzzle.getWorldPosition(new THREE.Vector3()), dir: () => aimOf(muzzle, wd.root).normalize(), zoom: reach >= 1000 || sniper ? [4, 8, 16] : [2, 4], range_m: Math.max(reach, sniper ? 1200 : 0) };
   },
   stickY: (grip) => {
     const i = [0, 1].find((k) => vr?.gripOf(k) === grip), hand = vr?.controllers?.[i]?.userData?.hand;
@@ -4249,6 +4274,33 @@ let vehFxT = 0;
 // nearest side and struck by its closing speed: a shove under 2 m/s, a kill from about 6 m/s (speed squared, as the
 // energy goes; a boss takes a quarter); the vehicle gives up the speed the body's weight takes from it.
 const ramTmp = new THREE.Vector3();
+// The drive, for the agent's vehicle status (the owner, 2026-12-21: "the agent gets driving stats like top speed and
+// current position recent history"): a sample a second while he is in it, the last two minutes; top speed and
+// distance since he got in.
+const drive = { t: 0, log: [], top: 0, dist: 0, last: null, since: 0 };
+function driveLog(dt) {
+  if (!vehicle.driving || !vehicle.g || !stageSet.world) { drive.log.length = 0; drive.top = 0; drive.dist = 0; drive.last = null; drive.since = 0; return; }
+  const kmh = Math.abs(+vehicle.sim?.v || 0) * 3.6;
+  drive.top = Math.max(drive.top, kmh); drive.since += dt;
+  drive.t += dt; if (drive.t < 1) return; drive.t = 0;
+  const p = stageSet.world.worldToLocal(vehicle.g.getWorldPosition(new THREE.Vector3()));
+  if (drive.last) drive.dist += Math.hypot(p.x - drive.last.x, p.z - drive.last.z);
+  drive.last = p.clone();
+  const e = vehicle.g.matrixWorld.elements, tilt = Math.acos(Math.min(1, new THREE.Vector3(e[4], e[5], e[6]).normalize().y)) * 180 / Math.PI;
+  drive.log.push({ at: [+p.x.toFixed(1), +p.y.toFixed(1), +p.z.toFixed(1)], kmh: Math.round(kmh), heading_deg: Math.round(((-vehicle.yawNow * 180 / Math.PI) % 360 + 360) % 360), tilt_deg: Math.round(tilt), gear: vehicle.sim?.gear ?? null, by: vehicle.pilot, ms: Date.now() });
+  while (drive.log.length > 120) drive.log.shift();
+}
+function driveStatus() {
+  if (!vehicle.driving || !drive.log.length) return null;
+  const now = drive.log[drive.log.length - 1], hp = vehicle.hpInfo();
+  // The recent history: a sample every 10 s back over the last two minutes, the newest first, with how long ago.
+  const recent = drive.log.filter((_, i) => (drive.log.length - 1 - i) % 10 === 0).reverse().map((x) => ({ ago_s: Math.round((Date.now() - x.ms) / 1000), at: x.at, kmh: x.kmh, heading_deg: x.heading_deg, tilt_deg: x.tilt_deg, by: x.by }));
+  const moved10 = drive.log.length > 10 ? Math.hypot(now.at[0] - drive.log[drive.log.length - 11].at[0], now.at[2] - drive.log[drive.log.length - 11].at[2]) : null;
+  return { speed_kmh: now.kmh, top_kmh: Math.round(drive.top), at: now.at, heading_deg: now.heading_deg, tilt_deg: now.tilt_deg, gear: now.gear === -1 ? 'R' : now.gear, low_range: !!vehicle.sim?.low,
+    distance_m: Math.round(drive.dist), for_s: Math.round(drive.since), moved_last_10s_m: moved10 == null ? null : +moved10.toFixed(1), stuck: moved10 != null && moved10 < 2 && (vehicle.sim?.throttle || 0) > 0.3,
+    health: hp ? { hp: hp.hp, max: hp.max, stage: hp.stage } : null, recent, note: 'positions are [x, y, z] in this room\'s metres; heading 0 is the room\'s -z, clockwise' };
+}
+window.__driveStatus = () => driveStatus();
 function vehicleRam(dt) {
   if (!vehicle.shown || !vehicle.g || !vehicle.sim || !npcs.live.length) return;
   const g = vehicle.g; g.updateMatrixWorld(true);
@@ -4317,7 +4369,7 @@ window.__vehicle = () => vehicle.snapshot();
 window.__vehicleDo = (what, a) => (what === 'spawn' ? vehicle.spawn(a || 'craft') : what === 'board' ? vehicle.board() : what === 'leave' ? vehicle.leave() : what === 'away' ? (vehicle.away(), true)
   : what === 'mode' ? vehicle.setMode(a) : what === 'next' ? vehicle.nextMode() : what === 'hold' ? vehicle.setHold(a !== false) : what === 'headsteer' ? vehicle.setHeadSteer(a !== false)
   : what === 'agent' ? rideAlong(a !== false) : false);
-window.__agentSeatGap = () => { if (!riding || !vrm) return null; const p = vehicle.seatAt(riding.seat).pos; return +Math.hypot(p.x - vrm.scene.position.x, p.y - 0.45 - vrm.scene.position.y, p.z - vrm.scene.position.z).toFixed(3); };
+// (__agentSeatGap: below, along the vehicle's own up.)
 window.__toRoom = (at) => (stageSet.world ? stageSet.world.worldToLocal(new THREE.Vector3(...at)).toArray() : at);
 window.__fromRoom = (at) => (stageSet.world ? stageSet.world.localToWorld(new THREE.Vector3(...at)).toArray() : at);
 // Where the room is in the world (riding moves its world node: shiftRoom).
@@ -4355,7 +4407,8 @@ function comfortRing(dt) {
   const cam = renderer.xr.getCamera(), e = cam.matrixWorld.elements;
   const eye = new THREE.Vector3(e[12], e[13], e[14]), fwd = new THREE.Vector3(-e[8], -e[9], -e[10]).normalize();
   // Its hole: wide open (past the edges of his view) at rest, to about 55 degrees across at the hardest.
-  const d = 0.2, open = THREE.MathUtils.lerp(1.6, 0.42, Math.min(1, ringAt));
+  // (At its narrowest about 80 degrees across: 55 was a keyhole, the owner 2026-12-21.)
+  const d = 0.2, open = THREE.MathUtils.lerp(1.6, 0.62, Math.min(1, ringAt));
   ring.position.copy(eye).addScaledVector(fwd, d); ring.quaternion.setFromRotationMatrix(cam.matrixWorld);
   ring.scale.setScalar(open * d * 2.2);
   ring.material.opacity = Math.min(1, ringAt * 2.5); ring.userData.edge.opacity = ring.material.opacity;
@@ -4383,8 +4436,11 @@ function carryAgent() {
   // The body faces the vehicle's front (nothing else turns it while it rides: faceTo waits), and the room, the vehicle
   // and his rig move so the cushion is under its hips (a seated clip's chair is 0.45 m).
   const room = stageSet.group;
-  vrm.scene.rotation.y = Math.atan2(s.fwd.x, s.fwd.z);
-  const p = s.pos, at = vrm.scene.position, off = new THREE.Vector3(p.x - at.x, p.y - 0.45 - at.y, p.z - at.z);
+  // Tilted with it on a slope (the owner, 2026-12-21: "my avatar clips out of vehicles when on hills"), its hips the
+  // seated clip's 0.45 m above the cushion along the vehicle's own up.
+  const ve = vehicle.g?.matrixWorld.elements, up = ve ? new THREE.Vector3(ve[4], ve[5], ve[6]).normalize() : new THREE.Vector3(0, 1, 0);
+  vrm.scene.quaternion.setFromEuler(new THREE.Euler(0, Math.atan2(s.fwd.x, s.fwd.z), 0)).premultiply(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), up));
+  const p = s.pos.clone().addScaledVector(up, -0.45).add(new THREE.Vector3(0, 0.45, 0)), at = vrm.scene.position, off = new THREE.Vector3(p.x - at.x, p.y - 0.45 - at.y, p.z - at.z);
   if (off.lengthSq() > 1e-10) shiftRoom(off, room);
   if (!riding.sat) { riding.sat = true; pickIdle(); }
 }
@@ -4408,6 +4464,7 @@ function unride(why) {
   if (vehicle.pilot === 'agent') { autopilot.stop('the agent got out'); vehicle.pilot = 'owner'; vehicle.auto = null; vehicle.setSeat(0); }
   for (const u of liveGuns()) if (u.man?.kind === 'agent') turrets.leave(u);
   riding = null;
+  if (vrm) { vrm.scene.rotation.x = 0; vrm.scene.rotation.z = 0; }  // upright again (it sat tilted on a slope)
   // Out beside the vehicle, on the ground there: the room stays where it is, its body a step to the seat's side.
   const s = vehicle.shown ? vehicle.seatAt(1) : null;
   if (s) {
@@ -4419,6 +4476,12 @@ function unride(why) {
   vrNote('vehicle', `the agent got out (${why})`);
   pickIdle();
 }
+// How far (degrees) his seated body and the agent's riding one lean off the vehicle's own up (0: with it), and its tilt.
+window.__seatTilt = () => {
+  if (!vehicle.g) return null;
+  const e = vehicle.g.matrixWorld.elements, up = new THREE.Vector3(e[4], e[5], e[6]).normalize(), deg = (o) => (o ? +(new THREE.Vector3(0, 1, 0).applyQuaternion(o.getWorldQuaternion(new THREE.Quaternion())).angleTo(up) * 180 / Math.PI).toFixed(1) : null);
+  return { tilt: +(Math.acos(Math.min(1, up.y)) * 180 / Math.PI).toFixed(1), owner: ownerBody.seat && ownerBody.vrm ? deg(ownerBody.vrm.scene) : null, agent: riding && vrm ? deg(vrm.scene) : null };
+};
 window.__riding = () => (riding ? { seat: riding.seat, idle: motion?.idleName || null } : null);
 // --- The crew (the owner, 2026-12-20: "if I want to be a passenger or shoot", "be a passenger and film while two
 // agents are driving and gunning"): the agent at the wheel (autopilot.js) with him in the next seat, the agent on the
@@ -4473,7 +4536,7 @@ window.__autopilot = () => autopilot.snapshot();
 window.__Raycaster = THREE.Raycaster;   // tests: inside-a-mesh checks (both faces)
 // Tests: the vehicle's step test along a line (room frame): each step's ground height or null.
 window.__driveSteps = (x, z, dx, dz, n) => { const out = []; let at = { x, y: autopilot.h.ground(new THREE.Vector3(x, 5, z)) ?? 0, z }; for (let i = 0; i < n; i++) { const y = autopilot.h.step(at, dx, dz); out.push(y == null ? null : +y.toFixed(2)); if (y == null) break; at = { x: at.x + dx, y, z: at.z + dz }; } return out; };
-window.__agentSeatGap = () => { if (!riding || !vrm) return null; const s = vehicle.seatAt(riding.seat); return s ? +s.pos.clone().setY(s.pos.y - 0.45).distanceTo(vrm.scene.position).toFixed(3) : null; };
+window.__agentSeatGap = () => { if (!riding || !vrm) return null; const s = vehicle.seatAt(riding.seat), e = vehicle.g?.matrixWorld.elements, up = e ? new THREE.Vector3(e[4], e[5], e[6]).normalize() : new THREE.Vector3(0, 1, 0); return s ? +s.pos.clone().addScaledVector(up, -0.45).distanceTo(vrm.scene.position).toFixed(3) : null; };
 // Tests: send it to a room point (x, z; on the ground there).
 window.__autopilotGo = (x, z) => { const p = new THREE.Vector3(x, 0, z); p.y = autopilot.h.ground(p.clone().setY(30)) ?? 0; autopilot.goTo(p, `${x}, ${z}`); return p.toArray(); };
 window.__crew = () => ({ pilot: vehicle.pilot, seat: vehicle.ownerSeat, role: vehicle.shown ? vehicle.role(vehicle.ownerSeat) : null, agentSeat: riding?.seat ?? null, agentGun: agentOnGun(), auto: autopilot.snapshot() });
@@ -4532,7 +4595,7 @@ function driveTarget(to) {
 function agentVehicle(e) {
   const answer = (b) => pointAnswer(e.ask, b);
   const status = () => ({ vehicle: vehicle.shown ? vehicle.c.title : null, he_is_in: !!vehicle.driving, pilot: vehicle.shown ? vehicle.pilot : null, agent_aboard: !!riding,
-    gun: liveGuns()[0] ? (liveGuns()[0].man?.kind === 'agent' ? 'you' : liveGuns()[0].man ? 'him' : 'free') : 'none', mode: vehicle.shown ? vehicle.mode : null, autopilot: autopilot.snapshot() });
+    gun: liveGuns()[0] ? (liveGuns()[0].man?.kind === 'agent' ? 'you' : liveGuns()[0].man ? 'him' : 'free') : 'none', mode: vehicle.shown ? vehicle.mode : null, drive: driveStatus(), autopilot: autopilot.snapshot() });
   const a = String(e.action || 'status');
   if (a === 'status') return answer({ ...status() });
   if (a === 'drive') {
@@ -7046,8 +7109,14 @@ function stopSpeech() {
 let talkStarting = false;
 async function startTalk() {
   if (talkStarting || call) return;
-  talkStarting = true;
-  try { await startTalkOnce(); } finally { talkStarting = false; }
+  talkStarting = true; talkRedraw();
+  try { await startTalkOnce(); } finally { talkStarting = false; talkRedraw(); }
+}
+// The watch's and the FPS menu's Talk button drawn again as a call starts, comes up and ends: they were drawn once, so
+// it read "Connecting" all through a call that was up (the owner, 2026-12-21: "avatarx is stuck on connecting for
+// realtime talk"; the page had the call: channel open, reply audio playing).
+function talkRedraw() {
+  try { if (vr) vr.lastDrawn = ''; if (wr()?.wristMenu || fps?.flat?.open) showWrist(); if (fps?.flat?.open) fps.flat.draw(); } catch { /* a menu not up */ }
 }
 async function startTalkOnce() {
   stopSpeech();
@@ -7108,6 +7177,7 @@ function stopTalk(note) {
   $('voice').srcObject = null;
   const b = $('talk');
   b.disabled = false; b.textContent = 'Talk'; b.classList.remove('on');
+  talkRedraw();
   $('mute').hidden = true; setMute(false);
   if (reloadWhenFree) { location.reload(); return; }
   if (note) addMsg('error', note);
@@ -7841,12 +7911,12 @@ const isGrenadeProp = (p) => /grenade/i.test(`${p.name} ${p.item?.def || ''} ${p
 const FPS_KINDS = [
   [1, 'Melee', /melee|blade|blunt/, /crowbar|sword|knife|axe|bat\b|machete|hammer|club/],
   [2, 'Pistol', /^(pistol|handgun|revolver)$/, /pistol|revolver|handgun/],
-  [3, 'Auto pistol', /machine_?pistol|auto_?pistol/, /mac-?10|mac-?11|uzi-?pistol|micro-?uzi|tec-?9|skorpion|glock-?18|beretta-?93|93r|stechkin|m712|schnellfeuer|cz-?75-?auto|vp-?70|steyr-?tmp/],
+  [3, 'Auto pistol', /machine_?pistol|auto_?pistol/, /mac-?10|mac-?11|uzi-?pistol|micro-?uzi|tec-?9|skorpion|glock-?18|\bg-?18\b|beretta-?93|93r|stechkin|m712|schnellfeuer|cz-?75-?auto|vp-?70|steyr-?tmp|\bmp-?9\b|machine-?pistol|auto-?pistol/],
   [4, 'SMG', /smg|submachine/, /mp5|mp-?40|uzi|smg|sub-?machine|p90|vector|ump|mp7|mpx|thompson|tommy|sten\b|ppsh|pps-?43|grease|kriss|scorpion-?evo/],
   [5, 'Shotgun', /shotgun/, /shotgun|spas|benelli|saiga|aa-?12/],
   [6, 'Rifle', /^(rifle|carbine|assault|battle_?rifle|assault_?rifle|dmr)$/, /rifle|carbine|ak-?47|akm|m4|m16|ar-?15/],
-  [7, 'Sniper', /sniper|anti_?materiel/, /barrett|m82|sniper|awp|l96|m24|dragunov|svd/],
-  [8, 'Heavy', /lmg|machine_?gun|minigun|flame/, /minigun|m134|m249|pkm|lmg|flame/],
+  [7, 'Sniper', /sniper|anti_?materiel/, /barrett|m82|sniper|awp|l96|m24|dragunov|svd|rail-?gun/],
+  [8, 'Heavy', /lmg|machine_?gun|minigun|flame/, /minigun|m134|m249|pkm|lmg|flame|machine-?gun|\bmg-?(42|34|3)\b/],
   [9, 'Launcher', /launcher|rocket/, /rpg|launcher|rocket|at-?4|m72|javelin/],
 ];
 // A machine pistol by name first (the owner: the MAC-10 is a machine pistol, no front grip, not full size; the store
@@ -7855,6 +7925,10 @@ function fpsKindOf(p) {
   const it = p.item || {}, w = it.weapon || {}, fam = String(w.family || '').toLowerCase(), n = `${p.name} ${it.def || ''} ${it.name || ''}`.toLowerCase();
   if (it.class === 'melee' || w.class === 'melee') return 1;
   if (FPS_KINDS[2][3].test(n)) return 3;
+  // A name that says what it is beats the store's broad family (the owner, 2026-12-21: "some of the guns in the slot 6
+  // should be in other slots, the pindad spr-4 is a sniper rifle it should go w the m82": the store files its sniper,
+  // its machine guns and a 9 mm submachine gun all as "rifle"). SMG before heavy: a submachine gun is no machine gun.
+  if (!FPS_KINDS[1][2].test(fam)) for (const k of [4, 7, 8, 9]) if (FPS_KINDS[k - 1][3].test(n)) return k;
   if (fam) for (const [k, , f] of FPS_KINDS) if (f.test(fam)) return k;
   if (w.damage?.type === 'explosive') return 9;
   if (w.projectile?.kind === 'flame_stream' || w.damage?.type === 'fire') return 8;
@@ -7920,6 +7994,7 @@ function fpsLight(on) {
 }
 // On the screen in first person his rounds go where the cross is (as a gun zeroed to its sights): from the hip the
 // hand only points near it, and a sight line over the barrel is a few degrees from the bore (2.5 on the shotgun).
+let fpsAimCache = null;
 let fpsAimWorld = null, fpsAimAt = 0;
 function fpsZero() {
   if (!fps || fps.menu || !fpsAimWorld || performance.now() - fpsAimAt > 500) return;
@@ -8113,6 +8188,7 @@ if (fpsDevice) {
     toggleWatch: (on, flat) => { if (vr) vr.wristHide = !!(on && flat); if (on) { if (vr && !flat) vr.panelForce = true; openWatchMenu(); } else { watchMenuTo(null); if (vr) vr.projection = null; } },
     health: () => ({ hp: Math.max(0, Math.round(npcs.health)), max: OWNER_HEALTH }),
     vehicleHp: () => (vehicle.driving || vehicle.wrecked ? vehicle.hpInfo() : null),
+    vehicleSpeed: () => { if (!vehicle.driving || !vehicle.sim) return null; const g = vehicle.sim.gear; return { mps: Math.abs(+vehicle.sim.v || 0), gear: g == null ? '' : g < 0 ? 'R' : g === 0 ? 'N' : String(g) }; },
     watchState: () => (vr ? { menu: vr.wristMenu, nav: vr.wristNav, pj: vr.projection, color: vr.wristColor } : null),
     note: (k, t) => vrNote(k, t),
     leave: () => setFps(false),
@@ -8120,14 +8196,19 @@ if (fpsDevice) {
     // How far the eye's line goes to what it meets (the room or an enemy), in the headset's metres.
     aimDist: () => {
       const c = headCam(); if (!c) return 25;
+      // Ten times a second is enough for where the cross meets the room (a cast a frame over a big set cost a tenth of it).
       const o = new THREE.Vector3().setFromMatrixPosition(c.matrixWorld), e = c.matrixWorld.elements, sc = new THREE.Vector3().setFromMatrixScale(vr.rig.matrixWorld).x || 1;
       fpsRay.set(o, new THREE.Vector3(-e[8], -e[9], -e[10]).normalize()); fpsRay.far = 400 * sc;
+      // Its distance is kept a tenth of a second; the point is always on his eye's line now (his rounds go to it).
+      const nowA = performance.now();
+      if (fpsAimCache && nowA - fpsAimCache.t < 100) { fpsAimWorld = o.clone().addScaledVector(fpsRay.ray.direction, fpsAimCache.w); fpsAimAt = nowA; return fpsAimCache.d; }
       const targets = [stageSet.world, ...npcs.live.filter((n) => !n.dead).map((n) => n.holder)].filter(Boolean);
       const hit = fpsRay.intersectObjects(targets, true).find((h) => { for (let x = h.object; x; x = x.parent) if (!x.visible || x.userData?.ui || x.userData?.fx) return false; return true; });
       // Where the cross is on, for his rounds (zeroed to it, from the hip and down the sights: fpsZero).
       fpsAimWorld = hit ? hit.point.clone() : o.clone().addScaledVector(fpsRay.ray.direction, 400 * sc);
       fpsAimAt = performance.now();
-      return hit ? hit.distance / sc : 25;
+      fpsAimCache = { t: nowA, d: hit ? hit.distance / sc : 25, w: hit ? hit.distance : 400 * sc };
+      return fpsAimCache.d;
     },
     // (First person can start, third person saved, before his body's loader is made further down this file: the
     // owner's page, 2026-12-21, "fps isnt working for me": reading it then threw and the page stopped.)
