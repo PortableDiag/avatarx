@@ -64,7 +64,10 @@ export function normalize(s) {
     cdA: (s.drag_cd ?? 0.5) * (s.frontal_area_m2 ?? w * h * 0.8),
     hull: (s.hull_points || shapeUnder(boxPoints(w, h, l, s.ground_clearance_m ?? 0.25), wheels, s.ground_clearance_m ?? 0.25, h, s.approach_deg ?? 38, s.departure_deg ?? 34, fwd)).map((p) => new THREE.Vector3(...p)),
     wheels,
-    susp: { travel, k, bump: sp.damper_bump_ns_m ?? crit * 0.25, rebound: sp.damper_rebound_ns_m ?? crit * 0.45, arb: sp.anti_roll_n_m ?? k * 0.5, stop: k * 12 },
+    // The tyre in series with the spring (the store's tyres.vertical_stiffness_n_m, else 3.5 times the spring, a
+    // light truck's): the pair is softer (kEff), and a wheel past its strut's droop keeps the ground as long as its tyre
+    // is still squashed (tyreE, its deflection at rest): a rigid tyre left the jeep's 5 cm of droop all it had.
+    susp: (() => { const kt = s.tyres?.vertical_stiffness_n_m ?? k * 3.5; return { travel, k, kEff: (k * kt) / (k + kt), tyreE: (share * G) / kt, bump: sp.damper_bump_ns_m ?? crit * 0.25, rebound: sp.damper_rebound_ns_m ?? crit * 0.45, arb: sp.anti_roll_n_m ?? k * 0.5, stop: k * 4 }; })(),
     // Static grip along and across (mu_s) and the sliding grip once it breaks loose (mu_k: rubber on a dry road slides
     // on about three quarters of what holds it).
     tyre: { mu: s.tyres?.mu ?? 1.0, muL: s.tyres?.mu_long ?? s.tyres?.mu ?? 1.0, muY: s.tyres?.mu_lat ?? s.tyres?.mu ?? 1.0, muK: s.tyres?.mu_kinetic ?? null, B: s.tyres?.B ?? 10, C: s.tyres?.C ?? 1.9, E: s.tyres?.E ?? 0.97, crr: s.tyres?.crr ?? 0.015 },
@@ -340,7 +343,9 @@ export class VehSim {
     }
     if (rpm > red) tq = 0;   // the limiter
     // Off the throttle, in gear: the engine brakes it.
-    if (this.throttle < 0.02 && wheelRpm > 20) tq = -curveAt(e.torque_curve, this.rpm) * 0.12 * (this.rpm / red);
+    // (Its motoring torque: friction and pumping, about 6% of its peak at idle rising to 20% at the redline, as a real
+    // engine's; at 12% of the curve a heavy truck let go coasted on at 0.03 g, rolling as if on ice.)
+    if (this.throttle < 0.02 && wheelRpm > 20) tq = -Math.max(...(e.torque_curve || [[0, 150]]).map((x) => x[1])) * (0.06 + 0.14 * Math.min(1, this.rpm / red));
     // Its engine, flywheel and gears spun up with it: to speed up, the drive moves more than the body's mass, by the
     // usual factor (1.04 + 0.0025 x the overall ratio squared: a jeep in first, 13:1, as 1.46 times its mass; in top,
     // 4.9:1, 1.1). Only the part of the pull that speeds it up: holding a grade at a steady speed takes the full pull
@@ -364,7 +369,7 @@ export class VehSim {
     let wheelSpeed = 0;
     for (const i of driven) wheelSpeed += this.wheels[i].vlong || 0;
     wheelSpeed = driven.length ? wheelSpeed / driven.length : this.speed;
-    const driveF = this.mode === 'drive' ? this.drive(wheelSpeed) : 0;
+    const driveF = this.mode === 'drive' ? this.drive(wheelSpeed) : 0; this.lastDriveF = driveF;
     for (const w of this.wheels) w.lastLoad = w.load;
     const pitchUp = new THREE.Vector3(0, 0, s.fwd).applyQuaternion(this.q).y * Math.sign(driveF || 1);
     this.climbing = pitchUp > Math.sin(THREE.MathUtils.degToRad(10)) && Math.abs(this.speed) < 5 && Math.abs(driveF) > 1;
@@ -383,7 +388,7 @@ export class VehSim {
           const L = t - W.r;
           // A step taller than its wheel can roll up (past its travel by half its radius) is no road under it: its
           // hull meets it (collide). Taken as ground, its strut would be crushed in one step and throw it in the air.
-          if (L < s.susp.travel && L > -0.5 * W.r) {
+          if (L < s.susp.travel + s.susp.tyreE && L > -0.5 * W.r) {
             wh.contact = true; len = L;
             // How fast its mount is closing on the ground (the damper's speed): the body's own motion there, not the
             // change of length between steps (a ledge met would read as metres a second).
@@ -391,7 +396,7 @@ export class VehSim {
           }
         }
       }
-      const c = s.susp.travel - len;
+      const c = s.susp.travel + (wh.contact ? s.susp.tyreE : 0) - len;
       wh.cv = wh.contact ? rate : 0; wh.c = c; wh.len = len;
       loads.push(c);
     }
@@ -421,12 +426,18 @@ export class VehSim {
       const top = this.toWorld(W.at), n = wh.plane.n;
       // The strut: spring, damper (stiffer one way than the other), a bump stop at the end of its travel.
       const damp = wh.cv > 0 ? s.susp.bump : s.susp.rebound;
-      let fs = s.susp.k * wh.c + damp * wh.cv + arb[i];
-      if (wh.len < 0) fs += s.susp.stop * -wh.len;
+      let fs = s.susp.kEff * wh.c + damp * wh.cv + arb[i];
+      // Past its travel: the bump stop's rubber and the tyre squashing, stiff but giving, and damped (they soak a hit
+      // up): a rigid stop threw the jeep's 10 cm of travel off every bump on rough ground, two wheels in the air half
+      // the time.
+      if (wh.len < 0) fs += s.susp.stop * -wh.len + (wh.cv > 0 ? s.susp.bump * 2 * wh.cv : 0);
       // Its bump stop is rubber, its tyre gives: no more than 4 g through one wheel.
       fs = clamp(fs, 0, mShare * G * 4);
       wh.load = fs;
-      add(up.clone().multiplyScalar(fs), top);
+      // Along the ground's normal, not the body's up: the ground pushes only out of its face (the tyre's grip does the
+      // rest). Along a body pitched 1 degree the strut pushed it on at 0.02 g with no one at the throttle: a 16 t APC
+      // coasted as if on ice and crept on the flat (the owner, 2026-12-21: "they seem to slide and float more than drive").
+      add(n.clone().multiplyScalar(fs), top);
       // The tyre at its contact patch, in the ground's plane.
       const patch = top.clone().addScaledVector(up, -(wh.len + W.r));
       const heading = fwdB.clone().applyAxisAngle(new THREE.Vector3(0, 1, 0), a).applyQuaternion(qi);

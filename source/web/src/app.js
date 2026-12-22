@@ -4011,7 +4011,7 @@ function vehicleBlast(at, rad, wd) {
   const c = vehicle.g.getWorldPosition(new THREE.Vector3()); c.y += (vehicle.c.size?.[1] || 1.5) / 2;
   const reach = Math.max(...(vehicle.c.size || [2, 1.5, 4])) / 2, d = Math.max(0, c.distanceTo(at) - reach);
   if (d >= rad) return;
-  const D = wd?.w?.damage || wd?.item?.weapon?.damage || {}, type = D.type || 'explosive', base = (+D.base || 100) * (type === 'explosive' ? 4 : 1);
+  const D = wd?.w?.damage || wd?.item?.weapon?.damage || {}, type = D.type || 'explosive', base = (+D.base || 100) * (Number.isFinite(+D.vs_vehicle) && D.vs_vehicle !== null ? +D.vs_vehicle : type === 'explosive' ? 4 : 1);   // the store's own vs_vehicle when it sends one
   vehicle.hit(base * (1 + (1 - d / rad)) / 2, { dir: c.clone().sub(at), pen: +D.penetration?.armor || 0.6, type });
 }
 // A short made sound where the store sends none for it yet (a grenade's pin, its spoon, its blast).
