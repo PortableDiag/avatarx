@@ -3422,6 +3422,13 @@ function pickTalk(idle = motion?.idleName) {
   // Seated with a gun in hand (riding in a vehicle): the gun's own seated talk loop, one of its variants (the owner,
   // 2026-12-21, #4784 920: "you're not using the sitting with a pistol in hand and talking animation because the grip's
   // all wrong"); never a standing one over a seated body.
+  // Aiming from the seat (its seated aim or fire on the body): that clip stays and the face talks, or its own
+  // aim-talk loop when the store fits one; the seated talk loop is the low ready, the gun down in the footwell.
+  if (want === 'seated' && aiming && /-seated-(aim|fire)$/.test(idle || '')) {
+    window.__talkPick = { idle: idle || '', posture: want, talk: upTalk };
+    if (motion.talkName !== upTalk) { vrNote('talk_loop', upTalk || 'none (face and hands only)'); motion.useTalk(upTalk).catch((err) => report('motion_failed', `talk loop ${upTalk}: ${err.message}`)); }
+    return;
+  }
   if (want === 'seated') {
     const sat = [];
     for (const w of state?.worn || []) for (const n of names) if (new RegExp(`^(bnb-)?weapon-${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-seated-talk-loop(-\\d+)?$`).test(n)) sat.push(n);
@@ -3493,7 +3500,7 @@ window.__carryIdle = carryIdle;
 function pickIdle() {
   // A spun gun's trigger down: its firing loop holds over the carry (spinBody).
   // In a fight, its gun's aim (or firing) clip stays over the carry: a worn shield's pair carry had taken it back.
-  const sitClip = riding && ['seated-idle-loop', 'sitting-idle'].find((n) => (state?.animations || []).includes(n));
+  const sitClip = riding && (/-seated-(aim|fire)$/.test(gameAim?.clip || '') ? gameAim.clip : ['seated-idle-loop', 'sitting-idle'].find((n) => (state?.animations || []).includes(n)));
   const idle = sitClip ? sitClip : spinWas?.looping ? `${spinWas.base}fire_loop` : gameAim?.clip ? gameAim.clip : walking ? walking.clip : roomUse?.play ? roomUse.play : carryIdle() || (refused(state?.idle || '') ? '' : state?.idle || '');
   pickTalk(idle);
   if (!motion || motion.idleName === idle) return;
@@ -3944,11 +3951,15 @@ function gameAimAt(at, done) {
     // A gun whose definition names no clips of its own (the Barrett: its clips come fitted, by name) has no handling
     // table: its clips by their names then. Without that it fired from its idle hold (#4784 804, the owner: "you're
     // not actually lifting your rifle to shoot, it's just like an idle position").
-    const named = (k) => { const n = `weapon-${worn}-standing-${k}`; return worn && (state?.animations || []).includes(n) ? n : null; };
+    // In a seat (riding in a vehicle): the gun's seated aim and fire (#4784 923), never a standing one over a seated
+    // body; a gun with none keeps the seated idle and the face and upper body turn to it.
+    const seated = !!riding || postureOf(motion.idleName) === 'seated';
+    const stance = seated ? 'seated' : 'standing';
+    const named = (k) => { const n = `weapon-${worn}-${stance}-${k}`; return worn && (state?.animations || []).includes(n) ? n : null; };
     // With a shield worn too: the pair's own aim (gun one-handed, the shield kept up, BnB #3910 9517), first.
     const shield = (state?.worn || []).find((n) => n !== worn && (/shield/.test(n) || state?.props?.find((x) => x.name === n)?.item?.class === 'shield'));
-    const paired = shield && !flame ? ['aim', 'fire'].map((k) => `weapon-${worn}-with-${shield}-standing-${k}`).find((n) => (state?.animations || []).includes(n) && !refused(n)) : null;
-    const c = paired || (flame ? h['standing-fire'] || h['standing-sweep'] : h['standing-aim'] || h['standing-fire'])?.clip
+    const paired = shield && !flame && !seated ? ['aim', 'fire'].map((k) => `weapon-${worn}-with-${shield}-standing-${k}`).find((n) => (state?.animations || []).includes(n) && !refused(n)) : null;
+    const c = paired || (flame ? h[`${stance}-fire`] || h[`${stance}-sweep`] : h[`${stance}-aim`] || h[`${stance}-fire`])?.clip
       || (flame ? named('fire') || named('sweep') : named('aim') || named('fire'));
     if (c && (state?.animations || []).includes(c) && !refused(c)) { gameAim.clip = c; motion.useIdle(c).catch((e) => report('game_aim', e.message)); }
     pickTalk(c || motion.idleName);   // talking as the round starts: the face only, the gun stays up
@@ -3965,6 +3976,7 @@ function gameAimAt(at, done) {
   }
   faceTo(yaw);
 }
+window.__gameAimAt = (x, y, z, done = false) => { gameAimAt(new THREE.Vector3(x, y, z), done); return { clip: gameAim?.clip || null, idle: motion?.idleName || null }; };
 window.__gameAimLean = () => gameAim && { yaw: gameAim.yaw, pitch: gameAim.pitch, clip: gameAim.clip || null, lean: motion?.aimPitch || 0, headYaw: motion?.headYaw || 0, at: npcFight?.aim?.toArray() || null };
 // Turn the body toward a yaw, eased (a new aim retargets it).
 function faceTo(want) {
