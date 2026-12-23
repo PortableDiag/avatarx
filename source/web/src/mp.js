@@ -49,10 +49,17 @@ const pose = (x) => x && { p: new THREE.Vector3(...x.p), q: new THREE.Quaternion
 export class Play {
   // h: { api(method, path, body), room() -> the room's frame (an Object3D) or null, roomId(), goRoom(id) -> ok?,
   //      me() -> { head: [p, q], feet } world, agent() -> { p, q, clip } world or null,
-  //      vehicle() -> { p, q, size, name } world or null, name(), note(kind, text), onEvent(from, ev) }
+  //      vehicle() -> { p, q, size, name, mt?, hatches? } world or null, name(), note(kind, text), onEvent(from, ev),
+  //      openMic() -> MediaStream, audio() -> { ctx, out } or null, ear() -> the listener's camera (Object3D),
+  //      vehModel(name) -> Promise<Object3D> (this page's own copy of that vehicle) or null }
   constructor(h) {
     this.h = h; this.peers = new Map(); this.role = null; this.you = null; this.session = null; this.pollT = null; this.sendT = 0; this.t0 = performance.now();
     this.stats = { sent: 0, got: 0, events: 0, signals: 0 };
+    // Voice (the plan's "voice runs over the same call"): two audio lines per friend, his mic and his agent's voice,
+    // each sounding from where that one stands. Each agent hears only its own owner (its own page's mic): a friend's
+    // words are played to him, never put to his agent.
+    this.mic = null; this.agentTrack = null; this.muted = localStorage.getItem('avatarx.play.mute') === '1';
+    this.fx = [];
   }
 
   get on() { return !!this.role; }
@@ -63,6 +70,7 @@ export class Play {
     if (!set) throw new Error('go into a room first: the game is played in the room you are in');
     const r = await this.h.api('POST', '/api/play/host', { set, mode, name: this.h.name() });
     this.role = 'host'; this.you = 'host'; this.session = { session: r.session, set, mode, seed: r.seed, players: [] };
+    this.openVoice();
     this.h.note('play', `hosting ${set} (${mode})`);
     this.poll(POLL_FAST);
     return r;
@@ -71,6 +79,7 @@ export class Play {
   async join(code) {
     const r = await this.h.api('POST', '/api/play/join', { code, name: this.h.name() });
     this.role = 'guest'; this.you = r.you; this.session = r.session;
+    await this.openVoice();
     this.h.note('play', `joined ${r.host}'s game in ${r.session.set}`);
     this.h.joined?.();
     const ok = await this.h.goRoom(r.session.set);
@@ -86,7 +95,103 @@ export class Play {
     this.role = null; clearTimeout(this.pollT);
     for (const id of [...this.peers.keys()]) this.drop(id);
     try { await this.h.api('DELETE', was === 'host' ? '/api/play/host' : '/api/play/join'); } catch { /* gone already */ }
-    this.session = null; this.you = null;
+    this.session = null; this.you = null; window.__playGuestSeed = 0;
+    for (const t of this.mic?.getTracks() || []) t.stop();
+    this.mic = null;
+  }
+
+  // --- voice --------------------------------------------------------------------------------------------------------
+  async openVoice() {
+    if (this.mic || this.muted || !this.h.openMic) return;
+    try { this.mic = await this.h.openMic(); this.h.note('play', 'friends hear you'); }
+    catch (e) { this.h.note('play_failed', `no mic for friends: ${e.message}`); }
+    for (const p of this.peers.values()) this.attach(p);
+  }
+  // His mic to friends, or not (the Games page's Friends hear me).
+  async setMuted(on) {
+    this.muted = !!on; localStorage.setItem('avatarx.play.mute', on ? '1' : '0');
+    if (!on && this.role) await this.openVoice();
+    for (const p of this.peers.values()) this.attach(p);
+    return this.muted;
+  }
+  // His agent's voice now (its spoken line's track), to every friend's agent line.
+  setAgentTrack(track) {
+    if (this.agentTrack === track) return;
+    this.agentTrack = track || null;
+    for (const p of this.peers.values()) this.attach(p);
+  }
+  attach(p) {
+    const ts = p.pc.getTransceivers().filter((t) => t.receiver.track?.kind === 'audio');
+    const mic = this.muted ? null : this.mic?.getAudioTracks()[0] || null;
+    ts[0]?.sender.replaceTrack(mic).catch(() => {});
+    ts[1]?.sender.replaceTrack(this.agentTrack).catch(() => {});
+  }
+  // A friend's line heard from where they are: through a panner the page puts at their body each frame.
+  hearLine(p, slot, stream) {
+    const a = this.h.audio?.();
+    if (!a) return;
+    // A remote stream only flows into the audio graph while an element plays it (Chrome): a muted one.
+    const el = new Audio(); el.muted = true; el.srcObject = stream; el.play().catch(() => {});
+    const src = a.ctx.createMediaStreamSource(stream), pan = a.ctx.createPanner();
+    Object.assign(pan, { panningModel: 'HRTF', distanceModel: 'inverse', refDistance: 1.5, maxDistance: 80, rolloffFactor: 1 });
+    src.connect(pan).connect(a.out);
+    (p.lines ||= [])[slot]?.stop();
+    p.lines[slot] = { el, src, pan, stop: () => { try { src.disconnect(); pan.disconnect(); el.srcObject = null; } catch { /* gone */ } } };
+    this.h.note('play', `hearing ${p.name}${slot ? "'s agent" : ''}`);
+  }
+  // A point in the room (world) as the listener hears it: his camera's own frame (it faces -Z).
+  earAt(world) {
+    const ear = this.h.ear?.();
+    return ear ? ear.worldToLocal(world.clone()) : world.clone();
+  }
+  // A sound at a point of the room: a panner there for one sound (a friend's shot, their blast). { out } or null.
+  placeSound(world) {
+    const a = this.h.audio?.();
+    if (!a) return null;
+    const pan = a.ctx.createPanner(), e = this.earAt(world);
+    Object.assign(pan, { panningModel: 'HRTF', distanceModel: 'inverse', refDistance: 2, maxDistance: 400, rolloffFactor: 1.1 });
+    pan.positionX.value = e.x; pan.positionY.value = e.y; pan.positionZ.value = e.z;
+    pan.connect(a.out);
+    setTimeout(() => { try { pan.disconnect(); } catch { /* gone */ } }, 6000);
+    return { out: pan, ctx: a.ctx, dist: e.length() };
+  }
+
+  // --- a friend's shots and blasts, drawn here ----------------------------------------------------------------------
+  // A round's line from their muzzle (room frame) along its way: a streak for 60 ms, a flash at the muzzle.
+  shotFx(at, dir, far = 120, color = 0xffd27a) {
+    const room = this.h.room();
+    if (!room) return;
+    const from = room.localToWorld(new THREE.Vector3(...at)), d = new THREE.Vector3(...dir).transformDirection(room.matrixWorld).normalize();
+    const len = Math.max(1, Math.min(far, 300));
+    const mat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false });
+    const line = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 1, 5, 1, true).rotateX(Math.PI / 2).translate(0, 0, -0.5), mat);
+    line.scale.set(1, 1, len); line.position.copy(room.worldToLocal(from.clone()));
+    const lq = room.getWorldQuaternion(new THREE.Quaternion()).invert();
+    line.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, -1), d).premultiply(lq);
+    const flash = new THREE.Mesh(new THREE.SphereGeometry(0.06, 8, 6), new THREE.MeshBasicMaterial({ color: 0xfff0b0, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending, depthWrite: false }));
+    flash.position.copy(line.position);
+    for (const o of [line, flash]) { noRays(o); o.userData.mp = true; room.add(o); this.fx.push({ o, t: 0, life: o === line ? 0.06 : 0.05 }); }
+    this.shotsSeen = (this.shotsSeen || 0) + 1;
+    return from;
+  }
+  // A blast's ball of fire where it went off (room frame), r metres.
+  boomFx(at, r = 3) {
+    const room = this.h.room();
+    if (!room) return;
+    const ball = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 12), new THREE.MeshBasicMaterial({ color: 0xffa040, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false }));
+    ball.position.set(...at); ball.userData.mp = true; noRays(ball); room.add(ball);
+    this.fx.push({ o: ball, t: 0, life: 0.6, grow: Math.max(0.5, r) });
+    this.boomsSeen = (this.boomsSeen || 0) + 1;
+    return room.localToWorld(new THREE.Vector3(...at));
+  }
+  stepFx(dt) {
+    for (let i = this.fx.length - 1; i >= 0; i--) {
+      const f = this.fx[i]; f.t += dt;
+      const k = f.t / f.life;
+      if (f.grow) f.o.scale.setScalar(f.grow * (0.3 + 0.7 * Math.min(1, k * 2)));
+      f.o.material.opacity = Math.max(0, 1 - k) * 0.9;
+      if (k >= 1) { f.o.removeFromParent(); f.o.geometry.dispose(); f.o.material.dispose(); this.fx.splice(i, 1); }
+    }
   }
 
   // --- the handshake, through the sidecars --------------------------------------------------------------------
@@ -115,7 +220,7 @@ export class Play {
     try {
       if (d.sdp) {
         await p.pc.setRemoteDescription(d.sdp);
-        if (d.sdp.type === 'offer') { await p.pc.setLocalDescription(await p.pc.createAnswer()); this.signal(m.from, { sdp: p.pc.localDescription }); }
+        if (d.sdp.type === 'offer') { for (const t of p.pc.getTransceivers()) if (t.receiver.track?.kind === 'audio') t.direction = 'sendrecv'; this.attach(p); await p.pc.setLocalDescription(await p.pc.createAnswer()); this.signal(m.from, { sdp: p.pc.localDescription }); }
         for (const c of p.early.splice(0)) await p.pc.addIceCandidate(c).catch(() => {});
       } else if (d.ice) {
         if (p.pc.remoteDescription) await p.pc.addIceCandidate(d.ice).catch(() => {}); else p.early.push(d.ice);
@@ -134,12 +239,21 @@ export class Play {
     this.peers.set(id, p);
     pc.onicecandidate = (ev) => { if (ev.candidate) this.signal(id, { ice: ev.candidate.toJSON() }); };
     pc.ondatachannel = (ev) => this.wire(p, ev.channel);
+    // Their two audio lines, in the order the caller made them: 0 his mic, 1 his agent's voice.
+    pc.ontrack = (ev) => {
+      if (ev.track.kind !== 'audio') return;
+      const slot = pc.getTransceivers().filter((t) => t.receiver.track?.kind === 'audio').indexOf(ev.transceiver);
+      this.hearLine(p, Math.max(0, slot), ev.streams[0] || new MediaStream([ev.track]));
+    };
     pc.onconnectionstatechange = () => { this.h.note('play', `${p.name}: ${pc.connectionState}`); if (pc.connectionState === 'failed') this.drop(id); };
     return p;
   }
 
   async call(id, name) {
     const p = this.peerFor(id, name);
+    // Two audio lines both ways, made now so either end can put a voice on later with no new handshake.
+    p.pc.addTransceiver('audio', { direction: 'sendrecv' }); p.pc.addTransceiver('audio', { direction: 'sendrecv' });
+    this.attach(p);
     this.wire(p, p.pc.createDataChannel('s', { ordered: false, maxRetransmits: 0 }));
     this.wire(p, p.pc.createDataChannel('e', { ordered: true }));
     await p.pc.setLocalDescription(await p.pc.createOffer());
@@ -148,6 +262,7 @@ export class Play {
 
   wire(p, ch) {
     p[ch.label] = ch;
+    if (ch.label === 'e') { const go = () => this.h.opened?.(p); if (ch.readyState === 'open') go(); else ch.addEventListener('open', go); }
     ch.onmessage = (ev) => {
       let m; try { m = JSON.parse(ev.data); } catch { return; }
       if (ch.label === 's') {
@@ -164,6 +279,7 @@ export class Play {
     if (!p) return;
     try { p.pc.close(); } catch { /* closed */ }
     for (const o of Object.values(p.objs)) o.removeFromParent();
+    for (const l of p.lines || []) l?.stop();
     this.peers.delete(id);
   }
 
@@ -239,7 +355,18 @@ export class Play {
     const now = performance.now();
     if (now - this.sendT >= 1000 / RATE) { this.sendT = now; this.sendState(room); }
     if (this.session?.mode === 'pvp') this.keepTrail();
-    for (const p of this.peers.values()) this.draw(p, room, now);
+    for (const p of this.peers.values()) { this.draw(p, room, now); this.placeLines(p); }
+    this.stepFx(dt);
+  }
+  // Their voice from their head, their agent's from its.
+  placeLines(p) {
+    for (const [slot, key] of [[0, 'owner'], [1, 'agent']]) {
+      const l = p.lines?.[slot], o = p.objs[key];
+      if (!l || !o) continue;
+      const hd = o.getObjectByName('head') || o;
+      const e = this.earAt(hd.getWorldPosition(new THREE.Vector3()));
+      l.pan.positionX.value = e.x; l.pan.positionY.value = e.y; l.pan.positionZ.value = e.z;
+    }
   }
 
   local(room, p, q) {
@@ -256,7 +383,7 @@ export class Play {
     const msg = { t: Math.round(performance.now() - this.t0) };
     if (me) { msg.head = this.local(room, me.head[0], me.head[1]); msg.feet = +(room.worldToLocal(me.head[0].clone().setY(me.feet)).y).toFixed(3); }
     if (ag) { msg.agent = this.local(room, ag.p, ag.q); msg.clip = ag.clip || ''; }
-    if (v) { msg.veh = { ...this.local(room, v.p, v.q), size: v.size, name: v.name || '' }; }
+    if (v) { msg.veh = { ...this.local(room, v.p, v.q), size: v.size, name: v.name || '', ...(v.mt ? { mt: v.mt } : {}), ...(v.hatches ? { h: v.hatches } : {}) }; }
     if (this.role === 'host' && this.h.npcState) msg.npc = this.h.npcState();
     const s = JSON.stringify(msg);
     for (const p of this.peers.values()) if (p.s?.readyState === 'open') { p.s.send(s); this.stats.sent++; }
@@ -288,15 +415,39 @@ export class Play {
       o.position.copy(x.p); o.quaternion.copy(x.q);
       o.getObjectByName('head').position.set(0, 1.55, 0);
     });
-    put('veh', () => boxStandIn(b.veh.size || [2, 1.8, 4.5], p.color), a.veh, b.veh, (o, x) => { o.position.copy(x.p); o.quaternion.copy(x.q); });
+    // Their vehicle: this page's own copy of it when he has the same one (its model where theirs sits in it, its
+    // hatches as theirs are), else a box its size.
+    put('veh', () => this.vehicleFor(p, b.veh), a.veh, b.veh, (o, x) => {
+      o.position.copy(x.p); o.quaternion.copy(x.q);
+      if (o.userData.vehName !== b.veh.name) { o.removeFromParent(); delete p.objs.veh; return; }
+      const m = o.userData.model;
+      if (m) {
+        if (b.veh.mt) { m.position.fromArray(b.veh.mt.p); m.quaternion.fromArray(b.veh.mt.q); m.scale.fromArray(b.veh.mt.s || [1, 1, 1]); }
+        for (const [node, q] of b.veh.h || []) { const n = o.userData.nodes[node] ||= m.getObjectByName(node); if (n) n.quaternion.fromArray(q); }
+      }
+    });
+  }
+
+  vehicleFor(p, veh) {
+    const g = boxStandIn(veh.size || [2, 1.8, 4.5], p.color);
+    g.userData.vehName = veh.name; g.userData.nodes = {};
+    const want = this.h.vehModel?.(veh.name);
+    want?.then((m) => {
+      if (!m || p.objs.veh !== g) return;
+      for (const c of [...g.children]) g.remove(c);
+      noRays(m); g.add(m); g.userData.model = m; g.userData.real = true;
+    }).catch(() => {});
+    return g;
   }
 
   snapshot() {
     return {
-      role: this.role, you: this.you, session: this.session, stats: { ...this.stats },
+      role: this.role, you: this.you, session: this.session, stats: { ...this.stats }, muted: this.muted, mic: !!this.mic, agentVoice: !!this.agentTrack,
+      shotsSeen: this.shotsSeen || 0, boomsSeen: this.boomsSeen || 0,
       peers: [...this.peers.values()].map((p) => ({
         id: p.id, name: p.name, state: p.pc.connectionState, s: p.s?.readyState || null, e: p.e?.readyState || null, snaps: p.snaps.length,
         last: p.snaps.at(-1) || null, drawn: Object.fromEntries(Object.entries(p.objs).map(([k, o]) => [k, o.position.toArray().map((v) => +v.toFixed(2))])),
+        vehReal: !!p.objs.veh?.userData.real, lines: (p.lines || []).map((l) => !!l), flowing: p.pc.getTransceivers().filter((t) => t.receiver.track?.kind === 'audio').map((t) => !t.receiver.track.muted),
       })),
     };
   }

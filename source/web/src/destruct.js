@@ -125,8 +125,18 @@ export class Destructibles {
     return out;
   }
 
+  // A friend's page wore one down (a shared game): the same damage here, not told back. Its result, or null.
+  damageFrom(id, dmg, at) {
+    const e = this.list.find((x) => x.id === id);
+    if (!e) return null;
+    this.remote = true;
+    try { return this.damage(e, dmg, at ? new THREE.Vector3(...at) : null); } finally { this.remote = false; }
+  }
+
   damage(e, dmg, at) {
     if (e.dead || !(dmg > 0)) return { id: e.id, hp: e.hp, broke: false };
+    // In a shared game every page wears it the same: what this page did goes to the others.
+    if (!this.remote) this.h.onDamage?.(e.id, dmg, at || null);
     e.hp = Math.max(0, e.hp - dmg);
     const f = e.hp / e.max;
     for (const s of e.stages) {

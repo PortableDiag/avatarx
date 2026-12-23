@@ -6139,7 +6139,7 @@ function moveItem() {
 // The dungeon of this playthrough: its seed from the page's state (a new one each time it is put up).
 let dungeonMade = null;
 function dungeonSet() {
-  const seed = state?.dungeon_seed || 1, kit = (state?.kits || []).find((k) => k.format === 'bnb-kit/1') || null;
+  const seed = window.__playGuestSeed || state?.dungeon_seed || 1, kit = (state?.kits || []).find((k) => k.format === 'bnb-kit/1') || null;
   if (dungeonMade?.seed !== seed || dungeonMade?.kit_id !== (kit?.id || null)) dungeonMade = dungeonDoc(seed, { kit });
   return dungeonMade;
 }
@@ -7332,6 +7332,8 @@ async function startTalkOnce() {
     mic.getTracks().forEach((t) => pc.addTrack(t, mic));
     pc.ontrack = (ev) => {
       $('voice').srcObject = ev.streams[0];
+      // In a shared game his agent's spoken voice goes to his friends too (their agent line).
+      if (ev.track.kind === 'audio') play.setAgentTrack(ev.track);
       const ctx = new AudioContext();
       call.ctx = ctx;
       const an = ctx.createAnalyser();
@@ -7956,8 +7958,25 @@ const play = new Play({
     if (!vehicle.shown || !vehicle.g) return null;
     const name = vehicle.storeName || vehicle.cls || 'vehicle';
     if (!vehSize.has(name)) { const q0 = vehicle.g.quaternion.clone(); vehicle.g.quaternion.identity(); vehicle.g.updateMatrixWorld(true); const b = new THREE.Box3().setFromObject(vehicle.g); vehicle.g.quaternion.copy(q0); vehicle.g.updateMatrixWorld(true); const sz = b.getSize(new THREE.Vector3()); vehSize.set(name, [sz.x, sz.y, sz.z].map((v) => +v.toFixed(2))); }
-    return { p: vehicle.g.getWorldPosition(new THREE.Vector3()), q: vehicle.g.getWorldQuaternion(new THREE.Quaternion()), size: vehSize.get(name), name };
+    // Where its model sits in it, and its hatches (node, turn), for a friend whose page has the same vehicle.
+    const out = { p: vehicle.g.getWorldPosition(new THREE.Vector3()), q: vehicle.g.getWorldQuaternion(new THREE.Quaternion()), size: vehSize.get(name), name };
+    const m = storeMounts?.model;
+    if (m && isUnder(m, vehicle.g)) {
+      vehicle.g.updateMatrixWorld(true);
+      const rel = new THREE.Matrix4().copy(vehicle.g.matrixWorld).invert().multiply(m.matrixWorld), mp = new THREE.Vector3(), mq = new THREE.Quaternion(), ms = new THREE.Vector3();
+      rel.decompose(mp, mq, ms);
+      out.mt = { p: mp.toArray().map((v) => +v.toFixed(3)), q: mq.toArray().map((v) => +v.toFixed(4)), s: ms.toArray().map((v) => +v.toFixed(4)) };
+      out.hatches = (vehicle.parts?.hatches || []).filter((x) => x.o?.name).map((x) => [x.o.name, x.o.quaternion.toArray().map((v) => +v.toFixed(4))]);
+    }
+    return out;
   },
+  openMic: () => openMic(),
+  audio: () => (sound.start() ? { ctx: sound.ctx, out: sound.sfx() } : null),
+  ear: () => (renderer.xr.isPresenting ? renderer.xr.getCamera() : camera),
+  // This page's own copy of a friend's vehicle (he has the same one in his locker), its model only.
+  vehModel: (name) => { const p = (state?.props || []).find((x) => x.name === name); return p ? loadModel(p.name, p.rev).then((m) => m.root.clone(true)) : null; },
+  // The game's room for a guest: a dungeon is the host's run (its seed), not this page's own.
+  opened: (p) => { if (play.role === 'host') play.sendTo(p.id, { type: 'world', dungeon_seed: state?.dungeon_seed || 1 }); },
   name: () => localStorage.getItem('avatarx.play.name') || (state?.agent_name ? `${state.agent_name}'s owner` : 'Player'),
   note: (k, t) => vrNote(k, t),
   npcState: () => npcs.shareState(),
@@ -7978,6 +7997,26 @@ const play = new Play({
       window.__pvpTaken = (window.__pvpTaken || []).concat([{ ok, dmg: ev.dmg }]);
     }
     if (ev.type === 'pvp_down') { addMsg('note', `You took down ${ev.name || p.name}.`); window.__pvpKills = (window.__pvpKills || 0) + 1; }
+    // Their round: its streak and flash from their muzzle, its sound from there (his own copy of their gun's take
+    // when he has the gun, else a plain report), muffled when they fire suppressed.
+    if (ev.type === 'shot' && Array.isArray(ev.at) && Array.isArray(ev.dir)) {
+      const at = play.shotFx(ev.at, ev.dir, +ev.far || 120);
+      const ps = at && play.placeSound(at);
+      if (ps) {
+        const own = ev.prop && itemSounds.itemOf(ev.prop)?.sounds?.[ev.act]?.length;
+        if (own) itemSounds.play(ev.prop, [ev.act], 0, null, { out: ps.out });
+        else gunReport(ps, /suppress/.test(ev.act || ''));
+      }
+    }
+    // Their blast: its fire and its boom where it went off. The room's things it broke come as their own damage.
+    if (ev.type === 'boom' && Array.isArray(ev.at)) { const at = play.boomFx(ev.at, +ev.r || 3); const ps = at && play.placeSound(at); if (ps) boomReport(ps, +ev.r || 3); }
+    // A thing of the room they wore down: the same damage here.
+    if (ev.type === 'destr' && ev.id) destruct.damageFrom(String(ev.id), +ev.dmg || 0, Array.isArray(ev.at) ? stageSet.world?.localToWorld(new THREE.Vector3(...ev.at)).toArray() : null);
+    // The host's room: a dungeon is the host's run.
+    if (ev.type === 'world' && play.role === 'guest') {
+      const sd = +ev.dungeon_seed || 0;
+      if (sd && sd !== window.__playGuestSeed) { window.__playGuestSeed = sd; if (stageSet.doc?.kind === 'dungeon' || play.session?.set === 'dungeon') setBackground('dungeon'); vrNote('play', `the host's dungeon (seed ${sd})`); }
+    }
     // A friend went down: the host's enemies leave them be till they are back.
     if (ev.type === 'down') { p.down = true; setTimeout(() => { p.down = false; }, 5000); }
   },
@@ -8010,6 +8049,51 @@ npcs.h.targetOf = (n, head) => {
 };
 npcs.h.hurtFriend = (id, dmg) => play.sendTo(id, { type: 'hurt', dmg });
 npcs.h.remoteHit = (n, hit) => play.sendTo('host', { type: 'hit', k: n.rk, ...hit });
+// His shots and blasts, and what he wears down of the room, to his friends (what they see and hear of them).
+{
+  const shot0 = wfx.shot.bind(wfx);
+  wfx.shot = (obj) => {
+    const ok = shot0(obj);
+    if (ok && play.on && wfx.lastShot && stageSet.world) {
+      const room = stageSet.world, at = room.worldToLocal(new THREE.Vector3(...wfx.lastShot.at)), d = new THREE.Vector3(...wfx.lastShot.dir).transformDirection(new THREE.Matrix4().copy(room.matrixWorld).invert()).normalize();
+      const last = itemSounds.played.at(-1), wd = wfx.of(obj);
+      play.send({ type: 'shot', at: at.toArray().map((v) => +v.toFixed(3)), dir: d.toArray().map((v) => +v.toFixed(4)), prop: last?.prop || wd?.prop || '', act: last?.action || 'fire', far: 150 });
+    }
+    return ok;
+  };
+  const boom0 = wfx.h.onExplode;
+  wfx.h.onExplode = (at, rad, ...rest) => {
+    if (play.on && stageSet.world) play.send({ type: 'boom', at: stageSet.world.worldToLocal(at.clone()).toArray().map((v) => +v.toFixed(2)), r: +(+rad || 3).toFixed(1) });
+    return boom0(at, rad, ...rest);
+  };
+  destruct.h.onDamage = (id, dmg, at) => { if (play.on) play.send({ type: 'destr', id, dmg: +(+dmg).toFixed(2), at: at && stageSet.world ? stageSet.world.worldToLocal(at.clone()).toArray().map((v) => +v.toFixed(2)) : null }); };
+  // His agent's spoken line (the page's speech): its voice to his friends while it talks.
+  const sp = $('speech'); let spCap = null;
+  sp.addEventListener('playing', () => { if (!play.on) return; try { spCap ||= sp.captureStream?.() || sp.mozCaptureStream?.(); play.setAgentTrack(spCap?.getAudioTracks()[0] || null); } catch (e) { vrNote('play_failed', `agent voice: ${e.message}`); } });
+}
+// A plain gun's report through a friend's place (theirs had no take this page has): a crack and its thump, quieter
+// suppressed.
+function gunReport(ps, quiet) {
+  const ctx = ps.ctx, t = ctx.currentTime, n = Math.floor(ctx.sampleRate * 0.25), buf = ctx.createBuffer(1, n, ctx.sampleRate), d = buf.getChannelData(0);
+  for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * (quiet ? 0.02 : 0.045)));
+  const src = ctx.createBufferSource(), f = ctx.createBiquadFilter(), g = ctx.createGain();
+  src.buffer = buf; f.type = 'lowpass'; f.frequency.value = quiet ? 1400 : 5000; g.gain.value = quiet ? 0.25 : 0.9;
+  src.connect(f).connect(g).connect(ps.out); src.start(t);
+  const o = ctx.createOscillator(), og = ctx.createGain();
+  o.frequency.setValueAtTime(quiet ? 90 : 140, t); o.frequency.exponentialRampToValueAtTime(40, t + 0.12);
+  og.gain.setValueAtTime(quiet ? 0.2 : 0.6, t); og.gain.exponentialRampToValueAtTime(0.0001, t + 0.15);
+  o.connect(og).connect(ps.out); o.start(t); o.stop(t + 0.16);
+  window.__gunReports = (window.__gunReports || 0) + 1;
+}
+// A blast's boom through where it went off: a low roll, bigger for a bigger blast.
+function boomReport(ps, r) {
+  const ctx = ps.ctx, t = ctx.currentTime, len = Math.min(2.5, 0.8 + r * 0.15), n = Math.floor(ctx.sampleRate * len), buf = ctx.createBuffer(1, n, ctx.sampleRate), d = buf.getChannelData(0);
+  for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * len * 0.25));
+  const src = ctx.createBufferSource(), f = ctx.createBiquadFilter(), g = ctx.createGain();
+  src.buffer = buf; f.type = 'lowpass'; f.frequency.value = 600; g.gain.value = 1.2;
+  src.connect(f).connect(g).connect(ps.out); src.start(t);
+  window.__boomReports = (window.__boomReports || 0) + 1;
+}
 window.__play = () => play.snapshot();
 window.__playObj = () => play;
 window.__vrmScene = () => vrm?.scene || null;
@@ -9059,6 +9143,9 @@ $('play-join').addEventListener('click', async () => {
   } catch (e) { $('play-note').textContent = e.message; }
   playUi();
 });
+$('play-voice').checked = !play.muted;
+$('play-voice').addEventListener('change', async () => { await play.setMuted(!$('play-voice').checked); $('play-note').textContent = play.muted ? 'Friends do not hear you.' : 'Friends hear you (and your agent).'; });
+window.__playMute = (on) => play.setMuted(on);
 $('play-leave').addEventListener('click', async () => { await play.leave(); $('play-note').textContent = 'Left the game.'; playUi(); });
 $('meet-add').addEventListener('click', async () => {
   const code = $('meet-code').value.trim();

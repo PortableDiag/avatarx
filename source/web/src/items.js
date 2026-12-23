@@ -64,7 +64,8 @@ export class ItemSounds {
     return { ...item, worn_parts: item.worn_parts.filter((x) => !!x.owner !== agent) };
   }
 
-  play(prop, actions, delay = 0, held = null) {
+  // opts: { gain (times its own), out (the node it plays into: a friend's shot through its place in the room) }.
+  play(prop, actions, delay = 0, held = null, opts = {}) {
     let item = held || this.itemOf(prop);
     // A part worn on the gun (props.js mountParts: a suppressor bought and worn, not installed) has its own sound for
     // the swapped action (fire_suppressed): that take, from the part's own files.
@@ -85,7 +86,7 @@ export class ItemSounds {
     const db = /^(fire|shot|shoot)/.test(action) ? Number(item.stats?.sound_db) || 0 : 0;
     // A flamethrower's roar at under half (the owner, 2026-12-12: "its audio is too loud").
     const roar = item.weapon?.projectile?.kind === 'flame_stream' && /^(fire|ignite|flame)/.test(action) ? 0.4 : 1;
-    const gain = roar * (take.gain ?? 1) * 10 ** (Math.max(-60, Math.min(30, db)) / 20);
+    const gain = roar * (take.gain ?? 1) * 10 ** (Math.max(-60, Math.min(30, db)) / 20) * (opts.gain ?? 1);
     // A video records every sound at its frame and mixes them into its soundtrack (the render page is muted).
     this.onPlay?.({ prop, action, ogg: take.ogg, gain, delay });
     if (!this.sound.start()) return true;
@@ -95,7 +96,7 @@ export class ItemSounds {
       src.buffer = buf;
       const g = ctx.createGain();
       g.gain.value = gain;
-      src.connect(g).connect(this.sound.sfx());
+      src.connect(g).connect(opts.out || this.sound.sfx());
       src.start(ctx.currentTime + delay);
       // Kept while it sounds, so putting things away can stop it (#4784 672).
       (this.live ||= new Set()).add(src); src.onended = () => this.live.delete(src);
