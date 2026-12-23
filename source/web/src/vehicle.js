@@ -446,7 +446,10 @@ export class Vehicle {
   board(seat = 0) {
     const rig = this.h.rig?.(), cam = this.h.head?.();
     if (!this.shown || !rig || !cam || this.driving || this.wrecked) return false;
-    this.ownerSeat = Math.min(seat, this.c.seats.length - 1); this.pilot = this.ownerSeat === 0 ? 'owner' : this.pilot;
+    this.ownerSeat = Math.min(seat, this.c.seats.length - 1);
+    // Not at the wheel and nobody else on it: nobody drives (it stands on its brakes); he drove it from the back seat.
+    this.pilot = this.ownerSeat === 0 ? 'owner' : this.pilot === 'agent' ? 'agent' : 'none';
+    if (this.pilot === 'none') this.setHold?.(true);
     const inRig = this.inRig(rig, cam);
     this.anchor = { x: inRig.x, z: inRig.z, eye: inRig.y };
     this.driving = true;
@@ -521,6 +524,16 @@ export class Vehicle {
   role(i) { return this.c.roles?.[i] || (i === 0 ? 'driver' : 'passenger'); }
   // Moved to another seat while in it (the agent takes the wheel; he takes it back): his rig goes there.
   setSeat(i) { this.ownerSeat = Math.max(0, Math.min(i, this.c.seats.length - 1)); if (this.driving) { this.place(); this.seatWorld(); } }
+  // The next seat that is not the driver's, after his own, skipping those taken (the owner, 2026-12-22: "make sure
+  // theres a way to switch to the next non driver seat in vehicles"); null when there is none free.
+  nextSeat(taken = []) {
+    const n = this.c.seats.length;
+    for (let k = 1; k < n; k++) {
+      const i = ((Math.max(this.ownerSeat, 0) - 1 + k) % (n - 1)) + 1;
+      if (i !== this.ownerSeat && !taken.includes(i)) return i;
+    }
+    return null;
+  }
   seatLocal() { const [x, z, y] = this.c.seats[this.ownerSeat] || this.c.seats[0]; return new THREE.Vector3(x, y ?? this.c.deck ?? 0, z); }
   // His rig on its seat: where the cushion is now (with its bumps and lean), turned to its heading only.
   place() {

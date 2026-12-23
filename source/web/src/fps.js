@@ -42,7 +42,7 @@ export const ACTIONS = [
   ['use', 'Use / pick up / eat', 'KeyE'], ['drop', 'Drop', 'KeyQ'], ['throw', 'Throw', 'KeyT'], ['flashlight', 'Flashlight', 'KeyF'],
   ['reload', 'Reload', 'KeyR'], ['grenade', 'Grenade (again: next kind)', 'KeyG'], ['fireMode', 'Fire mode', 'KeyX'], ['park', 'Park in the air', 'KeyB'], ['turret', 'Turret: put down / take up', 'KeyY'],
   ['attack', 'Attack: start / stop', 'KeyP'], ['vmode', 'Vehicle: next mode (drive, fly, water)', 'KeyM'], ['stay', 'Agent: stay by my side on / off', 'KeyJ'], ['pilot', 'Vehicle: the agent drives / you drive', 'KeyL'], ['recover', 'Vehicle: reset upright (stuck, flipped)', 'KeyO'],
-  ['photo', 'Photo of your view', 'F8'], ['record', 'Record your view (again: stop)', 'F9'], ['gunner', 'Vehicle: the agent on its gun / off it', 'KeyU'], ['passenger', 'Agent into / out of the vehicle', 'KeyN'], ['watch', 'Menu', 'Tab'], ['view', 'First / third person', 'KeyV'], ['help', 'Show the keys', 'KeyH'], ['keys', 'Key settings', 'KeyK'],
+  ['photo', 'Photo of your view', 'F8'], ['record', 'Record your view (again: stop)', 'F9'], ['gunner', 'Vehicle: the agent on its gun / off it', 'KeyU'], ['passenger', 'Agent into / out of the vehicle', 'KeyN'], ['seat', 'Vehicle: next seat (not the driver\'s)', 'KeyZ'], ['watch', 'Menu', 'Tab'], ['view', 'First / third person', 'KeyV'], ['help', 'Show the keys', 'KeyH'], ['keys', 'Key settings', 'KeyK'],
   ...Array.from({ length: 9 }, (_, i) => [`slot${i + 1}`, `Weapons ${i + 1}`, `Digit${i + 1}`]),
   ['slot0', '0: Tools', 'Digit0'],
 ];
@@ -287,6 +287,7 @@ wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('ke
     else if (a === 'flashlight') { this.light = !this.light; this.h.light?.(this.light); this.toast(`Flashlight ${this.light ? 'on' : 'off'}`, 1500); }
     else if (a === 'grenade') this.grenade();
     else if (a === 'attack') { const r3 = this.h.attack?.(); this.toast(r3 === 'on' ? 'Attack started: waves come for you' : r3 === 'off' ? 'Attack stopped: enemies cleared' : 'No enemies on this page yet', 2000); }
+    else if (a === 'seat') { const r = this.h.ride?.seat?.(); this.toast(r?.ok ? `Seat ${r.seat + 1}: ${r.role}` : `Can't move: ${r?.why || 'not in a vehicle'}`, 1500); }
     else if (a === 'passenger') { const r = this.h.ride?.agent?.(); this.toast(r === 'in' ? 'The agent gets in beside you' : r === 'out' ? 'The agent gets out' : r === 'none' ? 'No vehicle out' : `The agent stays out: ${r}`, 2500); }
     else if (a === 'view') this.setThird(!this.third);
     else if (a === 'help') { this.helpShown = true; this.help(this.el.classList.contains('fps-short')); }

@@ -47,6 +47,7 @@ import { Fx, muzzleOf, emitterOf, aimOf } from './fx.js';
 import { TOYS, makeToy } from './toys.js';
 import { torch, torchTick } from './torch.js';
 import { popSound } from './propphys.js';
+import { Destructibles } from './destruct.js';
 import { ChatPad } from './chatpad.js';
 import { stowed as stowedOf, HairGuard } from './backpack.js';
 import { loadModel, mountOn, partEffects, partSocket, Props, setFrameSpan, weaponTalk as propWeaponTalk } from './props.js';
@@ -2584,11 +2585,12 @@ function showSet(doc) {
     if (vrm && RENDER) frameModel(); else placeCamera();
   };
   bowling.clear(); grenades.clear(); optics.clear(); vehicle.clear(); mods.clear(); turrets.clear();
-  if (!doc) { stageSet.clear(); settle(); return; }
+  if (!doc) { destruct.clear(); stageSet.clear(); settle(); return; }
   bg.name = '';
   adventure.start(null);
   bg.ready = stageSet.load(doc, () => ticket === setNow.ticket).then((on) => {
     if (!on) return;
+    destruct.load(doc, stageSet.group);
     adventure.start(doc);  // an escape room starts in its start state
     if (doc.kind === 'dungeon') setTimeout(() => { if (stageSet.doc === doc) fillDungeon(doc).catch((e) => report('dungeon', e.message)); }, 1500);
     setSndLoad(doc);
@@ -3088,7 +3090,7 @@ function animate() {
   // fault, and the rest of the frame goes on.
   try { play.step(dt); } catch (e) { if (!play.fault) { play.fault = true; report('play', `the shared game's step failed: ${e.message}`); } }
   try { dryWater(); } catch (e) { if (!dryWater.fault) { dryWater.fault = true; report('vehicle', `dry volumes: ${e.message}`); } }
-  try { driveHands(); liveGuns(); vehicle.step(dt); if (vehicle.sim && vehicle.c?.store) vehAudio.update(dt, vehicle.sim); } catch (e) {
+  try { destruct.step(dt); vehicleCrush(); driveHands(); liveGuns(); vehicle.step(dt); if (vehicle.sim && vehicle.c?.store) vehAudio.update(dt, vehicle.sim); } catch (e) {
     const m = String(e?.message || e);
     if (vehicleFault !== m) { vehicleFault = m; report('vehicle', `vehicle step failed: ${m}`); }
   }
@@ -3097,7 +3099,7 @@ function animate() {
   groundOwner(dt);
   fallOwner(dt);
   // Driving, his body's hands are on the wheel (the screen's hands are wherever the view keeps them).
-  ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, (fps && vehicleGrips?.()) || xrHands());
+  ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, ownerHands());
   vehicleFx(dt);
   vehicleRam(dt);
   driveLog(dt);
@@ -3546,7 +3548,10 @@ function pickIdle() {
   // A spun gun's trigger down: its firing loop holds over the carry (spinBody).
   // In a fight, its gun's aim (or firing) clip stays over the carry: a worn shield's pair carry had taken it back.
   // Riding with a gun worn: its own seated idle (the store's low ready, #4784 925) over the plain seated one.
-  const gunSit = riding && (state?.worn || []).map((w) => `weapon-${w}-seated-idle`).find((n) => (state?.animations || []).includes(n) && !refused(n));
+  // A gun with no seated idle: its seated talk loop, the store's seated hold for it (the owner, 2026-12-22: "its just
+  // the idle sitting animation and the gun hovers a few feet from its hand": the AKM has only weapon-akm-rifle-seated-
+  // talk-loop, and the SPR4's seated hold is one too, #4784 945).
+  const gunSit = riding && (state?.worn || []).flatMap((w) => [`weapon-${w}-seated-idle`, `weapon-${w}-seated-talk-loop`]).find((n) => (state?.animations || []).includes(n) && !refused(n));
   const sitClip = riding && (/-seated-(aim|fire)$/.test(gameAim?.clip || '') ? gameAim.clip : gunSit || ['seated-idle-loop', 'sitting-idle'].find((n) => (state?.animations || []).includes(n)));
   const idle = sitClip ? sitClip : spinWas?.looping ? `${spinWas.base}fire_loop` : gameAim?.clip ? gameAim.clip : walking ? walking.clip : roomUse?.play ? roomUse.play : carryIdle() || (refused(state?.idle || '') ? '' : state?.idle || '');
   pickTalk(idle);
@@ -3578,6 +3583,16 @@ function adventurePoint(p) {
 // Your hands in VR on the room's things: grab, carry, throw, hand to the agent (hands.js).
 // Shots and beams (#4784 305): out of a pistol's muzzle, a laser's emitter, in your hand or the agent's.
 const fx = new Fx({ scene, targets: () => [stageSet.world, vrm?.scene, vr?.world, hands?.room?.(), window.__gameObj?.arena] });
+// The room's destructibles (destruct.js): worn by rounds and blasts, crushed by a vehicle, fallen at nothing.
+const destruct = new Destructibles({
+  set: stageSet, scene,
+  play: (k, at, g) => setSndPlay(k, at, g),
+  effect: (kind, at, size) => { fx.flash(at, 1.5 * size, kind === 'splinters' ? 0xc8a070 : 0xd9d2c4); fx.flash(at.clone().add(new THREE.Vector3(0, 1, 0)), 2.5 * size, 0x8a8580); },
+  note: (t) => vrNote('destruct', t),
+});
+window.__destruct = () => destruct.snapshot();
+window.__destructObj = destruct;
+window.__Box3 = THREE.Box3;
 // A weapon's own sounds (Items v1): every shot from anything held goes through fx.fire, so its fire and casing play there.
 const itemSounds = new ItemSounds(sound, report);
 // A store vehicle's own sound (vehaudio.js): its engine, shifts, tyres, bumps; on while he is in it.
@@ -4002,13 +4017,15 @@ function gameAimAt(at, done) {
     // body; a gun with none keeps the seated idle and the face and upper body turn to it.
     const seated = !!riding || postureOf(motion.idleName) === 'seated';
     const stance = seated ? 'seated' : 'standing';
-    const named = (k) => { const n = `weapon-${worn}-${stance}-${k}`; return worn && (state?.animations || []).includes(n) ? n : null; };
+    // Not one the store marks unsupported on this body for the gun (a clip needing what the page does not do, #4784 946).
+    const wornP = state?.props?.find((x) => x.name === worn), offBody = (n) => !!(wornP && motion?.props?.unsupported?.(wornP, n));
+    const named = (k) => { const n = `weapon-${worn}-${stance}-${k}`; return worn && (state?.animations || []).includes(n) && !offBody(n) ? n : null; };
     // With a shield worn too: the pair's own aim (gun one-handed, the shield kept up, BnB #3910 9517), first.
     const shield = (state?.worn || []).find((n) => n !== worn && (/shield/.test(n) || state?.props?.find((x) => x.name === n)?.item?.class === 'shield'));
     const paired = shield && !flame && !seated ? ['aim', 'fire'].map((k) => `weapon-${worn}-with-${shield}-standing-${k}`).find((n) => (state?.animations || []).includes(n) && !refused(n)) : null;
     const c = paired || (flame ? h[`${stance}-fire`] || h[`${stance}-sweep`] : h[`${stance}-aim`] || h[`${stance}-fire`])?.clip
       || (flame ? named('fire') || named('sweep') : named('aim') || named('fire'));
-    if (c && (state?.animations || []).includes(c) && !refused(c)) { gameAim.clip = c; motion.useIdle(c).catch((e) => report('game_aim', e.message)); }
+    if (c && (state?.animations || []).includes(c) && !refused(c) && !offBody(c)) { gameAim.clip = c; motion.useIdle(c).catch((e) => report('game_aim', e.message)); }
     pickTalk(c || motion.idleName);   // talking as the round starts: the face only, the gun stays up
   }
   gameAim.yaw = yaw;
@@ -4056,11 +4073,26 @@ function propShot(at, dir, far = 200) {
 }
 window.__propSpring = (n) => motion?.props?.springView(n) || null;
 window.__propShot = (from, dir) => propShot(new THREE.Vector3(...from), new THREE.Vector3(...dir));
+// A round at the room's destructibles: the gun's damage (base, its pellets' share), through their armour by its type
+// and penetration (rha_mm where the store gives it).
+function destructShot(wd, at, dir, far, scale = 1) {
+  if (!destruct.list.length) return;
+  const D = wd?.w?.damage || {}, pel = Math.max(1, +D.pellets || 1);
+  destruct.shot(at, dir, far, (+D.base || 30) * scale / pel, { type: D.type || 'ballistic', pen: +D.penetration?.rha_mm || +D.penetration_mm || 8 });
+}
+// A vehicle driven into a fence, a post or a barrier (crush_kph): it breaks.
+function vehicleCrush() {
+  if (!destruct.list.length || !vehicle.shown || !vehicle.sim) return;
+  const kph = (vehicle.sim.v?.length?.() || 0) * 3.6;
+  if (kph < 5) return;
+  destruct.crush(new THREE.Box3().setFromObject(vehicle.g), kph);
+}
 function npcShot(o, wd, at, dir, { scale = 1, pellet = false } = {}) {
   // The agent's held trigger (a minigun's spun-up stream): its rounds are the agent's, along its aim at the enemy.
   if (npcFight?.holding && npcFight.holding === o) {
     const far = gunReach(wd, 60);
     propShot(at, dir, far);
+    destructShot(wd, at, dir, far, 1);
     if (!npcs.live.some((n) => !n.dead)) return;
     fightTally.agent.shots++;
     npcs.by = 'agent';
@@ -4069,6 +4101,7 @@ function npcShot(o, wd, at, dir, { scale = 1, pellet = false } = {}) {
   }
   const reach = gunReach(wd, 200);   // his own rounds too: 200 m at least, as far as the gun's definition says
   if (!npcAgentShooting) propShot(at, dir, reach);
+  if (!npcAgentShooting) destructShot(wd, at, dir, reach, scale);
   if (!npcs.live.length || npcAgentShooting) return;   // the agent's own round hits along its aim (npcAgentFight)
   if (npcs.live.some((n) => !n.dead) && !(pellet && npcShot.shell === wfx.shots)) fightTally.owner.shots++;
   npcShot.shell = wfx.shots;
@@ -4109,7 +4142,7 @@ wfx.h.foeOnWay = (from, dir, len) => {
   }
   return best;
 };
-wfx.h.onExplode = (at, rad, tok, e, wd) => { npcs.blast(at, Math.max(rad, +e?.blast_radius_m || 0), wd?.blastKey || blastBy || 'rpg grenade', e?.falloff); if (tok) game.blast(tok, at, rad); vehicleBlast(at, Math.max(rad, +e?.blast_radius_m || 0), wd); };
+wfx.h.onExplode = (at, rad, tok, e, wd) => { npcs.blast(at, Math.max(rad, +e?.blast_radius_m || 0), wd?.blastKey || blastBy || 'rpg grenade', e?.falloff); if (tok) game.blast(tok, at, rad); vehicleBlast(at, Math.max(rad, +e?.blast_radius_m || 0), wd); const D = wd?.w?.damage || wd?.item?.weapon?.damage || {}; destruct.blast(at, Math.max(rad, +e?.blast_radius_m || 0), (+D.base || 150) * (D.vs_structure != null ? +D.vs_structure : 4), D.type || 'explosive'); };
 // A blast near the vehicle: its weapon's damage (an anti-armour round, explosive, four times over: an RPG takes a jeep
 // in one), by distance from its hull, through its armor on the side it faces.
 function vehicleBlast(at, rad, wd) {
@@ -4441,12 +4474,17 @@ function vehicleFx(dt) {
 window.__vehHit = (base, dir, pen, type) => vehicle.hit(base, { dir: dir ? new THREE.Vector3(...dir) : null, pen, type });
 window.__vehShield = (dmg, ranged) => { const o = new THREE.Object3D(); vehicle.g.parent.add(o); o.position.copy(vehicle.g.position).add(new THREE.Vector3(-Math.sin(vehicle.yawNow), 0, -Math.cos(vehicle.yawNow)).multiplyScalar(10)); o.updateMatrixWorld(true); try { return vehicleShield({ def: { attack: { kind: ranged ? 'ranged' : 'melee' } }, holder: o }, dmg); } finally { o.removeFromParent(); } };
 window.__vehCrash = (v) => { vehicle.sim.bump = v; vehicle.crashCheck(); return vehicle.hpInfo(); };
-carryVehicle = (m) => vehicle.carry(m); vehicleGrips = () => (vehicle.hold ? null : vehicle.grips());
-// On the screen, what is in his hands is not drawn while he drives (his hands are on the wheel); back as he parks
-// it (B: hands free, his own gun fires) or gets out.
+carryVehicle = (m) => vehicle.carry(m); vehicleGrips = () => {
+  const g = vehicle.hold ? null : vehicle.grips();
+  // A gun in his hand at the wheel: his left hand alone on the wheel, his right with the gun (the seat's pose).
+  return g && fps && heldGun() && !liveGuns().some((u) => u.man?.kind === 'fps') ? [g[0], null] : g;
+};
+// On the screen, what is in his hands is not drawn while he is on the vehicle's gun (his click is that gun's); at the
+// wheel with no gun to man, his own stays in his hand and fires (one hand on the wheel).
 let handsAway = false;
+const heldGun = () => [...hands.held.values()].find((h) => h?.node && wfx.of?.(h.node)) || null;
 function driveHands() {
-  const away = !!fps && vehicle.driving && !vehicle.hold && ((vehicle.pilot === 'owner' && vehicle.ownerSeat === 0) || liveGuns().some((u) => u.man?.kind === 'fps'));
+  const away = !!fps && vehicle.driving && !vehicle.hold && liveGuns().some((u) => u.man?.kind === 'fps');
   if (away === handsAway) { if (away) for (const h of hands.held.values()) if (h?.node) h.node.visible = false; return; }
   handsAway = away;
   for (const h of hands.held.values()) if (h?.node) { if (away) { h.node.userData.wasShown = h.node.visible; h.node.visible = false; } else { h.node.visible = h.node.userData.wasShown ?? true; delete h.node.userData.wasShown; } }
@@ -4650,6 +4688,38 @@ function agentDrive(on, to = null, say = '') {
   vrNote('vehicle', `the agent drives${say ? `: ${say}` : ' about the room'}`);
   return { ok: true, pilot: 'agent', to: say || 'about the room' };
 }
+// He moves to the next seat that is not the driver's (the owner, 2026-12-22: "make sure theres a way to switch to
+// the next non driver seat in vehicles"): past the agent's. Leaving the wheel with nobody else on it, it stands on its
+// brakes; leaving a gun he manned, it is free.
+function ownerNextSeat() {
+  if (!vehicle.driving) return { ok: false, why: 'you are not in a vehicle' };
+  const taken = riding && riding.seat != null ? [riding.seat] : [];
+  const i = vehicle.nextSeat(taken);
+  if (i == null) return { ok: false, why: 'no other free seat' };
+  for (const u of liveGuns()) if (u.man?.kind === 'fps') turrets.leave(u);
+  if (vehicle.ownerSeat === 0 && vehicle.pilot === 'owner') { vehicle.pilot = 'none'; vehicle.setHold(true); }
+  vehicle.setSeat(i);
+  vrNote('vehicle', `he moved to seat ${i + 1} (${vehicle.role(i)})`);
+  return { ok: true, seat: i, role: vehicle.role(i) };
+}
+// He takes the empty wheel (from a passenger's seat, nobody driving).
+function ownerTakeWheel() {
+  if (!vehicle.driving || vehicle.pilot === 'agent' || vehicle.ownerSeat === 0) return { ok: false, why: vehicle.pilot === 'agent' ? 'the agent has the wheel: L takes it back' : 'you have the wheel' };
+  if (riding && riding.seat === 0) return { ok: false, why: 'the agent sits there' };
+  for (const u of liveGuns()) if (u.man?.kind === 'fps') turrets.leave(u);
+  vehicle.setSeat(0); vehicle.pilot = 'owner'; vehicle.setHold(false);
+  vrNote('vehicle', 'he took the empty wheel');
+  return { ok: true, seat: 0 };
+}
+window.__nextSeat = () => ownerNextSeat();
+// Tests: where his eye is and each seat, in the room's frame, and what E would board.
+window.__boardView = () => {
+  const w = stageSet.world; if (!w || !vehicle.g) return null;
+  const L = (p) => { const q = w.worldToLocal(p.clone()); return [+q.x.toFixed(2), +q.z.toFixed(2)]; };
+  const eye = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
+  return { eye: L(eye), seats: vehicle.c.seats.map((_, i) => L(vehicle.seatAt(i).pos)), raw: vehicle.c.seats, riding: riding ? riding.seat : null };
+};
+window.__takeWheel = () => ownerTakeWheel();
 // The agent on the vehicle's main gun (on), or off it.
 function agentGun(on) {
   const u = liveGuns()[0];
@@ -4810,6 +4880,8 @@ function vehiclePage() {
         : { label: 'Agent on gun', icon: 'sword', caption: 'it fires at enemies itself', fn: () => { const r = agentGun(true); if (!r.ok) watchNotice('alert', r.why); again(); } }] : [])] : []),
     ...(vehicle.driving ? [{ label: vehicle.hold ? 'Go' : 'Hold', icon: 'move', on: vehicle.hold, caption: vehicle.hold ? 'held: the sticks are free; this, or the left stick pushed all the way, takes it again' : 'it stays right here, your hands free', fn: () => { vehicle.setHold(!vehicle.hold); again(); } }] : []),
     // Stuck, on its side or roof: set upright and let fall from just above where it is.
+    ...(vehicle.driving && vehicle.c.seats.length > 1 ? [{ label: 'Next seat', icon: 'move', caption: `seat ${vehicle.ownerSeat + 1} of ${vehicle.c.seats.length} (${vehicle.role(vehicle.ownerSeat)}): move to the next one that is not the driver's (Z)`, fn: () => { const r = ownerNextSeat(); if (!r.ok) watchNotice('alert', r.why); again(); } }] : []),
+    ...(vehicle.driving && vehicle.ownerSeat !== 0 && vehicle.pilot !== 'agent' ? [{ label: 'Take the wheel', icon: 'move', caption: 'nobody is driving: move to the driver\'s seat', fn: () => { const r = ownerTakeWheel(); if (!r.ok) watchNotice('alert', r.why); again(); } }] : []),
     ...(vehicle.shown && !vehicle.wrecked ? [{ label: 'Reset upright', icon: 'move', caption: 'stuck, tipped or flipped: drops it back on its wheels here', fn: () => { const r = vehicle.recover(); if (!r.ok) watchNotice('alert', r.why); again(); } }] : []),
     // Its doors, hatches and the jeep's windshield, each open or shut from here.
     ...vehicle.hatches().map((x) => ({ label: hatchLabel(x), icon: 'move', on: x.open, caption: x.id === 'windshield' ? (x.open ? 'folded flat on the hood: tap to raise it' : 'up: tap to fold it flat') : x.open ? 'open: tap to shut it' : 'shut: tap to open it', fn: () => { vehicle.hatch(x.id); again(); } })),
@@ -4980,7 +5052,7 @@ const setSnd = { raw: new Map(), buf: new Map(), loops: new Map(), played: {}, i
 function setSndLoad(doc) {
   for (const l of setSnd.loops.values()) { try { l.src?.stop(); } catch { /* not started */ } }
   setSnd.raw.clear(); setSnd.buf.clear(); setSnd.loops.clear(); setSnd.id = doc?.id || '';
-  for (const k of Object.keys(doc?.bowling?.sounds_stored || {})) {
+  for (const k of [...Object.keys(doc?.bowling?.sounds_stored || {}), ...Object.keys(doc?.destructible_sounds_stored || {})]) {
     const id = setSnd.id;
     fetch(`/api/sets/${encodeURIComponent(id)}/sound/${encodeURIComponent(k)}`).then((r) => (r.ok ? r.arrayBuffer() : null)).then((b) => { if (b && setSnd.id === id) setSnd.raw.set(k, b); }).catch(() => {});
   }
@@ -8504,13 +8576,15 @@ if (fpsDevice) {
       mode: () => (vehicle.driving ? vehicle.mode : null),
       modes: () => (vehicle.driving ? vehicle.c.modes?.length || 1 : 0),
       next: () => (vehicle.driving ? vehicle.nextMode() : null),
-      // His click while he drives: the vehicle's gun, if it has one free (true: handled, the held gun not fired).
-      // His click aboard: the vehicle's gun if it is free (or his); else nothing while he drives (his hands are on
-      // the wheel), and his own weapon or camera as a passenger (false: not taken, the hand's thing fires).
-      fire: (on) => { const u = driverGun(); if (u) { turrets.fpsFire(on); return true; } return vehicle.pilot === 'owner' && vehicle.ownerSeat === 0; },
+      // His click aboard: the vehicle's gun if it is free (or his); else what is in his hand fires, at the wheel too
+      // (the owner, 2026-12-22: "while driving the jeep ... shoot with m1 with the users held weapon"): one hand on
+      // the wheel, the gun in the other, aimed where he looks. His rounds meet his own vehicle as anything else: the
+      // jeep's windshield up stops a shot ahead, folded flat it is out of the way.
+      fire: (on) => { const u = driverGun(); if (u) { turrets.fpsFire(on); return true; } return false; },
       // The crew: the agent at the wheel or not (L), on the gun or not (U), and where it drives (G: where he looks).
       pilot: () => (vehicle.pilot === 'agent' ? agentDrive(false) : agentDrive(true)),
       gunner: () => agentGun(!agentOnGun()),
+      seat: () => ownerNextSeat(),
       there: () => { if (vehicle.pilot !== 'agent') return { ok: false, why: 'you have the wheel' }; const p = lookPoint(); if (!p) return { ok: false, why: 'look at the ground to send it there' }; autopilot.goTo(p, 'where he looks'); return { ok: true }; },
       crew: () => ({ pilot: vehicle.pilot, seat: vehicle.ownerSeat, agentGun: agentOnGun(), gun: !!liveGuns()[0], auto: autopilot.state }),
       gun: () => { const u = liveGuns().find((x) => x.man?.kind === 'fps') || liveGuns().find((x) => x.t.control?.manned && !x.man); return u ? { name: u.label || u.p.name, rounds: u.rounds, cap: Math.round(+u.t.ammo?.capacity || 0) } : null; },
@@ -8609,6 +8683,17 @@ $('ar').addEventListener('click', () => {
 // grip, else the hand's wrist, else the pointer). #4784 200/215: on a PC headset the arms stayed out in front and
 // stiff; three's controller slots need not match inputSources' order, and a hand's joints can keep a stale pose.
 const handSeen = { t: 0, n: 0 };
+// Where his body's hands go. On the screen in a seat (the owner, 2026-12-22: "3rd person view in the jeep shows 2
+// agent avatars with 1 in t pose": as a passenger his arms reached for the screen's stand-in hands, level ahead):
+// at the wheel, on its grips (the left alone with a gun in his right); otherwise an empty hand keeps the seat's pose
+// and only a hand holding something goes to it.
+function ownerHands() {
+  if (!fps) return xrHands();
+  const g = vehicleGrips?.();
+  if (!ownerBody.seat) return g || xrHands();
+  const xr = xrHands(), holding = (i) => !!hands.held.get(vr?.gripOf(i))?.node;
+  return [0, 1].map((i) => (g?.[i]) || (holding(i) ? xr[i] : null));
+}
 function xrHands() {
   const session = renderer.xr.getSession(), frame = renderer.xr.getFrame?.(), ref = renderer.xr.getReferenceSpace?.();
   if (!session || !vr) return [null, null];

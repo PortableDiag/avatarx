@@ -930,6 +930,10 @@ export class OwnerBody {
     this.vrm = v;
     this.scene.add(v.scene);
     v.scene.visible = false;
+    // Already in a seat (the body came, or came again, after he sat: a vehicle boarded before it loaded): its seat's
+    // clip on this body, or it sat in the rest pose (the owner, 2026-12-22: "3rd person view in the jeep shows 2 agent
+    // avatars with 1 in t pose").
+    if (this.seat) this.sit(this.seat);
     window.__ownerBody = () => ({ acting: !!this.acting, seated: !!this.seat, seatClip: !!this.mixer, id: this.id, visible: v.scene.visible, at: v.scene.position.toArray(), yaw: v.scene.rotation.y, headScale: this.head.scale.x,
       seen: (() => { let eyes = 0, cams = 0; v.scene.traverse((o) => { if (!o.isMesh || !o.visible) return; for (let x = o; x; x = x.parent) if (x.name === 'owner-watch') return; if (o.layers.mask & (1 | (1 << FIRST_PERSON))) eyes++; if (o.layers.mask & (1 << THIRD_PERSON)) cams++; }); return { eyes, cams }; })() });
     // The hand as drawn (the raw bone: the stretch moves it, the solver's normalized copy does not).
@@ -943,7 +947,11 @@ export class OwnerBody {
   drop() {
     if (this.vrm) { this.scene.remove(this.vrm.scene); VRMUtils.deepDispose(this.vrm.scene); }
     this.vrm = null;
-    this.seat = null; this.mixer = null;
+    // Its id goes with it: the same body asked for again loads again (it was kept, and load then did nothing: no body).
+    // A load still on its way finds the id changed and drops what it made.
+    this.id = '';
+    // The seat stays his (a body loaded again while he rides sits in it again: load); only its clip goes.
+    this.mixer = null;
   }
 
   // Your body does a held prop's move (#4784 235: the foam finger's cheer): the clip once, the prop moved from your

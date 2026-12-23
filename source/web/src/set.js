@@ -733,6 +733,24 @@ export class StageSet {
     this.solidBox = this.solid.map((o) => { try { return new THREE.Box3().setFromObject(o).applyMatrix4(inv).expandByScalar(0.5); } catch { return null; } });
   }
 
+  // A part of the room taken out of what is walked on and met, or put back (a destructible's walls fall: their
+  // collision goes; its rubble's comes). objs: nodes, every mesh under each counts.
+  setSolid(objs, on) {
+    this.index();
+    if (!this.solid) return;
+    this.world.updateMatrixWorld(true);
+    const inv = this.world.matrixWorld.clone().invert(), colliders = this.solid.some((o) => o.userData.collider);
+    for (const root of objs) root?.traverse((o) => {
+      if (!o.isMesh || o.isSkinnedMesh) return;
+      const i = this.solid.indexOf(o);
+      if (!on && i >= 0) { this.solid.splice(i, 1); this.solidBox?.splice(i, 1); }
+      else if (on && i < 0 && (!colliders || o.userData.collider)) {
+        bvh(o.geometry); this.solid.push(o);
+        this.solidBox?.push(new THREE.Box3().setFromObject(o).applyMatrix4(inv).expandByScalar(0.5));
+      }
+    });
+  }
+
   /** In VR: how far a step from `at` (the head) along `step` may go, kept off the walls and inside the set; `feet` is
    *  the height you stand at. The step's y is the climb to the floor there: a stair's next tread, a ramp, the
    *  storey you walk onto (#4784 508: a stair could not be climbed). */

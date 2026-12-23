@@ -1104,6 +1104,7 @@ pub fn receive_set(dir: &std::path::Path, body: &mut dyn Read) -> Result<serde_j
     // Its sound, checked before anything is written: a refused one leaves what is there alone.
     let amb = ambience_in(&v, &files)?;
     let sounds = sounds_in(&v, &files)?;
+    let dsounds = destructible_sounds_in(&v, &files)?;
     let placed = placed_sounds_in(&v, &files)?;
     let shaders = shaders_in(&v, &files)?;
     let states = states_in(&v, &files)?;
@@ -1141,6 +1142,13 @@ pub fn receive_set(dir: &std::path::Path, body: &mut dyn Read) -> Result<serde_j
             b.insert("sounds_stored".into(), sounds.iter().map(|(k, n, _)| (k.clone(), serde_json::json!(n))).collect::<serde_json::Map<_, _>>().into());
         }
     }
+    // A destructible's sounds: which are here, by the name each is kept under (as a game's).
+    if let Some(o) = v.as_object_mut() {
+        o.remove("destructible_sounds_stored");
+        if !dsounds.is_empty() {
+            o.insert("destructible_sounds_stored".into(), dsounds.iter().map(|(k, n, _)| (k.clone(), serde_json::json!(n))).collect::<serde_json::Map<_, _>>().into());
+        }
+    }
     let folder = dir.join("sets").join(&id);
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let part = folder.join(format!("{}.part", random_hex(6)?));
@@ -1164,7 +1172,7 @@ pub fn receive_set(dir: &std::path::Path, body: &mut dyn Read) -> Result<serde_j
     for (sname, text) in &shaders {
         put(sname, text)?;
     }
-    for (_, sname, bytes) in &sounds {
+    for (_, sname, bytes) in sounds.iter().chain(dsounds.iter()) {
         put(sname, bytes)?;
     }
     for (_, sname, bytes) in &placed {
@@ -1252,6 +1260,30 @@ fn sounds_in(v: &serde_json::Value, files: &[(String, &[u8])]) -> Result<Vec<(St
     Ok(out)
 }
 
+/// The sounds of a room's destructibles (BnB #3910 9403: `destructibles: [{on_destroy: {sound: {file}}, stages:
+/// [{sound}]}]`): key d<i> for one's destroy, d<i>_<j> for its stage j; (key, stored name, bytes) for each in the zip.
+fn destructible_sounds_in(v: &serde_json::Value, files: &[(String, &[u8])]) -> Result<Vec<(String, String, Vec<u8>)>, String> {
+    let Some(list) = v["destructibles"].as_array() else { return Ok(Vec::new()) };
+    let mut out = Vec::new();
+    let mut add = |k: String, snd: &serde_json::Value| -> Result<(), String> {
+        let f = snd.get("file").and_then(|f| f.as_str()).or_else(|| snd.as_str()).unwrap_or("");
+        let Some((_, bytes)) = files.iter().find(|(n, _)| n == f) else { return Ok(()) };
+        if bytes.len() > 2 * 1024 * 1024 {
+            return Err(format!("destructible sound {f} is over 2 MB"));
+        }
+        let ext = sound_ext(bytes).ok_or(format!("destructible sound {f} is an OGG, MP3, M4A or WAV sound"))?;
+        out.push((k.clone(), format!("sound-{k}.{ext}"), bytes.to_vec()));
+        Ok(())
+    };
+    for (i, d) in list.iter().enumerate().take(256) {
+        add(format!("d{i}"), &d["on_destroy"]["sound"])?;
+        for (j, st) in d["stages"].as_array().into_iter().flatten().enumerate().take(8) {
+            add(format!("d{i}_{j}"), &st["sound"])?;
+        }
+    }
+    Ok(out)
+}
+
 /// A room's sounds at places (BnB #3910 9338): `sounds: [{id, node | position: [x, y, z], file, sha256?, volume 0-1,
 /// radius_m 1-200}]`, 1 to 16, each a seamless loop in the zip of at most 2 MB, heard from its place and fading to
 /// nothing at radius_m. (index, stored name, bytes) for each whose file is in the zip; several may share one file.
@@ -1308,7 +1340,7 @@ pub fn placed_sound_file(dir: &std::path::Path, id: &str, i: usize) -> Option<Pa
 /// One of a room's game sounds, by its key.
 pub fn set_sound_file(dir: &std::path::Path, id: &str, key: &str) -> Option<PathBuf> {
     let v = set_json(dir, id)?;
-    let n = v["bowling"]["sounds_stored"][key].as_str()?;
+    let n = v["bowling"]["sounds_stored"][key].as_str().or_else(|| v["destructible_sounds_stored"][key].as_str())?;
     if !n.starts_with("sound-") || n.contains('/') || n.contains("..") {
         return None;
     }
@@ -1867,7 +1899,11 @@ fn small_object(v: &serde_json::Value, max: usize) -> Option<serde_json::Value> 
     (v.is_object() && serde_json::to_string(v).map(|t| t.len() <= max).unwrap_or(false)).then(|| v.clone())
 }
 
-fn placements(v: Option<&serde_json::Value>, base: &serde_json::Map<String, serde_json::Value>, what: &str) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+/// What a clip's playback_requires may name that the page meets: body_sha256 is the body it was made for, already
+/// the fit's own key. bnb_body_joint_deltas is not done yet.
+const PLAYBACK_SUPPORTS: &[&str] = &["body_sha256"];
+
+fn placements(v: Option<&serde_json::Value>, base: &serde_json::Map<String, serde_json::Value>, what: &str, skipped: &mut Vec<String>) -> Result<serde_json::Map<String, serde_json::Value>, String> {
     let mut out = serde_json::Map::new();
     let Some(v) = v else { return Ok(out) };
     let m = v.as_object().ok_or(format!("{what} maps clip names to placements"))?;
@@ -1878,6 +1914,16 @@ fn placements(v: Option<&serde_json::Value>, base: &serde_json::Map<String, serd
         // A placement of its own (bone, position...) wins: that is also how a saved attach reads back.
         let own = ["bone", "position", "rotation", "scale"].iter().any(|k| p.get(*k).is_some());
         let main = if own { p } else { p.get("standard").or_else(|| p.get("broad")).unwrap_or(p) };
+        // playback_requires (#4784 946): a clip made for what the page must do to play it right (the store's
+        // bnb_body_joint_deltas moves a hood joint clear of the stock). One needing something this page does not
+        // do is left out: the body keeps its other clips (the seated talk) rather than one drawn wrong.
+        if let Some(r) = [p, main].iter().find_map(|x| x.get("playback_requires")).and_then(|r| r.as_object()) {
+            if let Some(need) = r.keys().find(|k| !PLAYBACK_SUPPORTS.contains(&k.as_str())) {
+                eprintln!("store: clip {n} left out: it needs {need}, which the page does not do");
+                skipped.push(n);
+                continue;
+            }
+        }
         let mut one = placement(main, Some(base), &format!("{what} {n}"))?;
         if let Some(b) = p.get("broad") {
             one["broad"] = placement(b, Some(base), &format!("{what} {n} broad"))?;
@@ -1896,7 +1942,7 @@ pub fn parse_attach(text: &str) -> Result<serde_json::Value, String> {
     // clips.unsupported), not placements: they go to pack_moves; the store may also send pack_moves itself.
     let pack_shape = o.get("clips").and_then(|c| c.as_object()).is_some_and(|c| c.contains_key("stow") || c.contains_key("retrieve"));
     let pack_moves = parse_pack_moves(o.get("pack_moves").or(if pack_shape { o.get("clips") } else { None }));
-    let clips = placements(if pack_shape { None } else { o.get("clips") }, o, "clips")?;
+    let clips = placements(if pack_shape { None } else { o.get("clips") }, o, "clips", &mut vec![])?;
     // No clips is allowed only for a prop that is held or worn (keep_on): it shows once given, or in your VR hand;
     // or one that is the owner's own to hold (grabbable, or with optics: the range finder, BnB #3910 9302).
     // A turret (store 0.119) is put down by him, not held, and a vehicle is driven: neither needs a clip.
@@ -1914,9 +1960,10 @@ pub fn parse_attach(text: &str) -> Result<serde_json::Value, String> {
             }
             // A body the store says this prop does not fit: `unsupported` (true, or {clips, reason}), with or
             // without clips of its own. Keyed by the body's sha256, so it holds for a lent model too (no store body).
+            let mut skipped = vec![];
             let c = match fit.get("clips") {
                 None | Some(serde_json::Value::Null) if fit.get("unsupported").is_some() => serde_json::Map::new(),
-                cl => placements(cl, o, &format!("fits {}", &h[..8]))?,
+                cl => placements(cl, o, &format!("fits {}", &h[..8]), &mut skipped)?,
             };
             let mut entry = serde_json::json!({ "clips": c });
             // weapon: this body's fitted weapon (store 0.103): its model, the mesh parts a clip hides, its mechanisms.
@@ -1938,6 +1985,15 @@ pub fn parse_attach(text: &str) -> Result<serde_json::Value, String> {
                     };
                     let reason: String = u.get("reason").and_then(|r| r.as_str()).unwrap_or("").chars().take(300).collect();
                     entry["unsupported"] = serde_json::json!({ "clips": clips, "reason": reason });
+                }
+            }
+            // A clip left out for what it needs (#4784 946) is unsupported on this body, so the page never picks it by
+            // name (its gun would be hidden): added to the body's own list, unless that list already means every clip.
+            if !skipped.is_empty() {
+                match entry.get_mut("unsupported").and_then(|u| u.get_mut("clips")).and_then(|c| c.as_array_mut()) {
+                    Some(c) if c.is_empty() => {}
+                    Some(c) => c.extend(skipped.into_iter().map(serde_json::Value::from)),
+                    None => entry["unsupported"] = serde_json::json!({ "clips": skipped, "reason": "needs what the page does not do yet" }),
                 }
             }
             fits.insert(h, entry);
@@ -3416,6 +3472,15 @@ mod tests {
         assert!(prop_sound(&d, "wayfarer-longsword", "../x.ogg").is_none());
         // A bad serial or sound name refuses the attach.
         assert!(parse_attach(r#"{"keep_on":{"placements":{"bone":"rightHand"}},"item":{"serial":"../x","def":"a"}}"#).is_err());
+        // #4784 946: a clip needing what the page does not do is left out; its other clips stay.
+        let req = parse_attach(r#"{"bone":"rightHand","clips":{"m4-seated-aim":{"standard":{"bone":"rightHand"},"playback_requires":{"bnb_body_joint_deltas":1,"body_sha256":"ab"}},"m4-seated-talk":{"bone":"rightHand"}}}"#).unwrap();
+        assert!(req["clips"].get("m4-seated-aim").is_none());
+        assert!(req["clips"].get("m4-seated-talk").is_some());
+        let h = "a".repeat(64);
+        let req = parse_attach(&format!(r#"{{"bone":"rightHand","clips":{{"x":{{"bone":"rightHand"}}}},"fits":{{"{h}":{{"clips":{{"m4-seated-aim":{{"bone":"rightHand","playback_requires":{{"bnb_body_joint_deltas":1}}}},"m4-seated-talk":{{"bone":"rightHand"}}}}}}}}}}"#)).unwrap();
+        assert!(req["fits"][&h]["clips"].get("m4-seated-aim").is_none());
+        assert!(req["fits"][&h]["clips"].get("m4-seated-talk").is_some());
+        assert_eq!(req["fits"][&h]["unsupported"]["clips"], serde_json::json!(["m4-seated-aim"]));
         assert!(parse_attach(r#"{"keep_on":{"placements":{"bone":"rightHand"}},"item":{"serial":"A1","def":"a","sounds":{"fire":["x.mp3"]}}}"#).is_err());
         assert!(remove_prop(&d, "wayfarer-longsword"));
         assert!(prop_sound(&d, "wayfarer-longsword", &format!("{sha}.ogg")).is_none(), "its sounds go with it");
