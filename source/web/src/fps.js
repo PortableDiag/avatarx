@@ -57,7 +57,7 @@ const keyName = (c) => (c || '-').replace(/^Key/, '').replace(/^Digit/, '').repl
 // Stamina (the owner: "a stamina bar that rebuilds, should be generous to start"): a sprint of about 14 s, back in
 // about 4 s once he stops; run dry, it waits for a fifth before he can run again.
 const STAMINA = { max: 100, drain: 7, back: 25, wait: 0.5, again: 20 };
-const WALK_PACE = 1, RUN_PACE = 2.8, CROUCH_PACE = 0.5;
+const WALK_PACE = 1, RUN_PACE = 3.3, CROUCH_PACE = 0.5;
 // A jump: up and down in 0.65 s, half a metre (his eyes; the walk keeps his feet on the ground under him).
 const JUMP_V = 3.2, G = 9.8;
 const HIP = new THREE.Vector3(0.21, -0.27, -0.4);       // the gun hand at rest: low right, held out
@@ -163,6 +163,7 @@ wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('ke
     const c = this.h.canvas;
     const onView = (e) => e.target === c || e.target?.tagName === 'CANVAS';
     addEventListener('mousedown', (e) => {
+      if (this.touch) return;   // a phone: its thumbs play (touch.js), no mouse to lock
       if (!onView(e) && !document.pointerLockElement) return;
       if (!document.pointerLockElement) { try { const p = c.requestPointerLock?.(); p?.catch?.(() => {}); } catch { /* not allowed here */ } }
       e.preventDefault();

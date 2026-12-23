@@ -58,10 +58,11 @@ import { Npcs, OWNER_HEALTH } from './npcs.js';
 import { cast as dungeonCast, doc as dungeonDoc } from './dungeon.js';
 import { wearLook, closeOpenShells } from './look.js';
 import { Fps, fpsWanted, installFps, setFps } from './fps.js';
+import { isTouchOnly, TouchPlay } from './touch.js';
 import { Play } from './mp.js';
 // First person on the screen (fps.js): the headset emulator goes in before anything asks the browser for VR.
 const fpsDevice = fpsWanted() ? await installFps().catch((e) => { console.error(`first person: ${e.message}`); return null; }) : null;
-let fps = null;
+let fps = null, touchPlay = null;
 import { attach as puppetAttach, connect as puppetConnect } from './vendor/bnb-puppet-1.1.0.js';
 
 const $ = (id) => document.getElementById(id);
@@ -3023,6 +3024,7 @@ function animate() {
   perfTick(now - lastFrame);
   const dt = fixedDt || Math.min((now - lastFrame) / 1000, 0.1);
   lastFrameDt = (now - lastFrame) / 1000;
+  touchPlay?.step();
   if (fps) { try { fps.step(dt); } catch (e) { if (!fps.fault) { fps.fault = true; report('fps', `first person step failed: ${e.message}`); } } }
   lastFrame = now;
   elapsed += dt;
@@ -4080,6 +4082,34 @@ function destructShot(wd, at, dir, far, scale = 1) {
   const D = wd?.w?.damage || {}, pel = Math.max(1, +D.pellets || 1);
   destruct.shot(at, dir, far, (+D.base || 30) * scale / pel, { type: D.type || 'ballistic', pen: +D.penetration?.rha_mm || +D.penetration_mm || 8 });
 }
+// A round into the vehicle out in the room (the owner, 2026-12-23: "when vehicle attack damage is on you should be
+// able to shoot it ... When attack damage for a vehicle is off, shooting at it does nothing"): its body stops the round
+// (a spark where it struck); with attack damage on, the hit goes through its armour on that face to its hp, and its
+// smoke, fire and wreck follow from that (vehicle.damage). A round fired from inside it (he or the agent riding) is not
+// a shot at it. The distance to where it struck, or null.
+const vehRay = new THREE.Raycaster();
+function vehicleShot(wd, at, dir, far, scale = 1, inside = false) {
+  if (!vehicle.shown || vehicle.wrecked || !vehicle.g || inside) return null;
+  vehRay.set(at, dir.clone().normalize()); vehRay.far = far;
+  const out = [];
+  vehicle.g.updateMatrixWorld(true);
+  vehicle.g.traverse((m) => {
+    if (!m.isMesh || m.userData?.dry) return;
+    for (let x = m; x && x !== vehicle.g.parent; x = x.parent) if (!x.visible) return;
+    THREE.Mesh.prototype.raycast.call(m, vehRay, out);
+  });
+  if (!out.length) return null;
+  out.sort((a, b) => a.distance - b.distance);
+  const h = out[0], D = wd?.w?.damage || {}, pel = Math.max(1, +D.pellets || 1);
+  const took = vehicle.hit((+D.base || 30) * scale / pel, { dir: dir.clone(), pen: +D.penetration?.armor || 0.3, type: D.type || 'ballistic' });
+  try { if (wd) wfx.impact(wd, { point: h.point, face: h.face, object: h.object, normal: h.face?.normal?.clone().transformDirection(h.object.matrixWorld) }, dir); } catch { /* no spark then */ }
+  vehShots.push({ at: Date.now(), took: +(+took || 0).toFixed(1), hp: vehicle.hpInfo()?.hp ?? null, on: state?.vehicle_attack_damage !== false });
+  if (vehShots.length > 20) vehShots.shift();
+  return h.distance;
+}
+const vehShots = [];
+window.__vehShots = () => vehShots;
+window.__vehicleShot = (at, dir, base = 30, pen = 0.3) => vehicleShot({ w: { damage: { base, penetration: { armor: pen } } } }, new THREE.Vector3(...at), new THREE.Vector3(...dir), 300);
 // A vehicle driven into a fence, a post or a barrier (crush_kph): it breaks.
 function vehicleCrush() {
   if (!destruct.list.length || !vehicle.shown || !vehicle.sim) return;
@@ -4090,7 +4120,8 @@ function vehicleCrush() {
 function npcShot(o, wd, at, dir, { scale = 1, pellet = false } = {}) {
   // The agent's held trigger (a minigun's spun-up stream): its rounds are the agent's, along its aim at the enemy.
   if (npcFight?.holding && npcFight.holding === o) {
-    const far = gunReach(wd, 60);
+    let far = gunReach(wd, 60);
+    far = vehicleShot(wd, at, dir, far, 1, riding && vehicle.driving) ?? far;
     propShot(at, dir, far);
     destructShot(wd, at, dir, far, 1);
     if (!npcs.live.some((n) => !n.dead)) return;
@@ -4099,7 +4130,8 @@ function npcShot(o, wd, at, dir, { scale = 1, pellet = false } = {}) {
     try { npcs.shot(at, dir, far, `${(state?.worn || []).join(' ')} ${itemSounds.itemOf(wd.prop)?.name || ''}`); } finally { npcs.by = 'owner'; }
     return;
   }
-  const reach = gunReach(wd, 200);   // his own rounds too: 200 m at least, as far as the gun's definition says
+  let reach = gunReach(wd, 200);   // his own rounds too: 200 m at least, as far as the gun's definition says
+  reach = vehicleShot(wd, at, dir, reach, scale, npcAgentShooting ? !!(riding && vehicle.driving) : vehicle.driving) ?? reach;
   if (!npcAgentShooting) propShot(at, dir, reach);
   if (!npcAgentShooting) destructShot(wd, at, dir, reach, scale);
   if (!npcs.live.length || npcAgentShooting) return;   // the agent's own round hits along its aim (npcAgentFight)
@@ -8683,6 +8715,13 @@ if (fpsDevice) {
   window.__fpsHotbar = () => fpsHotbar().map((c) => [c.n, c.label, c.items.map((e) => e.name)]);
   fpsLight(false);   // its light in the scene from the start: one added later rebuilds every material's shader
   window.__fpsObj = fps;
+  // On a phone (a touch screen, no mouse; or ?touch=1): FPS mode by thumbs (touch.js).
+  if (isTouchOnly() || new URLSearchParams(location.search).get('touch') === '1' || localStorage.getItem('avatarx.touch') === '1') {
+    touchPlay = new TouchPlay(fps, { riding: () => !!fps.h.ride?.state?.()?.in, slots: () => (fps.h.hotbar?.() || []).map((c) => c.n) });
+    window.__touch = () => touchPlay.snapshot();
+    window.__touchObj = touchPlay;
+    vrNote('fps', 'touch controls on (a phone)');
+  }
   // Tests: the view turned onto the i-th live enemy's chest.
   window.__fpsFaceNpc = (i = 0) => {
     const n = npcs.live.filter((x) => !x.dead)[i];

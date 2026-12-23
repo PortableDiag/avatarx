@@ -290,6 +290,7 @@ export class Vehicle {
     const sp = this.h.space?.(), cam = this.h.head?.();
     if (!sp || !cam) return false;
     this.away();
+    this.stands = [];
     if (built) { this.cls = 'store'; this.storeC = built.c; this.storeName = cls; this.parts = built.parts; this.g = built.g; } else {
       this.cls = 'craft'; this.storeName = null;
       this.parts = buildCraft(this.c);
@@ -660,6 +661,16 @@ export class Vehicle {
     // Where it last stood or floated still: off the edge of the world (nothing under it, 60 m down) it comes back there.
     const sim = this.sim;
     if (sim.sleeping || (Math.abs(sim.speed) < 0.3 && (sim.contacts >= 3 || this.mode !== 'drive'))) this.safe = { p: sim.p.clone(), q: sim.q.clone() };
+    // Where it stood on all its wheels and clear (twice a second at most, 2 m apart): a reset's way back.
+    this.standT = (this.standT || 0) + dt;
+    if (this.standT > 0.5 && this.mode === 'drive' && sim.wheels.every((x) => x.contact)) {
+      this.standT = 0;
+      const last = this.stands?.at(-1);
+      if (!last || Math.hypot(last.x - sim.p.x, last.z - sim.p.z) > 2) {
+        const e = new THREE.Euler().setFromQuaternion(sim.q, 'YXZ');
+        if (this.clearAt(sim.p, e.y) != null) { (this.stands ||= []).push(sim.p.clone()); if (this.stands.length > 20) this.stands.shift(); }
+      }
+    }
     if (this.safe && sim.groundY == null && sim.waterTop == null && sim.p.y < this.safe.p.y - 60) {
       sim.p.copy(this.safe.p); sim.q.copy(this.safe.q); sim.v.set(0, 0, 0); sim.av.set(0, 0, 0);
       sim.prev.p.copy(sim.p); sim.prev.q.copy(sim.q); sim.sleeping = false; sim.asleep = 0;
@@ -776,16 +787,59 @@ export class Vehicle {
     const fwd = new THREE.Vector3(0, 0, 1).applyQuaternion(sim.q); fwd.y = 0;
     const yaw = fwd.lengthSq() > 1e-4 ? Math.atan2(fwd.x, fwd.z) : e.y;
     const box = new THREE.Box3().setFromObject(this.g), tall = Math.max(1, box.max.y - box.min.y);
-    const down = this.world().ray(sim.p.clone().setY(sim.p.y + 60), new THREE.Vector3(0, -1, 0), 400);
-    const ground = down ? down.point.y : sim.p.y;
+    // A clear place for it (the owner, 2026-12-23: "i got the jeep stuck in a block of cement ... a reset drops it
+    // back into the block"): where it is if that is clear, else where it last stood clear, else the nearest clear spot
+    // round it. A wall's collider with no top let the ray down through to the ground inside it, and it went back in.
+    const spot = this.clearSpot(sim.p, yaw) || { p: sim.p.clone(), g: this.world().ray(sim.p.clone().setY(sim.p.y + 60), new THREE.Vector3(0, -1, 0), 400)?.point.y ?? sim.p.y };
+    const moved = Math.hypot(spot.p.x - sim.p.x, spot.p.z - sim.p.z);
+    sim.p.x = spot.p.x; sim.p.z = spot.p.z;
+    const ground = spot.g;
     sim.q.setFromEuler(new THREE.Euler(0, yaw, 0, 'YXZ'));
     sim.p.y = ground + tall + 1.2;
+    this.lastRecover = { moved: +moved.toFixed(2), from: spot.from || 'here' };
     sim.v.set(0, 0, 0); sim.av.set(0, 0, 0);
     sim.prev.p.copy(sim.p); sim.prev.q.copy(sim.q); sim.sleeping = false; sim.asleep = 0;
     this.recovered = (this.recovered || 0) + 1;
     this.sync();
-    this.h.note?.(`${this.c.title}: reset upright, dropped from ${(tall + 1.2).toFixed(1)} m over the ground`);
-    return { ok: true, drop: +(tall + 1.2).toFixed(2) };
+    this.h.note?.(`${this.c.title}: reset upright, dropped from ${(tall + 1.2).toFixed(1)} m over the ground${moved > 0.5 ? `, ${moved.toFixed(1)} m away (${spot.from}: where it was is not clear)` : ''}`);
+    return { ok: true, drop: +(tall + 1.2).toFixed(2), moved: +moved.toFixed(2) };
+  }
+
+  // Is its box clear at p (its space), turned yaw: ground to drive on under all of it (up-facing, level within a
+  // kerb), nothing round it from belly to roof and nothing over it. The ground's height there, or null.
+  clearAt(p, yaw) {
+    const w = this.world(), [wd, h, l] = this.c.size || [1.8, 1.8, 4], DOWN = new THREE.Vector3(0, -1, 0);
+    const fwd = new THREE.Vector3(Math.sin(yaw), 0, Math.cos(yaw)), side = new THREE.Vector3(fwd.z, 0, -fwd.x);
+    const at = (a, b) => p.clone().addScaledVector(side, a * wd / 2).addScaledVector(fwd, b * l / 2);
+    const c0 = w.ray(p.clone().setY(p.y + 60), DOWN, 400);
+    if (!c0 || c0.normal.y < 0.6) return null;
+    const g = c0.point.y;
+    for (const a of [-1, 0, 1]) for (const b of [-1, 0, 1]) {
+      const q = at(a * 0.95, b * 0.95), d = w.ray(q.setY(g + 60), DOWN, 400);
+      if (!d || d.normal.y < 0.6 || Math.abs(d.point.y - g) > 0.45) return null;
+    }
+    // Nothing over its cushion: a block whose collider has no top is met from inside by its walls and its roof.
+    for (const a of [-0.8, 0, 0.8]) for (const b of [-0.8, 0, 0.8]) if (w.ray(at(a, b).setY(g + 0.35), new THREE.Vector3(0, 1, 0), h + 0.6)) return null;
+    for (const y of [0.45, h * 0.8]) {
+      const o = p.clone().setY(g + y);
+      for (let k = 0; k < 8; k++) {
+        const t = (k / 8) * Math.PI * 2, dir = fwd.clone().multiplyScalar(Math.cos(t)).addScaledVector(side, Math.sin(t)).normalize();
+        const reach = Math.min(Math.abs((l / 2) / (Math.cos(t) || 1e-6)), Math.abs((wd / 2) / (Math.sin(t) || 1e-6))) + 0.3;
+        if (w.ray(o, dir, reach)) return null;
+      }
+    }
+    return g;
+  }
+  // The nearest clear place: here, else the places it last stood clear (newest first), else rings round it to 18 m.
+  clearSpot(p, yaw) {
+    let g = this.clearAt(p, yaw);
+    if (g != null) return { p: p.clone(), g, from: 'here' };
+    for (const st of [...(this.stands || [])].reverse()) { g = this.clearAt(st, yaw); if (g != null) return { p: st.clone(), g, from: 'where it last stood clear' }; }
+    for (const r of [3, 5, 8, 12, 18]) for (let k = 0; k < 12; k++) {
+      const t = (k / 12) * Math.PI * 2, q = p.clone().add(new THREE.Vector3(Math.sin(t) * r, 0, Math.cos(t) * r));
+      g = this.clearAt(q, yaw); if (g != null) return { p: q, g, from: `${r} m round it` };
+    }
+    return null;
   }
 
   // Its hatches: [{ id, kind, open }]; hatch(id, open) opens or shuts one (open omitted: the other way), its sound with it.
