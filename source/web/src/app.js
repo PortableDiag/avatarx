@@ -3309,7 +3309,7 @@ function youMenu() {
     { label: `Outfit${mine ? `: ${mine.name.replace(/ — VRM Avatar$/, '')}` : ''}`, fn: () => again(outfitMenu()) },
     ...heads.slice(0, 6).map((p) => {
       const on = worn.includes(p.name), label = p.name.replace(/[_-]+/g, ' ');
-      return { label: `${on ? 'Take off' : 'Put on'} ${label}`, caption: ownerBody.vrm ? '' : 'needs a body: pick an outfit', fn: () => { setOwnerWorn(on ? worn.filter((n) => n !== p.name) : [...worn.filter((n) => !heads.some((h) => h.name === n)), p.name]); again(youMenu()); } };
+      return { label: `${on ? 'Take off' : 'Put on'} ${label}`, image: propThumb(p), caption: ownerBody.vrm ? '' : 'needs a body: pick an outfit', fn: () => { setOwnerWorn(on ? worn.filter((n) => n !== p.name) : [...worn.filter((n) => !heads.some((h) => h.name === n)), p.name]); again(youMenu()); } };
     }),
     back,
   ];
@@ -3319,7 +3319,7 @@ function outfitMenu() {
   const again = (items) => openMenu(items);
   const mine = state?.avatars?.find((a) => a.id === ownerBody.id);
   const list = [...(state?.avatars || [])].sort((x, y) => (y.store && y.store === mine?.store) - (x.store && x.store === mine?.store)).slice(0, 10);
-  return [...list.map((a) => ({ label: `${a.id === ownerBody.id ? '✓ ' : ''}${a.name.replace(/ — VRM Avatar$/, '')}`, fn: () => { pickOwnerBody(a.id); again(youMenu()); } })),
+  return [...list.map((a) => ({ label: `${a.id === ownerBody.id ? '✓ ' : ''}${a.name.replace(/ — VRM Avatar$/, '')}`, image: avatarThumb(a), fn: () => { pickOwnerBody(a.id); again(youMenu()); } })),
     { label: 'Back', fn: () => again(youMenu()) }];
 }
 function pickOwnerBody(id) {
@@ -3364,7 +3364,7 @@ window.__ownerHead = () => ownerBody.vrm?.humanoid?.getNormalizedBoneNode('head'
 function bodiesMenu() {
   const back = { label: 'Back', fn: () => openMenu(() => thingsMenu(0), 'Things') };
   const list = [...(state?.avatars || [])].sort((x, y) => (!!y.link - !!x.link) || byName((a) => a.name)(x, y)).slice(0, onWatchList() ? 999 : 12);
-  return [...list.map((a) => ({ label: `${a.id === state.active ? '✓ ' : ''}${a.link ? '★ ' : ''}${a.name.replace(/ — VRM Avatar$/, '')}`, fn: () => { if (a.id !== state.active) patch({ active: a.id }); } })),
+  return [...list.map((a) => ({ label: `${a.id === state.active ? '✓ ' : ''}${a.link ? '★ ' : ''}${a.name.replace(/ — VRM Avatar$/, '')}`, image: avatarThumb(a), fn: () => { if (a.id !== state.active) patch({ active: a.id }); } })),
     ...(list.some((a) => a.link) ? [] : [{ label: 'Link mine', fn: askLink }]), back];
 }
 function fillRoles() {
@@ -3949,6 +3949,16 @@ window.__holoTouch = holoTouch;
 window.__holoSides = () => ({ open: vr.sides.map((sd) => ({ id: sd.holoId, title: sd.menu?.title, keys: sd.buttons.map((b) => ({ label: b.label, x: b.x, y: b.y, w: b.w, h: b.h })) })), sent: holoW.sSent || 0 });
 window.__holoPanel = () => ({ panel: !!holoW.panel, sent: holoW.pSent || 0, watchOpen: holoW.open, open: vr?.projection ? (vr.projection.open ? 'one' : 'list') : null, keys: (vr?.pbuttons || []).map((b) => ({ label: b.label, x: b.x, y: b.y, w: b.w, h: b.h })), W: vr?.pctx?.canvas.width, H: vr?.pctx?.canvas.height, unread: watch.unread });
 window.__headsetShot = () => headsetShot({ by: 'owner' }).then((v) => v.id);
+window.__menuThumbs = () => [...menuThumbs.entries()].map(([k, c]) => [k, c.width]);
+window.__menuThumbCanvas = (k) => menuThumbs.get(k);
+// For the tests: every menu's pictures asked for (props, toys, bodies), and all drawn so far on one sheet.
+window.__thumbAll = () => { for (const p of state?.props || []) propThumb(p); for (const t of TOYS) toyThumb(t); for (const a of state?.avatars || []) avatarThumb(a); return menuThumbs.size; };
+window.__thumbSheet = () => {
+  const all = [...menuThumbs.entries()], cols = 4, sh = document.createElement('canvas'); sh.width = cols * 330; sh.height = Math.ceil(all.length / cols) * 230;
+  const g = sh.getContext('2d'); g.fillStyle = '#1b2230'; g.fillRect(0, 0, sh.width, sh.height); g.fillStyle = '#fff'; g.font = '14px sans-serif';
+  all.forEach(([k, c], i) => { const x = (i % cols) * 330, y = Math.floor(i / cols) * 230; if (c.width) g.drawImage(c, x + 5, y + 5); g.fillText(k.slice(0, 40), x + 5, y + 222); });
+  return sh.toDataURL('image/jpeg', 0.8);
+};
 window.__weaponThumb = (name) => { const p = (state?.props || []).find((x) => x.name === name); if (!p) return 'no prop'; const c = weaponThumb(p); return c.width ? c.toDataURL() : null; };
 window.__loadoutLabels = () => loadoutPage().map((x) => x.label);
 window.__holoMode = (on) => { holoShown = !!on; holoDo(on ? 'show' : 'hide'); return holoShown; };
@@ -4893,7 +4903,7 @@ function vehicleDamageItems(again) {
 function vehiclePage() {
   const c = VEHICLES[vehicle.cls] || VEHICLES.craft, again = () => { if (onWrist()) showWrist(); };
   if (!vehicle.shown) return [{ label: VEHICLES.craft.title, icon: 'move', caption: 'drives, flies and swims; put it in front of me', fn: () => { vehicle.spawn('craft'); again(); } },
-    ...storeVehicles().sort(byName(propLabel)).map((p) => ({ label: propLabel(p), icon: 'move', caption: 'put it in front of me', fn: () => { spawnStoreVehicle(p.name).then(again); } }))];
+    ...storeVehicles().sort(byName(propLabel)).map((p) => ({ label: propLabel(p), image: propThumb(p), caption: 'put it in front of me', fn: () => { spawnStoreVehicle(p.name).then(again); } }))];
   const how = { drive: 'left stick drives, either stick steers', fly: 'left stick flies, right stick up and down climbs and dives', water: 'left stick goes, right stick up and down dives and comes up' }[vehicle.mode] || 'left stick drives, either stick steers';
   if (vehicle.wrecked) return vehicleDamageItems(again).concat([{ label: 'Bring a new one', caption: 'in front of me', fn: () => { if (vehicle.storeName) spawnStoreVehicle(vehicle.storeName).then(again); else { vehicle.spawn(vehicle.cls); again(); } } }, { label: 'Put it away', fn: () => { vehicle.away(); again(); } }]);
   return [
@@ -6106,7 +6116,7 @@ function weaponMenu(p) {
   return [
     { label: 'In my hand', caption: hand === handIndex('left') ? 'left hand' : 'right hand', fn: () => { spawnProp(p, hand, vr.gripOf(hand)); watchMenuTo(null); } },
     // The parts that fit it (a suppressor, a sight): on it or off.
-    ...partsFor(p).map((q) => { const is = partOnGun(p, q); return { label: propLabel(q), caption: is ? 'on this gun' : 'off', on: is,
+    ...partsFor(p).map((q) => { const is = partOnGun(p, q); return { label: propLabel(q), image: propThumb(q), caption: is ? 'on this gun' : 'off', on: is,
       fn: () => setGunPart(p, q, !is).then(() => openMenu(() => weaponMenu(p), propLabel(p))).catch((e) => report('part', e.message)) }; }),
     // Its parts that switch (#3910 9372: the MAC-10's stock out for the SMG hold, its suppressor off).
     ...partsOf(p.item).filter(([, a]) => switchable(a)).map(([k, a]) => {
@@ -6467,8 +6477,8 @@ function thingsMenu(page = 0) {
   const per = onWatchList() ? 999 : 8, pages = Math.max(1, Math.ceil(props.length / per));
   const into = (fn) => () => fn(vr.lastHand ?? 1, vr.gripOf(vr.lastHand ?? 1));
   const items = [
-    ...(page === 0 ? [...TOYS].sort(byName((t) => t.label)).map((t) => ({ label: t.label, fn: into((i, grip) => { const toy = makeToy(t.id, toyCtx); if (toy) hands.spawn(i, grip, toy.obj, toy.label, toy); }) })) : []),
-    ...props.slice(page * per, page * per + per).map((p) => ({ label: propLabel(p), fn: into((i, grip) => spawnProp(p, i, grip)) })),
+    ...(page === 0 ? [...TOYS].sort(byName((t) => t.label)).map((t) => ({ label: t.label, image: toyThumb(t), fn: into((i, grip) => { const toy = makeToy(t.id, toyCtx); if (toy) hands.spawn(i, grip, toy.obj, toy.label, toy); }) })) : []),
+    ...props.slice(page * per, page * per + per).map((p) => ({ label: propLabel(p), image: propThumb(p), fn: into((i, grip) => spawnProp(p, i, grip)) })),
     ...(page === 0 ? [{ label: 'You', fn: () => openMenu(youMenu, 'Me') }] : []),
     ...(page === 0 ? [{ label: 'Photos', fn: () => openMenu(() => capturesMenu('things'), 'Photos') }, { label: 'Bodies', fn: () => openMenu(bodiesMenu, 'Bodies') }] : []),
     ...(pages > 1 && !onWatchList() ? [{ label: 'More', fn: () => openMenu(() => thingsMenu((page + 1) % pages), 'Things') }] : []),
@@ -6482,33 +6492,102 @@ function thingsMenu(page = 0) {
 function propLabel(p) { return p.item?.name || p.name.replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()); }
 // A weapon's own picture for the watch (#4784 537: a sword was drawn for every gun): its model, drawn once from the
 // side on a clear background, kept per name. Blank until drawn; the watch draws again when it is.
-const weaponThumbs = new Map();
-function weaponThumb(p) {
-  if (weaponThumbs.has(p.name)) return weaponThumbs.get(p.name);
-  const cv = document.createElement('canvas'); cv.width = 0; cv.height = 0; weaponThumbs.set(p.name, cv);
-  loadModel(p.name, p.rev).then((m) => {
-    const W = 320, H = 200, obj = m.root.clone(true), sc = new THREE.Scene();
-    sc.add(new THREE.HemisphereLight(0xffffff, 0x445566, 2.2)); const d = new THREE.DirectionalLight(0xffffff, 2); d.position.set(1, 2, 3); sc.add(d);
-    sc.add(obj); obj.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(obj), size = box.getSize(new THREE.Vector3()), mid = box.getCenter(new THREE.Vector3());
-    // The longest side across the picture, seen side on.
-    const side = size.x >= size.z ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(1, 0, 0);
-    const span = Math.max(size.x, size.z, size.y * W / H) * 1.15;
-    const cam = new THREE.OrthographicCamera(-span / 2, span / 2, span / 2 * H / W, -span / 2 * H / W, 0.01, 100);
-    cam.position.copy(mid).addScaledVector(side, 5); cam.lookAt(mid); cam.updateMatrixWorld(true);
-    // Lit from where it is seen, and all round: the watch is dark, so a dark gun would vanish on it.
-    sc.add(new THREE.AmbientLight(0xffffff, 2.5)); const key = new THREE.DirectionalLight(0xffffff, 3.5); key.position.copy(cam.position).add(new THREE.Vector3(0, 2, 0)); sc.add(key);
-    const rt = new THREE.WebGLRenderTarget(W, H), was = renderer.getRenderTarget(), bg = renderer.getClearAlpha();
-    const xrOn = renderer.xr.enabled; renderer.xr.enabled = false;   // in VR it would draw through the headset's eyes: a blank picture
-    renderer.setRenderTarget(rt); renderer.setClearColor(0x000000, 0); renderer.clear(); renderer.render(sc, cam); renderer.xr.enabled = xrOn;
-    const px = new Uint8Array(W * H * 4); renderer.readRenderTargetPixels(rt, 0, 0, W, H, px);
-    renderer.setRenderTarget(was); renderer.setClearAlpha(bg); rt.dispose();
-    cv.width = W; cv.height = H; const g = cv.getContext('2d'), img = g.createImageData(W, H);
-    for (let y = 0; y < H; y++) img.data.set(px.subarray((H - 1 - y) * W * 4, (H - y) * W * 4), y * W * 4);
-    g.putImageData(img, 0, 0);
-    if (onWrist()) showWrist();
-  }).catch((e) => report('thumb', `${p.name}: ${e.message}`));
+// A picture of anything the menus list (the owner, 2026-12-23: "all selection, (except rooms for now) should show a
+// thumbnail pic of the item in the watch or ui menu. so vehicles, guns, enemies, everything"): its model drawn once on
+// a clear background, kept on this device by name and version so it is not drawn again. One at a time, a beat apart
+// (the owner, 2026-12-12: loading every model at once made the menu "all laggy"). Blank until drawn; the menus draw
+// again when it is. view: 'side' (a gun, its long side across), 'front' (a body), 'three' (a vehicle or a thing,
+// from a front corner, a little above).
+const menuThumbs = new Map();
+let menuThumbQueue = Promise.resolve();
+const thumbStore = (k) => `avatarx.thumb.${k}`;
+function thumbsChanged() { if (vr) { vr.lastDrawn = ''; vr.wDrawn = ''; } if (onWrist()) showWrist(); }
+function menuThumb(key, load, view = 'three') {
+  if (menuThumbs.has(key)) return menuThumbs.get(key);
+  const cv = document.createElement('canvas'); cv.width = 0; cv.height = 0; menuThumbs.set(key, cv);
+  let kept = null; try { kept = localStorage.getItem(thumbStore(key)); } catch { /* private mode */ }
+  if (kept) {
+    const im = new Image();
+    im.onload = () => { cv.width = im.width; cv.height = im.height; cv.getContext('2d').drawImage(im, 0, 0); thumbsChanged(); };
+    im.onerror = () => { try { localStorage.removeItem(thumbStore(key)); } catch { /* */ } menuThumbs.delete(key); };
+    im.src = kept;
+    return cv;
+  }
+  menuThumbQueue = menuThumbQueue.then(() => new Promise((r) => setTimeout(r, 120))).then(load).then((obj) => {
+    if (!obj) return;
+    drawThumb(cv, obj, view);
+    try { localStorage.setItem(thumbStore(key), cv.toDataURL('image/webp', 0.8)); } catch { /* full: drawn again next time */ }
+    thumbsChanged();
+  }).catch((e) => report('thumb', `${key}: ${e.message}`));
   return cv;
+}
+function drawThumb(cv, obj, view) {
+  const W = 320, H = 200, sc = new THREE.Scene();
+  sc.add(obj); obj.updateMatrixWorld(true);
+  // A body: the box its bones give (the file's own box is its T, arms out), from its hips up: a portrait, its face
+  // big enough to know it by.
+  const box = obj.userData.thumbBox || new THREE.Box3().setFromObject(obj);
+  const size = box.getSize(new THREE.Vector3()), mid = box.getCenter(new THREE.Vector3());
+  const dir = view === 'side' ? (size.x >= size.z ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(1, 0, 0))
+    : view === 'front' ? new THREE.Vector3(0, 0.08, 1) : new THREE.Vector3(1, 0.55, 1.25);
+  dir.normalize();
+  const far = size.length() * 2 + 1;
+  const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.01, far * 2);
+  cam.position.copy(mid).addScaledVector(dir, far); cam.lookAt(mid); cam.updateMatrixWorld(true);
+  // Fitted to the box as seen from there (its eight corners in the camera's frame), the picture's shape kept.
+  const inv = cam.matrixWorldInverse, lo = new THREE.Vector2(Infinity, Infinity), hi = new THREE.Vector2(-Infinity, -Infinity);
+  for (let k = 0; k < 8; k++) {
+    const c = new THREE.Vector3(k & 1 ? box.max.x : box.min.x, k & 2 ? box.max.y : box.min.y, k & 4 ? box.max.z : box.min.z).applyMatrix4(inv);
+    lo.min(new THREE.Vector2(c.x, c.y)); hi.max(new THREE.Vector2(c.x, c.y));
+  }
+  const cx = (lo.x + hi.x) / 2, cy = (lo.y + hi.y) / 2;
+  let w = (hi.x - lo.x) * 1.08, h = (hi.y - lo.y) * 1.08;
+  if (w / h < W / H) w = h * W / H; else h = w * H / W;
+  cam.left = cx - w / 2; cam.right = cx + w / 2; cam.top = cy + h / 2; cam.bottom = cy - h / 2; cam.updateProjectionMatrix();
+  // Lit from where it is seen, and all round: the watch is dark, so a dark gun would vanish on it.
+  // A body's toon skin takes light flat: lit softly, or it washes out white.
+  const soft = view === 'front' ? 0.35 : 1;
+  sc.add(new THREE.HemisphereLight(0xffffff, 0x445566, 2.2 * soft));
+  sc.add(new THREE.AmbientLight(0xffffff, 2.5 * soft)); const key = new THREE.DirectionalLight(0xffffff, 3.5 * soft); key.position.copy(cam.position).add(new THREE.Vector3(0, 2, 0)); sc.add(key);
+  const rt = new THREE.WebGLRenderTarget(W, H), was = renderer.getRenderTarget(), bg = renderer.getClearAlpha();
+  const xrOn = renderer.xr.enabled; renderer.xr.enabled = false;   // in VR it would draw through the headset's eyes: a blank picture
+  renderer.setRenderTarget(rt); renderer.setClearColor(0x000000, 0); renderer.clear(); renderer.render(sc, cam); renderer.xr.enabled = xrOn;
+  const px = new Uint8Array(W * H * 4); renderer.readRenderTargetPixels(rt, 0, 0, W, H, px);
+  renderer.setRenderTarget(was); renderer.setClearAlpha(bg); rt.dispose();
+  cv.width = W; cv.height = H; const g = cv.getContext('2d'), img = g.createImageData(W, H);
+  for (let y = 0; y < H; y++) img.data.set(px.subarray((H - 1 - y) * W * 4, (H - y) * W * 4), y * W * 4);
+  g.putImageData(img, 0, 0);
+}
+// A prop's picture: a gun side on, anything else (a vehicle, a turret, a helmet) from a front corner.
+function propThumb(p) {
+  const gun = !!p.item?.weapon || p.item?.kind === 'weapon';
+  return menuThumb(`prop.${p.name}.${p.rev || 0}`, () => loadModel(p.name, p.rev).then((m) => m.root.clone(true)), gun ? 'side' : 'three');
+}
+const weaponThumb = (p) => menuThumb(`prop.${p.name}.${p.rev || 0}`, () => loadModel(p.name, p.rev).then((m) => m.root.clone(true)), 'side');
+// A toy's picture: one made just for it (no hand, no room: nothing it does starts).
+const toyThumb = (t) => menuThumb(`toy.${t.id}.1`, () => Promise.resolve(makeToy(t.id, {})?.obj || null), 'three');
+// A body's picture: the plain file (never the detail one), its textures small, seen from the front.
+function avatarThumb(a) {
+  return menuThumb(`avatar.${a.id}`, async () => {
+    const raw = await new THREE.FileLoader().setResponseType('arraybuffer').loadAsync(`/api/avatars/${a.id}/file`);
+    const loader = new GLTFLoader(); loader.register((q) => new VRMLoaderPlugin(q));
+    const lite = lighten(raw, { look: a.look, budget: 256 }); loader.register(capTextures(lite.caps));
+    const v = (await loader.parseAsync(lite.data, '')).userData.vrm; if (!v) return null;
+    VRMUtils.rotateVRM0(v); try { wearLook(v, a.look); } catch { /* its plain look */ }
+    // Turned as a VRM 1 is (rotateVRM0), it faces +z: the picture looks from +z at its face. Its arms down (not the
+    // file's T), and the picture from its hips up.
+    const hb = (n) => v.humanoid?.getNormalizedBoneNode(n);
+    if (hb('leftUpperArm')) hb('leftUpperArm').rotation.z = -1.2;
+    if (hb('rightUpperArm')) hb('rightUpperArm').rotation.z = 1.2;
+    v.humanoid?.update(); v.scene.updateMatrixWorld(true);
+    const at = (n) => v.humanoid.getRawBoneNode(n)?.getWorldPosition(new THREE.Vector3());
+    const hip = at('hips'), head = at('head'), l = at('leftShoulder') || at('leftUpperArm'), r = at('rightShoulder') || at('rightUpperArm');
+    if (hip && head && l && r) {
+      const half = Math.max(0.22, Math.abs(l.x - r.x) * 1.2), top = head.y + (head.y - hip.y) * 0.45;
+      v.scene.userData.thumbBox = new THREE.Box3(new THREE.Vector3(hip.x - half, hip.y - 0.05, -0.3), new THREE.Vector3(hip.x + half, top, 0.3));
+    }
+    return v.scene;
+  }, 'front');
 }
 function spawnProp(p, i, grip) {
   if (isTurret(p)) return turretPlace(p);
@@ -8370,12 +8449,12 @@ const fpsPower = (p) => +(p.item?.weapon?.damage?.base || 0) * Math.max(1, +(p.i
 // [{ n, label, items: [{id, label, kind, name}] }]: the numbers with something on them, 1 to 9, then 0.
 function fpsHotbar() {
   const props = state?.props || [];
-  const ent = (p) => ({ id: `prop:${p.name}`, label: propLabel(p), kind: 'prop', name: p.name });
+  const ent = (p) => ({ id: `prop:${p.name}`, label: propLabel(p), kind: 'prop', name: p.name, image: propThumb(p) });
   // Weapons only: a mod (a suppressor, a sight), a shield or a grenade has no number (the owner: "the suppressors are
   // not weapons theyre mods, so only weapons on the number hotkeys").
   const guns = props.filter((p) => p.item?.weapon && (p.item.kind || 'weapon') === 'weapon' && !isShield(p) && !isGrenadeProp(p));
   const out = FPS_KINDS.map(([n, label]) => ({ n, label, items: guns.filter((p) => fpsKindOf(p) === n).sort((a, b) => fpsPower(a) - fpsPower(b)).map(ent) })).sort((a, b) => a.n - b.n);
-  const tools = [...props.filter((p) => !p.item && p.optics).map(ent), { id: 'toy:camera', label: 'Camera', kind: 'toy', name: 'camera' }];
+  const tools = [...props.filter((p) => !p.item && p.optics).map(ent), { id: 'toy:camera', label: 'Camera', kind: 'toy', name: 'camera', image: toyThumb({ id: 'camera' }) }];
   // No gaps (the owner: "4 is missing a wep, isnt that shotgun?"): the kinds he has, in order, on 1, 2, 3 and on.
   const has = out.filter((c) => c.items.length).slice(0, 9).map((c, i) => ({ ...c, n: i + 1 }));
   return [...has, { n: 0, label: 'Tools', items: tools }].filter((c) => c.items.length);
@@ -8651,7 +8730,7 @@ if (fpsDevice) {
     hasBody: () => { let b = null; try { b = ownerBody; } catch { /* not made yet */ } return !!(b?.vrm || b?.id || localStorage.getItem('avatarx.ownerBody')); },
     // The hotbar (1 to 9): his weapons as the Loadout lists them, then his tools (a lens: the rangefinder), the Camera.
     hotbar: () => fpsHotbar(),
-    grenades: () => (state?.props || []).filter(isGrenadeProp).map((p) => ({ id: `prop:${p.name}`, label: propLabel(p), kind: 'prop', name: p.name })),
+    grenades: () => (state?.props || []).filter(isGrenadeProp).map((p) => ({ id: `prop:${p.name}`, label: propLabel(p), kind: 'prop', name: p.name, image: propThumb(p) })),
     equip: (e) => fpsEquip(e),
     holding: () => fpsHolding(),
     putAway: () => fpsPutAway(),

@@ -445,13 +445,18 @@ wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('ke
   drawBar() {
     const list = this.h.hotbar?.() || [], bar = this.el.querySelector('.fps-bar');
     const hold = this.h.holding?.();
-    const stamp = JSON.stringify([list.map((c) => [c.n, c.items.map((e) => e.id)]), this.drawn?.id, !!hold]);
+    // Each slot's picture (the one in hand, else the first of its kind), once drawn.
+    this.barUrls ||= new WeakMap();
+    const pic = (e) => { const im = e?.image; if (!im?.width) return ''; let u = this.barUrls.get(im); if (!u) { try { u = im.toDataURL(); } catch { u = ''; } this.barUrls.set(im, u); } return u; };
+    const shown = (c) => (hold && c.items.find((e) => e.id === this.drawn?.id)) || c.items[0];
+    const stamp = JSON.stringify([list.map((c) => [c.n, c.items.map((e) => e.id), !!pic(shown(c))]), this.drawn?.id, !!hold]);
     if (stamp === this.barStamp) return;
     this.barStamp = stamp;
     bar.innerHTML = list.map((c) => {
       const inHand = hold && c.items.find((e) => e.id === this.drawn?.id);
       const name = inHand ? inHand.label : c.items.length > 1 ? `${c.label} ×${c.items.length}` : c.items[0].label;
-      return `<span class="${inHand ? 'on' : ''}" title="${c.label}"><kbd>${c.n}</kbd>${name}</span>`;
+      const u = pic(shown(c));
+      return `<span class="${inHand ? 'on' : ''}" title="${c.label}"><kbd>${c.n}</kbd>${u ? `<img src="${u}" alt="">` : ''}${name}</span>`;
     }).join('');
   }
 
