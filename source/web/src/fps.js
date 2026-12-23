@@ -476,7 +476,7 @@ wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('ke
 
   // How a vehicle is driven, by his keys.
   // Driving a saucer flying or under water: Space and Control take it up and down.
-  rideUpDown() { const m = this.h.ride?.state?.()?.in && this.h.ride.mode?.(); return m === 'fly' || m === 'water' || (!!m && !!this.h.ride.rider?.()); }
+  rideUpDown() { const m = this.h.ride?.state?.()?.in && this.h.ride.mode?.(); return m === 'fly' || m === 'water' || (!!m && (!!this.h.ride.rider?.() || !!this.h.ride.implement?.())); }
   driveHelp() {
     const k = (id) => keyName(this.map[id]), gun = this.h.ride?.gun?.();
     if (this.h.ride?.parked?.()) return `parked, hands free: click fires your own weapon · ${k('park')} drive again · ${k('use')} gets out`;
@@ -486,6 +486,9 @@ wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('ke
       return `${crew.pilot === 'agent' ? `the agent drives · ${k('grenade')} drive where you look · ${k('pilot')} take the wheel` : 'a passenger'} · ${g}${crew.gun ? ` · ${k('gunner')} agent ${crew.agentGun ? 'off' : 'on'} the gun` : ''} · ${k('use')} gets out`;
     }
     // A motorcycle or a quad: gas, brakes, lean into the turns, his weight on Space (back) and Control (forward).
+    // A dozer (an implement): Space raises its blade, Control lowers it, held; let go it stays.
+    const imp = this.h.ride?.implement?.();
+    if (imp) return `${k('forward')} go · ${k('back')} brake, then reverse · ${k('left')} ${k('right')} steer · ${k('jump')} ${imp.kind} up · ${k('crouch')} ${imp.kind} down (held) · ${k('park')} park · ${k('use')} gets out`;
     if (this.h.ride?.rider?.()) return `${k('forward')} gas · ${k('back')} brakes · ${k('left')} ${k('right')} lean and turn · ${k('sprint')} rear brake (slide) · ${k('jump')} weight back (wheelie; in the air, nose up) · ${k('crouch')} weight forward (in the air, nose down) · ${k('recover')} pick it up · ${k('use')} gets off`;
     return `${gun ? `click fires its ${gun.name} gun (look aims) · ` : ''}${k('forward')} go · ${k('back')} brake, then reverse · ${k('left')} ${k('right')} steer · ${k('sprint')} handbrake · ${this.rideUpDown() ? `${k('jump')} up · ${k('crouch')} down` : `${k('jump')} horn`}${this.h.ride?.modes?.() > 1 ? ` · ${k('vmode')} mode` : ''} · ${k('park')} park · ${k('pilot')} the agent drives${this.h.ride?.crew?.().gun ? ` · ${k('gunner')} agent on the gun` : ''} · ${k('passenger')} agent in / out · ${k('view')} chase view · ${k('use')} gets out`;
   }

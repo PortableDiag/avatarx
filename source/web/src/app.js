@@ -10,7 +10,7 @@ import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 import { unzipSync } from 'three/examples/jsm/libs/fflate.module.js';
 import { Motion, forgetClip, GESTURES, setClipBody, music as music_, POLE_CLIP } from './motion.js';
 import { fitState, fitUse } from './fit.js';
-import { StageSet, fitDistance } from './set.js';
+import { StageSet, fitDistance, staleMatrices, steadyFrame } from './set.js';
 import { Sound, Music } from './sound.js';
 import { ItemSounds } from './items.js';
 import { Game } from './game.js';
@@ -821,7 +821,9 @@ function npcTick(dt) {
     if (npcs.attack) npcAttack(true, true);   // the new room's spawn points
     else if (npcAttackKept()) npcAttack(true, true);
   }
+  pm('npc-fight-note');
   npcs.update(dt);
+  pm('npcs');
   try { npcAudio.update(dt, npcs.live); } catch (e) { if (!npcAudio.fault) { npcAudio.fault = true; report('npc_sound', `failed: ${e.message}`); } }
   npcAgentFight(dt);
   if (npcHurt) { npcHurt.position.copy(npcHead()); npcHurt.material.opacity = Math.max(0, npcHurt.material.opacity - dt * 1.6); npcHurt.visible = npcHurt.material.opacity > 0.01; }
@@ -841,6 +843,7 @@ function hushThings() {
   vrNote('put_away', `sounds stopped: ${n}`);
 }
 window.__hushThings = hushThings;
+window.__staleMatrices = () => (stageSet.world ? staleMatrices(stageSet.world) : null);
 window.__liveSounds = () => itemSounds.live?.size || 0;
 // The hands on a worn gun (tests): each palm from the gun's own grip sockets (grip_main, grip_off), and how far each
 // elbow and wrist bends (0: straight).
@@ -2594,7 +2597,11 @@ function showSet(doc) {
   adventure.start(null);
   bg.ready = stageSet.load(doc, () => ticket === setNow.ticket).then((on) => {
     if (!on) return;
+    // Every shader the room needs, built now in the background (the browser's parallel compile), not on the frame he
+    // first looks at a new kind of surface: a Windows browser builds each slowly, and a look round stalled for seconds.
+    renderer.compileAsync?.(scene, camera).catch(() => {});
     destruct.load(doc, stageSet.group);
+    stageSet.downOf = (id) => destruct.list.some((e) => e.id === id && e.dead);
     adventure.start(doc);  // an escape room starts in its start state
     if (doc.kind === 'dungeon') setTimeout(() => { if (stageSet.doc === doc) fillDungeon(doc).catch((e) => report('dungeon', e.message)); }, 1500);
     setSndLoad(doc);
@@ -3011,6 +3018,12 @@ renderer.xr.addEventListener('sessionstart', () => {
     else if (perf.hidAt) { perf.hidden += now - perf.hidAt; perf.hidAt = 0; }
   });
 });
+// And where each frame's time goes (the owner, 2026-12-23: the Proving Ground at under 10 fps on his VR PC): the page's
+// own parts between marks, summed over the minute, the draw last; with the draw calls and triangles of the last frame.
+const perfParts = {};
+let perfLast = 0;
+const pm = (name) => { const t = performance.now(); perfParts[name] = (perfParts[name] || 0) + (t - perfLast); perfLast = t; };
+window.__perfParts = () => ({ ...Object.fromEntries(Object.entries(perfParts).map(([k, v]) => [k, Math.round(v)])), calls: renderer.info.render.calls, triangles: renderer.info.render.triangles, programs: (renderer.info.programs || []).length });
 function perfTick(ms) {
   if (!renderer.xr.isPresenting) { perf.at = 0; return; }
   const now = performance.now();
@@ -3018,6 +3031,9 @@ function perfTick(ms) {
   perf.n++; perf.worst = Math.max(perf.worst, ms); if (ms > 50) perf.slow++;
   if (now - perf.at < 60000) return;
   const secs = (now - perf.at) / 1000, live = npcs.live.filter((n) => !n.dead).length;
+  const parts = Object.entries(perfParts).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([k, v]) => `${k} ${(v / Math.max(1, perf.n)).toFixed(1)}`).join(', ');
+  vrNote('vr_parts', `ms a frame: ${parts}; ${renderer.info.render.calls} draws, ${Math.round(renderer.info.render.triangles / 1000)}k triangles`);
+  for (const k in perfParts) delete perfParts[k];
   vrNote('vr_frames', `${(perf.n / secs).toFixed(0)} fps over ${secs.toFixed(0)} s, longest ${perf.worst.toFixed(0)} ms, ${perf.slow} over 50 ms; enemies ${live}, room ${stageSet.doc?.id || stageSet.id || 'none'}${game.on ? ', game on' : ''}; page busy at most ${perf.task.toFixed(0)} ms at once, headset paused ${((perf.hidden + (perf.hidAt ? now - perf.hidAt : 0)) / 1000).toFixed(1)} s`);
   Object.assign(perf, { n: 0, worst: 0, slow: 0, at: now, task: 0, hidden: 0, hidAt: perf.hidAt ? now : 0 });
 }
@@ -3027,7 +3043,10 @@ function animate() {
   perfTick(now - lastFrame);
   const dt = fixedDt || Math.min((now - lastFrame) / 1000, 0.1);
   lastFrameDt = (now - lastFrame) / 1000;
+  perfLast = performance.now();
   touchPlay?.step();
+  pm('start');
+  steadyFrame();
   if (fps) { try { fps.step(dt); } catch (e) { if (!fps.fault) { fps.fault = true; report('fps', `first person step failed: ${e.message}`); } } }
   lastFrame = now;
   elapsed += dt;
@@ -3038,6 +3057,7 @@ function animate() {
   sound.step(dt);
   music_.beat = sound.beat;
   const head = vr?.update(dt) || null;
+  pm('fps');
   hands.step(dt);
   grenades.step(dt);
   optics.step(dt);
@@ -3072,6 +3092,7 @@ function animate() {
   stepFinders();
   stepWatch(dt);
   stepOwnerWear(dt);
+  pm('hands-guns');
   fx.update(dt);
   wfx.update(dt);
   turrets.update(dt);
@@ -3093,6 +3114,7 @@ function animate() {
   // A fault in the vehicle never takes his view (#4784 844, the owner: "as soon as I entered the saucer, the screen
   // went black": a call to a function 0.4.285 took out threw every frame, before anything was drawn). Reported once a
   // fault, and the rest of the frame goes on.
+  pm('fx-game');
   try { play.step(dt); } catch (e) { if (!play.fault) { play.fault = true; report('play', `the shared game's step failed: ${e.message}`); } }
   try { dryWater(); } catch (e) { if (!dryWater.fault) { dryWater.fault = true; report('vehicle', `dry volumes: ${e.message}`); } }
   try { destruct.step(dt); vehicleCrush(); driveHands(); liveGuns(); vehicle.step(dt); if (vehicle.sim && vehicle.c?.store) vehAudio.update(dt, vehicle.sim); } catch (e) {
@@ -3104,12 +3126,16 @@ function animate() {
   groundOwner(dt);
   fallOwner(dt);
   // Driving, his body's hands are on the wheel (the screen's hands are wherever the view keeps them).
+  pm('vehicle-destruct');
   ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, ownerHands());
+  pm('owner-body');
   vehicleFx(dt);
   vehicleRam(dt);
   driveLog(dt);
   deathTick();
+  pm('veh-fx');
   npcTick(dt);  // the enemies, with or without the agent's body
+  pm('veh-fx-npcs');
   if (mirrors.length) stepMirrors(head || camera.position);  // a mirror sees the twin: it goes where the body is, every frame (#4784 373: it stood where the last photo was taken)
   if (vrm) {
     // Looking: at the headset in VR, else at the pointer, or idly about.
@@ -3155,8 +3181,11 @@ function animate() {
     motion.thinkingOn = thinking;
     // Before the props are placed this frame (#4784 168: the clip's chair flickered in as the loop turned over).
     if (motion.props) motion.props.roomSeat = onRoomSeat();
+    pm('agent-look');
     walkTick(dt);
+    pm('agent-walk');
     motion.update(dt, mouthLevel, look);
+    pm('agent-clip');
     fitSeat(dt);
     if (em) {
       if (presets.has('blink')) {
@@ -3185,6 +3214,7 @@ function animate() {
       }
     }
     applyAgentKick(dt);
+    pm('agent-motion');
     puppet?.update(dt);  // the agent's live pose: after the clip and the page's own face, before the VRM update
     hairGuard.step();  // the backpack's hair collider where the chest is now, before the springs move
     vrm.update(dt);
@@ -3193,6 +3223,7 @@ function animate() {
   if (stageSet.group) {
     const hips = vrm?.humanoid?.getNormalizedBoneNode('hips')?.getWorldPosition(new THREE.Vector3());
     stageSet.bands = sound.bands;
+    pm('agent-vrm');
     stageSet.update(renderer.xr.isPresenting ? renderer.xr.getCamera() : camera, hips, framing.top || 1.6, renderer.xr.isPresenting, dt);
     // A dungeon's torches: the lights go to those nearest him (or the camera).
     if (stageSet.dungeonStep && stageSet.world) { const c = (renderer.xr.isPresenting && headCam()) || camera; stageSet.dungeonStep(dt, stageSet.world.worldToLocal(new THREE.Vector3().setFromMatrixPosition(c.matrixWorld)), (npcs?.live || []).filter((n) => !n.dead && n.holder).map((n) => n.holder.position)); }
@@ -3216,8 +3247,10 @@ function animate() {
     const id = faceDue.id; faceDue = null;
     if (vrmId === id) try { agentFace = faceShot(renderer, scene, vrm, 128, camera.layers.mask); if (agentFace) { agentFace.dataset.id = id; agentFace.dataset.n = String(++faceN); } } catch (e) { report('face_failed', e.message); }
   }
+  pm('room-rest');
   if (HOLO_3D) holoEyes();
   else if (!skipDraw) { if (fps?.chase() && renderer.xr.isPresenting && !lensCam()) drawChase(); else renderer.render(scene, lensCam() || camera); }
+  pm('draw');
   if (HOLO) { holoFrame(); holoWatch(); }
 }
 
@@ -4805,7 +4838,7 @@ function driveTarget(to) {
 function agentVehicle(e) {
   const answer = (b) => pointAnswer(e.ask, b);
   const status = () => ({ vehicle: vehicle.shown ? vehicle.c.title : null, he_is_in: !!vehicle.driving, pilot: vehicle.shown ? vehicle.pilot : null, agent_aboard: !!riding,
-    gun: liveGuns()[0] ? (liveGuns()[0].man?.kind === 'agent' ? 'you' : liveGuns()[0].man ? 'him' : 'free') : 'none', mode: vehicle.shown ? vehicle.mode : null, hatches: vehicle.hatches(), drive: driveStatus(), autopilot: autopilot.snapshot() });
+    gun: liveGuns()[0] ? (liveGuns()[0].man?.kind === 'agent' ? 'you' : liveGuns()[0].man ? 'him' : 'free') : 'none', mode: vehicle.shown ? vehicle.mode : null, hatches: vehicle.hatches(), implements: vehicle.implementsList(), drive: driveStatus(), autopilot: autopilot.snapshot() });
   const a = String(e.action || 'status');
   if (a === 'status') return answer({ ...status() });
   if (a === 'drive') {
@@ -4821,6 +4854,11 @@ function agentVehicle(e) {
     if (!vehicle.shown) return answer({ ok: false, error: 'no vehicle is out' });
     const r = vehicle.hatch(id, a === 'hatch_open');
     return r == null ? answer({ ok: false, error: `no hatch "${id}" on it`, hatches: hs }) : answer({ ok: true, hatch: id, open: r, ...status() });
+  }
+  if (a === 'implement_raise' || a === 'implement_lower') {
+    if (!vehicle.shown) return answer({ ok: false, error: 'no vehicle is out' });
+    const r = vehicle.implement(String(e.implement || '').trim(), a === 'implement_raise' ? 'raise' : 'lower');
+    return r == null ? answer({ ok: false, error: `no implement "${e.implement || ''}" on it`, implements: vehicle.implementsList() }) : answer({ ok: true, ...r, ...status() });
   }
   if (a === 'gun' || a === 'gun_off') { const r = agentGun(a === 'gun'); return answer(r.ok ? { ...r, ...status() } : { error: r.why, ...status() }); }
   return answer({ error: `no action ${a}: status, drive, stop, wheel, gun, gun_off` });
@@ -4937,6 +4975,8 @@ function vehiclePage() {
     ...(vehicle.driving && vehicle.ownerSeat !== 0 && vehicle.pilot !== 'agent' ? [{ label: 'Take the wheel', icon: 'move', caption: 'nobody is driving: move to the driver\'s seat', fn: () => { const r = ownerTakeWheel(); if (!r.ok) watchNotice('alert', r.why); again(); } }] : []),
     ...(vehicle.shown && !vehicle.wrecked ? [{ label: 'Reset upright', icon: 'move', caption: 'stuck, tipped or flipped: drops it back on its wheels here', fn: () => { const r = vehicle.recover(); if (!r.ok) watchNotice('alert', r.why); again(); } }] : []),
     // Its doors, hatches and the jeep's windshield, each open or shut from here.
+    // Its blade, plow, bucket or ripper: up to carry it, down to its edge on the ground.
+    ...vehicle.implementsList().map((x) => ({ label: `${x.kind[0].toUpperCase()}${x.kind.slice(1)} ${x.raised ? 'down' : 'up'}`, icon: 'move', on: !x.raised, caption: `${x.raised ? 'carried' : x.lowered ? 'on the ground' : `at ${x.angle_deg} deg`}: tap to ${x.raised ? 'lower' : 'raise'} it (driving: Space up, Control down, held)`, fn: () => { vehicle.implement(x.id, x.raised ? 'lower' : 'raise'); again(); } })),
     ...vehicle.hatches().map((x) => ({ label: hatchLabel(x), icon: 'move', on: x.open, caption: x.id === 'windshield' ? (x.open ? 'folded flat on the hood: tap to raise it' : 'up: tap to fold it flat') : x.open ? 'open: tap to shut it' : 'shut: tap to open it', fn: () => { vehicle.hatch(x.id); again(); } })),
     ...(fps ? [] : [{ label: 'Comfort ring', icon: 'gear', on: ringOn, caption: ringOn ? 'on: your view narrows while it turns and speeds up' : 'off', fn: () => { setComfortRing(!ringOn); again(); } }]),
     { label: 'Head steer', icon: 'move', on: vehicle.headSteer, caption: vehicle.headSteer ? 'on: where you look turns it' : 'off: the sticks only', fn: () => { vehicle.setHeadSteer(!vehicle.headSteer); again(); } },
@@ -8094,7 +8134,7 @@ const play = new Play({
       const rel = new THREE.Matrix4().copy(vehicle.g.matrixWorld).invert().multiply(m.matrixWorld), mp = new THREE.Vector3(), mq = new THREE.Quaternion(), ms = new THREE.Vector3();
       rel.decompose(mp, mq, ms);
       out.mt = { p: mp.toArray().map((v) => +v.toFixed(3)), q: mq.toArray().map((v) => +v.toFixed(4)), s: ms.toArray().map((v) => +v.toFixed(4)) };
-      out.hatches = (vehicle.parts?.hatches || []).filter((x) => x.o?.name).map((x) => [x.o.name, x.o.quaternion.toArray().map((v) => +v.toFixed(4))]);
+      out.hatches = [...(vehicle.parts?.hatches || []), ...(vehicle.parts?.implements || [])].filter((x) => x.o?.name).map((x) => [x.o.name, x.o.quaternion.toArray().map((v) => +v.toFixed(4))]);
     }
     return out;
   },
@@ -8787,6 +8827,7 @@ if (fpsDevice) {
       // The saucer's mode (drive, fly, water), how many it has, and the next one (M).
       mode: () => (vehicle.driving ? vehicle.mode : null),
       rider: () => !!(vehicle.driving && vehicle.sim?.s?.ride),
+      implement: () => (vehicle.driving && vehicle.mode === 'drive' && vehicle.pilot === 'owner' ? vehicle.implementsList()[0] || null : null),
       modes: () => (vehicle.driving ? vehicle.c.modes?.length || 1 : 0),
       next: () => (vehicle.driving ? vehicle.nextMode() : null),
       // His click aboard: the vehicle's gun if it is free (or his); else what is in his hand fires, at the wheel too

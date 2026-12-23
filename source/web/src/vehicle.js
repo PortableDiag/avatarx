@@ -81,6 +81,11 @@ export function buildStore(item, model, label) {
   // own hinge (the node is at the hinge) from shut to open (the owner, 2026-12-21: "be able to drop the windshield on
   // this jeep").
   const hatches = (v.hatches || []).map((x) => { const o = node(x.node); return o && { id: String(x.id), kind: String(x.kind || 'hatch'), o, baseQ: o.quaternion.clone(), axis: new THREE.Vector3(...axis(x.axis)), deg: Number(x.open_deg) || 90, s: Math.max(0.1, Number(x.open_s) || 0.6), lift: Math.min(0.5, Math.max(0, Number(x.lift_m) || 0)), basePos: o.position.clone(), k: 0, want: 0 }; }).filter(Boolean);
+  // Its implements (the store's vehicle.implements, #3910 10261: a dozer's blade, a plow, a bucket, a ripper): each
+  // node turns about its own origin (the arm's hinge) about axis, from raise_deg (carried, for driving) to lower_deg
+  // (its edge on level ground) in travel_s; held at any angle between. It starts carried.
+  const implementsL = (v.implements || []).slice(0, 4).map((x) => { const o = node(x.node); if (!o) return null; const raise = Number(x.raise_deg) || 0, lower = Number(x.lower_deg) || 0;
+    return { id: String(x.id), kind: String(x.kind || 'blade'), o, baseQ: o.quaternion.clone(), axis: new THREE.Vector3(...axis(x.axis)), raise, lower, rate: Math.abs(lower - raise) / Math.max(0.2, Number(x.travel_s) || 3), seat: x.seat || 'driver', push: Number(x.push_n) || 0, ang: raise, want: raise, drawn: null }; }).filter(Boolean);
   // A boat's rudder (turns about its own up by the rudder's angle) and its helm (the coxswain's wheel: helm_ratio times
   // the rudder's angle about helm_axis, + left), BnB #3910 10212.
   const rn = node(v.boat?.rudder_node), hn = v.boat?.helm_node && v.boat?.helm_axis && v.boat?.helm_ratio ? node(v.boat.helm_node) : null;
@@ -100,7 +105,7 @@ export function buildStore(item, model, label) {
     o.traverse((m) => { if (m.isMesh) { m.material = dryMat; m.renderOrder = 5; m.castShadow = false; m.receiveShadow = false; m.userData.dry = true; m.raycast = () => {}; m.geometry.computeBoundingBox(); box.union(m.geometry.boundingBox.clone().applyMatrix4(new THREE.Matrix4().multiplyMatrices(inv, m.matrixWorld))); } });
     if (!box.isEmpty()) dry.push({ o, box });
   }
-  const parts = { g, wheels, grips, hatches, rudder, helm, dry, rim: sw ? { o: sw, baseQ: sw.quaternion.clone(), axis: new THREE.Vector3(...axis(v.steering?.wheel_axis || '+Y')), ratio: v.steering?.ratio || 15 } : null, rest: phys.rest_m };
+  const parts = { g, wheels, grips, hatches, implements: implementsL, rudder, helm, dry, rim: sw ? { o: sw, baseQ: sw.quaternion.clone(), axis: new THREE.Vector3(...axis(v.steering?.wheel_axis || '+Y')), ratio: v.steering?.ratio || 15 } : null, rest: phys.rest_m };
   return { c, parts, g };
 }
 
@@ -775,6 +780,22 @@ export class Vehicle {
       const e = ease(turn);
       x.o.quaternion.copy(x.baseQ).multiply(Q.setFromAxisAngle(x.axis, THREE.MathUtils.degToRad(x.deg) * e));
     }
+    // Implements: toward the angle wanted at their own pace; his up/down (Space / Control, the right stick) held moves
+    // the first one's wanted angle, let go it stays where it is.
+    const imps = P.implements || [];
+    if (imps.length && this.driving && this.pilot === 'owner' && this.mode === 'drive' && !this.sim?.s?.ride) {
+      const u = this.in.rise || 0, x = imps[0];
+      if (Math.abs(u) > 0.2) { const lo = Math.min(x.raise, x.lower), hi = Math.max(x.raise, x.lower), toRaise = Math.sign(x.raise - x.lower) || -1; x.want = THREE.MathUtils.clamp(x.ang + toRaise * Math.sign(u) * x.rate * 0.25, lo, hi); }
+      else if (this.heldImp) x.want = x.ang;   // let go: it stays where it is
+      this.heldImp = Math.abs(u) > 0.2;
+    }
+    // (By the clock, not the frame's capped step: at a few frames a second its 3.5 s is still 3.5 s.)
+    const nowT = performance.now(), rdt = Math.min(2, (nowT - (this.impT ?? nowT)) / 1000); this.impT = nowT;
+    for (const x of imps) {
+      if (x.ang !== x.want) { const d = x.want - x.ang, st = x.rate * rdt; x.ang = Math.abs(d) <= st ? x.want : x.ang + Math.sign(d) * st; }
+      if (x.drawn === x.ang) continue;
+      x.drawn = x.ang; x.o.quaternion.copy(x.baseQ).multiply(Q.setFromAxisAngle(x.axis, THREE.MathUtils.degToRad(x.ang)));
+    }
     // A boat's rudder and helm follow its rudder's angle (+ left).
     if (P.rudder || P.helm) {
       const r = sim.rudder || 0;
@@ -851,6 +872,19 @@ export class Vehicle {
       g = this.clearAt(q, yaw); if (g != null) return { p: q, g, from: `${r} m round it` };
     }
     return null;
+  }
+
+  // Its implements: [{ id, kind, angle_deg, raised, lowered }]; implement(id, 'raise' | 'lower' | degrees) sets where it
+  // goes (it travels there at its own pace). Returns { implement, angle_deg, duration_s } as the store's action does.
+  implementsList() { return (this.shown && this.parts?.implements || []).map((x) => ({ id: x.id, kind: x.kind, angle_deg: +x.ang.toFixed(1), raised: Math.abs(x.ang - x.raise) < 0.5, lowered: Math.abs(x.ang - x.lower) < 0.5 })); }
+  implement(id, to) {
+    const L = this.shown && this.parts?.implements || [], x = L.find((h) => h.id === id) || (!id && L.length === 1 ? L[0] : null);
+    if (!x) return null;
+    const lo = Math.min(x.raise, x.lower), hi = Math.max(x.raise, x.lower);
+    x.want = to === 'raise' ? x.raise : to === 'lower' ? x.lower : THREE.MathUtils.clamp(Number(to) || 0, lo, hi);
+    this.h.hatchSound?.(x.id, x.kind);
+    this.h.note?.(`${this.c.title}: ${x.id} to ${x.want} deg`);
+    return { implement: x.id, angle_deg: x.want, duration_s: +(Math.abs(x.want - x.ang) / x.rate).toFixed(2) };
   }
 
   // Its hatches: [{ id, kind, open }]; hatch(id, open) opens or shuts one (open omitted: the other way), its sound with it.

@@ -933,7 +933,7 @@ def avatar_video(args: dict, **kw) -> str:
 
 STATE = {
     "name": "avatar_state",
-    "description": "See your 3D body page: its address for the owner (page), which avatar you are showing, the avatars you can switch to, which avatar each audience sees (role_avatars: public for strangers and profile pictures, assistant when you act for the owner with others, personal for the owner and the page), background, zoom, mood, every animation you can do, and the props you own (each prop lists the clips that bring it into your hands: a mug comes with mug-sip-idle). Read it before you say you cannot do a move or have no prop: never answer that from memory or by reading code. owner_at is where the owner stands RIGHT NOW in VR: the room (set), position [x, y, z] of his feet in that room's metres, the way he faces (facing_deg), the nearest named place (near, near_m), how far he is from you (from_you_m) and where you stand (you_at); it follows him as he walks, teleports or is moved. When he asks where he is, or you need his position, read it now: never use where he started or what you remember. in_vr false means he is not in VR on the page. stay_by_side says whether you are keeping to his side; page_version is the page's version, for a bug report.",
+    "description": "See your 3D body page: its address for the owner (page: page.url is THE link to give whenever the owner asks for your link, page, address or URL, or how to play on a phone; read it fresh, never from memory), which avatar you are showing, the avatars you can switch to, which avatar each audience sees (role_avatars: public for strangers and profile pictures, assistant when you act for the owner with others, personal for the owner and the page), background, zoom, mood, every animation you can do, and the props you own (each prop lists the clips that bring it into your hands: a mug comes with mug-sip-idle). Read it before you say you cannot do a move or have no prop: never answer that from memory or by reading code. owner_at is where the owner stands RIGHT NOW in VR: the room (set), position [x, y, z] of his feet in that room's metres, the way he faces (facing_deg), the nearest named place (near, near_m), how far he is from you (from_you_m) and where you stand (you_at); it follows him as he walks, teleports or is moved. When he asks where he is, or you need his position, read it now: never use where he started or what you remember. in_vr false means he is not in VR on the page. stay_by_side says whether you are keeping to his side; page_version is the page's version, for a bug report.",
     "parameters": {"type": "object", "properties": {}},
 }
 SET = {
@@ -1014,11 +1014,12 @@ VEHICLE = {"name": "avatar_vehicle",
                           "main gun and fire at enemies yourself (he can still drive); gun_off: off it. action=status: "
                           "who drives, who has the gun, where you are going, the drive (speed, top speed, place, recent history) and its "
                           "hatches. action=hatch_open / hatch_close with hatch=<id from status>: open or shut a door, a "
-                          "hatch or the windshield (the jeep's folds flat onto the hood). You drive only with him aboard; "
+                          "hatch or the windshield (the jeep's folds flat onto the hood). action=implement_raise / implement_lower (implement=<id>): a dozer's blade (a plow, bucket, ripper) up to carry it or down to the ground. You drive only with him aboard; "
                           "he can also hand you the wheel himself (L in first person).",
            "parameters": {"type": "object", "properties": {
-               "action": {"type": "string", "enum": ["status", "drive", "stop", "wheel", "gun", "gun_off", "hatch_open", "hatch_close"]},
+               "action": {"type": "string", "enum": ["status", "drive", "stop", "wheel", "gun", "gun_off", "hatch_open", "hatch_close", "implement_raise", "implement_lower"]},
                "to": {"type": "string", "description": "drive: where to, a thing in the room by name, or 'here' (where he looks); empty: about the room"},
+               "implement": {"type": "string", "description": "implement_raise / implement_lower: which (status lists implements: a dozer's blade...); left out, the only one"},
                "hatch": {"type": "string", "description": "hatch_open / hatch_close: which (status lists them: windshield, door_fl, hatch_driver...)"},
            }, "required": ["action"]}}
 
@@ -1029,6 +1030,8 @@ def avatar_vehicle(args: dict, **kw) -> str:
         body["to"] = str(args["to"]).strip()
     if args.get("hatch"):
         body["hatch"] = str(args["hatch"]).strip()
+    if args.get("implement"):
+        body["implement"] = str(args["implement"]).strip()
     try:
         return _call("POST", "/agent/v1/vehicle", body, timeout=15)
     except Exception as e:

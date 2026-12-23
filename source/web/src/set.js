@@ -240,6 +240,54 @@ export function audioGain(audio, bands) {
 import { build as buildDungeon, buildKit, kitPieces, layout as dungeonLayout } from './dungeon.js';
 import { build as buildForest, layout as forestLayout } from './forest.js';
 
+// A room's frame that recomputes all its parts only when it has itself moved, and is walked by forced calls once a frame (the owner, 2026-12-23: the
+// Proving Ground under 10 fps in VR on his VR PC). Some fifteen per-frame callers asked for updateMatrixWorld(true) on
+// it: its 4452 parts recomputed several times a frame, 6 ms of every frame with nothing else going on.
+// Anything put in such a room, at any depth (the room's model placed in it, a kit piece, a wreck's piece put back):
+// its own subtree is brought up to date there and then, so a part frozen before it got there still gets its place.
+let steadyHooked = false;
+function hookSteady() {
+  if (steadyHooked) return;
+  steadyHooked = true;
+  const P = THREE.Object3D.prototype, add = P.add;
+  const steady = (o) => { for (let x = o; x; x = x.parent) if (x.userData?.steady) return true; return false; };
+  P.add = function (...objs) {
+    const r = add.apply(this, objs);
+    if (steady(this)) for (const o of objs) if (o && o !== this && o.parent === this) o.updateMatrixWorld(true);
+    return r;
+  };
+}
+/** Tests: how many parts under a room hold a world matrix a full update would change (should be 0). */
+export function staleMatrices(world) {
+  const was = new Map(); world.traverse((o) => was.set(o, o.matrixWorld.clone()));
+  THREE.Object3D.prototype.updateMatrixWorld.call(world, true);
+  let n = 0; for (const [o, m] of was) { const a = m.elements, b = o.matrixWorld.elements; for (let i = 0; i < 16; i++) if (Math.abs(a[i] - b[i]) > 1e-4) { n++; break; } }
+  return n;
+}
+let steadyNo = 0;
+/** Called once at the start of each frame (app.js). */
+export function steadyFrame() { steadyNo++; }
+function steadyWorld(world) {
+  hookSteady();
+  world.userData.steady = true;
+  let key = null, walked = -1;
+  world.updateMatrixWorld = function (force) {
+    if (this.matrixAutoUpdate) this.updateMatrix();
+    if (this.parent) this.matrixWorld.multiplyMatrices(this.parent.matrixWorld, this.matrix); else this.matrixWorld.copy(this.matrix);
+    this.matrixWorldNeedsUpdate = false;
+    const e = this.matrixWorld.elements;
+    let moved = !key;
+    if (key) for (let i = 0; i < 16; i++) if (e[i] !== key[i]) { moved = true; break; }
+    if (moved) key = e.slice();
+    // Moved: every part, as a forced update did. Else a forced call walks it once a frame (what changed under it, as
+    // three does unforced): walking its 6000 parts was itself the cost, some fifteen times a frame. The renderer's
+    // own (unforced) pass before it draws still walks it, so what it draws is current.
+    if (!moved && force && walked === steadyNo) return;
+    if (force) walked = steadyNo;
+    for (const c of this.children) c.updateMatrixWorld(moved);
+  };
+}
+
 export class StageSet {
   constructor(scene, pageLights, maxTexture) {
     Object.assign(this, { scene, pageLights, maxTexture, doc: null, group: null, limits: null, shadow: null });
@@ -251,6 +299,7 @@ export class StageSet {
     doc = withFloors(doc);
     const url = `/api/sets/${encodeURIComponent(doc.id)}/file?v=${doc.sha256.slice(0, 12)}`;
     const mark = mainMark(doc), group = new THREE.Group(), world = new THREE.Group(), hide = [], loops = [], shaders = [], shaderNotes = [], turnNodes = [];
+    steadyWorld(world);
     if (doc.kind === 'dungeon' && doc.theme === 'forest') {
       // A forest from its seed (forest.js): its ground, trunks, rocks and logs are its collision.
       const made = buildForest(forestLayout(doc.seed));
@@ -281,7 +330,9 @@ export class StageSet {
       // A node set.json names anywhere (a grabbable, a door, a loop, a game's piece) and all under it stay live.
       room.updateMatrixWorld(true);
       const named = new Set(), names = (v) => { if (typeof v === 'string') named.add(v); else if (v && typeof v === 'object') for (const x of Object.values(v)) names(x); };
-      names(doc);
+      // (Not its destructibles' nodes: they only show and hide; a piece that flies is let move then, destruct.js. 82 of
+      // them on the Proving Ground held 1500 nodes live, 8 ms of every frame in VR.)
+      { const { destructibles: _d, ...rest } = doc; void _d; names(rest); }
       const freeze = (o, live) => { live ||= named.has(o.name) || named.has(o.userData?.name); if (o !== room && !live) o.matrixAutoUpdate = false; for (const c of o.children) freeze(c, live); };
       freeze(room, false);
       for (const h of doc.hide || []) {
@@ -415,8 +466,13 @@ export class StageSet {
   }
 
   /** Stand at another mark (a room prop's: the chair, the deck): the room moves so that mark is where the body is. */
+  // A mark is down while the destructible it stands on (its `on`, #3910 10264: a roof's stand mark on its building) is
+  // destroyed; back when it is rebuilt. downOf(id) is the page's (destruct.js).
+  markDown(m) { return !!(m?.on && this.downOf?.(String(m.on))); }
+
   standAt(id) {
-    const m = this.doc?.marks.find((x) => x.id === id) || (this.doc && mainMark(this.doc));
+    let m = this.doc?.marks.find((x) => x.id === id) || (this.doc && mainMark(this.doc));
+    if (this.markDown(m)) m = this.doc && mainMark(this.doc);
     if (!m || !this.world) return null;
     this.raise = raised(m, this.floor);
     this.world.position.set(-m.position[0], -(this.floor + this.raise), -m.position[2]);
@@ -523,11 +579,11 @@ export class StageSet {
   uses() {
     const main = this.doc && mainMark(this.doc);
     // A place to stand that is not the main mark (the board room's table top): offered too, with no clip of its own.
-    const places = (this.doc?.marks || []).filter((m) => m !== main && !m.uses?.clip && (m.use || []).includes('stand')).map((m) => ({
+    const places = (this.doc?.marks || []).filter((m) => m !== main && !m.uses?.clip && (m.use || []).includes('stand') && !this.markDown(m)).map((m) => ({
       mark: m.id, node: '', clip: '', prop: '', seat: null, floor: m.floor || null,
       label: m.floor ? `go to ${m.floor.name}` : `stand on ${this.doc.labels?.[m.id]?.label || m.id.replace(/[-_]+/g, ' ')}`,
     }));
-    const all = (this.doc?.marks || []).filter((m) => m.uses?.clip).map((m) => ({
+    const all = (this.doc?.marks || []).filter((m) => m.uses?.clip && !this.markDown(m)).map((m) => ({
       mark: m.id, node: m.uses.node || '', clip: m.uses.clip, prop: m.uses.prop || '', seat: typeof m.uses.seat_height_m === 'number' ? m.uses.seat_height_m : null,
       reach: typeof m.uses.reach_height_m === 'number' ? m.uses.reach_height_m : null,
       // A perch (a stool, a bunk's edge: BnB #3910 8166): the feet hang, so the thighs are not swung to the floor.

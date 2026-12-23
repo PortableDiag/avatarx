@@ -43,7 +43,7 @@ export class Destructibles {
         pieces: arr(od.pieces).map((p) => ({ o: find(p.node), p })).filter((x) => x.o),
         stages: arr(d.stages).map((s, j) => ({ j, f: num(s.at_hp_fraction, 0.5), s, hide: finds(s.hide), show: finds(s.show), done: false })).sort((a, b) => b.f - a.f),
       };
-      for (const x of e.pieces) x.home = { parent: x.o.parent, pos: x.o.position.clone(), q: x.o.quaternion.clone() };
+      for (const x of e.pieces) x.home = { parent: x.o.parent, pos: x.o.position.clone(), q: x.o.quaternion.clone(), auto: x.o.matrixAutoUpdate };
       this.list.push(e);
       this.stand(e);
     });
@@ -62,6 +62,7 @@ export class Destructibles {
     for (const x of e.pieces) {
       if (x.home.parent && x.o.parent !== x.home.parent) x.home.parent.add(x.o);
       x.o.position.copy(x.home.pos); x.o.quaternion.copy(x.home.q); x.o.visible = false;
+      x.o.updateMatrix(); x.o.matrixAutoUpdate = x.home.auto;   // still again: the room keeps it as it was (set.js)
     }
     this.h.set?.setSolid?.(e.offC, true);
     this.h.set?.setSolid?.(e.onC, false);
@@ -164,6 +165,7 @@ export class Destructibles {
     for (const x of e.pieces) {
       const o = x.o;
       o.visible = true;
+      o.matrixAutoUpdate = true;   // it moves now (the room froze it: set.js)
       if (scene) scene.attach(o);
       const p = o.getWorldPosition(new THREE.Vector3()), out = p.clone().sub(c).setY(0);
       if (out.lengthSq() < 1e-4) out.set(Math.random() - 0.5, 0, Math.random() - 0.5);

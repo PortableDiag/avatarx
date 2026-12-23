@@ -458,7 +458,7 @@ export class Npcs {
     const dt = dtAll;
     const w = this.h.world();
     if (!w) { if (this.live.length) this.clear(); return; }
-    w.updateMatrixWorld(true);
+    w.updateWorldMatrix(true, false);   // the room's own frame only (for inv): its parts are kept by the renderer's pass, and walking its 6000 each frame here cost 8 ms in VR
     const head0 = this.h.owner(), inv = new THREE.Matrix4().copy(w.matrixWorld).invert();
     const a = this.attack;
     { const head = head0, me = head0.clone().applyMatrix4(inv);
