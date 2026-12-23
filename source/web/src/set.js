@@ -238,6 +238,7 @@ export function audioGain(audio, bands) {
 }
 
 import { build as buildDungeon, buildKit, kitPieces, layout as dungeonLayout } from './dungeon.js';
+import { build as buildForest, layout as forestLayout } from './forest.js';
 
 export class StageSet {
   constructor(scene, pageLights, maxTexture) {
@@ -250,14 +251,18 @@ export class StageSet {
     doc = withFloors(doc);
     const url = `/api/sets/${encodeURIComponent(doc.id)}/file?v=${doc.sha256.slice(0, 12)}`;
     const mark = mainMark(doc), group = new THREE.Group(), world = new THREE.Group(), hide = [], loops = [], shaders = [], shaderNotes = [], turnNodes = [];
-    if (doc.kind === 'dungeon') {
+    if (doc.kind === 'dungeon' && doc.theme === 'forest') {
+      // A forest from its seed (forest.js): its ground, trunks, rocks and logs are its collision.
+      const made = buildForest(forestLayout(doc.seed));
+      world.add(made.group); world.userData.colliders = true; this.dungeonStep = made.step;
+    } else if (doc.kind === 'dungeon') {
       // Made here from its seed (dungeon.js): the same seed, the same dungeon; of the kit's own pieces when it is here.
       const kit = doc.kit_id && this.kitOf?.(doc.kit_id), pieces = kitPieces(kit);
       if (pieces) {
         const loader = new GLTFLoader();
         const made = await buildKit(dungeonLayout(doc.seed, { pieces }), kit, (file) => loader.loadAsync(`/api/kits/${encodeURIComponent(kit.id)}/${encodeURIComponent(file)}`).then((x) => x.scene));
         world.add(made.group); this.dungeonStep = made.step;
-      } else { world.add(buildDungeon(dungeonLayout(doc.seed))); this.dungeonStep = null; }
+      } else { const b = buildDungeon(dungeonLayout(doc.seed), doc.theme); world.add(b); this.dungeonStep = b.userData.step || null; }
     } else if (doc.kind === 'equirect') {
       const tex = await new THREE.TextureLoader().loadAsync(url);
       tex.colorSpace = THREE.SRGBColorSpace;

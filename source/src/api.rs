@@ -343,6 +343,8 @@ fn public_state(app: &App) -> Value {
     bgs.extend(sets.iter().filter_map(|s| s["id"].as_str().map(String::from)));
     v["sets"] = json!(sets);
     v["kits"] = json!(store::kits(&app.data));
+    // The rooms the page makes new each time (the dungeon, the starship, the haunted house, the forest): named too.
+    bgs.extend(store::GENERATED.iter().map(|b| b.to_string()));
     v["backgrounds"] = json!(bgs);
     v["custom_backgrounds"] = json!(custom);
     v["moods"] = json!(store::MOODS);

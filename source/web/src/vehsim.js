@@ -21,6 +21,10 @@ export const HZ = 120;
 const H = 1 / HZ;
 const G = 9.81;
 const RHO_AIR = 1.225, RHO_WATER = 1000;
+// Which way is which, for a ridden machine (frame(): `side` is the level right of where it heads, fh x up): a turn
+// about +Y swings its heading away from `side`; + on the sim's steering turns it toward `side` when STEER_TO_SIDE is +1
+// (scripts/bike-test.mjs checks both).
+const YAW_TO_SIDE = -1, STEER_TO_SIDE = 1;
 const MAX_STEPS = 12;    // 0.1 s of motion a frame at most: past that a hitch is slow motion
 const V = () => new THREE.Vector3();
 const clamp = THREE.MathUtils.clamp;
@@ -45,10 +49,20 @@ function curveAt(curve, rpm) {
 
 // A spec in SI with every number it needs (from a class here or the store's components.vehicle).
 export function normalize(s) {
-  const mass = s.mass_kg;
+  // A ridden machine (a motorcycle or a quad): its rider is a fifth to two fifths of all it weighs and sits high on
+  // it, so the pair's mass and centre of mass are the two together (the store's figures are the machine's alone).
+  const ride = s.ride || (s.two_wheel ? 'bike' : null);
+  const riderKg = ride ? s.rider_kg ?? 75 : 0;
+  const mass = s.mass_kg + riderKg;
   const [w, h, l] = s.size_m;
+  if (ride && !s.inertia_kgm2) {
+    const c0 = s.center_of_mass || [0, h * 0.35, 0], seatY = s.rider_seat_y ?? h * 0.72;
+    s = { ...s, center_of_mass: [c0[0], (c0[1] * s.mass_kg + (seatY + 0.3) * riderKg) / mass, c0[2]] };
+  }
   const fwd = s.forward ?? 1;     // which way along z its front is (+1: +Z, the store's; -1: -Z)
-  const inertia = s.inertia_kgm2 || [mass * (h * h + l * l) / 12, mass * (w * w + l * l) / 12, mass * (w * w + h * h) / 12];
+  // (A rider on top makes it taller: his share at the height of his chest.)
+  const hh = ride ? h + 0.5 : h;
+  const inertia = s.inertia_kgm2 || [mass * (hh * hh + l * l) / 12, mass * (w * w + l * l) / 12, mass * (w * w + hh * hh) / 12];
   const wheels = (s.wheels || []).map((x) => ({
     at: new THREE.Vector3(...x.at), r: x.radius_m, steer: !!x.steer, driven: !!x.driven, brake: x.brake !== false,
     front: x.at[2] * fwd > 0, side: Math.sign(x.at[0]) || 1, hand: x.handbrake ?? !(x.at[2] * fwd > 0),
@@ -66,7 +80,7 @@ export function normalize(s) {
   return {
     mass, inertia: new THREE.Vector3(...inertia), com: new THREE.Vector3(...(s.center_of_mass || [0, h * 0.35, 0])), size: [w, h, l], fwd,
     cdA: (s.drag_cd ?? 0.5) * (s.frontal_area_m2 ?? w * h * 0.8),
-    hull: (s.hull_points || shapeUnder(boxPoints(w, h, l, s.ground_clearance_m ?? 0.25), wheels, s.ground_clearance_m ?? 0.25, h, s.approach_deg ?? 38, s.departure_deg ?? 34, fwd, restDrop)).map((p) => new THREE.Vector3(...p)),
+    hull: (s.hull_points || (s.two_wheel ? bikeHull(w, h, l, s.ground_clearance_m ?? 0.3) : null) || shapeUnder(boxPoints(w, h, l, s.ground_clearance_m ?? 0.25), wheels, s.ground_clearance_m ?? 0.25, h, s.approach_deg ?? 38, s.departure_deg ?? 34, fwd, restDrop)).map((p) => new THREE.Vector3(...p)),
     wheels,
     // The tyre in series with the spring (the store's tyres.vertical_stiffness_n_m, else 3.5 times the spring, a
     // light truck's): the pair is softer (kEff), and a wheel past its strut's droop keeps the ground as long as its tyre
@@ -84,6 +98,13 @@ export function normalize(s) {
     limit: s.max_speed_mps ?? null,
     fly: s.fly || null, water: s.water || null,
     modes: s.modes || ['drive'], lift: s.origin_above_ground_m ?? 0.02,
+    ride, rider: ride ? { kg: riderKg, shift: s.rider_shift_m ?? 0.28 } : null,
+    // A motorcycle (the store's two_wheel): how far it leans and how fast, its countersteer, the speed under which it
+    // is not self-stable (a foot down), its side stand, its tyres' crown (a round tyre: leaned, it rolls onto its side).
+    bike: s.two_wheel ? (() => { const t = s.two_wheel, d = THREE.MathUtils.degToRad; return {
+      maxLean: d(t.max_lean_deg ?? 50), leanRate: d(t.lean_rate_dps ?? 75), cs: d(t.countersteer_deg ?? 3), csS: t.countersteer_s ?? 0.25,
+      balanceV: t.balance_speed_mps ?? 2.2, stand: t.stand_lean_deg != null ? d(t.stand_lean_deg) : null, crown: t.crown_m ?? 0.055,
+      base: t.wheelbase_m ?? null }; })() : null,
   };
 }
 
@@ -109,6 +130,18 @@ function shapeUnder(pts, wheels, clear, h, approach, departure, fwd, restDrop = 
     return [x, Math.min(mid, Math.max(y, rise)), z];
   });
 }
+// A motorcycle's hull: narrow along its middle (its frame, engine and exhaust: a handspan either side), its footpegs
+// out at the side a little over the ground and its bar ends out wide up high: leaned past what its pegs allow (near
+// 50 degrees) the pegs touch down first, as on a real one, then the bars (on its side).
+function bikeHull(w, h, l, clear) {
+  const out = [], half = l / 2;
+  for (let i = 0; i <= 8; i++) { const z = -half + (l * i) / 8; out.push([0, clear + (i === 0 || i === 8 ? 0.15 : 0), z], [0, h * 0.62, z]); }
+  for (const x of [-0.12, 0.12]) for (const z of [-half * 0.4, 0, half * 0.4]) out.push([x, clear + 0.05, z]);
+  for (const x of [-0.17, 0.17]) out.push([x, clear + 0.04, 0.05]);                 // the pegs
+  for (const x of [-w / 2, w / 2]) out.push([x, h * 0.9, -half * 0.55]);            // the bar ends (its front, -Z)
+  out.push([0, h, -half * 0.5], [0, h * 0.8, half * 0.3]);
+  return out;
+}
 function boxPoints(w, h, l, clear) {
   const span = (len, gap) => { const n = Math.max(2, Math.ceil(len / gap)); return Array.from({ length: n + 1 }, (_, i) => -len / 2 + (len * i) / n); };
   const ring = (y, gap) => { const out = []; for (const x of span(w, gap)) out.push([x, y, -l / 2], [x, y, l / 2]); for (const z of span(l, gap).slice(1, -1)) out.push([-w / 2, y, z], [w / 2, y, z]); return out; };
@@ -129,7 +162,8 @@ export class VehSim {
     this.prev = { p: V(), q: new THREE.Quaternion() };
     this.acc = 0;
     this.mode = s.modes[0];
-    this.in = { go: 0, steer: 0, rise: 0 };
+    this.in = { go: 0, steer: 0, rise: 0, lean: 0, rider: true };
+    this.leanCmd = 0; this.csT = 0; this.air = 0; this.feather = 1; this.easeBrake = 1; this.crashed = null; this.airMax = 0;
     this.low = false; this.kick = 0; this.lastThrottle = 0; this.steer = 0; this.gear = 1; this.shiftT = 0; this.rpm = 0; this.throttle = 0; this.brake = 0; this.reverse = false;
     this.wheels = s.wheels.map(() => ({ c: 0, cv: 0, len: s.susp.travel, contact: false, plane: null, load: 0, spin: 0, slip: 0, angle: 0, skid: 0, slide: false, locked: false, spinning: false }));
     this.planes = [];
@@ -147,6 +181,7 @@ export class VehSim {
     this.v.set(0, 0, 0); this.av.set(0, 0, 0);
     this.prev.p.copy(this.p); this.prev.q.copy(this.q);
     this.sleeping = false; this.asleep = 0;
+    this.crashed = null; this.leanCmd = 0; this.air = 0;
   }
 
   // Its body origin and orientation for drawing: between the last two steps, by how far into the next one we are.
@@ -214,7 +249,7 @@ export class VehSim {
   step() {
     const s = this.s;
     this.time += H; this.steps++;
-    const anyIn = Math.abs(this.in.go) > 0.02 || Math.abs(this.in.steer) > 0.02 || Math.abs(this.in.rise) > 0.02;
+    const anyIn = Math.abs(this.in.go) > 0.02 || Math.abs(this.in.steer) > 0.02 || Math.abs(this.in.rise) > 0.02 || (!!s.bike && Math.abs(this.leanCmd - this.frame().lean) > 0.02) || (!!s.ride && this.in.rider === false && !this.parkedOnce);
     if (anyIn) this.wake();
     if (this.sleeping) return;
     const F = new THREE.Vector3(0, -s.mass * G, 0), T = V();
@@ -223,6 +258,7 @@ export class VehSim {
     if (this.mode === 'drive' || this.landing) this.wheelForces(add);
     if (this.mode === 'fly' || this.landing) this.flyForces(add, T);
     if (this.mode === 'water') this.waterForces(add, T);
+    if (s.ride && this.mode === 'drive') this.riderForces(T);
     // Air drag, its rotation damped a little (bearings, air).
     const sp = this.v.length();
     if (sp > 1e-4) F.addScaledVector(this.v, -0.5 * RHO_AIR * s.cdA * sp);
@@ -235,7 +271,7 @@ export class VehSim {
     const w = this.av, dq = new THREE.Quaternion(w.x * H * 0.5, w.y * H * 0.5, w.z * H * 0.5, 0).multiply(this.q);
     this.q.set(this.q.x + dq.x, this.q.y + dq.y, this.q.z + dq.z, this.q.w + dq.w).normalize();
     // At rest with no one at the controls for a second: asleep, exactly still, till something changes.
-    const still = this.v.lengthSq() < 0.0025 && this.av.lengthSq() < 0.0025 && !anyIn && (this.mode !== 'fly') && this.contacts >= 3;
+    const still = this.v.lengthSq() < 0.0025 && this.av.lengthSq() < 0.0025 && !anyIn && (this.mode !== 'fly') && this.contacts >= (s.bike ? 2 : 3);
     this.asleep = still ? this.asleep + H : 0;
     if (this.asleep > 1) { this.sleeping = true; this.v.set(0, 0, 0); this.av.set(0, 0, 0); }
   }
@@ -273,7 +309,8 @@ export class VehSim {
     if (go > 0.02) {
       if (v < -0.15) { this.throttle = 0; this.brake = go; } else { this.reverse = false; this.throttle = go; this.brake = v < 1 ? 1 : 0; this.hill = v < 1 ? 1 : 0; }
     } else if (go < -0.02) {
-      if (v > 0.15) { this.throttle = 0; this.brake = -go; } else { this.reverse = true; this.throttle = -go; this.brake = v > -1 ? 1 : 0; this.hill = v > -1 ? -1 : 0; }
+      // (A motorcycle has no reverse: back holds it on its brakes.)
+      if (v > 0.15 || this.s.ride === 'bike') { this.throttle = 0; this.brake = -go; } else { this.reverse = true; this.throttle = -go; this.brake = v > -1 ? 1 : 0; this.hill = v > -1 ? -1 : 0; }
     } else {
       this.throttle = 0;
       // Let go: an electric drive slows itself on its motor (one-pedal driving, about 0.3 g, more going downhill so it
@@ -282,6 +319,12 @@ export class VehSim {
       this.brake = Math.abs(v) < 0.6 ? 1 : this.s.engine.kind === 'electric' ? clamp(0.33 + down * 1.4, 0, 1) : 0;
     }
     if (this.s.limit && Math.abs(v) > this.s.limit - 0.5) this.throttle *= clamp((this.s.limit - Math.abs(v)) / 0.5, 0, 1);
+    if (this.s.ride) {
+      this.throttle *= this.feather;
+      // A rider squeezes the brakes on (a quarter of a second to all of them), he does not hit them.
+      this.brakeRamp = this.brake > 0.02 ? Math.min(this.brake, (this.brakeRamp || 0) + H * 4) : 0;
+      this.brake = Math.min(this.brake, this.brakeRamp);
+    }
   }
 
   // The drive force at the driven wheels together (N, along its front; negative backwards), its rpm and gear kept.
@@ -369,9 +412,13 @@ export class VehSim {
     // Steering: the lock a driver would use at this speed (no more than takes the tyres a little past their grip),
     // eased in at the rack's speed; the inner wheel turned more (Ackermann).
     const v = Math.abs(this.speed), base = Math.abs(s.wheels[0].at.z - s.wheels[s.wheels.length - 1].at.z) || 2.4;
-    const grip = s.tyre.mu * G * 1.15, lock = v > 1 ? Math.min(s.steer.max, Math.atan((base * grip) / (v * v))) : s.steer.max;
-    const want = clamp(this.in.steer, -1, 1) * lock;
-    this.steer += clamp(want - this.steer, -s.steer.rate * H, s.steer.rate * H);
+    const track = Math.abs(s.wheels[0].at.x * 2) || 1.6;
+    // (A quad's rider turns no tighter than keeps it on its wheels: its track over twice its centre of mass's height,
+    // and his hanging off, a little short of that, not its tyres' grip.)
+    const grip = s.ride === 'quad' ? Math.min(s.tyre.mu * 1.15, (track / (2 * Math.max(0.3, s.com.y)) + 0.12) * 0.95) * G : s.tyre.mu * G * 1.15;
+    const lock = v > 1 ? Math.min(s.steer.max, Math.atan((base * grip) / (v * v))) : s.steer.max;
+    const want = s.bike ? this.bikeSteer(base) : clamp(this.in.steer, -1, 1) * lock;
+    this.steer += clamp(want - this.steer, -s.steer.rate * H * (s.bike ? 3 : 1), s.steer.rate * H * (s.bike ? 3 : 1));
     this.pedals();
     const driven = s.wheels.map((x, i) => (x.driven && this.wheels[i].contact ? i : -1)).filter((i) => i >= 0);
     let wheelSpeed = 0;
@@ -383,7 +430,6 @@ export class VehSim {
     this.climbing = pitchUp > Math.sin(THREE.MathUtils.degToRad(10)) && Math.abs(this.speed) < 5 && Math.abs(driveF) > 1;
     // Each wheel: its strut's length to the ground, the load, then the tyre.
     const loads = [];
-    const track = Math.abs(s.wheels[0].at.x * 2) || 1.6;
     for (let i = 0; i < s.wheels.length; i++) {
       const W = s.wheels[i], wh = this.wheels[i], top = this.toWorld(W.at);
       wh.contact = false; wh.load = 0;
@@ -393,7 +439,10 @@ export class VehSim {
         const down = up.clone().negate(), den = down.dot(pl.n) * -1;
         if (den > 0.25) {
           const t = pl.p.clone().sub(top).dot(pl.n) / -den;   // along down from the top to the ground
-          const L = t - W.r;
+          // A motorcycle's round tyre leaned over: it rolls onto its shoulder, its hub lower over the ground by its
+          // lean (crown + (r - crown) cos lean), not along its leaned strut to a point under the rim's edge.
+          let L = t - W.r;
+          if (s.bike) { const ax = new THREE.Vector3(1, 0, 0).applyQuaternion(this.q), c2 = Math.sqrt(Math.max(0, 1 - ax.dot(pl.n) ** 2)); L = t - (s.bike.crown + (W.r - s.bike.crown) * c2) / den; }
           // A step taller than its wheel can roll up (past its travel by half its radius) is no road under it: its
           // hull meets it (collide). Taken as ground, its strut would be crushed in one step and throw it in the air.
           if (L < s.susp.travel + s.susp.tyreE && L > -0.5 * W.r) {
@@ -474,6 +523,12 @@ export class VehSim {
       // grip: a driver feathering the throttle up a hill, or the traction control these trucks have; spun, a tyre slides
       // on its sliding grip and the climb stalls. On the flat it still peels out floored from a stop.
       if (W.driven && this.climbing && Math.abs(fx) > 0.98 * s.tyre.muL * fz) fx = Math.sign(fx) * 0.98 * s.tyre.muL * fz;
+      // A rider works the throttle to the grip he has: leaned over, the drive kept inside what the rear tyre has left
+      // along after what the turn takes across (the friction ellipse), so it drives out of a turn, not spins out of it.
+      if (s.ride && W.driven && !this.in.hand && fx * (vlong || 1) > 0) {
+        const sL0 = s.tyre.muL * fz, sY0 = s.tyre.muY * fz, room = sL0 * Math.sqrt(Math.max(0, 1 - (fy / Math.max(1, sY0)) ** 2));
+        fx = clamp(fx, -0.95 * room, 0.95 * room);
+      }
       const bias = W.front ? s.brakes.bias : 1 - s.brakes.bias, nAxle = s.wheels.filter((x) => x.front === W.front).length || 1;
       // Each wheel's brake up to its own grip under its load at the moment (a proportioning valve: the light end does
       // not lock while the loaded end is left with grip to spare; braking downhill the front of a jeep is light). The
@@ -481,7 +536,11 @@ export class VehSim {
       // does (a locked trailing end swaps ends); the leading ones lock with the pedal down hard (no ABS on these: a
       // hard stop skids it straight on, not steering).
       let brakeF2 = 0;
-      const brakeF = Math.max((this.brake * s.brakes.torque * 2 * bias * (4 / s.wheels.length)) / W.r, this.brake * s.tyre.muL * fz * ((W.front === this.speed >= 0) ? 1.25 : 0.8)) + s.tyre.crr * fz;
+      // (A ridden machine's front: never past its own grip, and, unless he leans forward for a stoppie, no more than
+      // stops it at the rate that just keeps its rear down: its centre of mass's reach to the front axle over its
+      // height, in g, less a tenth: what a rider's hand feels for.)
+      const stopCap = s.ride && W.front ? (s.mass * G * Math.abs(s.com.z - W.at.z) / Math.max(0.3, s.com.y)) * ((this.in.lean || 0) >= 0.3 ? 1.08 : 0.9) / Math.max(1, s.wheels.filter((x) => x.front).length) : Infinity;
+      const brakeF = (s.ride && W.front ? this.easeBrake : 1) * Math.min(stopCap, s.ride && W.front ? s.tyre.muL * fz : Infinity,  Math.max((this.brake * s.brakes.torque * 2 * bias * (4 / s.wheels.length)) / W.r, this.brake * s.tyre.muL * fz * ((W.front === this.speed >= 0) ? 1.25 : 0.8))) + s.tyre.crr * fz;
       // The handbrake on its wheels (the back ones, or the definition's): pulled at speed, it locks them (a handbrake
       // turn: the back end, locked, loses its hold across and comes round).
       const hb = !!this.in.hand && W.hand;
@@ -523,6 +582,144 @@ export class VehSim {
       wh.spin = wh.spinning ? roll + Math.sign(fx) * 25 : wh.locked ? 0 : roll;
       wh.slip = alpha;
     }
+  }
+
+  // --- a ridden machine (a motorcycle or a quad): its rider's balance and weight (the owner, 2026-12-23: "for the
+  // physics, think motocross madness quality or better").
+  // Its lean (rad, + toward `side`: the right of where it heads, on the level), the side, its nose's pitch up.
+  frame() {
+    const fw = this.forward, fh = new THREE.Vector3(fw.x, 0, fw.z), up = this.up;
+    if (fh.lengthSq() < 1e-6) fh.set(0, 0, 1);
+    fh.normalize();
+    const side = fh.clone().cross(new THREE.Vector3(0, 1, 0)).normalize();
+    return { fw, fh, side, up, lean: Math.atan2(up.dot(side), up.y), pitch: Math.asin(clamp(fw.y, -1, 1)) };
+  }
+  // + steer on the stick turns it toward `side` when this is + (the sim's own steering, its front's way).
+  get steerToSide() { return STEER_TO_SIDE; }
+
+  // A motorcycle's front wheel: the angle its lean needs (its steady turn, tan lean = v^2 / g R, so the turn and the
+  // lean agree and it balances), plus the countersteer that starts a lean (the bars the other way for a moment), and
+  // at walking pace the bars straight from the stick (feet down, no lean to speak of).
+  bikeSteer(base) {
+    const b = this.s.bike, v = Math.abs(this.speed), lean = this.frame().lean;
+    const wb = b.base || base, u = clamp(this.in.steer, -1, 1) * this.steerToSide;   // + : toward side
+    const turnFor = (phi) => { if (v < 0.5) return 0; const R = (v * v) / (G * Math.max(1e-3, Math.tan(Math.abs(phi)))); return Math.sign(phi) * Math.atan(wb / R); };
+    const fast = clamp((v - b.balanceV * 0.6) / (b.balanceV * 0.8), 0, 1);
+    let want = turnFor(lean) * fast + u * this.s.steer.max * (1 - fast);
+    // Countersteer: while it is still short of the lean asked for, the front the other way (up to countersteer_deg,
+    // for countersteer_s from the start of the lean), then into the turn.
+    const gap = this.leanCmd - lean;
+    if (this.csT > 0 && fast > 0.5) want -= Math.sign(gap) * Math.min(b.cs, Math.abs(gap) * 0.5) * (this.csT / b.csS);
+    if (this.speed < 0) want = -want;
+    return clamp(want, -this.s.steer.max, this.s.steer.max) * this.steerToSide;
+  }
+
+  // The rider: balance (a bike: to the lean its turn needs, a foot down at a crawl, on its stand parked), his weight
+  // forward and back (lean: + forward; down on the bars or back over the rear wheel: a wheelie or a stoppie by the
+  // machine's own torques), into the turn on a quad, and in the air he turns it (pitch by his weight, a whip, a turn).
+  // Thrown (a bad landing, on its side, over the bars), he is off it: crashed till it is put right again.
+  riderForces(T) {
+    const s = this.s, b = s.bike, r = s.rider, f = this.frame(), v = Math.abs(this.speed);
+    const onGround = this.wheels.some((x) => x.contact);
+    const was = this.air;
+    this.air = onGround ? 0 : this.air + H;
+    if (!onGround) this.airMax = Math.max(this.airMax, this.air);
+    const riding = this.in.rider !== false && !this.crashed;
+    const lean = f.lean, rollRate = this.av.dot(f.fw), up = new THREE.Vector3(0, 1, 0);
+    const Ir = s.inertia.z, Ip = s.inertia.x, Iy = s.inertia.y;
+    // About its side: + lifts its nose.
+    const pitchAxis = f.fw.clone().cross(f.up).normalize();   // (front x up: turning about it lifts the front)
+    const pitchRate = this.av.dot(pitchAxis);
+    const u = clamp(this.in.steer, -1, 1) * this.steerToSide, ln = clamp(this.in.lean || 0, -1, 1);
+    // Landing: how it met the ground after a jump. Square on its wheels it rides on (its long travel soaks it up);
+    // 50 degrees off the ground's slope, or a drop its springs cannot take, throws him.
+    if (onGround && was > 0.35 && riding) {
+      const n = this.wheels.find((x) => x.contact)?.plane?.n || up, off = THREE.MathUtils.radToDeg(Math.acos(clamp(f.up.dot(n), -1, 1)));
+      const vIn = -this.v.dot(n);
+      this.lastLanding = { off: +off.toFixed(1), vIn: +vIn.toFixed(2), air: +was.toFixed(2) };
+      if (off > 50 || vIn > 13) this.crash(Math.abs(f.pitch) > 1.1 && this.airMax < 1.2 && !this.jumped ? 'looped out' : off > 50 ? 'landed crooked' : 'landed too hard');
+    }
+    // Over on its side, or over backwards or on its nose, on the ground: he is off.
+    if (riding && (this.contacts > 0 || onGround) && (Math.abs(lean) > THREE.MathUtils.degToRad(b ? 72 : 65) || Math.abs(f.pitch) > THREE.MathUtils.degToRad(78))) this.crash(Math.abs(f.pitch) > THREE.MathUtils.degToRad(78) ? 'looped out' : 'fell over');
+    if (onGround) {
+      // His weight forward or back: a torque about its side (half of him moved by rider_shift_m). Up on a wheelie he
+      // asked for, he moves to hold it at the height he leans for (back to raise it, forward as it passes).
+      const fr0 = this.wheels.filter((x, i) => s.wheels[i].front), up0 = fr0.length && fr0.every((x) => !x.contact);
+      // (He reads where it is going, not only where it is: the angle a third of a second on at the rate it rises.)
+      const ahead = THREE.MathUtils.radToDeg(f.pitch - (this.pitch0 ?? 0) + pitchRate * 0.3);
+      const held = riding && ln < -0.3 && up0, wantUp = 12 + (22 * (-ln - 0.3)) / 0.7;
+      if (riding) T.addScaledVector(pitchAxis, held ? r.kg * G * r.shift * clamp((wantUp - ahead) / 8, -1, 1) : -ln * r.kg * G * r.shift);
+      // Easing off as a rider does: the throttle on a wheelie (unless he leans back for one), the front brake on a
+      // stoppie (unless he leans forward for one): a held throttle does not loop it, a hard stop does not flip it.
+      // (Measured once a wheel is off the ground: from the pitch it had with both down, so a hill or the squat under
+      // power is not taken for one.)
+      const fronts = this.wheels.filter((x, i) => s.wheels[i].front), rears = this.wheels.filter((x, i) => !s.wheels[i].front);
+      const frontUp = fronts.length && fronts.every((x) => !x.contact) && rears.some((x) => x.contact);
+      const rearUp = rears.length && rears.every((x) => !x.contact) && fronts.some((x) => x.contact);
+      if (!frontUp && !rearUp) this.pitch0 = f.pitch;
+      const lift = THREE.MathUtils.radToDeg(f.pitch - (this.pitch0 ?? 0)), liftAhead = lift + THREE.MathUtils.radToDeg(pitchRate) * 0.3;
+      this.wheelie = frontUp ? lift : 0; this.stoppie = rearUp ? -lift : 0;
+      // He feels it coming before it lifts: the front's share of the weight going (under 8%), or the rear's (under
+      // 12%). Not asking for a wheelie he rolls off and moves over the bars; leaning back he holds one, the throttle
+      // worked to keep the front at the height he leans for (12 to 34 deg: short of its balance point, past which no
+      // throttle brings it back: on a climb, or thrown up by a bump, it loops). Not asking for a stoppie, he eases the
+      // front brake as the rear goes light.
+      const all = this.wheels.reduce((t, x) => t + x.load, 0) || 1;
+      const fShare = fronts.reduce((t, x) => t + x.load, 0) / all, rShare = rears.reduce((t, x) => t + x.load, 0) / all;
+      if (riding && ln < -0.3) {
+        const want = 12 + 22 * (-ln - 0.3) / 0.7;
+        this.feather = frontUp ? clamp(1 - (liftAhead - want) / 5, 0, 1) : 1;
+      } else this.feather = riding ? (frontUp ? clamp(1 - Math.max(0, liftAhead - 1) / 4, 0.03, 1) : clamp(fShare / 0.08, 0.25, 1)) : 1;
+      this.easeBrake = riding && ln < 0.3 ? (rearUp ? clamp(1 - Math.max(0, -liftAhead) / 4, 0.1, 1) : clamp(rShare / 0.07, 0.55, 1)) : 1;
+      if (riding && frontUp && ln > -0.3) T.addScaledVector(pitchAxis, -r.kg * G * r.shift * clamp(lift / 6, 0, 1));
+      if (riding && rearUp && ln < 0.3) T.addScaledVector(pitchAxis, r.kg * G * r.shift * clamp(-lift / 6, 0, 1));
+      if (b) {
+        // The lean asked for: the stick's share of what grip and the bike allow at this speed, eased at lean_rate.
+        const vb = b.balanceV, fast = clamp((v - vb * 0.6) / (vb * 0.8), 0, 1);
+        // (Never past what its tyres hold across: nine tenths of tan-1 of their grip, the rest kept for the throttle and
+        // the bumps, as a rider does. Asked for all of it, it washed out.)
+        const gripLean = Math.min(b.maxLean, Math.atan(0.88 * s.tyre.muY), Math.atan((v * v) / (G * ((b.base || 1.4) / Math.tan(s.steer.max)))));
+        let want = riding ? u * gripLean * fast : 0;
+        const parked = !riding && !this.crashed && b.stand != null && v < 0.6;
+        // Parked on its stand: it leans on it.
+        if (parked) { want = b.stand; if (Math.abs(lean - b.stand) < 0.02) this.parkedOnce = true; }
+        if (riding) this.parkedOnce = false;
+        const before = this.leanCmd;
+        this.leanCmd += clamp(want - this.leanCmd, -b.leanRate * H, b.leanRate * H);
+        const dir = Math.sign(want - before);
+        if (Math.abs(want - this.leanCmd) > 0.05 && dir && dir !== this.leanDir) { this.csT = b.csS; this.leanDir = dir; }
+        if (Math.abs(want - this.leanCmd) < 0.01) this.leanDir = 0;
+        this.csT = Math.max(0, this.csT - H);
+        if (riding || parked) {
+          // Held there: first what its turn and gravity do about the line its tyres touch the ground on (so at the lean
+          // its turn needs it is in balance), then a stiff spring and damper to the lean asked for: the rider's balance,
+          // and at a crawl his foot on the ground (stiffer). Never more than he could: hit hard, it goes over.
+          const hc = Math.max(0.3, s.com.y), aLat = new THREE.Vector3(0, this.av.y, 0).cross(this.v).dot(f.side);
+          const ff = s.mass * hc * (G * Math.sin(lean) - aLat * Math.cos(lean));
+          const wn = fast > 0.5 ? 9 : 14;
+          T.addScaledVector(f.fw, clamp(-ff + Ir * (wn * wn * (this.leanCmd - lean) - 2 * 0.9 * wn * rollRate), -s.mass * G * 1.2, s.mass * G * 1.2));
+        }
+      } else if (riding) {
+        // A quad: he hangs off into the turn (his body out over the inside wheels), keeping them down.
+        T.addScaledVector(f.fw, u * r.kg * G * 0.45);
+      }
+    } else if (riding) {
+      // In the air: his weight turns it about its side (forward: the nose down), the stick turns it about the up
+      // (a turn) and lays it over (a whip), each to a rate he can make; let go, it comes back level under him.
+      // (Left alone he keeps it lined up with its flight, as a rider does by feel, so it lands on its wheels the way it
+      // flies; leaning, he turns it from there.)
+      const path = Math.atan2(this.v.y, Math.hypot(this.v.x, this.v.z)) * Math.sign(this.speed || 1);
+      const wantPitch = (path - f.pitch) * 2.5 * (1 - Math.abs(ln)) - ln * 2.4, wantYaw = u * 1.5 * (b ? 1 : 0.8) * YAW_TO_SIDE;
+      T.addScaledVector(pitchAxis, (Ip * (wantPitch - pitchRate)) / 0.2);
+      T.addScaledVector(up, (Iy * (wantYaw - this.av.dot(up))) / 0.3);
+      const wantRoll = u * THREE.MathUtils.degToRad(b ? 35 : 15);
+      T.addScaledVector(f.fw, (Ir * ((wantRoll - lean) * 6 - rollRate)) / 0.25);
+    }
+  }
+  crash(why) {
+    if (this.crashed) return;
+    this.crashed = { why, at: this.p.clone(), v: +this.v.length().toFixed(2), t: this.time };
+    this.feather = 1; this.easeBrake = 1;
   }
 
   // --- flying: thrusters along its up; it tilts to where it needs to go.
@@ -695,6 +892,7 @@ export class VehSim {
     return {
       at: this.p.toArray().map((x) => +x.toFixed(3)), v: +this.v.length().toFixed(3), speed: +this.speed.toFixed(3), yaw: +this.yaw.toFixed(4),
       pitch: +(THREE.MathUtils.radToDeg(e.x) * -this.s.fwd).toFixed(2), roll: +(THREE.MathUtils.radToDeg(e.z) * -this.s.fwd).toFixed(2), mode: this.mode, gear: this.gear, low: !!this.low, rpm: Math.round(this.rpm),
+      ...(this.s.ride ? { lean: +THREE.MathUtils.radToDeg(this.frame().lean).toFixed(1), leanCmd: +THREE.MathUtils.radToDeg(this.leanCmd).toFixed(1), air: +this.air.toFixed(2), crashed: this.crashed?.why || null, landing: this.lastLanding || null } : {}),
       throttle: +this.throttle.toFixed(2), brake: +this.brake.toFixed(2), steer: +THREE.MathUtils.radToDeg(this.steer).toFixed(1), contacts: this.contacts, sleeping: this.sleeping,
       wheels: this.wheels.map((w) => ({ c: +w.c.toFixed(3), load: Math.round(w.load), skid: +w.skid.toFixed(2), slide: w.locked ? 'locked' : w.spinning ? 'spin' : w.slide ? 'slide' : null, contact: w.contact })), landing: this.landing,
     };

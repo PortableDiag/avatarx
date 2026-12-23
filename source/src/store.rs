@@ -382,7 +382,7 @@ impl Store {
                 return Err(format!("{b:?} is not on this page: no set, built-in or uploaded background by that name here. If it is a set the agent owns, the store has not put it on the page yet (store_use on its set.json puts it up). On this page: built-in {BACKGROUNDS:?}, uploaded {:?}, generated {GENERATED:?} (a new one each time), sets {:?}", custom_backgrounds(&self.dir), set_ids(&self.dir)));
             };
             // Into the dungeon from elsewhere, or asked again: a new dungeon.
-            if b == "dungeon" {
+            if GENERATED.contains(&b.as_str()) {
                 self.state.dungeon_seed = new_seed(self.state.dungeon_seed);
             }
             self.state.background = b;
@@ -1438,12 +1438,19 @@ pub fn new_seed(last: u32) -> u32 {
     if v == last { v.wrapping_add(2) } else { v }
 }
 
-/// Rooms the page makes itself (the dungeon, from its seed).
-pub const GENERATED: &[&str] = &["dungeon"];
+/// Rooms the page makes itself, new from a seed each time (the dungeon; the starship, the haunted house and the forest,
+/// 2026-12-23).
+pub const GENERATED: &[&str] = &["dungeon", "starship", "haunted-house", "forest"];
 
 pub fn background_name(dir: &std::path::Path, asked: &str) -> Option<String> {
-    if asked.eq_ignore_ascii_case("dungeon") || asked.eq_ignore_ascii_case("a dungeon") || asked.eq_ignore_ascii_case("the dungeon") {
-        return Some("dungeon".into());
+    let a = asked.trim().to_ascii_lowercase();
+    let a = a.strip_prefix("the ").or_else(|| a.strip_prefix("a ")).unwrap_or(&a).to_string();
+    match a.as_str() {
+        "dungeon" => return Some("dungeon".into()),
+        "starship" | "spaceship" | "space ship" | "ship" => return Some("starship".into()),
+        "forest" | "woods" => return Some("forest".into()),
+        "haunted-house" | "haunted house" | "haunted mansion" | "haunted manor" | "haunted" => return Some("haunted-house".into()),
+        _ => {}
     }
     if BACKGROUNDS.contains(&asked) || background_path(dir, asked).is_some() || set_json(dir, asked).is_some() {
         return Some(asked.to_string());

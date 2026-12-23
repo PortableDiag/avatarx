@@ -63,6 +63,8 @@ export function storeSpec(v, at) {
     brakes: { torque_nm: br.torque_nm, front_bias: br.front_bias },
     max_speed_mps: mv.max_speed_mps || null,
     modes: ['drive'], rest_m: rest,
+    // A motorcycle (two_wheel) or a quad (straddle seats on four wheels): ridden, its rider's balance and weight.
+    ...(v.two_wheel ? { two_wheel: v.two_wheel, ride: 'bike' } : (v.seats || []).some((x) => /straddle/.test(String(x.pose || ''))) ? { ride: 'quad' } : {}),
   };
 }
 
@@ -106,3 +108,39 @@ function hullBox(w, h, l, draft) {
   out.push([0, y0, 0]);
   return out;
 }
+
+// Ridden machines' figures for scripts/bike-test.mjs (the store's own motorcycles and quads bring theirs): a 450
+// motocross bike and a 450 sport quad, by the published figures of their class, in this page's frame (front -Z).
+// The bike: 105 kg ready to ride, 1.485 m wheelbase, 26.5 deg rake, 115 mm trail, 21/18 in wheels, 310 mm of travel
+// both ends, a 450 single (50 Nm at 7500, 46 kW at 9000, 11500 limit) through 5 gears (first to 70 km/h, fifth to
+// 155) and a 13:48 chain.
+const R450 = { torque_curve: [[2000, 30], [4000, 40], [6000, 47], [7500, 50], [9000, 48], [10500, 42], [11500, 35]], idle_rpm: 1800, redline_rpm: 11500, power_kw: 46 };
+export const DIRT_BIKE = {
+  title: 'Motocross 450', mass_kg: 105, size_m: [0.83, 1.28, 2.18], forward: -1, origin_above_ground_m: 0,
+  center_of_mass: [0, 0.6, -0.04], drag_cd: 0.9, frontal_area_m2: 0.55, ground_clearance_m: 0.335,
+  wheels: [{ at: [0, 0.36 + 0.31 - 0.1, -0.74], radius_m: 0.365, steer: true, driven: false }, { at: [0, 0.345 + 0.31 - 0.1, 0.745], radius_m: 0.345, steer: false, driven: true }],
+  // Sprung to a third of its travel with him on it (race sag), damped hard as a motocross bike is (rebound most:
+  // a jump's landing must not throw it back up).
+  suspension: { travel_m: 0.31, spring_n_m: 9000, damper_bump_ns_m: 900, damper_rebound_ns_m: 1700 },
+  tyres: { mu: 1.0, mu_long: 1.05, mu_lat: 0.95, crr: 0.03 },
+  steering: { max_deg: 38, ackermann: 0, rate_deg_s: 300 },
+  engine: { kind: 'gasoline', ...R450 },
+  gearbox: { ratios: [2.2, 1.75, 1.42, 1.18, 1.0].map((r) => r * 2.6), final_drive: 48 / 13, reverse: 0, shift_s: 0.08 },
+  brakes: { torque_nm: 900, front_bias: 0.7 },
+  two_wheel: { wheelbase_m: 1.485, rake_deg: 26.5, trail_m: 0.115, max_lean_deg: 46, lean_rate_dps: 90, countersteer_deg: 3, countersteer_s: 0.2, balance_speed_mps: 2.5, stand_lean_deg: 10 },
+  modes: ['drive'],
+};
+// The quad: 184 kg ready to ride, 1.26 m wheelbase, 1.0 m track, 10/9 in wheels on 0.26 m of travel, the same 450
+// through 5 gears to a solid rear axle, front steering.
+export const SPORT_QUAD = {
+  title: 'Sport quad 450', mass_kg: 184, size_m: [1.17, 1.14, 1.84], forward: -1, origin_above_ground_m: 0, ride: 'quad',
+  center_of_mass: [0, 0.48, -0.02], drag_cd: 0.95, frontal_area_m2: 0.9, ground_clearance_m: 0.28,
+  wheels: [[-0.5, -0.63, 0.28, true], [0.5, -0.63, 0.28, true], [-0.48, 0.63, 0.255, false], [0.48, 0.63, 0.255, false]].map(([x, z, r, front]) => ({ at: [x, r + 0.26 - 0.1, z], radius_m: r, steer: front, driven: !front })),
+  suspension: { travel_m: 0.26 },
+  tyres: { mu: 0.95, crr: 0.03 },
+  steering: { max_deg: 32, ackermann: 0.6, rate_deg_s: 220 },
+  engine: { kind: 'gasoline', ...R450, power_kw: 40 },
+  gearbox: { ratios: [1.94, 1.59, 1.33, 1.13, 1.0].map((r) => r * 2.45), final_drive: 3.6, reverse: 2.9 * 2.45, shift_s: 0.1 },
+  brakes: { torque_nm: 700, front_bias: 0.6 },
+  modes: ['drive'],
+};

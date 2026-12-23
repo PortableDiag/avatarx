@@ -606,6 +606,9 @@ export class Vehicle {
     const his = this.driving && this.pilot === 'owner' && !this.hold;
     const auto = this.pilot === 'agent' && this.auto && !this.hold ? this.auto(dt) : null;
     const input = this.wrecked ? { go: 0, steer: 0, rise: 0, hand: true } : his ? { ...this.in, hand: !!this.hand } : auto ? { go: auto.go || 0, steer: auto.steer || 0, rise: auto.rise || 0, hand: false } : { go: 0, steer: 0, rise: 0, hand: false };
+    // A motorcycle or a quad: the up/down of the right stick (Space and Ctrl on the keys) is his weight, forward and
+    // back; someone on it rides it (balance, weight), no one on it, it rests on its stand or falls over.
+    if (this.sim.s.ride) { input.lean = input.rise || 0; input.rise = 0; input.rider = !!(this.driving || auto); }
     // Head steering, when he has turned it on: his look off its front turns it, his look up or down climbs or dives.
     if (his && this.headSteer && cam) {
       const e = cam.matrixWorld.elements, look = new THREE.Vector3(-e[8], -e[9], -e[10]), f = this.seatAt(0).fwd;
@@ -657,6 +660,14 @@ export class Vehicle {
       this.edge = why;
     }
     if (!this.hold) this.sim.update(dt, input);
+    // Thrown off it (a bad landing, over on its side, looped): he is off and on the ground beside it, hurt by how
+    // fast it was going; it lies where it fell till he picks it up (the reset).
+    if (this.sim.crashed && this.driving && this.thrownAt !== this.sim.crashed.t) {
+      this.thrownAt = this.sim.crashed.t;
+      const c = this.sim.crashed;
+      this.h.thrown?.(c.why, c.v);
+      this.leave('side');
+    }
     this.crashCheck();
     // Where it last stood or floated still: off the edge of the world (nothing under it, 60 m down) it comes back there.
     const sim = this.sim;

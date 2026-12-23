@@ -476,7 +476,7 @@ wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('ke
 
   // How a vehicle is driven, by his keys.
   // Driving a saucer flying or under water: Space and Control take it up and down.
-  rideUpDown() { const m = this.h.ride?.state?.()?.in && this.h.ride.mode?.(); return m === 'fly' || m === 'water'; }
+  rideUpDown() { const m = this.h.ride?.state?.()?.in && this.h.ride.mode?.(); return m === 'fly' || m === 'water' || (!!m && !!this.h.ride.rider?.()); }
   driveHelp() {
     const k = (id) => keyName(this.map[id]), gun = this.h.ride?.gun?.();
     if (this.h.ride?.parked?.()) return `parked, hands free: click fires your own weapon · ${k('park')} drive again · ${k('use')} gets out`;
@@ -485,6 +485,8 @@ wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('ke
       const g = crew.agentGun ? 'the agent mans the gun' : gun ? `click fires its ${gun.name} gun` : 'click: your own weapon or camera';
       return `${crew.pilot === 'agent' ? `the agent drives · ${k('grenade')} drive where you look · ${k('pilot')} take the wheel` : 'a passenger'} · ${g}${crew.gun ? ` · ${k('gunner')} agent ${crew.agentGun ? 'off' : 'on'} the gun` : ''} · ${k('use')} gets out`;
     }
+    // A motorcycle or a quad: gas, brakes, lean into the turns, his weight on Space (back) and Control (forward).
+    if (this.h.ride?.rider?.()) return `${k('forward')} gas · ${k('back')} brakes · ${k('left')} ${k('right')} lean and turn · ${k('sprint')} rear brake (slide) · ${k('jump')} weight back (wheelie; in the air, nose up) · ${k('crouch')} weight forward (in the air, nose down) · ${k('recover')} pick it up · ${k('use')} gets off`;
     return `${gun ? `click fires its ${gun.name} gun (look aims) · ` : ''}${k('forward')} go · ${k('back')} brake, then reverse · ${k('left')} ${k('right')} steer · ${k('sprint')} handbrake · ${this.rideUpDown() ? `${k('jump')} up · ${k('crouch')} down` : `${k('jump')} horn`}${this.h.ride?.modes?.() > 1 ? ` · ${k('vmode')} mode` : ''} · ${k('park')} park · ${k('pilot')} the agent drives${this.h.ride?.crew?.().gun ? ` · ${k('gunner')} agent on the gun` : ''} · ${k('passenger')} agent in / out · ${k('view')} chase view · ${k('use')} gets out`;
   }
 
@@ -548,12 +550,15 @@ wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('ke
     d.quaternion.set(q.x, q.y, q.z, q.w);
     const head = new THREE.Vector3(d.position.x, hy, d.position.z);
     // The walk stick (left) by WASD; the right stick by the wheel (zoom, a list's pages).
-    const mx = (this.held('right') ? 1 : 0) - (this.held('left') ? 1 : 0), my = (this.held('back') ? 1 : 0) - (this.held('forward') ? 1 : 0);
+    // (A phone's stick: as far as it is pushed, not all or nothing.)
+    const ax = this.touch?.axes, mx = ax ? ax[0] : (this.held('right') ? 1 : 0) - (this.held('left') ? 1 : 0), my = ax ? ax[1] : (this.held('back') ? 1 : 0) - (this.held('forward') ? 1 : 0);
     // Driving, the run key is the handbrake.
     this.h.ride?.hand?.(this.held('sprint') && !!this.h.ride?.state?.()?.in);
     d.controllers.left.updateAxes('thumbstick', mx, my);
     this.wheelT -= dt;
-    const ud = this.rideUpDown() ? (this.held('crouch') ? 1 : 0) - (this.held('jump') ? 1 : 0) : 0;
+    // (On a motorcycle or a quad they are his weight: Space back, a wheelie, the nose up in the air; Control forward.)
+    const rider = !!this.h.ride?.rider?.();
+    const ud = this.rideUpDown() ? ((this.held('crouch') ? 1 : 0) - (this.held('jump') ? 1 : 0)) * (rider ? -1 : 1) : 0;
     d.controllers.right.updateAxes('thumbstick', 0, ud || (this.wheelT > 0 ? this.wheelY : 0));
     // The right hand: at the hip, or raised to the eye (right-click) with what it holds on his line of sight; with the
     // watch up, pointed by the mouse.

@@ -56,6 +56,9 @@ import { Shooter } from './capture.js';
 import { Watch } from './watch.js';
 import { Npcs, OWNER_HEALTH } from './npcs.js';
 import { cast as dungeonCast, doc as dungeonDoc } from './dungeon.js';
+import { doc as forestDoc } from './forest.js';
+// The rooms made new from a seed each time they are put up (dungeon.js, forest.js).
+const GENERATED = ['dungeon', 'starship', 'haunted-house', 'forest'];
 import { wearLook, closeOpenShells } from './look.js';
 import { Fps, fpsWanted, installFps, setFps } from './fps.js';
 import { isTouchOnly, TouchPlay } from './touch.js';
@@ -2653,7 +2656,7 @@ function setBackground(name) {
   if (HOLO) { showSet(null); scene.background = null; scene.fog = null; return; }  // the game behind is the room
   // A video can ask for its own background; the page's setting stays as it is.
   if (RENDER && renderJob?.background) name = renderJob.background;
-  const set = name === 'dungeon' ? dungeonSet() : (state.sets || []).find((x) => x.id === name);
+  const set = GENERATED.includes(name) ? dungeonSet(name) : (state.sets || []).find((x) => x.id === name);
   if (stageSet.doc?.id !== set?.id) hands?.clear();
   if (grabs.size && stageSet.doc?.id !== set?.id) { for (const h of grabs.values()) h.frame.parent?.remove(h.frame); grabs.clear(); postHeld(); }  // the old room's things go with it
   showSet(set);
@@ -3192,7 +3195,7 @@ function animate() {
     stageSet.bands = sound.bands;
     stageSet.update(renderer.xr.isPresenting ? renderer.xr.getCamera() : camera, hips, framing.top || 1.6, renderer.xr.isPresenting, dt);
     // A dungeon's torches: the lights go to those nearest him (or the camera).
-    if (stageSet.dungeonStep && stageSet.world) { const c = (renderer.xr.isPresenting && headCam()) || camera; stageSet.dungeonStep(dt, stageSet.world.worldToLocal(new THREE.Vector3().setFromMatrixPosition(c.matrixWorld))); }
+    if (stageSet.dungeonStep && stageSet.world) { const c = (renderer.xr.isPresenting && headCam()) || camera; stageSet.dungeonStep(dt, stageSet.world.worldToLocal(new THREE.Vector3().setFromMatrixPosition(c.matrixWorld)), (npcs?.live || []).filter((n) => !n.dead && n.holder).map((n) => n.holder.position)); }
     if (controls && !renderer.xr.isPresenting && !ownerSeat) stageSet.clampControls(controls);  // a viewer seat is outside the set's camera arc
   }
   if (controls && !renderer.xr.isPresenting) controls.update();
@@ -3254,7 +3257,7 @@ function applyState() {
   wearNow();
   pickIdle();
   fillVoices();
-  fill($('background'), state.backgrounds, state.background, Object.fromEntries((state.sets || []).map((x) => [x.id, x.title])));
+  fill($('background'), state.backgrounds, state.background, { ...Object.fromEntries(GENERATED.map((id) => [id, roomTitle(id)])), ...Object.fromEntries((state.sets || []).map((x) => [x.id, x.title])) });
   fill($('mood'), state.moods, state.mood);
   const ul = $('avatars');
   // Yours (lent from your Bots & Borgs account) first, then the agent's own.
@@ -4359,6 +4362,14 @@ window.__opticsWhy = () => { const x = hands.held.get(vr.gripOf(1)); const o = x
 // The first vehicle (vehicle.js, #4784 796): a clear cube with a chair, driven with the sticks.
 let vehicleFault = '';
 const vehicle = new Vehicle({
+  // Thrown off a motorcycle or a quad (vehsim crashed): hurt by how fast it was going (from 4 m/s, 4 hp a m/s, 60 at
+  // most), told how, and how to pick it up.
+  thrown: (why, v) => {
+    const dmg = Math.min(60, Math.max(0, (v - 4) * 4));
+    if (dmg > 0) npcs.hurt(dmg, null);
+    vrNote('vehicle', `thrown off (${why}) at ${v} m/s, ${Math.round(dmg)} hp`);
+    fps?.toast?.(`Thrown off: ${why}. Get back on, and the reset picks it up`, 2600);
+  },
   // In: a store vehicle's engine starts (its own sounds); out: it stops; put away: silent at once.
   inOut: (inside, gone) => {
     if (!inside) for (const u of liveGuns()) if (u.man?.kind === 'fps') turrets.leave(u);
@@ -6179,11 +6190,17 @@ function moveItem() {
     fn: () => { vr.moving = !vr.moving; vr.lastDrawn = ''; vrNote('vr_move', vr.moving ? 'move on' : 'move off'); } };
 }
 // The dungeon of this playthrough: its seed from the page's state (a new one each time it is put up).
-let dungeonMade = null;
-function dungeonSet() {
-  const seed = window.__playGuestSeed || state?.dungeon_seed || 1, kit = (state?.kits || []).find((k) => k.format === 'bnb-kit/1') || null;
-  if (dungeonMade?.seed !== seed || dungeonMade?.kit_id !== (kit?.id || null)) dungeonMade = dungeonDoc(seed, { kit });
-  return dungeonMade;
+// The starship and the forest are made the same way (the owner, 2026-12-23), each from a kit of its own theme
+// (kit.json theme: dungeon, the default, or ship) when one is here; the forest from the page's stand-ins until its kit.
+// A kit's theme: its own (kit.json theme), else told by its layout (open: a forest) or its id, else a dungeon's.
+const kitTheme = (k) => k.theme || (k.layout?.type === 'open' ? 'forest' : /ship|space|star/i.test(k.id || '') ? 'ship' : /haunt|house|manor|mansion/i.test(k.id || '') ? 'haunted' : 'dungeon');
+const made = {};
+function dungeonSet(name = 'dungeon') {
+  const seed = window.__playGuestSeed || state?.dungeon_seed || 1, theme = { starship: 'ship', forest: 'forest', 'haunted-house': 'haunted' }[name] || 'dungeon';
+  const kit = theme === 'forest' ? null : (state?.kits || []).find((k) => k.format === 'bnb-kit/1' && kitTheme(k) === theme) || null;
+  const was = made[name];
+  if (was?.seed !== seed || was?.kit_id !== (kit?.id || null)) made[name] = theme === 'forest' ? forestDoc(seed) : dungeonDoc(seed, { kit, theme });
+  return made[name];
 }
 // Its enemies, waiting in its rooms (a crawl, not waves): one at each of its spots, up to 14, of this run's three to
 // five kinds; the boss room's boss. Each stands guard until he comes within 12 m (the boss 16 m) or it is hit.
@@ -6221,14 +6238,14 @@ async function fillDungeon(doc) {
 let dungeonRun = null;
 window.__dungeon = () => ({ run: dungeonRun, doc: stageSet.doc?.kind === 'dungeon' ? { seed: stageSet.doc.seed, pieces: stageSet.doc.pieces, spawns: stageSet.doc.spawns.length, boss: stageSet.doc.boss_spawns } : null });
 function roomTitle(id = state?.background) {
-  return id === 'dungeon' ? 'Dungeon (new each time)' : id === 'nebula' ? 'Nebula' : (state?.sets || []).find((x) => x.id === id)?.title || stageSet.doc?.title || id || 'none';
+  return GENERATED.includes(id) ? `${{ dungeon: 'Dungeon', starship: 'Starship', forest: 'Forest', 'haunted-house': 'Haunted House' }[id]} (new each time)` : id === 'nebula' ? 'Nebula' : (state?.sets || []).find((x) => x.id === id)?.title || stageSet.doc?.title || id || 'none';
 }
 // Every room, the one he is in first.
 function roomsPage() {
-  const ids = [...(state?.sets || []).map((x) => x.id), 'dungeon', 'nebula'], here = state?.background;
-  return [here, ...ids.filter((x) => x !== here).sort(byName((id) => roomTitle(id)))].filter(Boolean).map((id) => ({ label: id === here && id === 'dungeon' ? 'New dungeon' : roomTitle(id), icon: 'room', on: id === here,
-    // In the dungeon, pressing it again makes a new one.
-    caption: id === here ? (id === 'dungeon' ? 'you are here; press for a new one' : 'you are here') : '', fn: () => { if (id !== state.background || id === 'dungeon') { vrNote('room_by_watch', `${roomTitle(id)} -> ${id}`); patch({ background: id }).catch((e) => addMsg('error', e.message)); } } }));
+  const ids = [...(state?.sets || []).map((x) => x.id), ...GENERATED, 'nebula'], here = state?.background;
+  return [here, ...ids.filter((x) => x !== here).sort(byName((id) => roomTitle(id)))].filter(Boolean).map((id) => ({ label: id === here && GENERATED.includes(id) ? `New ${id.replace('-', ' ')}` : roomTitle(id), icon: 'room', on: id === here,
+    // In a made one, pressing it again makes a new one.
+    caption: id === here ? (GENERATED.includes(id) ? 'you are here; press for a new one' : 'you are here') : '', fn: () => { if (id !== state.background || GENERATED.includes(id)) { vrNote('room_by_watch', `${roomTitle(id)} -> ${id}`); patch({ background: id }).catch((e) => addMsg('error', e.message)); } } }));
 }
 // The places in this room to go to: every mark with a name (a seat, a deck, a lobby, a floor), by its label.
 function ownerPlaces() {
@@ -8126,7 +8143,7 @@ const play = new Play({
     // The host's room: a dungeon is the host's run.
     if (ev.type === 'world' && play.role === 'guest') {
       const sd = +ev.dungeon_seed || 0;
-      if (sd && sd !== window.__playGuestSeed) { window.__playGuestSeed = sd; if (stageSet.doc?.kind === 'dungeon' || play.session?.set === 'dungeon') setBackground('dungeon'); vrNote('play', `the host's dungeon (seed ${sd})`); }
+      if (sd && sd !== window.__playGuestSeed) { window.__playGuestSeed = sd; if (stageSet.doc?.kind === 'dungeon' || GENERATED.includes(play.session?.set)) setBackground(GENERATED.includes(play.session?.set) ? play.session.set : stageSet.doc.id); vrNote('play', `the host's dungeon (seed ${sd})`); }
     }
     // A friend went down: the host's enemies leave them be till they are back.
     if (ev.type === 'down') { p.down = true; setTimeout(() => { p.down = false; }, 5000); }
@@ -8769,6 +8786,7 @@ if (fpsDevice) {
       parked: () => vehicle.driving && vehicle.hold,
       // The saucer's mode (drive, fly, water), how many it has, and the next one (M).
       mode: () => (vehicle.driving ? vehicle.mode : null),
+      rider: () => !!(vehicle.driving && vehicle.sim?.s?.ride),
       modes: () => (vehicle.driving ? vehicle.c.modes?.length || 1 : 0),
       next: () => (vehicle.driving ? vehicle.nextMode() : null),
       // His click aboard: the vehicle's gun if it is free (or his); else what is in his hand fires, at the wheel too

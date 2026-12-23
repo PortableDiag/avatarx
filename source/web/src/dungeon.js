@@ -152,13 +152,54 @@ function stone() {
   return stoneTex;
 }
 
+// Hull plating, drawn once: panels with seams and rivets (a starship's stand-in walls, floor and ceiling).
+let plateTex = null;
+function plate() {
+  if (plateTex) return plateTex;
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const g = c.getContext('2d'); g.fillStyle = '#7c8590'; g.fillRect(0, 0, 256, 256);
+  const r = rng(11);
+  for (let y = 0; y < 4; y++) for (let x = 0; x < 2; x++) {
+    const v = 112 + Math.floor(r() * 22); g.fillStyle = `rgb(${v},${v + 6},${v + 14})`; g.fillRect(x * 128 + 3, y * 64 + 3, 122, 58);
+    g.fillStyle = 'rgba(40,46,56,0.8)'; for (const [px, py] of [[8, 8], [117, 8], [8, 53], [117, 53]]) g.fillRect(x * 128 + px, y * 64 + py, 3, 3);
+  }
+  plateTex = new THREE.CanvasTexture(c); plateTex.wrapS = plateTex.wrapT = THREE.RepeatWrapping; plateTex.colorSpace = THREE.SRGBColorSpace;
+  return plateTex;
+}
+
+// Old wallpaper (stripes, a faded damask dot) and floorboards, drawn once: the haunted house's stand-ins.
+let paperTex = null, boardTex = null;
+function paper() {
+  if (paperTex) return paperTex;
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const g = c.getContext('2d'); g.fillStyle = '#4a3c44'; g.fillRect(0, 0, 256, 256);
+  for (let x = 0; x < 256; x += 32) { g.fillStyle = 'rgba(120,96,104,0.35)'; g.fillRect(x, 0, 12, 256); }
+  const r = rng(13);
+  for (let y = 16; y < 256; y += 32) for (let x = 16; x < 256; x += 32) { g.fillStyle = 'rgba(150,120,90,0.25)'; g.beginPath(); g.arc(x + ((y / 32) % 2) * 16, y, 5, 0, 7); g.fill(); }
+  for (let k = 0; k < 40; k++) { g.fillStyle = `rgba(20,14,12,${0.1 + r() * 0.2})`; g.fillRect(r() * 256, r() * 256, 2 + r() * 30, 2 + r() * 50); }   // stains
+  paperTex = new THREE.CanvasTexture(c); paperTex.wrapS = paperTex.wrapT = THREE.RepeatWrapping; paperTex.colorSpace = THREE.SRGBColorSpace;
+  return paperTex;
+}
+function boards() {
+  if (boardTex) return boardTex;
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const g = c.getContext('2d'), r = rng(17);
+  for (let y = 0; y < 256; y += 21) { const v = 70 + Math.floor(r() * 25); g.fillStyle = `rgb(${v},${Math.round(v * 0.72)},${Math.round(v * 0.5)})`; g.fillRect(0, y, 256, 20); g.fillStyle = 'rgba(0,0,0,0.5)'; g.fillRect(Math.floor(r() * 256), y, 2, 20); }
+  boardTex = new THREE.CanvasTexture(c); boardTex.wrapS = boardTex.wrapT = THREE.RepeatWrapping; boardTex.colorSpace = THREE.SRGBColorSpace;
+  return boardTex;
+}
+
 /** The stand-in dungeon, drawn: floors, ceilings, walls (a doorway where two cells join across a piece's edge, open
- *  within a piece) and a torch glow in each piece. Returns the group (the dungeon's frame). */
-export function build(lay) {
-  const g = new THREE.Group(); g.name = 'dungeon';
-  const tex = stone();
-  const mat = (rep, tint = 0xffffff) => { const t = tex.clone(); t.needsUpdate = true; t.repeat.set(rep[0], rep[1]); return new THREE.MeshStandardMaterial({ map: t, color: tint, roughness: 0.95 }); };
-  const floorM = mat([3, 3], 0xb8aa98), wallM = mat([3, 2]), ceilM = mat([3, 3], 0x8a8a8a), doorM = mat([1, 1]);
+ *  within a piece) and a torch glow in each piece. theme 'ship': a starship's corridors instead (hull plating, a lit
+ *  strip down each wall, ceiling light panels, door frames lit at their edges). Returns the group (its frame). */
+export function build(lay, theme = 'dungeon') {
+  const g = new THREE.Group(); g.name = theme === 'ship' ? 'starship' : 'dungeon';
+  const ship = theme === 'ship', haunt = theme === 'haunted', tex = ship ? plate() : haunt ? paper() : stone();
+  if (haunt) g.name = 'haunted-house';
+  const mat = (rep, tint = 0xffffff, t0 = tex) => { const t = t0.clone(); t.needsUpdate = true; t.repeat.set(rep[0], rep[1]); return new THREE.MeshStandardMaterial({ map: t, color: tint, roughness: ship ? 0.55 : 0.95, metalness: ship ? 0.35 : 0 }); };
+  const floorM = haunt ? mat([2, 2], 0xffffff, boards()) : mat([3, 3], ship ? 0x6a7078 : 0xb8aa98), wallM = mat([3, 2], ship ? 0xc8d0da : 0xffffff), ceilM = haunt ? mat([2, 2], 0x6a5a50, boards()) : mat([3, 3], ship ? 0x9098a2 : 0x8a8a8a), doorM = haunt ? mat([1, 1], 0x8a6a50, boards()) : mat([1, 1], ship ? 0x5a626c : 0xffffff);
+  const trimM = new THREE.MeshStandardMaterial({ color: 0x3a2418, roughness: 0.8 });
+  const glowM = new THREE.MeshBasicMaterial({ color: 0x9fd8ff }), bossGlowM = new THREE.MeshBasicMaterial({ color: 0xff5544 });
   const box = (w, h, d, m, x, y, z, name) => { const b = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), m); b.position.set(x, y, z); b.name = name; b.receiveShadow = true; g.add(b); return b; };
   const key = (i, j) => `${i},${j}`;
   const T = 0.3, side = CELL / 2;
@@ -175,17 +216,47 @@ export function build(lay) {
         const other = lay.used.get(key(ni, nj));
         if (other && (sd === 's' || sd === 'e')) continue;
         const along = sd === 'n' || sd === 's', cx = x + di * side, cz = z + dj * side;
-        if (!joined) { box(along ? CELL + T : T, HIGH, along ? T : CELL + T, wallM, cx, HIGH / 2, cz, 'wall'); continue; }
+        if (!joined) {
+          box(along ? CELL + T : T, HIGH, along ? T : CELL + T, wallM, cx, HIGH / 2, cz, 'wall');
+          // A starship's wall: a lit strip at waist height, just off its face (inward, toward this cell).
+          // A haunted house's wall: a dark wood skirting board.
+          if (haunt) box(along ? CELL - 0.3 : 0.05, 0.22, along ? 0.05 : CELL - 0.3, trimM, cx - di * (T / 2 + 0.025), 0.11, cz - dj * (T / 2 + 0.025), 'skirting');
+          if (ship) { const s = box(along ? CELL - 0.4 : 0.04, 0.06, along ? 0.04 : CELL - 0.4, p === lay.boss ? bossGlowM : glowM, cx - di * (T / 2 + 0.03), 1.1, cz - dj * (T / 2 + 0.03), 'strip'); s.userData.fx = true; s.userData.beam = true; }
+          continue;
+        }
         // A doorway: wall either side of it, a lintel over it.
         const part = (CELL - DOOR_W) / 2, off = DOOR_W / 2 + part / 2;
         for (const sg of [-1, 1]) box(along ? part + T / 2 : T, HIGH, along ? T : part + T / 2, wallM, cx + (along ? sg * off : 0), HIGH / 2, cz + (along ? 0 : sg * off), 'wall');
         box(along ? DOOR_W : T, HIGH - DOOR_H, along ? T : DOOR_W, doorM, cx, DOOR_H + (HIGH - DOOR_H) / 2, cz, 'lintel');
+        // Its frame lit (a starship's doorway): a glowing edge up each side and across the top.
+        if (ship) for (const sg of [-1, 1]) { const e = box(along ? 0.08 : T + 0.06, DOOR_H, along ? T + 0.06 : 0.08, glowM, cx + (along ? sg * DOOR_W / 2 : 0), DOOR_H / 2, cz + (along ? 0 : sg * DOOR_W / 2), 'door-edge'); e.userData.fx = true; e.userData.beam = true; }
       }
+      // A light panel in the ceiling of each cell.
+      if (ship) { const l = box(2.2, 0.05, 0.7, p === lay.boss ? bossGlowM : glowM, x, HIGH - 0.02, z, 'ceiling-light'); l.userData.fx = true; l.userData.beam = true; }
     }
     // A torch: a warm glowing ember on a wall of the piece's first cell (its light is the room's ambient warmth).
     const [i, j] = p.cells[0];
+    if (ship) continue;
+    if (haunt) {
+      // A candle on a small table (the boss room's burns green), its light a flickering one of its own.
+      const tx = i * CELL - side + 0.6, tz = j * CELL - side + 0.6;
+      box(0.6, 0.8, 0.6, trimM, tx, 0.4, tz, 'table');
+      const flame = new THREE.Mesh(new THREE.ConeGeometry(0.04, 0.12, 6), new THREE.MeshBasicMaterial({ color: p === lay.boss ? 0x66ff88 : 0xffc070 }));
+      flame.position.set(tx, 1.0, tz); flame.name = 'candle'; flame.userData.fx = true; g.add(flame);
+      const L = new THREE.PointLight(p === lay.boss ? 0x66ff88 : 0xffa050, 3, 8, 2); L.position.set(tx, 1.15, tz); L.userData.flicker = true; g.add(L);
+      continue;
+    }
     const ember = new THREE.Mesh(new THREE.SphereGeometry(0.12, 8, 6), new THREE.MeshBasicMaterial({ color: p === lay.boss ? 0xff4422 : 0xffaa44 }));
     ember.position.set(i * CELL - side + 0.3, 2.4, j * CELL); ember.name = 'torch'; ember.userData.fx = true; g.add(ember);
+  }
+  // The candles flicker (each its own beat); now and then all of them dip at once, as if something passed.
+  if (haunt) {
+    const lights = []; g.traverse((o) => { if (o.isLight && o.userData.flicker) lights.push(o); });
+    let t = 0, dip = 0;
+    g.userData.step = (dt) => {
+      t += dt; dip = Math.max(0, dip - dt); if (Math.random() < dt * 0.05) dip = 0.6;
+      lights.forEach((L, k) => { L.intensity = 3 * (0.75 + 0.25 * Math.sin(t * 9 + k * 2.1) * Math.sin(t * 5.7 + k)) * (dip > 0 ? 0.25 : 1); });
+    };
   }
   return g;
 }
@@ -211,7 +282,7 @@ export async function buildKit(lay, kit, load) {
   const g = new THREE.Group(); g.name = 'dungeon';
   const files = new Map();
   const model = (file) => { if (!files.has(file)) files.set(file, load(file)); return files.get(file); };
-  const torches = [];
+  const torches = [], doors = [], lods = [];
   const putPiece = async (piece, q, at) => {
     const root = (await model(piece.file)).clone(true);
     const holder = new THREE.Group(); holder.add(root);
@@ -219,6 +290,19 @@ export async function buildKit(lay, kit, load) {
     holder.name = `piece-${piece.id}`;
     root.traverse((o) => { if (/^fx_/.test(o.name) || /^fx_/.test(o.userData?.name || '')) o.traverse((m) => { m.userData.fx = true; }); });
     g.add(holder);
+    // Its doors that move (the spaceship kit's sliding leaves, the haunted house's hinged ones, #3910 10253/10255):
+    // each leaf's rest kept, its open place or turn from the kit; opened when someone is within 2.5 m of the door.
+    for (const d of piece.doors || []) {
+      if (!d.node || !(d.slide || d.swing)) continue;
+      const leaves = [];
+      for (const l of d.slide || []) { const o = root.getObjectByName(l.node); if (o) leaves.push({ o, rest: o.position.clone(), to: o.position.clone().add(new THREE.Vector3(...(l.dir || [0, 0, 0])).multiplyScalar(+d.open_m || 1.5)) }); }
+      for (const l of d.swing || []) { const o = root.getObjectByName(l.node); if (o) leaves.push({ o, restY: o.rotation.y, deg: THREE.MathUtils.degToRad(+l.deg || 0) }); }
+      if (!leaves.length) continue;
+      const mid = turned({ cells: [], doors: [], spawns: [[d.cell[0] * CELL + SIDES[d.side][0] * CELL / 2, 0, d.cell[1] * CELL + SIDES[d.side][1] * CELL / 2]] }, q).spawns[0];
+      doors.push({ at: new THREE.Vector3(mid[0] + at[0] * CELL, 1, mid[2] + at[1] * CELL), leaves, s: Math.max(0.05, +d.open_s || 0.6), t: 0, held: 0 });
+    }
+    // Its near/far swaps: the detailed node near, its stand-in (fx_) past switch_m from the piece's middle.
+    for (const l of piece.lods || []) { const near = root.getObjectByName(l.node), far = l.far && root.getObjectByName(l.far); if (near) lods.push({ near, far, m: +l.switch_m || 15, at: new THREE.Vector3(at[0] * CELL, 1, at[1] * CELL) }); }
     for (const l of piece.lights || []) {
       const t = turned({ cells: [], doors: [], spawns: [l.position] }, q).spawns[0];
       torches.push({ at: new THREE.Vector3(t[0] + at[0] * CELL, t[1], t[2] + at[1] * CELL), color: l.color || '#ff9a4d', cd: +l.intensity_cd || 18, range: +l.range_m || 9, flicker: !!l.flicker });
@@ -235,9 +319,19 @@ export async function buildKit(lay, kit, load) {
   g.add(new THREE.AmbientLight(amb.color || '#2b3140', Math.max(0.9, +amb.intensity || 0.35) * 1.6));
   g.add(new THREE.HemisphereLight(0xffd9b0, 0x202430, 0.7));
   const pool = Array.from({ length: 6 }, () => { const L = new THREE.PointLight(0xff9a4d, 0, 9, 2); g.add(L); return L; });
-  let t = 0, pickT = 0, near = [];
-  const step = (dt, me) => {
-    t += dt; pickT -= dt;
+  let t = 0, pickT = 0, near = [], lodT = 0;
+  const step = (dt, me, others = []) => {
+    t += dt; pickT -= dt; lodT -= dt;
+    // Doors: open while he or anyone is near (held 3 s after they go), eased both ways.
+    for (const d of doors) {
+      const by = (me && d.at.distanceTo(me.clone().setY(1)) < 2.5) || others.some((o) => Math.hypot(o.x - d.at.x, o.z - d.at.z) < 2.5);
+      d.held = by ? 3 : Math.max(0, d.held - dt);
+      const was = d.t; d.t = Math.min(1, Math.max(0, d.t + (d.held > 0 ? 1 : -1) * dt / d.s));
+      if (d.t === was) continue;
+      const e = d.t * d.t * (3 - 2 * d.t);
+      for (const l of d.leaves) { if (l.to) l.o.position.lerpVectors(l.rest, l.to, e); else l.o.rotation.y = l.restY + l.deg * e; }
+    }
+    if (lodT <= 0 && me) { lodT = 0.4; for (const l of lods) { const n = l.at.distanceTo(me) < l.m; l.near.visible = n; if (l.far) l.far.visible = !n; } }
     if (pickT <= 0 && me) { pickT = 0.5; near = torches.map((x) => [x.at.distanceToSquared(me), x]).sort((a, b) => a[0] - b[0]).slice(0, pool.length).map((x) => x[1]); }
     pool.forEach((L, i) => {
       const x = near[i];
@@ -247,23 +341,25 @@ export async function buildKit(lay, kit, load) {
       L.intensity = x.cd * 0.35 * f;
     });
   };
-  return { group: g, torches, step };
+  return { group: g, torches, step, doors };
 }
 
 /** The set doc for a dungeon of this seed: the page's set fields (marks, camera, spawns, lights, attack_mode). */
-export function doc(seed, { kit = null } = {}) {
+export function doc(seed, { kit = null, theme = 'dungeon' } = {}) {
   const lay = layout(seed, kitPieces(kit) ? { pieces: kitPieces(kit) } : {});
+  const ship = theme === 'ship', haunt = theme === 'haunted', id = ship ? 'starship' : haunt ? 'haunted-house' : 'dungeon';
   const spawns = lay.spawns.map((s, k) => ({ id: `spot-${k}`, position: s.position, tags: ['enemy'], depth: s.depth }));
   const start = lay.start.at;
   return {
-    id: 'dungeon', kind: 'dungeon', format: 'bnb-set/1', title: 'Dungeon', seed, sha256: `dungeon${String(seed).padStart(10, '0')}0000000000000000000000000000000000000000000000000000`.slice(0, 64),
+    id, kind: 'dungeon', theme, format: 'bnb-set/1', title: ship ? 'Starship' : haunt ? 'Haunted House' : 'Dungeon', seed, sha256: `${id}${String(seed).padStart(10, '0')}0000000000000000000000000000000000000000000000000000`.slice(0, 64),
     floor_y: 0, units: 'm', lighting: 'page', open_air: [], kit_id: kit?.id || null,
     marks: [{ id: 'main', position: [start[0] * CELL, 0, start[1] * CELL], facing_deg: lay.facing, use: ['stand', 'talk'], clear_radius_m: 1 }],
     camera: { main: { arc_deg: [-180, 180], distance_m: [1.2, 3.2], height_m: [0.4, 2.6] } },
-    lights: [{ type: 'ambient', color: '#ffd9a8', intensity: 1.1 }, { type: 'directional', color: '#ffe2bc', intensity: 1.4, from: [3, 8, 4] }],
+    ...(haunt ? { fog: { color: '#1a1820', near_m: 6, far_m: 30 } } : {}),
+    lights: haunt ? [{ type: 'ambient', color: '#8a90b0', intensity: 0.35 }, { type: 'directional', color: '#9aa4c8', intensity: 0.3, from: [3, 8, 4] }] : ship ? [{ type: 'ambient', color: '#cfe4ff', intensity: 1.2 }, { type: 'directional', color: '#e4f0ff', intensity: 1.2, from: [3, 8, 4] }] : [{ type: 'ambient', color: '#ffd9a8', intensity: 1.1 }, { type: 'directional', color: '#ffe2bc', intensity: 1.4, from: [3, 8, 4] }],
     spawns, boss_spawns: lay.bossSpots.map((s) => ({ position: s.position, tags: ['enemy', 'boss'] })),
     boss_room: lay.boss ? lay.boss.cells.map(([i, j]) => [i * CELL, j * CELL]) : null,
     enemies: kit?.attack_mode?.npcs || null, bosses: kit?.attack_mode?.bosses || null,
-    tags: ['dungeon', 'indoor', 'generated'], pieces: lay.placed.length, view_distance_m: 120,
+    tags: [id, 'indoor', 'generated'], pieces: lay.placed.length, view_distance_m: 120,
   };
 }
