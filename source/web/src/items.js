@@ -55,8 +55,17 @@ export class ItemSounds {
     return [].concat(actions).flatMap((a) => { const to = on.map((x) => x.sounds_when_on[a]).find((t) => t && has(t)); return to ? [to, a] : [a]; });
   }
 
-  play(prop, actions, delay = 0) {
-    let item = this.itemOf(prop);
+  // The gun as its holder has it: one item is shared by his gun and the agent's of the same kind, and each fits its
+  // own parts (the owner, 2026-12-22: "the unsilenced akm sounds silenced": the agent's AKM wore the rifle suppressor,
+  // his did not, and his shots took its suppressed sound). His parts are marked owner (app.js ownerParts).
+  heldItem(obj, item) {
+    if (!item?.worn_parts?.length || !this.agentHolds) return item;
+    const agent = !!this.agentHolds(obj);
+    return { ...item, worn_parts: item.worn_parts.filter((x) => !!x.owner !== agent) };
+  }
+
+  play(prop, actions, delay = 0, held = null) {
+    let item = held || this.itemOf(prop);
     // A part worn on the gun (props.js mountParts: a suppressor bought and worn, not installed) has its own sound for
     // the swapped action (fire_suppressed): that take, from the part's own files.
     const own = (a) => item?.sounds?.[a]?.length;
@@ -112,8 +121,8 @@ export class ItemSounds {
   // A shot out of a held thing (fx.fire): its fire sound, then its casing hitting the floor.
   // A sound held on, looping, until stopped (a minigun's rapid fire while its trigger is down, #4784 690): { stop() },
   // or null when the thing has no such sound.
-  loop(prop, actions) {
-    const item = this.itemOf(prop);
+  loop(prop, actions, held = null) {
+    const item = held || this.itemOf(prop);
     const action = this.worn(prop, item, actions).find((a) => item?.sounds?.[a]?.length);
     if (!action || !this.sound.start()) return null;
     const take = item.sounds[action][0], ctx = this.sound.ctx;
@@ -133,7 +142,7 @@ export class ItemSounds {
   fired(obj, quiet = false) {
     const prop = this.propOf(obj);
     if (!prop) return false;
-    if (!quiet) this.play(prop, ['fire', 'shot']);
+    if (!quiet) this.play(prop, ['fire', 'shot'], 0, this.heldItem(obj, this.itemOf(prop)));
     if (this.itemOf(prop)?.class === 'ranged') this.play(prop, ['casing_drop'], 0.35);
     return true;
   }

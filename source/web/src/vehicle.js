@@ -64,7 +64,7 @@ export function buildStore(item, model, label) {
   const order = drv ? [drv, ...seats.filter((x) => x !== drv)] : seats;
   const d = phys.size_m;
   const c = {
-    title: label, store: true, size: [d[0], d[1], d[2]], modes: ['drive'], phys,
+    title: label, store: true, size: [d[0], d[1], d[2]], modes: phys.modes || ['drive'], boat: !!phys.boat, phys,
     // [x, z, y] of each seat's cushion; his eyes over it by the model's own eye node.
     seats: order.map((x) => [x.p.x, x.p.z, x.p.y]),
     // Each seat's role (driver, passenger, gunner, commander...), from the store's seats.
@@ -81,7 +81,26 @@ export function buildStore(item, model, label) {
   // own hinge (the node is at the hinge) from shut to open (the owner, 2026-12-21: "be able to drop the windshield on
   // this jeep").
   const hatches = (v.hatches || []).map((x) => { const o = node(x.node); return o && { id: String(x.id), kind: String(x.kind || 'hatch'), o, baseQ: o.quaternion.clone(), axis: new THREE.Vector3(...axis(x.axis)), deg: Number(x.open_deg) || 90, s: Math.max(0.1, Number(x.open_s) || 0.6), lift: Math.min(0.5, Math.max(0, Number(x.lift_m) || 0)), basePos: o.position.clone(), k: 0, want: 0 }; }).filter(Boolean);
-  const parts = { g, wheels, grips, hatches, rim: sw ? { o: sw, baseQ: sw.quaternion.clone(), axis: new THREE.Vector3(...axis(v.steering?.wheel_axis || '+Y')), ratio: v.steering?.ratio || 15 } : null, rest: phys.rest_m };
+  // A boat's rudder (turns about its own up by the rudder's angle) and its helm (the coxswain's wheel: helm_ratio times
+  // the rudder's angle about helm_axis, + left), BnB #3910 10212.
+  const rn = node(v.boat?.rudder_node), hn = v.boat?.helm_node && v.boat?.helm_axis && v.boat?.helm_ratio ? node(v.boat.helm_node) : null;
+  const rudder = rn ? { o: rn, baseQ: rn.quaternion.clone(), up: upIn(rn).normalize() } : null;
+  const helm = hn ? { o: hn, baseQ: hn.quaternion.clone(), axis: new THREE.Vector3(...axis(v.boat.helm_axis)), ratio: +v.boat.helm_ratio } : null;
+  // Its dry volumes (BnB #3910 10213, the owner's rule: water never inside a boat hull): closed meshes that are never
+  // drawn and meet nothing. Each draws depth only, after the room's solid things and before its water, so water
+  // behind it (inside the hull, seen from outside) is never drawn; and its box in the boat's frame, for clipping the
+  // water away when the eye is inside one (a cabin, a tub), where depth cannot do it.
+  const dryMat = new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: true, side: THREE.FrontSide });
+  const dry = [];
+  for (const n of (Array.isArray(v.boat?.dry_volume) ? v.boat.dry_volume : []).slice(0, 16)) {
+    const o = node(n);
+    if (!o) continue;
+    o.updateWorldMatrix(true, true);
+    const inv = new THREE.Matrix4().copy(g.matrixWorld).invert(), box = new THREE.Box3();
+    o.traverse((m) => { if (m.isMesh) { m.material = dryMat; m.renderOrder = 5; m.castShadow = false; m.receiveShadow = false; m.userData.dry = true; m.raycast = () => {}; m.geometry.computeBoundingBox(); box.union(m.geometry.boundingBox.clone().applyMatrix4(new THREE.Matrix4().multiplyMatrices(inv, m.matrixWorld))); } });
+    if (!box.isEmpty()) dry.push({ o, box });
+  }
+  const parts = { g, wheels, grips, hatches, rudder, helm, dry, rim: sw ? { o: sw, baseQ: sw.quaternion.clone(), axis: new THREE.Vector3(...axis(v.steering?.wheel_axis || '+Y')), ratio: v.steering?.ratio || 15 } : null, rest: phys.rest_m };
   return { c, parts, g };
 }
 
@@ -286,6 +305,41 @@ export class Vehicle {
     // not over an edge (it would tip off it and fall: it is a real thing now). Ahead first, then round him (a ledge
     // at a cliff's top: behind him), nearer or further, facing the way he looks wherever it is.
     const side = new THREE.Vector3(-look.z, 0, look.x), [w, , d] = this.c.size;
+    // A boat goes on water deep enough for its keel, ahead of him first, then round him, out to 80 m.
+    if (this.c.boat) {
+      const draft = this.c.phys.water.points[0]?.h / 2 || 0.5;
+      let on = null;
+      for (const dist of [Math.max(ahead, d), 10, 16, 24, 34, 48, 64, 80]) {
+        for (const deg of [0, 25, -25, 50, -50, 80, -80, 115, -115, 150, -150, 180]) {
+          const dir = look.clone().applyAxisAngle(new THREE.Vector3(0, 1, 0), THREE.MathUtils.degToRad(deg));
+          const c = hp.clone().addScaledVector(dir, dist);
+          const top = this.h.water?.(c.clone().setY(feet), feet + 40);
+          if (top == null) continue;
+          // Its whole hull afloat: deep enough under its middle, its bow, its stern and both its sides (lying along
+          // his look), and water at each of them (not a bank).
+          const sideW = new THREE.Vector3(-look.z, 0, look.x);
+          const deep = [[0, 0], [0, d / 2 + 1], [0, -d / 2 - 1], [w / 2 + 0.5, 0], [-w / 2 - 0.5, 0]].every(([x, z]) => {
+            const q = c.clone().addScaledVector(look, z).addScaledVector(sideW, x);
+            const t = this.h.water?.(q.clone().setY(top), top + 1);
+            if (t == null || Math.abs(t - top) > 0.5) return false;
+            const bed = this.h.ground?.(q.clone().setY(t - 0.05), t - 0.05);
+            return bed == null || t - bed >= draft + 0.4;
+          });
+          if (!deep) continue;
+          on = c.setY(top); on.dir = dir; break;
+        }
+        if (on) break;
+      }
+      if (!on) { this.h.note?.(`${this.c.title}: no water near him deep enough for it`); this.g = null; this.parts = null; return false; }
+      const to = sp.worldToLocal(on.clone().add(look)), p = sp.worldToLocal(on.clone());
+      sp.add(this.g);
+      this.mode = 'water'; this.t = { wheels: 0, pods: 0 };
+      this.sim = new VehSim(this.c.phys, this.world());
+      this.sim.place(p, Math.atan2(-(to.x - p.x), -(to.z - p.z)));
+      this.hpReset(); this.sync(); this.show();
+      this.h.note?.(`${this.c.title}: on the water ${Math.round(on.distanceTo(hp.clone().setY(on.y)))} m from him`);
+      return true;
+    }
     const solid = (q) => this.h.ground?.(q.clone().setY(feet + 1.2), feet + 0.6);
     let at = null, best = null;
     const turns = [0, 25, -25, 50, -50, 80, -80, 115, -115, 150, -150, 180];
@@ -685,6 +739,13 @@ export class Vehicle {
       }
       const e = ease(turn);
       x.o.quaternion.copy(x.baseQ).multiply(Q.setFromAxisAngle(x.axis, THREE.MathUtils.degToRad(x.deg) * e));
+    }
+    // A boat's rudder and helm follow its rudder's angle (+ left).
+    if (P.rudder || P.helm) {
+      const r = sim.rudder || 0;
+      P.rudderA = (P.rudderA || 0) + (r - (P.rudderA || 0)) * 0.25;
+      if (P.rudder) P.rudder.o.quaternion.copy(P.rudder.baseQ).multiply(Q.setFromAxisAngle(P.rudder.up, P.rudderA));
+      if (P.helm) P.helm.o.quaternion.copy(P.helm.baseQ).multiply(Q.setFromAxisAngle(P.helm.axis, P.rudderA * P.helm.ratio));
     }
     if (P.rim) {
       const a = sim.wheels.find((w, i) => sim.s.wheels[i].steer && sim.s.wheels[i].front)?.angle || 0;

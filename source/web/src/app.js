@@ -1927,6 +1927,39 @@ function waterTop(at, y) {
   const over = stageSet.cast(waterRay.ray.origin, waterRay.ray.direction, Math.max(0.1, h.distance - 0.05));
   return over && !watery(over.object) && !over.object.userData?.vehicle ? null : h.point.y;
 }
+// A boat's dry volumes (vehicle.js): the room's water is drawn after them (their depth hides it inside the hull), and
+// when the eye is inside one, that volume's box clips the water away (BnB #3910 10213: "water never inside a boat hull").
+const dryClip = Array.from({ length: 6 }, () => new THREE.Plane());
+let dryOn = false;
+function dryWater() {
+  const dry = vehicle.shown && vehicle.parts?.dry;
+  const sheets = dry?.length || dryOn ? waterSheets() : [];
+  if (!dry?.length) {
+    if (dryOn) { for (const o of sheets) for (const m of [].concat(o.material)) { m.clippingPlanes = null; m.needsUpdate = true; } dryOn = false; }
+    return;
+  }
+  renderer.localClippingEnabled = true;
+  const cam = renderer.xr.isPresenting ? renderer.xr.getCamera() : camera, eye = new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld);
+  vehicle.g.updateMatrixWorld(true);
+  const toBoat = new THREE.Matrix4().copy(vehicle.g.matrixWorld).invert(), at = eye.clone().applyMatrix4(toBoat);
+  const inside = dry.find((x) => x.box.containsPoint(at));
+  let planes = null;
+  if (inside) {
+    // The box's six faces, each facing in (clipIntersection: only what is inside all six is cut).
+    const b = inside.box, M = vehicle.g.matrixWorld, N = new THREE.Matrix3().getNormalMatrix(M);
+    const faces = [[1, 0, 0, b.min.x], [-1, 0, 0, -b.max.x], [0, 1, 0, b.min.y], [0, -1, 0, -b.max.y], [0, 0, 1, b.min.z], [0, 0, -1, -b.max.z]];
+    faces.forEach(([x, y, z, d], i) => { const n = new THREE.Vector3(x, y, z); const p = n.clone().multiplyScalar(d); dryClip[i].setFromNormalAndCoplanarPoint(n.applyMatrix3(N).normalize().negate(), p.applyMatrix4(M)); });
+    planes = dryClip;
+  }
+  for (const o of sheets) {
+    if (o.renderOrder < 10) o.renderOrder = 10;
+    for (const m of [].concat(o.material)) {
+      if (m.clippingPlanes !== planes) { m.clippingPlanes = planes; m.clipIntersection = true; m.needsUpdate = true; }
+    }
+  }
+  dryOn = true;
+  window.__dryState = { volumes: dry.length, inside: !!inside, sheets: sheets.length, eye: at.toArray().map((x) => +x.toFixed(2)), box: [dry[0].box.min.toArray(), dry[0].box.max.toArray()].map((v) => v.map((x) => +x.toFixed(2))) };
+}
 function groundOwner(dt) {
   if (!renderer.xr.isPresenting || !vr?.rig || !stageSet.world || !stageSet.doc || (ownerSeat && seatEyes != null) || vehicle.driving) return;
   if (performance.now() - roomMovedAt < 600 || performance.now() - groundAt < 200) return;
@@ -3054,6 +3087,7 @@ function animate() {
   // went black": a call to a function 0.4.285 took out threw every frame, before anything was drawn). Reported once a
   // fault, and the rest of the frame goes on.
   try { play.step(dt); } catch (e) { if (!play.fault) { play.fault = true; report('play', `the shared game's step failed: ${e.message}`); } }
+  try { dryWater(); } catch (e) { if (!dryWater.fault) { dryWater.fault = true; report('vehicle', `dry volumes: ${e.message}`); } }
   try { driveHands(); liveGuns(); vehicle.step(dt); if (vehicle.sim && vehicle.c?.store) vehAudio.update(dt, vehicle.sim); } catch (e) {
     const m = String(e?.message || e);
     if (vehicleFault !== m) { vehicleFault = m; report('vehicle', `vehicle step failed: ${m}`); }
@@ -4004,6 +4038,7 @@ window.__gameSnap = () => game.snapshot();
 const gameSerial = (wd) => wd?.item?.serial;
 // On the agent's own body (a weapon clip it plays): its rounds and reloads are the agent's, not the owner's (#3910 8914).
 const onAgent = (o) => { for (let x = o; x; x = x.parent) if (x === vrm?.scene) return true; return false; };
+itemSounds.agentHolds = onAgent;
 // NPCs take the same rounds (#4784 566): a ray at once (the round is fast), stopped by the room in between.
 const npcWeapon = (wd) => [wd?.prop, wd?.item?.id, wd?.item?.name, wd?.w?.class].filter(Boolean).join(' ').toLowerCase();
 // A round meets a prop that breaks (a balloon, BnB #4784 659: "balloon doesn't pop when shot"): it pops.

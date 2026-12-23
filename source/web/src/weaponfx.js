@@ -118,7 +118,7 @@ export class WeaponFx {
   // The weapon part of a held object's item (v2 only: it has fire_control, a tracer, a flash or a stream), else null.
   of(obj) {
     const prop = this.h.items.propOf(obj);
-    const item = this.h.items.itemOf(prop);
+    const item = this.h.items.heldItem ? this.h.items.heldItem(obj, this.h.items.itemOf(prop)) : this.h.items.itemOf(prop);
     const w = item?.weapon;
     if (!w || w.class === 'melee' || !(w.fire_control || w.tracer || w.muzzle_flash || w.projectile?.kind)) return null;
     const root = this.rootOf(obj, prop);
@@ -729,7 +729,7 @@ export class WeaponFx {
       if (fc.spin) {
         s.spin = Math.min(1, s.spin + dt / Math.max(0.05, num(fc.spin.up_s, 0.6)));
         // At speed: its rapid fire, one sound looping, not a report a round (#4784 690, the store's sound_cycle.loop).
-        if (s.spin >= 1 && !s.loopH && s.rounds > 0) s.loopH = this.h.items.loop?.(wd.prop, [fc.sound_cycle?.loop || 'fire_loop', 'fire_loop', 'spin_loop']) || null;
+        if (s.spin >= 1 && !s.loopH && s.rounds > 0) s.loopH = this.h.items.loop?.(wd.prop, [fc.sound_cycle?.loop || 'fire_loop', 'fire_loop', 'spin_loop'], wd.item) || null;
         if (fc.spin.fire_only_at_full_speed && s.spin < 1) continue;
       }
       const rps = num(fc.modes?.[s.mode]?.rounds_per_second, num(wd.w.rate, 8));

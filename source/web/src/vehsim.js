@@ -573,8 +573,9 @@ export class VehSim {
     const top0 = this.waterTop;
     if (top0 == null) return;
     let sub = 0;
-    // Diving: ballast floods to neutral when he takes it down; blown out at the surface when he brings it up.
-    const rise = this.in.rise || 0;
+    // Diving: ballast floods to neutral when he takes it down; blown out at the surface when he brings it up (a boat
+    // has none: it never dives).
+    const rise = W.boat ? 0 : this.in.rise || 0;
     const neutral = Math.max(0, W.points.reduce((a, b) => a + b.vol, 0) * RHO_WATER - m);
     if (rise < -0.2) this.ballast = Math.min(neutral, this.ballast + neutral * H / (W.flood_s ?? 1.5));
     else if (rise > 0.2 && this.depth() < 1.2) this.ballast = Math.max(0, this.ballast - neutral * H / (W.blow_s ?? 2));
@@ -596,13 +597,28 @@ export class VehSim {
     if (wet <= 0) return;
     // Hull drag in its own frame: little along it, much across it (its keel), more up and down.
     const qi = this.q.clone().invert(), vb = this.v.clone().applyQuaternion(qi);
-    const cd = new THREE.Vector3(W.drag_side ?? 1800, W.drag_up ?? 2600, W.drag_long ?? 140);
+    // A boat on the plane rides up on its bottom: less of it in the water, less drag along it.
+    const planing = W.plane_mps && Math.abs(vb.z) > W.plane_mps ? 0.55 : 1;
+    this.planing = planing < 1;
+    const cd = new THREE.Vector3(W.drag_side ?? 1800, W.drag_up ?? 2600, (W.drag_long ?? 140) * planing);
     const fb = new THREE.Vector3(-cd.x * vb.x * Math.abs(vb.x), -cd.y * vb.y * Math.abs(vb.y) - vb.y * 600, -cd.z * vb.z * Math.abs(vb.z) - vb.z * 80).multiplyScalar(wet);
     add(fb.applyQuaternion(this.q), this.p);
     // Turning in the water is slow and heavy: its rotation damped by the water round it.
     T.addScaledVector(this.av, -(W.turn_damp ?? 2600) * wet);
-    // The pods: thrust along its front, swivelled to turn (even standing still), and up and down to hold a depth.
     const fwd = this.forward;
+    if (W.boat) {
+      // Its prop: ahead, or astern at 40%. Its rudder: the water past it turns it, toward its turn radius at speed;
+      // at rest only the prop's wash over it (a little, while he gives it throttle).
+      const go = this.in.go || 0;
+      add(fwd.clone().multiplyScalar(go * W.thrust_n * (go < 0 ? 0.4 : 1) * wet), this.p);
+      const along = this.v.dot(fwd), flow = Math.max(Math.abs(along), Math.abs(go) * 1.2);
+      const steer = clamp(this.in.steer || 0, -1, 1);
+      this.rudder = -steer * THREE.MathUtils.degToRad(W.rudder.max_deg);
+      const want = -steer * Math.sign(along || go || 1) * flow / W.rudder.radius_m;
+      T.addScaledVector(up, (want - this.av.dot(up)) * s.inertia.y * 3 * wet * Math.min(1, flow / 2));
+      return;
+    }
+    // The pods: thrust along its front, swivelled to turn (even standing still), and up and down to hold a depth.
     add(fwd.clone().multiplyScalar((this.in.go || 0) * W.thrust_n * wet), this.p);
     T.addScaledVector(up, -(this.in.steer || 0) * (W.turn_nm ?? 2400) * wet * (1 + Math.abs(this.speed) * 0.25));
     const vUp = this.v.y, wantUp = this.depth() > 0.3 || rise < -0.2 ? rise * (W.dive_mps ?? 1.6) : 0;

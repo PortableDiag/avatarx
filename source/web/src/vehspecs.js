@@ -46,6 +46,7 @@ export function storeSpec(v, at) {
     return p && { at: [p.x, p.y + travel - rest, p.z], radius_m: w.radius_m || 0.35, steer: !!w.steer, driven: w.driven !== false, brake: w.brake !== false, handbrake: w.handbrake ?? null, node: w.node };
   }).filter(Boolean);
   const electric = /electric/.test(String(en.kind || ''));
+  if (String(mv.class || '') === 'boat' && v.boat) return boatSpec(v, ph, mv);
   return {
     title: v.title, mass_kg: ph.mass_kg || 1500, size_m: ph.size_m || [1.8, 1.5, 4], forward: -1, origin_above_ground_m: 0,
     center_of_mass: [-cx, cy, -cz], drag_cd: ph.drag_cd, frontal_area_m2: ph.frontal_area_m2, ground_clearance_m: mv.ground_clearance_m,
@@ -63,4 +64,45 @@ export function storeSpec(v, at) {
     max_speed_mps: mv.max_speed_mps || null,
     modes: ['drive'], rest_m: rest,
   };
+}
+
+// A store boat (movement.class boat, its boat block): it floats on its buoyancy points, its displacement holding its
+// mass up at its draft (the model's origin is its waterline's centre: there it sits at rest); its hull's drag by its
+// hull_drag_cd on the part under water, less once it planes; its prop pushes it, its rudder turns it by the water
+// going past (a boat at rest barely turns: only the prop's wash over the rudder), to its turn_radius_m at speed.
+// In this page's frame (x and z flipped, its front -Z).
+export function boatSpec(v, ph, mv) {
+  const b = v.boat, mass = ph.mass_kg || 2000, size = ph.size_m || [2.5, 1.5, 8], [w, , l] = size;
+  const draft = Math.max(0.1, +b.draft_m || 0.5), disp = Math.max(0.05, +b.displacement_m3 || mass / RHO);
+  const pts = (Array.isArray(b.buoyancy_points) && b.buoyancy_points.length >= 3 ? b.buoyancy_points : [[-w / 3, 0, l / 3], [w / 3, 0, l / 3], [-w / 3, 0, -l / 3], [w / 3, 0, -l / 3]]);
+  // Each takes an even share, centred on the waterline, twice the draft tall: at rest half in (its mass held up).
+  const vol = (2 * disp) / pts.length;
+  const [cx, cy, cz] = ph.center_of_mass || [0, -draft * 0.3, 0];
+  const cd = +b.hull_drag_cd || 0.4, wet = w * draft;
+  return {
+    title: v.title, mass_kg: mass, size_m: size, forward: -1, origin_above_ground_m: 0,
+    center_of_mass: [-cx, cy, -cz], drag_cd: ph.drag_cd ?? 0.6, frontal_area_m2: ph.frontal_area_m2,
+    inertia_kgm2: ph.inertia_kgm2,
+    // Its hull meets a shore or a bank by its box from the keel up.
+    hull_points: hullBox(w, size[1], l, draft),
+    wheels: [],
+    water: {
+      boat: true, thrust_n: +b.prop_thrust_n || mass * 3, points: pts.map(([x, , z]) => ({ at: [-x, 0, -z], vol, h: 2 * draft })),
+      // Along it: half rho Cd A, A its wetted cross-section; across it a keel's (12 times); up and down its flat bottom's.
+      drag_long: 0.5 * RHO * cd * wet, drag_side: 0.5 * RHO * 1.2 * l * draft, drag_up: 0.5 * RHO * 1.1 * w * l * 0.6,
+      plane_mps: +b.planing_speed_mps || null,
+      rudder: { max_deg: +b.rudder_max_deg || 35, radius_m: +mv.turn_radius_m || l * 3 },
+      heave_damp: 900, turn_damp: mass * 1.2,
+    },
+    max_speed_mps: mv.max_speed_mps || null,
+    modes: ['water'], boat: true,
+  };
+}
+const RHO = 1000;
+// A box's bottom edge at the keel and its sides up to the gunwale: what meets a shore.
+function hullBox(w, h, l, draft) {
+  const out = [], y0 = -draft, y1 = h - draft;
+  for (const y of [y0, (y0 + y1) / 2]) for (const x of [-w / 2, 0, w / 2]) for (const z of [-l / 2, -l / 4, 0, l / 4, l / 2]) if (Math.abs(x) > 0 || Math.abs(z) === l / 2) out.push([x, y, z]);
+  out.push([0, y0, 0]);
+  return out;
 }
