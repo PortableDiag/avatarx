@@ -126,10 +126,10 @@ export function buildStore(item, model, label) {
     }
     return { arm, baseQ: arm.quaternion.clone(), pivot, r0: pa.worldToLocal(wo.getWorldPosition(new V3())).sub(pivot), ax, up: upIn(arm), runs, shock, ang: 0 };
   });
-  // Its side stand (two_wheel.stand_node about stand_axis): down parked, stand_deg turned up when ridden (stand_rest
-  // "up": the model has it up, and stand_deg puts it down).
-  const tw = v.two_wheel || {}, stO = node(tw.stand_node);
-  const stand = stO ? { o: stO, baseQ: stO.quaternion.clone(), ax: new V3(...axis(tw.stand_axis)), deg: Number(tw.stand_deg) || 0, restUp: tw.stand_rest === 'up', k: tw.stand_rest === 'up' ? 1 : 0 } : null;
+  // Its side stand (two_wheel.stand_node about stand_axis): the store models it up, folded for riding, and stand_deg
+  // turns it down to the ground parked (#3910 10279, every two_wheel they ship). stand_rest "down": the other way.
+  const tw = v.two_wheel || {}, stO = node(tw.stand_node), restUp = tw.stand_rest !== 'down';
+  const stand = stO ? { o: stO, baseQ: stO.quaternion.clone(), ax: new V3(...axis(tw.stand_axis)), deg: Number(tw.stand_deg) || 0, restUp, k: 0 } : null;
   const parts = { g, wheels, grips, hatches, implements: implementsL, links, stand, rudder, helm, dry, rim: sw ? { o: sw, baseQ: sw.quaternion.clone(), axis: new THREE.Vector3(...axis(v.steering?.wheel_axis || '+Y')), ratio: v.steering?.ratio || 15 } : null, rest: phys.rest_m };
   return { c, parts, g };
 }
