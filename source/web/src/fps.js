@@ -476,7 +476,7 @@ wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('ke
 
   // How a vehicle is driven, by his keys.
   // Driving a saucer flying or under water: Space and Control take it up and down.
-  rideUpDown() { const m = this.h.ride?.state?.()?.in && this.h.ride.mode?.(); return m === 'fly' || m === 'water' || (!!m && (!!this.h.ride.rider?.() || !!this.h.ride.implement?.())); }
+  rideUpDown() { const m = this.h.ride?.state?.()?.in && this.h.ride.mode?.(); return m === 'fly' || m === 'water' || m === 'heli' || (!!m && (!!this.h.ride.rider?.() || !!this.h.ride.implement?.())); }
   driveHelp() {
     const k = (id) => keyName(this.map[id]), gun = this.h.ride?.gun?.();
     if (this.h.ride?.parked?.()) return `parked, hands free: click fires your own weapon · ${k('park')} drive again · ${k('use')} gets out`;
@@ -487,6 +487,8 @@ wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('ke
     }
     // A motorcycle or a quad: gas, brakes, lean into the turns, his weight on Space (back) and Control (forward).
     // A dozer (an implement): Space raises its blade, Control lowers it, held; let go it stays.
+    // A helicopter: the stick tips it to go, the pedals turn it (at speed it banks into the turn), the collective climbs.
+    if (this.h.ride?.mode?.() === 'heli') return `${gun ? `click fires its ${gun.name} · ` : ''}${k('forward')} nose down, go · ${k('back')} nose up, slow · ${k('left')} ${k('right')} turn (bank at speed) · ${k('jump')} climb · ${k('crouch')} descend (let go: it holds its height; the rotor winds up first) · ${k('use')} gets out`;
     const imp = this.h.ride?.implement?.();
     if (imp) return `${k('forward')} go · ${k('back')} brake, then reverse · ${k('left')} ${k('right')} steer · ${k('jump')} ${imp.kind} up · ${k('crouch')} ${imp.kind} down (held) · ${k('park')} park · ${k('use')} gets out`;
     if (this.h.ride?.rider?.()) return `${k('forward')} gas · ${k('back')} brakes · ${k('left')} ${k('right')} lean and turn · ${k('sprint')} rear brake (slide) · ${k('jump')} weight back (wheelie; in the air, nose up) · ${k('crouch')} weight forward (in the air, nose down) · ${k('recover')} pick it up · ${k('use')} gets off`;

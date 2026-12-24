@@ -28,6 +28,7 @@ const YAW_TO_SIDE = -1, STEER_TO_SIDE = 1;
 const MAX_STEPS = 12;    // 0.1 s of motion a frame at most: past that a hitch is slow motion
 const V = () => new THREE.Vector3();
 const clamp = THREE.MathUtils.clamp;
+const smooth = (t) => t * t * (3 - 2 * t);
 const lerp = THREE.MathUtils.lerp;
 
 // The magic formula (Pacejka): the share of the tyre's grip it gives at a slip angle (rad).
@@ -96,7 +97,7 @@ export function normalize(s) {
     // car on a dry road; the store's jeep, 600 Nm, gave half a g and could not stop rolling back down a steep hill).
     brakes: { torque: Math.max(s.brakes?.torque_nm ?? 0, (mass * G * (s.tyres?.mu ?? 1.0) * 1.15 * (wheels[0]?.r || 0.3)) / Math.max(1, wheels.length)), bias: s.brakes?.front_bias ?? 0.6 },
     limit: s.max_speed_mps ?? null,
-    fly: s.fly || null, water: s.water || null,
+    fly: s.fly || null, water: s.water || null, heli: s.heli || null,
     modes: s.modes || ['drive'], lift: s.origin_above_ground_m ?? 0.02,
     ride, rider: ride ? { kg: riderKg, shift: s.rider_shift_m ?? 0.28 } : null,
     // A motorcycle (the store's two_wheel): how far it leans and how fast, its countersteer, the speed under which it
@@ -250,12 +251,15 @@ export class VehSim {
     const s = this.s;
     this.time += H; this.steps++;
     const anyIn = Math.abs(this.in.go) > 0.02 || Math.abs(this.in.steer) > 0.02 || Math.abs(this.in.rise) > 0.02 || (!!s.bike && Math.abs(this.leanCmd - this.frame().lean) > 0.02) || (!!s.ride && this.in.rider === false && !this.parkedOnce);
-    if (anyIn) this.wake();
+    // (A helicopter's rotor winding up or down keeps it awake.)
+    const spinning = !!s.heli && (this.in.pilot !== false ? (this.rotor ?? 0) < 1 : (this.rotor ?? 0) > 0);
+    if (anyIn || spinning) this.wake();
     if (this.sleeping) return;
     const F = new THREE.Vector3(0, -s.mass * G, 0), T = V();
     const add = (f, at) => { F.add(f); T.add(at.clone().sub(this.p).cross(f)); };
     this.contacts = 0;
     if (this.mode === 'drive' || this.landing) this.wheelForces(add);
+    if (this.mode === 'heli') this.heliForces(add, T);
     if (this.mode === 'fly' || this.landing) this.flyForces(add, T);
     if (this.mode === 'water') this.waterForces(add, T);
     if (s.ride && this.mode === 'drive') this.riderForces(T);
@@ -271,7 +275,7 @@ export class VehSim {
     const w = this.av, dq = new THREE.Quaternion(w.x * H * 0.5, w.y * H * 0.5, w.z * H * 0.5, 0).multiply(this.q);
     this.q.set(this.q.x + dq.x, this.q.y + dq.y, this.q.z + dq.z, this.q.w + dq.w).normalize();
     // At rest with no one at the controls for a second: asleep, exactly still, till something changes.
-    const still = this.v.lengthSq() < 0.0025 && this.av.lengthSq() < 0.0025 && !anyIn && (this.mode !== 'fly') && this.contacts >= (s.bike ? 2 : 3);
+    const still = this.v.lengthSq() < 0.0025 && this.av.lengthSq() < 0.0025 && !anyIn && (this.mode !== 'fly') && (this.mode !== 'heli' || this.rotor < 0.02) && this.contacts >= (s.bike ? 2 : 3);
     this.asleep = still ? this.asleep + H : 0;
     if (this.asleep > 1) { this.sleeping = true; this.v.set(0, 0, 0); this.av.set(0, 0, 0); }
   }
@@ -722,6 +726,88 @@ export class VehSim {
     this.feather = 1; this.easeBrake = 1;
   }
 
+  // --- a helicopter: its main rotor's thrust along its up, the stick tilting it (and the thrust with it) to go, the
+  // pedals its tail rotor's yaw, the collective its climb; the pilot's hands are helped as a modern stability system
+  // does (let go, it holds its height and comes level), but what it can do is the rotor's: its thrust by rpm, the air's
+  // density, ground effect and translational lift, so a heavy one at height or a slow one out of ground effect has
+  // little to spare. On the ground it sits on its gear (its wheels) at flat pitch until he lifts.
+  heliForces(add, T) {
+    const s = this.s, Hh = s.heli, up = this.up, m = s.mass, I = s.inertia, W = m * G;
+    // Its gear on the ground first (the wheels: brakes held, the nose wheel by the pedals), the stick kept off them.
+    const keep = this.in; this.in = { ...keep, go: 0, steer: keep.steer || 0, rise: 0 };
+    this.wheelForces(add); this.in = keep;
+    const onGround = this.contacts >= 2;
+    // The rotor: wound up while someone flies it, wound down (or kept turning by the air up through it) without.
+    const engine = this.in.pilot !== false && !this.engineDead;
+    this.rotor ??= 0;
+    if (engine) this.rotor = Math.min(1, this.rotor + H / Hh.spin_up_s);
+    else {
+      const wind = Hh.autorotation ? clamp((-this.v.y - 4) / 10, 0, 0.95) : 0;
+      this.rotor += wind > this.rotor ? (wind - this.rotor) * H / 2 : -H / 25;
+      this.rotor = Math.max(0, this.rotor);
+    }
+    const fwd = this.forward.clone().setY(0); if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, -1); fwd.normalize();
+    const right = fwd.clone().cross(new THREE.Vector3(0, 1, 0));
+    const vh = Math.hypot(this.v.x, this.v.z);
+    // Height: of its wheels over the ground (or water), and of its hub, for ground effect.
+    const floor = this.waterTop != null ? Math.max(this.groundY ?? -1e9, this.waterTop) : this.groundY;
+    const h = floor != null ? this.p.y - s.com.y - floor : 999;
+    const z = Math.max(h + Hh.hub_m, Hh.radius_m * 0.3);
+    const ige = z < Hh.ground_effect_m ? Math.min(1.25, 1 / Math.max(0.5, 1 - (Hh.radius_m / (4 * z)) ** 2)) : 1;
+    const etl = 1 + 0.12 * smooth(clamp((vh - 4) / 10, 0, 1));
+    const sigma = Math.exp(-Math.max(0, this.p.y) / 8500);
+    const avail = Hh.thrust_n * this.rotor * this.rotor * sigma * ige * etl;
+    // The collective: his up/down is the climb he asks for (let go: hold this height); near the ground a descent eases
+    // off in time to touch at under a metre a second.
+    const rise = this.in.rise || 0;
+    let vy = rise > 0 ? rise * Hh.climb_mps : rise * 8;
+    if (vy < 0) vy = Math.max(vy, -Math.sqrt(2 * 1.2 * Math.max(0, h - 0.3)) - 0.5);
+    if (this.p.y > Hh.ceiling_m) vy = Math.min(vy, 0);
+    let thrust;
+    const lifting = this.rotor > 0.9 && engine && (!onGround || rise > 0.05);
+    if (!lifting && engine) thrust = Math.min(avail, W * 0.2 * this.rotor * this.rotor);   // flat pitch: it sits
+    else if (!lifting) thrust = Math.min(avail, onGround ? 0 : W * this.rotor * this.rotor);   // no engine: what the rotor's spin still gives
+    else {
+      // (Down to a fifth of its weight in thrust to stop a climb: a pilot drops the collective, it stops in about 2 s.)
+      const aY = clamp(4 * (vy - this.v.y), -0.8 * G, 0.7 * G);
+      thrust = clamp((m * (G + aY)) / Math.max(0.35, up.y), 0, avail);
+    }
+    add(up.clone().multiplyScalar(thrust), this.p);
+    this.thrust = thrust; this.thrustAvail = avail;
+    // The stick: forward tips its nose down (up to 22 deg), back raises it (a stop, then a slow back-up); the pedals
+    // turn it, and at speed it banks into the turn as it must to come round (the bank its turn needs, up to 35 deg).
+    const go = this.in.go || 0;
+    const pitch = go >= 0 ? go * THREE.MathUtils.degToRad(22) : go * THREE.MathUtils.degToRad(16);
+    // In the hover the pedals turn it on the spot; at speed the same stick banks it (up to 45 deg) and its nose comes
+    // round with its flight as an aircraft's does (the bank's own turn rate, g tan(bank) / v), its slip weathervaned out.
+    const steer = this.in.steer || 0, fast = smooth(clamp((vh - 12) / 15, 0, 1));
+    // (Never past the bank its spare thrust holds level, as a pilot flies it: a heavy one high up banks less.)
+    const bankMax = Math.min(0.785, Math.acos(clamp(W / Math.max(1, avail * 0.97), 0, 1)));
+    const roll = steer * bankMax * fast, bankNow = Math.asin(clamp(up.dot(right), -1, 1));
+    const slip = Math.atan2(this.v.dot(right), Math.max(1, this.v.dot(fwd)));
+    const rate = -steer * 0.9 * (1 - fast) + fast * (-(G * Math.tan(bankNow)) / Math.max(vh, 5) - slip * 1.5);
+    const upDes = new THREE.Vector3(0, 1, 0).multiplyScalar(Math.cos(pitch)).addScaledVector(fwd, Math.sin(pitch));
+    upDes.multiplyScalar(Math.cos(roll)).addScaledVector(right, Math.sin(roll)).normalize();
+    // Its attitude toward that (a damped spring, about a second), as strong as its rotor turns (none on the ground at
+    // flat pitch: its gear holds it).
+    const auth = onGround && !lifting ? 0 : clamp(this.rotor * this.rotor, 0, 1);
+    const axis = up.clone().cross(upDes), ang = Math.asin(clamp(axis.length(), -1, 1));
+    const wLevel = this.av.clone().sub(up.clone().multiplyScalar(this.av.dot(up)));
+    if (axis.lengthSq() > 1e-12) axis.normalize().multiplyScalar(ang * 14);
+    T.add(axis.sub(wLevel.multiplyScalar(6)).multiplyScalar(((I.x + I.z) / 2) * auth));
+    // Its tail rotor: the yaw rate asked for (as much as it turns: its rpm).
+    T.addScaledVector(up, (rate - this.av.dot(up)) * 3 * I.y * clamp(this.rotor * this.rotor, 0, 1));
+    // The air: its fuselage broadside (four times its front) and, past its top speed, a wall (it does not go faster).
+    const vs = this.v.dot(right);
+    add(right.clone().multiplyScalar(-0.5 * RHO_AIR * s.cdA * 4 * vs * Math.abs(vs)), this.p);
+    if (vh > Hh.max_mps * 0.9) add(new THREE.Vector3(this.v.x, 0, this.v.z).normalize().multiplyScalar(-W * 0.6 * ((vh / Hh.max_mps - 0.9) * 10) ** 2), this.p);
+    // Its gear: up past 15 m and 15 m/s, down under 12 m or 10 m/s.
+    this.gearUp ??= false;
+    if (!this.gearUp && h > 15 && vh > 15) this.gearUp = true;
+    else if (this.gearUp && (h < 12 || vh < 10)) this.gearUp = false;
+    this.heliH = h;
+  }
+
   // --- flying: thrusters along its up; it tilts to where it needs to go.
   flyForces(add, T) {
     const s = this.s, F = s.fly, up = this.up, m = s.mass;
@@ -892,6 +978,7 @@ export class VehSim {
     return {
       at: this.p.toArray().map((x) => +x.toFixed(3)), v: +this.v.length().toFixed(3), speed: +this.speed.toFixed(3), yaw: +this.yaw.toFixed(4),
       pitch: +(THREE.MathUtils.radToDeg(e.x) * -this.s.fwd).toFixed(2), roll: +(THREE.MathUtils.radToDeg(e.z) * -this.s.fwd).toFixed(2), mode: this.mode, gear: this.gear, low: !!this.low, rpm: Math.round(this.rpm),
+      ...(this.s.heli ? { rotor: +(this.rotor || 0).toFixed(2), height_m: +(this.heliH ?? 0).toFixed(1), gear_up: !!this.gearUp, thrust_share: +((this.thrust || 0) / (this.s.mass * G)).toFixed(2), spare_thrust: +((this.thrustAvail || 0) / (this.s.mass * G)).toFixed(2) } : {}),
       ...(this.s.ride ? { lean: +THREE.MathUtils.radToDeg(this.frame().lean).toFixed(1), leanCmd: +THREE.MathUtils.radToDeg(this.leanCmd).toFixed(1), air: +this.air.toFixed(2), crashed: this.crashed?.why || null, landing: this.lastLanding || null } : {}),
       throttle: +this.throttle.toFixed(2), brake: +this.brake.toFixed(2), steer: +THREE.MathUtils.radToDeg(this.steer).toFixed(1), contacts: this.contacts, sleeping: this.sleeping,
       wheels: this.wheels.map((w) => ({ c: +w.c.toFixed(3), load: Math.round(w.load), skid: +w.skid.toFixed(2), slide: w.locked ? 'locked' : w.spinning ? 'spin' : w.slide ? 'slide' : null, contact: w.contact })), landing: this.landing,

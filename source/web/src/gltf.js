@@ -87,11 +87,15 @@ export async function prepRoom(gltf) {
     did.lods += makeLod(ls[0], ls, ls[0].userData?.lod_m || LOD_M);
   }
   // Colliders: never drawn (not visible), still met by rays: set.js and the ground check take them by their flag.
+  // (One double-sided copy of each material the colliders share, not one per mesh: the Proving Ground's 4000 collider
+  // meshes made 4000 copies of a few materials, and with its destructibles its page ran out of memory loading on his
+  // VR PC, 2026-12-23.)
+  const twoSided = new Map(), both = (m) => { let c = twoSided.get(m); if (!c) { c = m.clone(); c.side = THREE.DoubleSide; twoSided.set(m, c); } return c; };
   room.traverse((o) => {
     for (let q = o; q; q = q.parent) if (COLLIDER.test(nameOf(q))) {
       // Met from either side: a collider is never drawn, and the Proving Ground's terrain faces down (a ray from above
       // went through it: no ground, vehicles fell through, the owner 2026-12-21).
-      if (o.isMesh) { o.userData.collider = true; did.colliders++; o.material = [].concat(o.material).map((m) => { const c = m.clone(); c.side = THREE.DoubleSide; return c; }); if (o.material.length === 1) o.material = o.material[0]; }
+      if (o.isMesh) { o.userData.collider = true; did.colliders++; o.material = [].concat(o.material).map(both); if (o.material.length === 1) o.material = o.material[0]; }
       o.visible = false;
       break;
     }

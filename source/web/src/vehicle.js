@@ -110,27 +110,47 @@ export function buildStore(item, model, label) {
   // angle; the shock's spring aims its +Y at its mount and stretches along it by its length now over its rest length.
   // A wheel under its arm is carried by it, not moved itself.
   const V3 = THREE.Vector3;
-  const links = phys.wheels.map((w, i) => {
+  // (Store 0.130.6, #3910 10291: one left and one right unsteered wheel may share an arm, a beam axle, which follows
+  // their mean travel; arm_axis "+Z" is a side wheel's wishbone, hinged about its own +Z, the wheel's upright (its
+  // steer node, else the wheel) turned back by the arm's angle to stay parallel; arm_links, the upper wishbone, turn
+  // about their own origins by the same angle.)
+  const armOf = new Map();
+  phys.wheels.forEach((w, i) => {
     const def = (v.wheels || []).find((x) => x.node === w.node) || {}, arm = node(def.arm_node), wo = wheels[i]?.o;
-    if (!arm || !wo) return null;
+    if (!arm || !wo) return;
+    let L = armOf.get(arm);
+    if (!L) {
+      const pa = arm.parent, axL = new V3(...axis(def.arm_axis || '+X'));
+      const ax = axL.clone().applyQuaternion(arm.quaternion).normalize();
+      const localAx = (o) => axL.clone().transformDirection(arm.matrixWorld).applyQuaternion(o.getWorldQuaternion(new THREE.Quaternion()).invert()).normalize();
+      const runs = [...(def.chain_runs || []), ...(def.arm_links || []).slice(0, 2)].map(node).filter(Boolean).map((o) => ({ o, baseQ: o.quaternion.clone(), ax: localAx(o) }));
+      const sp = node(def.shock_node), mt = node(def.shock_mount);
+      let shock = null;
+      if (sp && mt) {
+        const d0 = sp.parent.worldToLocal(mt.getWorldPosition(new V3())).sub(sp.position);
+        if (d0.length() > 1e-4) shock = { o: sp, mt, baseQ: sp.quaternion.clone(), baseS: sp.scale.clone(), d0: d0.clone().normalize(), L0: d0.length() };
+      }
+      L = { arm, baseQ: arm.quaternion.clone(), axL, ax, up: upIn(arm), wheels: [], centres: [], runs, shock, ang: 0, wishbone: String(def.arm_axis || '').toUpperCase().endsWith('Z'), localAx };
+      armOf.set(arm, L);
+    }
     let under = false; for (let x = wo.parent; x; x = x.parent) if (x === arm) under = true;
     wheels[i].carried = under;
-    const pa = arm.parent, pivot = arm.position.clone(), ax = new V3(1, 0, 0).applyQuaternion(arm.quaternion).normalize();
-    const localAx = (o) => new V3(1, 0, 0).transformDirection(arm.matrixWorld).applyQuaternion(o.getWorldQuaternion(new THREE.Quaternion()).invert()).normalize();
-    const runs = (def.chain_runs || []).map(node).filter(Boolean).map((o) => ({ o, baseQ: o.quaternion.clone(), ax: localAx(o) }));
-    const sp = node(def.shock_node), mt = node(def.shock_mount);
-    let shock = null;
-    if (sp && mt) {
-      const d0 = sp.parent.worldToLocal(mt.getWorldPosition(new V3())).sub(sp.position);
-      if (d0.length() > 1e-4) shock = { o: sp, mt, baseQ: sp.quaternion.clone(), baseS: sp.scale.clone(), d0: d0.clone().normalize(), L0: d0.length() };
-    }
-    return { arm, baseQ: arm.quaternion.clone(), pivot, r0: pa.worldToLocal(wo.getWorldPosition(new V3())).sub(pivot), ax, up: upIn(arm), runs, shock, ang: 0 };
+    L.wheels.push(i); L.centres.push(arm.parent.worldToLocal(wo.getWorldPosition(new V3())).sub(arm.position));
+    // A wishbone's upright: turned back by the arm's angle about the same axis (in the upright's own frame).
+    if (L.wishbone) { const up = wheels[i].s || wo; wheels[i].upright = { o: up, ax: L.localAx(up) }; }
   });
+  const links = [...armOf.values()].map((L) => ({ ...L, r0: L.centres.reduce((a, c) => a.add(c), new V3()).multiplyScalar(1 / L.centres.length) }));
   // Its side stand (two_wheel.stand_node about stand_axis): the store models it up, folded for riding, and stand_deg
   // turns it down to the ground parked (#3910 10279, every two_wheel they ship). stand_rest "down": the other way.
   const tw = v.two_wheel || {}, stO = node(tw.stand_node), restUp = tw.stand_rest !== 'down';
   const stand = stO ? { o: stO, baseQ: stO.quaternion.clone(), ax: new V3(...axis(tw.stand_axis)), deg: Number(tw.stand_deg) || 0, restUp, k: 0 } : null;
-  const parts = { g, wheels, grips, hatches, implements: implementsL, links, stand, rudder, helm, dry, rim: sw ? { o: sw, baseQ: sw.quaternion.clone(), axis: new THREE.Vector3(...axis(v.steering?.wheel_axis || '+Y')), ratio: v.steering?.ratio || 15 } : null, rest: phys.rest_m };
+  // Its moving parts by the store's animated block (#3910 10281, the Mi-24): rotors spun by the rotor's rpm, its gear
+  // turned up about its axis as it retracts, its control surfaces by the stick (input pitch: forward and back).
+  const An = v.animated || {};
+  const rotors = (An.rotors || []).map((x) => { const o = node(x.node); return o && { o, baseQ: o.quaternion.clone(), ax: new V3(...axis(x.axis || '+Y')), idle: +x.rpm_idle || 0, max: +x.rpm_max || 300, ang: 0 }; }).filter(Boolean);
+  const gearL = (An.landing_gear || []).map((x) => { const o = node(x.node); return o && { o, baseQ: o.quaternion.clone(), ax: new V3(...axis(x.axis || '+X')), deg: +x.retract_deg || 80, s: Math.max(0.5, +x.retract_s || 4), k: 0 }; }).filter(Boolean);
+  const surfaces = (An.control_surfaces || []).map((x) => { const o = node(x.node); const lim = x.limit_deg || [-15, 15]; return o && { o, baseQ: o.quaternion.clone(), ax: new V3(...axis(x.axis || '+X')), input: x.input || 'pitch', lo: +lim[0], hi: +lim[1], k: 0 }; }).filter(Boolean);
+  const parts = { g, wheels, grips, hatches, implements: implementsL, links, stand, rotors, gear: gearL, surfaces, rudder, helm, dry, rim: sw ? { o: sw, baseQ: sw.quaternion.clone(), axis: new THREE.Vector3(...axis(v.steering?.wheel_axis || '+Y')), ratio: v.steering?.ratio || 15 } : null, rest: phys.rest_m };
   return { c, parts, g };
 }
 
@@ -395,7 +415,8 @@ export class Vehicle {
     const to = sp.worldToLocal(at.clone().add(look)), p = sp.worldToLocal(at.clone());
     const yaw = Math.atan2(-(to.x - p.x), -(to.z - p.z));   // its -Z along his look
     sp.add(this.g);
-    this.mode = 'drive'; this.t = { wheels: 1, pods: 0 };
+    // (A helicopter flies from its gear: its one mode.)
+    this.mode = this.c.phys?.modes?.[0] === 'heli' ? 'heli' : 'drive'; this.t = { wheels: 1, pods: 0 };
     this.sim = new VehSim(this.c.phys, this.world());
     this.sim.place(p, yaw);
     this.hpReset();
@@ -639,6 +660,8 @@ export class Vehicle {
     // A motorcycle or a quad: the up/down of the right stick (Space and Ctrl on the keys) is his weight, forward and
     // back; someone on it rides it (balance, weight), no one on it, it rests on its stand or falls over.
     if (this.sim.s.ride) { input.lean = input.rise || 0; input.rise = 0; input.rider = !!(this.driving || auto); }
+    // A helicopter: someone at its controls keeps its engine running (no one: its rotor winds down).
+    if (this.sim.s.heli) input.pilot = !!(this.driving || auto);
     // Head steering, when he has turned it on: his look off its front turns it, his look up or down climbs or dives.
     if (his && this.headSteer && cam) {
       const e = cam.matrixWorld.elements, look = new THREE.Vector3(-e[8], -e[9], -e[10]), f = this.seatAt(0).fwd;
@@ -780,27 +803,56 @@ export class Vehicle {
       if (!w || !x.o) return;
       const lift = THREE.MathUtils.clamp((w.c ?? P.rest) - P.rest, -sim.s.susp.travel, sim.s.susp.travel);
       x.o.position.copy(x.base); if (!x.carried) x.o.position.addScaledVector(x.up, lift);
-      const L = P.links?.[i];
-      if (L) {
-        // The arm's angle: from where the wheel's middle sits at rest to where the travel puts it, about the arm's +X.
-        const r1 = L.r0.clone().addScaledVector(L.up, lift), cr = new THREE.Vector3().crossVectors(L.r0, r1);
-        L.ang = Math.atan2(cr.dot(L.ax), L.r0.dot(r1));
-        L.arm.quaternion.copy(L.baseQ).multiply(Q.setFromAxisAngle(new THREE.Vector3(1, 0, 0), L.ang));
-        for (const r of L.runs) r.o.quaternion.copy(r.baseQ).multiply(Q.setFromAxisAngle(r.ax, L.ang));
-        const k = L.shock;
-        if (k) {
-          k.mt.updateWorldMatrix(true, false);
-          const d = k.o.parent.worldToLocal(k.mt.getWorldPosition(new THREE.Vector3())).sub(k.o.position), len = d.length();
-          if (len > 1e-4) {
-            k.o.quaternion.copy(Q.setFromUnitVectors(k.d0, d.divideScalar(len))).multiply(k.baseQ);
-            k.o.scale.copy(k.baseS); k.o.scale.y *= len / k.L0;
-          }
+      x.lift = lift;
+    });
+    // Each arm (a swingarm, a beam axle on two wheels, a wishbone): its angle from where its wheels' middle sits at
+    // rest to where their (mean) travel puts it, about its hinge axis.
+    for (const L of P.links || []) {
+      const lift = L.wheels.reduce((a, i) => a + (P.wheels[i].lift || 0), 0) / L.wheels.length;
+      const r1 = L.r0.clone().addScaledVector(L.up, lift), cr = new THREE.Vector3().crossVectors(L.r0, r1);
+      L.ang = Math.atan2(cr.dot(L.ax), L.r0.dot(r1));
+      L.arm.quaternion.copy(L.baseQ).multiply(Q.setFromAxisAngle(L.axL, L.ang));
+      for (const r of L.runs) r.o.quaternion.copy(r.baseQ).multiply(Q.setFromAxisAngle(r.ax, L.ang));
+      const k = L.shock;
+      if (k) {
+        k.mt.updateWorldMatrix(true, false);
+        const d = k.o.parent.worldToLocal(k.mt.getWorldPosition(new THREE.Vector3())).sub(k.o.position), len = d.length();
+        if (len > 1e-4) {
+          k.o.quaternion.copy(Q.setFromUnitVectors(k.d0, d.divideScalar(len))).multiply(k.baseQ);
+          k.o.scale.copy(k.baseS); k.o.scale.y *= len / k.L0;
         }
       }
+      for (const i of L.wheels) if (P.wheels[i].upright) P.wheels[i].upright.ang = -L.ang;
+    }
+    P.wheels.forEach((x, i) => {
+      const w = sim.wheels[i];
+      if (!w || !x.o) return;
+      const back = x.upright && x.upright.o === x.s ? Q.clone().setFromAxisAngle(x.upright.ax, x.upright.ang || 0) : null;
       x.ang += (w.spin || 0) * dt;
-      x.o.quaternion.copy(x.baseQ).multiply(Q.setFromAxisAngle(x.axis, x.ang));
-      if (x.s) x.s.quaternion.copy(x.sBaseQ).multiply(Q.setFromAxisAngle(x.sUp || Y, w.angle || 0));
+      x.o.quaternion.copy(x.baseQ);
+      if (x.upright && x.upright.o === x.o) x.o.quaternion.multiply(Q.setFromAxisAngle(x.upright.ax, x.upright.ang || 0));
+      x.o.quaternion.multiply(Q.setFromAxisAngle(x.axis, x.ang));
+      if (x.s) { x.s.quaternion.copy(x.sBaseQ); if (back) x.s.quaternion.multiply(back); x.s.quaternion.multiply(Q.setFromAxisAngle(x.sUp || Y, w.angle || 0)); }
     });
+    // A helicopter's rotors (their rpm: the sim's rotor share of full, an idle turn below it), gear and surfaces.
+    if (P.rotors?.length) {
+      const f = sim.rotor || 0;
+      for (const r of P.rotors) {
+        r.ang = (r.ang + (r.max * f / 60) * Math.PI * 2 * dt) % (Math.PI * 2);
+        r.o.quaternion.copy(r.baseQ).multiply(Q.setFromAxisAngle(r.ax, r.ang));
+      }
+    }
+    for (const x of P.gear || []) {
+      const want = sim.gearUp ? 1 : 0;
+      if (x.k === want) continue;
+      x.k = want > x.k ? Math.min(1, x.k + dt / x.s) : Math.max(0, x.k - dt / x.s);
+      x.o.quaternion.copy(x.baseQ).multiply(Q.setFromAxisAngle(x.ax, THREE.MathUtils.degToRad(x.deg * x.k)));
+    }
+    for (const x of P.surfaces || []) {
+      const u = x.input === 'roll' || x.input === 'yaw' ? sim.in.steer || 0 : sim.in.go || 0, want = u >= 0 ? u * x.hi : -u * x.lo;
+      x.k += (want - x.k) * Math.min(1, dt * 4);
+      x.o.quaternion.copy(x.baseQ).multiply(Q.setFromAxisAngle(x.ax, THREE.MathUtils.degToRad(x.k)));
+    }
     if (P.stand) {
       // Down when parked (no rider, near still), up when ridden: a quarter second either way.
       const st = P.stand, still = sim.v.length() < 0.6, up = !(still && !this.driving);

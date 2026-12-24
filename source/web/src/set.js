@@ -777,7 +777,11 @@ export class StageSet {
     // 2026-12-21: "this map is too laggy to use right now").
     if (this.solid.length && this.solid.some((o) => o.userData.collider)) {
       const todo = [], g = this.group;
-      g.traverse((o) => { if (o.isMesh && !o.isSkinnedMesh && !o.userData.collider && o.geometry?.attributes?.position && !o.geometry.boundsTree) todo.push(o); });
+      // (Only what is shown: a destructible's wreck and its stages stay hidden until it breaks, and their trees, built
+      // at load for all 1143 of the Proving Ground's shapes, were memory its page did not have, 2026-12-23. Cast at
+      // before then, one is walked over plainly.)
+      const shown = (o) => { for (let x = o; x && x !== g; x = x.parent) if (!x.visible) return false; return true; };
+      g.traverse((o) => { if (o.isMesh && !o.isSkinnedMesh && !o.userData.collider && o.geometry?.attributes?.position && !o.geometry.boundsTree && shown(o)) todo.push(o); });
       const seen = new Set(), step = () => {
         if (this.group !== g) return;
         const t0 = performance.now();
