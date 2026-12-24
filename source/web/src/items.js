@@ -108,9 +108,11 @@ export class ItemSounds {
     const db = /^(fire|shot|shoot)/.test(action) ? this.suppressDb(gun, gunProp) : 0;
     // A flamethrower's roar at under half (the owner, 2026-12-12: "its audio is too loud").
     const roar = item.weapon?.projectile?.kind === 'flame_stream' && /^(fire|ignite|flame)/.test(action) ? 0.4 : 1;
+    // (Its own suppressed take is already that: only the open one is muffled here.)
+    const muffle = db < 0 && !/suppress|silenc/i.test(action);
     const gain = roar * (take.gain ?? 1) * 10 ** (Math.max(-60, Math.min(30, db)) / 20) * (opts.gain ?? 1);
     // A video records every sound at its frame and mixes them into its soundtrack (the render page is muted).
-    this.onPlay?.({ prop, action, ogg: take.ogg, gain, delay });
+    this.onPlay?.({ prop, action, ogg: take.ogg, gain, delay, muffle });
     if (!this.sound.start()) return true;
     const ctx = this.sound.ctx;
     this.buffer(prop, take.ogg).then((buf) => {
@@ -118,8 +120,19 @@ export class ItemSounds {
       src.buffer = buf;
       const g = ctx.createGain();
       g.gain.value = gain;
-      src.connect(g).connect(opts.out || this.sound.sfx());
-      src.start(ctx.currentTime + delay);
+      const at = ctx.currentTime + delay;
+      // A suppressed shot with no take of its own (the open one, quieter) sounded the same as the open gun, only softer
+      // (the owner, 2026-12-24: "make sure guns with suppressors sound right, not identical to the unsuppressed
+      // version"): its crack taken off (under 1.5 kHz), its boom's tail cut short, a touch quicker: the thump.
+      if (muffle) {
+        src.playbackRate.value = 1.06;
+        const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 1500; lp.Q.value = 0.6;
+        const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 90;
+        g.gain.setValueAtTime(gain, at); g.gain.setValueAtTime(gain, at + 0.09); g.gain.exponentialRampToValueAtTime(Math.max(1e-4, gain * 0.02), at + 0.38);
+        src.connect(hp).connect(lp).connect(g);
+      } else src.connect(g);
+      g.connect(opts.out || this.sound.sfx());
+      src.start(at);
       // Kept while it sounds, so putting things away can stop it (#4784 672).
       (this.live ||= new Set()).add(src); src.onended = () => this.live.delete(src);
     }).catch((e) => this.report('item_sound', `${prop} ${action}: ${e.message}`));
@@ -154,8 +167,13 @@ export class ItemSounds {
     this.buffer(prop, take.ogg).then((buf) => {
       if (h.stopped) return;
       const src = ctx.createBufferSource(); src.buffer = buf; src.loop = true;
-      const g = ctx.createGain(); g.gain.value = (take.gain ?? 1) * (/^fire/.test(action) ? 10 ** (this.suppressDb(item, prop) / 20) : 1);   // a suppressed minigun's stream too
-      src.connect(g).connect(this.sound.sfx()); src.start();
+      const db = /^fire/.test(action) ? this.suppressDb(item, prop) : 0;
+      const g = ctx.createGain(); g.gain.value = (take.gain ?? 1) * 10 ** (db / 20);   // a suppressed minigun's stream too
+      if (db < 0 && !/suppress|silenc/i.test(action)) {   // muffled as a single shot is (play)
+        const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 1500; lp.Q.value = 0.6;
+        src.connect(lp).connect(g);
+      } else src.connect(g);
+      g.connect(this.sound.sfx()); src.start();
       h.src = src; (this.live ||= new Set()).add(src); src.onended = () => this.live.delete(src);
     }).catch((e) => this.report('item_sound', `${prop} ${action}: ${e.message}`));
     return h;

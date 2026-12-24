@@ -50,7 +50,7 @@ import { popSound } from './propphys.js';
 import { Destructibles } from './destruct.js';
 import { ChatPad } from './chatpad.js';
 import { stowed as stowedOf, HairGuard } from './backpack.js';
-import { loadModel, mountOn, partEffects, partSocket, Props, setFrameSpan, weaponTalk as propWeaponTalk } from './props.js';
+import { freeModel, loadModel, modelForPicture, mountOn, partEffects, partSocket, Props, setFrameSpan, weaponTalk as propWeaponTalk } from './props.js';
 import { setPicks, partsOf, switchable, partOn, partClip, showParts } from './parts.js';
 import { Shooter } from './capture.js';
 import { Watch } from './watch.js';
@@ -235,6 +235,7 @@ function viewFar() {
 // Mobile, 2026-12-23: its textures went uncapped and it went on crashing).
 const onPhone = () => /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) || isTouchOnly();
 const stageSet = new StageSet(scene, [fill0, key], onPhone() ? 1024 : 0);
+Props.lazyDefault = onPhone() && !RENDER;   // a phone loads a prop when it is used, not the whole library (props.js)
 stageSet.renderer = renderer;  // a set's live surfaces draw into their pictures with it
 // Someone who asked their device for less motion sees a set's screens still.
 if (!RENDER) { const less = matchMedia('(prefers-reduced-motion: reduce)'); stageSet.still = less.matches; less.addEventListener?.('change', () => { stageSet.still = less.matches; }); }
@@ -321,6 +322,7 @@ function coverBackground() {
 // A set, or none. What it needs of the page (camera limits, far plane) goes with it.
 const setNow = { key: '', ticket: 0 };
 // The room's own sound: a loop the set ships, on its own volume (Settings › Room sound), apart from the voice.
+const AMBIENCE_OFF = new Set(['0e1981950694d1a5d6fd27933f6c9b1fcb8ac1d3ac9b7163b55bffe9a7f82176']);   // the Inner City Block's dogs, crowd and traffic
 const ambience = new Audio();
 ambience.loop = true;
 ambience.preload = 'auto';
@@ -329,6 +331,10 @@ let ambMute = localStorage.getItem('avatarx.ambMute') === '1';
 let ambDuck = false;  // music is playing: the room's sound 6 dB down
 function ambLevel() { ambience.volume = ambMute ? 0 : Math.min(1, ambVol * (ambience.dataset.gain ? Number(ambience.dataset.gain) : 1) * (ambDuck ? 0.5 : 1)); }
 function playAmbience(doc) {
+  // A room's bed of sound left out when it holds what is not there (the owner, 2026-12-24, the Inner City Block: "remove
+  // the dog barking, people sounds, cars driving ... either put actual props there that have those sounds which can
+  // move or be destroyed, or don't include them"): by its sha256, so the store's next take of it plays.
+  if (AMBIENCE_OFF.has(doc?.ambience?.sha256 || '')) doc = null;
   const url = doc?.ambience?.file && !RENDER ? `/api/sets/${encodeURIComponent(doc.id)}/ambience?v=${(doc.ambience.sha256 || doc.sha256).slice(0, 12)}` : '';
   window.__ambience = url ? { url, set: doc.id, el: ambience } : null;  // for the tests
   if (!url) { ambience.pause(); ambience.removeAttribute('src'); ambience.load(); return; }
@@ -2739,7 +2745,13 @@ function setBackground(name) {
 
 function resize() {
   if (RENDER) return;
-  renderer.setSize(innerWidth, innerHeight, false);
+  // First person on the screen is an (emulated) headset session, and three keeps the canvas's size while one is
+  // presenting: a phone turned to landscape drew its portrait picture stretched across (the owner, 2026-12-24:
+  // "landscape seemed stretched, portrait was fine"). Its drawing size set here, its own way.
+  if (renderer.xr.isPresenting && fps) {
+    const c = renderer.domElement, pr = renderer.getPixelRatio();
+    c.width = Math.floor(innerWidth * pr); c.height = Math.floor(innerHeight * pr);
+  } else renderer.setSize(innerWidth, innerHeight, false);
   coverBackground();
   camera.aspect = (HOLO_3D ? innerWidth / 2 : innerWidth) / innerHeight;
   camera.updateProjectionMatrix();
@@ -2979,8 +2991,8 @@ async function loadAvatar(id) {
         return !!b && [...grabs.values()].some((h) => h.frame.parent === b);  // a room's own thing picked up
       } catch { return false; }
     };
-    motion.props.sync(state?.props);
     motion.props.worn = [...(state?.worn || [])];
+    motion.props.sync(state?.props);
     packNow();
     pickIdle();
     // At a room's pole, a new body has its own hands: the room is put back on the mark and fitted to them.
@@ -3231,7 +3243,7 @@ function animate() {
       lookTarget.position.copy(camera.position).addScaledVector(right, look.x * 0.5);
       lookTarget.position.y += look.y;
     }
-    if (gameAim) look.aim = gameAim.pitch || 0;
+    if (gameAim) { look.aim = gameAim.pitch || 0; look.aimYaw = gameAim.twist || 0; }
     const em = vrm.expressionManager;
     // The voice's level, or a soft flutter while text arrives without speech.
     let level = voiceLevel();
@@ -4144,6 +4156,14 @@ function gameAimAt(at, done) {
   // chest to the target, for the upper body to lean by (motion.js: no more than 40 degrees).
   const chestAt = vrm.humanoid?.getNormalizedBoneNode('chest')?.getWorldPosition(new THREE.Vector3()) || me.clone().setY(me.y + 1.3);
   gameAim.pitch = Math.atan2(at.y - chestAt.y, Math.hypot(at.x - chestAt.x, at.z - chestAt.z));
+  // Seated, its body cannot turn (faceTo leaves a rider be): its upper body turns to the target instead, as the lean
+  // up and down (the owner, 2026-12-24: "it should aim and face towards what it's shooting; right now it appears to
+  // shoot straight no matter what it's shooting at"). The angle from the way its body faces to the target.
+  if (riding || postureOf(motion.idleName) === 'seated') {
+    const f = new THREE.Vector3(0, 0, 1).applyQuaternion(vrm.scene.getWorldQuaternion(new THREE.Quaternion()));
+    const d = Math.atan2(at.x - chestAt.x, at.z - chestAt.z) - Math.atan2(f.x, f.z);
+    gameAim.twist = Math.atan2(Math.sin(d), Math.cos(d));
+  } else gameAim.twist = 0;
   const deg = Math.round(gameAim.pitch * 180 / Math.PI), now = performance.now();
   if (gameAim.told === undefined || (Math.abs(deg - gameAim.told) >= 8 && now - gameAim.toldAt > 2000)) {
     gameAim.told = deg; gameAim.toldAt = now;
@@ -4152,7 +4172,7 @@ function gameAimAt(at, done) {
   faceTo(yaw);
 }
 window.__gameAimAt = (x, y, z, done = false) => { gameAimAt(done ? null : new THREE.Vector3(x, y, z), done); return { clip: gameAim?.clip || null, idle: motion?.idleName || null }; };
-window.__gameAimLean = () => gameAim && { yaw: gameAim.yaw, pitch: gameAim.pitch, clip: gameAim.clip || null, lean: motion?.aimPitch || 0, headYaw: motion?.headYaw || 0, at: npcFight?.aim?.toArray() || null };
+window.__gameAimLean = () => gameAim && { yaw: gameAim.yaw, pitch: gameAim.pitch, twist: gameAim.twist || 0, turned: motion?.aimYaw || 0, clip: gameAim.clip || null, lean: motion?.aimPitch || 0, headYaw: motion?.headYaw || 0, at: npcFight?.aim?.toArray() || null };
 // Turn the body toward a yaw, eased (a new aim retargets it).
 function faceTo(want) {
   const v = vrm?.scene; if (!v || riding) return;
@@ -4908,7 +4928,16 @@ function agentDrive(on, to = null, say = '') {
   if (vehicle.c.seats.length < 2) return { ok: false, why: 'it has one seat' };
   if (!riding) { const r = rideAlong(true); if (!r.ok) return r; }
   for (const u of liveGuns()) if (u.man?.kind === 'fps' && vehicle.pilot === 'owner') { /* his gun stays his */ }
-  if (vehicle.ownerSeat === 0) { const free = [...Array(vehicle.c.seats.length).keys()].find((i) => i !== 0 && i !== riding.seat) ?? riding.seat; vehicle.setSeat(free); }
+  // He goes to the front passenger's seat (the first after the wheel), the one the agent leaves for the wheel; a back
+  // seat only when that one is someone else's (the owner, 2026-12-24: "the passenger seat should be where you go
+  // first ... so that when I have my agent drive I can be in the passenger seat instead of in the back"). From a back
+  // seat too: the front one is free once the agent has the wheel.
+  const n = vehicle.c.seats.length, seatsAfter = [...Array(n).keys()].slice(1);
+  const front = seatsAfter.find((i) => vehicle.role(i) === 'passenger') ?? seatsAfter[0] ?? null;
+  if (vehicle.ownerSeat === 0 || (front != null && vehicle.ownerSeat !== front && (riding.seat === front || riding.seat === 0))) {
+    const free = front;
+    if (free != null) vehicle.setSeat(free);
+  }
   riding.seat = 0; riding.sat = false;
   vehicle.pilot = 'agent'; vehicle.auto = (dt) => autopilot.update(dt);
   if (vehicle.hold) vehicle.setHold(false);
@@ -6716,6 +6745,7 @@ function menuThumb(key, load, view = 'three') {
   menuThumbQueue = menuThumbQueue.then(() => new Promise((r) => setTimeout(r, 120))).then(load).then((obj) => {
     if (!obj) return;
     drawThumb(cv, obj, view);
+    if (obj.userData.loose) freeModel(obj);   // read for the picture only (props.js modelForPicture)
     try { localStorage.setItem(thumbStore(key), cv.toDataURL('image/webp', 0.8)); } catch { /* full: drawn again next time */ }
     thumbsChanged();
   }).catch((e) => report('thumb', `${key}: ${e.message}`));
@@ -6761,9 +6791,9 @@ function drawThumb(cv, obj, view) {
 // A prop's picture: a gun side on, anything else (a vehicle, a turret, a helmet) from a front corner.
 function propThumb(p) {
   const gun = !!p.item?.weapon || p.item?.kind === 'weapon';
-  return menuThumb(`prop.${p.name}.${p.rev || 0}`, () => loadModel(p.name, p.rev).then((m) => m.root.clone(true)), gun ? 'side' : 'three');
+  return menuThumb(`prop.${p.name}.${p.rev || 0}`, () => modelForPicture(p.name, p.rev), gun ? 'side' : 'three');
 }
-const weaponThumb = (p) => menuThumb(`prop.${p.name}.${p.rev || 0}`, () => loadModel(p.name, p.rev).then((m) => m.root.clone(true)), 'side');
+const weaponThumb = (p) => menuThumb(`prop.${p.name}.${p.rev || 0}`, () => modelForPicture(p.name, p.rev), 'side');
 // The saucer's picture: one built just for it.
 const craftThumb = () => menuThumb('vehicle.craft.1', () => Promise.resolve(buildCraft(VEHICLES.craft).g), 'three');
 // A toy's picture: one made just for it (no hand, no room: nothing it does starts).

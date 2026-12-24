@@ -23,6 +23,30 @@ const cache = new Map();  // "name@rev" -> Promise<{root, animations}>
 // of it (the agent's hand, yours in VR) shows them. A new part or skin changes the prop's rev, so it loads again.
 const looks = new Map();
 
+// A sight's glass made clear (the owner, 2026-12-24: "the red dot sight should be transparent glass, it's got a glare
+// so you can't see through it"): the store's red dots name it MAT_OpticGlass and leave it opaque, metal by glTF's
+// default, a grey plate. A faint tint, no mirror, not hiding what is behind it; its reticle (emissive) stays as it is.
+const GLASS = /optic.?glass|lens/i;   // (a sight's own: a vehicle's windows are left as they are)
+export function clearGlass(root) {
+  let n = 0;
+  root.traverse((o) => {
+    if (!o.isMesh) return;
+    const lensNode = /^lens$/i.test(o.name) || /^lens$/i.test(o.parent?.name || '');
+    const fix = (m) => {
+      if (!m || !(GLASS.test(m.name || '') || (lensNode && !m.emissiveMap && !(m.emissive?.getHex?.() > 0)))) return m;
+      if (m.transparent && m.opacity <= 0.35) return m;   // its own clear glass, left as made
+      const c = m.clone();
+      c.transparent = true; c.opacity = 0.1; c.depthWrite = false;
+      if ('metalness' in c) { c.metalness = 0; c.roughness = 0.05; }
+      if (c.color) c.color.setRGB(0.75, 0.95, 0.85);
+      if ('envMapIntensity' in c) c.envMapIntensity = 0.2;
+      n++; return c;
+    };
+    o.material = Array.isArray(o.material) ? o.material.map(fix) : fix(o.material);
+  });
+  return n;
+}
+
 export function loadModel(name, rev, file = null) {
   const key = `${name}~${file || ''}@${rev}`;
   const q = file ? `?file=${encodeURIComponent(file)}` : '';
@@ -33,12 +57,40 @@ export function loadModel(name, rev, file = null) {
       const root = g.scene || g.scenes?.[0];
       if (!root) throw new Error('no scene in the model');
       root.traverse((o) => { o.frustumCulled = false; });
+      clearGlass(root);
       root.userData.prop = name;  // which prop a clone of it is (an item's sounds, items.js)
       if (!file && looks.has(name)) await dress(name, root, looks.get(name)).catch((e) => console.warn(`${name}: its parts or skin: ${e.message}`));
       return { root, animations: g.animations || [] };
     }).catch((err) => { cache.delete(key); throw err; }));
   }
   return cache.get(key);
+}
+
+// A model for a picture only (a menu's thumbnail): the loaded one when it is already in use, else read for this once
+// and not kept (its root has userData.loose: the caller frees it after drawing). Kept, the thumbnails held every model
+// of the library (300 MB on a phone after the rest went lazy, the owner's, 2026-12-24).
+export function modelForPicture(name, rev) {
+  const kept = cache.get(`${name}~@${rev}`);
+  if (kept) return kept.then((m) => m.root.clone(true));
+  return fetch(`/api/props/${encodeURIComponent(name)}/file`).then(async (r) => {
+    if (!r.ok) throw new Error(`the server answered ${r.status}`);
+    const g = await new GLTFLoader().parseAsync(await r.arrayBuffer(), '');
+    const root = g.scene || g.scenes?.[0];
+    if (!root) throw new Error('no scene in the model');
+    clearGlass(root);
+    if (looks.has(name)) await dress(name, root, looks.get(name)).catch(() => {});
+    root.userData.loose = true;
+    return root;
+  });
+}
+export function freeModel(root) {
+  root.traverse((o) => {
+    o.geometry?.dispose?.();
+    for (const m of Array.isArray(o.material) ? o.material : o.material ? [o.material] : []) {
+      for (const v of Object.values(m)) if (v?.isTexture) v.dispose();
+      m.dispose?.();
+    }
+  });
 }
 
 // A store item's effect or accessory model (Weapons v2), by its sha256 name: the page's copy.
@@ -51,6 +103,7 @@ function loadFx(name, file) {
       const g = await new GLTFLoader().parseAsync(await r.arrayBuffer(), '');
       const root = g.scene || g.scenes?.[0];
       if (!root) throw new Error('no scene in the model');
+      clearGlass(root);
       // Each mesh's glTF mesh and primitive: a fitted weapon's mesh region (its loaded magazine) names them.
       const assoc = g.parser?.associations;
       root.traverse((o) => {
@@ -362,6 +415,7 @@ const ARM_BONE = /^(left|right)(Hand|Thumb|Index|Middle|Ring|Little|LowerArm|Upp
 
 export class Props {
   constructor(vrm, report = () => {}) {
+    this.lazy = Props.lazyDefault;   // a phone's (app.js): set before its first sync
     this.vrm = vrm;
     this.report = report;
     this.list = [];       // [{name, rev, clips, fits, files}]
@@ -441,7 +495,29 @@ export class Props {
     for (const [n, h] of this.held) {
       if (want.get(n) !== h.rev) this.drop(n);
     }
-    return Promise.all(this.list.flatMap((p) => slots(p).filter((s) => !this.held.has(s.key)).map((s) => this.load(p, s))));
+    // Lazy (a phone): only what is worn now; the rest when a clip takes it (lazyStep). Every prop at once
+    // was 233 files, 900 MB, on the owner's library: his phone's page died a minute in, every room (2026-12-24).
+    const now = this.lazy ? this.list.filter((p) => this.needed(p)) : this.list;
+    return Promise.all(now.flatMap((p) => slots(p).filter((s) => !this.held.has(s.key)).map((s) => this.load(p, s))));
+  }
+
+  // Wanted now (lazy): worn, or held by a clip that is playing.
+  needed(p, active = null) {
+    if (this.worn.includes(p.name)) return true;   // (keep_on is how a worn one is held, not a reason to load it)
+    return !!active?.some((x) => x.weight > 0 && this.placementFor(p, x.name));
+  }
+
+  // Twice a second, two at a time: the props a clip now playing (or a worn one) needs, loaded.
+  lazyStep(active) {
+    const now = performance.now();
+    if (now - (this.lazyT || 0) < 500) return;
+    this.lazyT = now;
+    let loading = [...this.held.values()].filter((h) => !h.frame && !h.failed).length;
+    for (const p of this.list) {
+      if (loading >= 2) break;
+      if (!this.needed(p, active)) continue;
+      for (const sl of slots(p)) if (!this.held.has(sl.key) && loading < 2) { this.load(p, sl); loading++; }
+    }
   }
 
   async load(p, s = slots(p)[0]) {
@@ -469,6 +545,7 @@ export class Props {
       if (p.hit) slot.breakable = new Breakable(obj, p.hit);
       this.onLoad?.(obj);
     } catch (err) {
+      slot.failed = true;   // (lazyStep: not counted as loading, never asked again)
       this.report('prop_failed', `${s.key}: ${err.message}`);
     }
   }
@@ -522,6 +599,7 @@ export class Props {
     const keys = new Set(names.flatMap(clipKeys));
     const pending = this.list.filter((p) => Object.keys(p.clips || {}).some((c) => keys.has(c)));
     const until = performance.now() + ms;
+    if (this.lazy) for (const p of pending) for (const sl of slots(p)) if (!this.held.has(sl.key)) this.load(p, sl);
     const keys2 = pending.flatMap((p) => slots(p).map((s) => s.key));
     while (keys2.some((k) => !this.held.get(k)?.frame) && performance.now() < until) {
       if (keys2.every((k) => !this.held.has(k))) break;
@@ -646,6 +724,7 @@ export class Props {
 
   // active: the clips driving the body now, the one that shows most first ([{name, weight}]).
   update(active, dt = 0) {
+    if (this.lazy) this.lazyStep(active);
     // A hand holding a worn item (a weapon, #4784): another prop's clip placement on that hand stays away, so a
     // blaster clip plays with the pistol in hand, not a second gun beside it.
     const itemHands = new Set(this.list.filter((p) => p.item && this.worn.includes(p.name)).map((p) => this.wornAt(p)?.bone).filter((b) => b && b !== 'floor'));

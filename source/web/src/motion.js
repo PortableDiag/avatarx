@@ -707,6 +707,14 @@ export class Motion {
       this.add('spine', [-this.aimPitch * 0.45, 0, 0]);
       this.add('chest', [-this.aimPitch * 0.55, 0, 0]);
     }
+    // 6c. Seated, aiming to one side (look.aimYaw, radians from the way the body faces; app.js gameAimAt): the upper
+    // body turns to it, up to about 72 degrees, spine, chest and neck sharing it; hips and legs stay in the seat.
+    this.aimYaw = (this.aimYaw || 0) + ((typeof look.aimYaw === 'number' ? THREE.MathUtils.clamp(look.aimYaw, -1.25, 1.25) : 0) - (this.aimYaw || 0)) * Math.min(1, dt * 4);
+    if (Math.abs(this.aimYaw) > 0.005) {
+      this.add('spine', [0, this.aimYaw * 0.45, 0]);
+      this.add('chest', [0, this.aimYaw * 0.4, 0]);
+      this.add('neck', [0, this.aimYaw * 0.15, 0]);
+    }
 
     // A small unprompted movement now and then, unless something else is going on.
     if (!this.fidget && !this.gesture && !this.clip && !this.idleOn && !this.thinkingOn && level < 0.02) {

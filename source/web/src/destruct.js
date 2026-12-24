@@ -161,7 +161,10 @@ export class Destructibles {
     this.h.set?.setSolid?.(e.offC, false);
     this.h.set?.setSolid?.(e.onC, true);
     this.h.set?.setSolid?.(e.pieces.map((x) => x.o), false);
-    const scene = this.h.scene;
+    // Into the room, not the scene (the owner, 2026-12-24: "I hit a tree and its wreckage gets stuck on the vehicle",
+    // "even a new vehicle has the same tree stuck to it"): while he drives the room moves round him, so a piece in the
+    // scene stayed where he was, riding with him, in whatever he drove.
+    const scene = this.h.set?.world || this.h.scene;
     for (const x of e.pieces) {
       const o = x.o;
       o.visible = true;
@@ -186,7 +189,8 @@ export class Destructibles {
       if (f.rest) continue;
       f.t += dt;
       f.v.y -= G * dt;
-      const step = f.v.clone().multiplyScalar(dt), at = f.o.position;
+      // (Worked out where it is in the world, the room moving or not, then put back in its parent's frame.)
+      const step = f.v.clone().multiplyScalar(dt), at = f.o.getWorldPosition(new THREE.Vector3());
       // The ground (the room's own) under it: it lands, slides a little, and stays.
       const down = this.h.set?.cast?.(at.clone().add(new THREE.Vector3(0, 0.5, 0)), new THREE.Vector3(0, -1, 0), 0.5 + Math.max(0, -step.y) + 0.05);
       if (down && f.v.y < 0) {
@@ -194,6 +198,7 @@ export class Destructibles {
         f.v.y = 0; f.v.x *= 0.5; f.v.z *= 0.5; f.w *= 0.4;
         if (f.v.length() < 0.3 || f.t > 6) f.rest = true;
       } else at.add(step);
+      if (f.o.parent) { f.o.parent.updateWorldMatrix(true, false); f.o.position.copy(f.o.parent.worldToLocal(at)); }
       if (f.w) f.o.rotateOnWorldAxis(f.axis, f.w * dt);
       if (f.t > 20) f.rest = true;
     }
