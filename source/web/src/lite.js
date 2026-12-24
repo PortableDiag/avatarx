@@ -13,7 +13,9 @@ const MAGIC = 0x46546c67;
 // and it took a desktop's 1200 MB and crashed.)
 const touchOnly = () => { try { return matchMedia('(pointer: coarse)').matches && !matchMedia('(any-pointer: fine)').matches; } catch { return false; } };
 export function textureBudget({ render = false, ua = navigator.userAgent, mobile = navigator.userAgentData?.mobile, gb = navigator.deviceMemory, touch = touchOnly() } = {}) {
-  if (mobile || touch || /Android|iPhone|iPad|iPod|Quest|OculusBrowser/i.test(ua)) return (!gb || gb >= 8 ? 400 : gb >= 4 ? 250 : 150) * MB;
+  // A headset 400 MB; a phone half that (the owner's 8 GB phone died with the room's and the agent's textures together).
+  if (/Quest|OculusBrowser/i.test(ua)) return (!gb || gb >= 8 ? 400 : gb >= 4 ? 250 : 150) * MB;
+  if (mobile || touch || /Android|iPhone|iPad|iPod/i.test(ua)) return (!gb || gb >= 8 ? 200 : gb >= 4 ? 150 : 100) * MB;
   if (render) return 600 * MB;
   return (gb && gb <= 4 ? 500 : 1200) * MB;
 }

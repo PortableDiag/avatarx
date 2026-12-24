@@ -74,8 +74,8 @@ ${BTN.map(([id, label, , r, b, s]) => `<button type="button" class="tp-btn tp-${
 #fps-hud.fps-touch .fps-prompt.drive{display:none}
 #fps-hud.fps-touch .fps-radar{left:2.5vmin;top:2.5vmin;width:24vmin;height:24vmin}
 #fps-hud.fps-touch .fps-health{left:29vmin;bottom:auto;top:2.5vmin;transform:scale(.7);transform-origin:left top}
-#fps-hud.fps-touch .fps-veh{top:44px}
-#fps-hud.fps-touch .fps-speed{left:29vmin;bottom:auto;top:13vmin;transform:scale(.7);transform-origin:left top}
+#fps-hud.fps-touch .fps-veh{top:11.5vmin}
+#fps-hud.fps-touch .fps-speed{left:29vmin;bottom:auto;top:21vmin;transform:scale(.7);transform-origin:left top}
 #fps-hud.fps-touch .fps-ammo{right:3vmin;bottom:auto;top:13vmin;transform:scale(.75);transform-origin:right top}`;
     document.head.append(style);
     // Two sticks, each where his thumb lands on its side (the owner, 2026-12-23: "a joystick like control for both

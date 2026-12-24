@@ -2908,6 +2908,15 @@ async function loadAvatar(id) {
   if (!id) return;
   $('load-note').hidden = false;
   $('load-note').textContent = 'Loading the avatar…';
+  // On a phone the room goes up first, then the agent: both at once (the Proving Ground's 46 MB and 103 textures, the
+  // agent's 25 MB with five 4096 px ones) stalled the room's parse and the page died at a minute in, every time; the
+  // room first, then the agent, it came up (the owner's phone, 2026-12-23). At most 45 s held.
+  if (onPhone() && !RENDER) {
+    const t0 = performance.now(), roomDue = () => (state?.sets || []).some((x) => x.id === state.background) && stageSet.doc?.id !== state.background;
+    while (performance.now() - t0 < 45000 && (roomDue() || (stageSet.phase && !/^(up|shown)/.test(stageSet.phase)))) await new Promise((r) => setTimeout(r, 300));
+    vrNote('phone', `agent after the room: held ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+    if (ticket !== loading) return;
+  }
   const loader = new GLTFLoader();
   loader.register((p) => new VRMLoaderPlugin(p));
   // A device that did not survive this body last time (its app was killed) gets a lighter one.
@@ -3096,6 +3105,7 @@ function animate() {
   pm('start');
   steadyFrame();
   if (fps) { try { fps.step(dt); } catch (e) { if (!fps.fault) { fps.fault = true; report('fps', `first person step failed: ${e.message}`); } } }
+  pm('fps');
   lastFrame = now;
   elapsed += dt;
   const t = elapsed;
@@ -3104,8 +3114,9 @@ function animate() {
   // The music's bands and beat, every frame: the room reacts to them and every body dances in time with them.
   sound.step(dt);
   music_.beat = sound.beat;
+  pm('sound');
   const head = vr?.update(dt) || null;
-  pm('fps');
+  pm('vr-update');
   hands.step(dt);
   grenades.step(dt);
   optics.step(dt);
@@ -4725,7 +4736,7 @@ function comfortRing(dt) {
 // an fps meter/counter and spedometer"). The screen's are in its HUD (fps.js); this one is drawn twice a second only.
 let gauge = null;
 function vrGauge() {
-  const on = renderer.xr.isPresenting;
+  const on = renderer.xr.isPresenting && !fps;   // a headset's: the screen's HUD has its own (fps.js)
   if (!on) { if (gauge) gauge.m.visible = false; return; }
   if (!gauge) {
     const c = document.createElement('canvas'); c.width = 512; c.height = 96;

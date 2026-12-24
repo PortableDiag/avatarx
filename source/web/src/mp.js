@@ -266,7 +266,7 @@ export class Play {
     ch.onmessage = (ev) => {
       let m; try { m = JSON.parse(ev.data); } catch { return; }
       if (ch.label === 's') {
-        this.stats.got++; m.at = performance.now(); p.snaps.push(m); if (p.snaps.length > 30) p.snaps.shift(); p.last = m.at;
+        this.stats.got++; if (!this.stamp(p, m, performance.now())) return;
         // The host runs the room's enemies: its list is what this page shows.
         if (m.npc && p.id === 'host' && this.role === 'guest') this.h.mirror?.(m.npc);
       }
@@ -377,6 +377,31 @@ export class Play {
     return { p: lp.toArray().map((v) => +v.toFixed(3)), q: lq.toArray().map((v) => +v.toFixed(4)) };
   }
 
+  // A friend's word put on this page's clock by the time it was sent, not the time it came (the owner, 2026-12-23:
+  // driving must be smooth with friends: stamped on arrival, each bit of the network's jitter was a jump, 0.6 m for
+  // 30 ms at 20 m/s): its clock is ours plus the quickest word's delay of the last two seconds. The channel is
+  // unordered, so a word older than the newest is dropped (a late one drawn after a newer threw him back). Its gap
+  // (how often that page sends: a headset at 20 fps sends less often) and the jitter set how far behind he is drawn.
+  stamp(p, m, now) {
+    let last = p.snaps.at(-1);
+    if (typeof m.t !== 'number') { m.at = now; } else {
+      if (last?.t != null && m.t < last.t - 3000) { p.snaps.length = 0; p.offs = []; p.base = p.gap = p.jit = null; last = null; }   // its clock began again
+      else if (last?.t != null && m.t <= last.t) return false;
+      const off = now - m.t;
+      (p.offs ||= []).push(off); if (p.offs.length > 40) p.offs.shift();
+      const base = Math.min(...p.offs);
+      if (p.base != null && base !== p.base) for (const x of p.snaps) if (x.t != null) x.at += base - p.base;
+      p.base = base; m.at = m.t + base;
+      if (last?.t != null) p.gap = p.gap ? p.gap * 0.9 + (m.t - last.t) * 0.1 : m.t - last.t;
+      p.jit = p.jit != null ? p.jit * 0.9 + (off - base) * 0.1 : off - base;
+    }
+    p.snaps.push(m); if (p.snaps.length > 30) p.snaps.shift(); p.last = now;
+    return true;
+  }
+
+  // How far behind a friend is drawn, in ms: a gap and a bit, and twice the jitter; 100 ms at the least, 400 at most.
+  lagOf(p) { return Math.min(400, Math.max(LAG * 1000, (p.gap || 0) * 1.25 + (p.jit || 0) * 2)); }
+
   sendState(room) {
     room.updateMatrixWorld(true);
     const me = this.h.me(), ag = this.h.agent(), v = this.h.vehicle();
@@ -392,7 +417,7 @@ export class Play {
   // A friend's owner, agent and vehicle, drawn LAG behind their newest word, between the two that bracket it.
   draw(p, room, now) {
     if (p.snaps.length === 0) return;
-    const at = now - LAG * 1000;
+    const at = now - this.lagOf(p);
     let a = p.snaps[0], b = p.snaps[p.snaps.length - 1];
     for (let i = p.snaps.length - 1; i > 0; i--) if (p.snaps[i - 1].at <= at) { a = p.snaps[i - 1]; b = p.snaps[i]; break; }
     const k = b.at > a.at ? THREE.MathUtils.clamp((at - a.at) / (b.at - a.at), 0, 1) : 1;
