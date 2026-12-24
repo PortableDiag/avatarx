@@ -1949,15 +1949,16 @@ const uw = { t: 0, depth: null, fog: null, saved: null, k: 0 };
 function uwStops(f) {
   const raw = Array.isArray(f) ? f : Array.isArray(f?.stops) ? f.stops : [];
   const col = (c) => (Array.isArray(c) ? new THREE.Color(...c.slice(0, 3).map((x) => (x > 1 ? x / 255 : x))) : /^#?[0-9a-f]{6}$/i.test(String(c || '')) ? new THREE.Color(String(c).replace(/^#?/, '#')) : null);
-  return raw.map((x) => ({ d: +(x.depth_m ?? x.depth ?? x.at_m ?? 0), c: col(x.color ?? x.colour ?? x.rgb), v: +(x.visibility_m ?? x.far_m ?? x.range_m ?? (x.density ? 3 / x.density : NaN)) }))
+  // The store's: {depth_m, color #rrggbb, near_m, far_m} (#3910 10369), a linear fog from near to far.
+  return raw.map((x) => ({ d: +(x.depth_m ?? x.depth ?? x.at_m ?? 0), c: col(x.color ?? x.colour ?? x.rgb), n: Math.max(0, +(x.near_m ?? 0) || 0), v: +(x.far_m ?? x.visibility_m ?? x.range_m ?? (x.density ? 3 / x.density : NaN)) }))
     .filter((x) => Number.isFinite(x.d) && x.c && x.v > 0).sort((a, b) => a.d - b.d);
 }
 function uwAt(depth) {
   const w = (stageSet.doc?.drive?.water || []).find((x) => x?.underwater) || null;
   const st = uwStops(w?.underwater?.fog);
-  if (!st.length) return { c: new THREE.Color(0x1d5566).lerp(new THREE.Color(0x041018), Math.min(1, depth / 200)), v: Math.max(8, 40 - depth * 0.16) };
+  if (!st.length) return { c: new THREE.Color(0x1d5566).lerp(new THREE.Color(0x041018), Math.min(1, depth / 200)), n: 0, v: Math.max(8, 40 - depth * 0.16) };
   if (depth <= st[0].d) return st[0];
-  for (let i = 1; i < st.length; i++) if (depth <= st[i].d) { const a = st[i - 1], b = st[i], f = (depth - a.d) / Math.max(1e-3, b.d - a.d); return { c: a.c.clone().lerp(b.c, f), v: a.v + (b.v - a.v) * f }; }
+  for (let i = 1; i < st.length; i++) if (depth <= st[i].d) { const a = st[i - 1], b = st[i], f = (depth - a.d) / Math.max(1e-3, b.d - a.d); return { c: a.c.clone().lerp(b.c, f), n: a.n + (b.n - a.n) * f, v: a.v + (b.v - a.v) * f }; }
   return st.at(-1);
 }
 function underwaterView(dt) {
@@ -1976,10 +1977,10 @@ function underwaterView(dt) {
   const sc = stageSet.world?.getWorldScale(new THREE.Vector3()).x || 1, at = uwAt(uw.depth);
   if (!uw.saved) { uw.saved = { fog: scene.fog, bg: scene.background }; uw.fog = new THREE.Fog(at.c.clone(), 0, at.v * sc); uw.bg = at.c.clone(); }
   const k = Math.min(1, dt * 4);
-  uw.fog.color.lerp(at.c, k); uw.fog.far += (at.v * sc - uw.fog.far) * k; uw.bg.copy(uw.fog.color);
+  uw.fog.color.lerp(at.c, k); uw.fog.far += (at.v * sc - uw.fog.far) * k; uw.fog.near += ((at.n || 0) * sc - uw.fog.near) * k; uw.bg.copy(uw.fog.color);
   scene.fog = uw.fog; scene.background = uw.bg;
 }
-window.__underwater = () => ({ depth: uw.depth == null ? null : +uw.depth.toFixed(2), far: uw.saved ? +uw.fog.far.toFixed(1) : null, color: uw.saved ? '#' + uw.fog.color.getHexString() : null });
+window.__underwater = () => ({ depth: uw.depth == null ? null : +uw.depth.toFixed(2), far: uw.saved ? +uw.fog.far.toFixed(1) : null, near: uw.saved ? +uw.fog.near.toFixed(2) : null, color: uw.saved ? '#' + uw.fog.color.getHexString() : null });
 // A boat's dry volumes (vehicle.js): the room's water is drawn after them (their depth hides it inside the hull), and
 // when the eye is inside one, that volume's box clips the water away (BnB #3910 10213: "water never inside a boat hull").
 const dryClip = Array.from({ length: 6 }, () => new THREE.Plane());
