@@ -43,9 +43,31 @@ export const CRAFT_GUN = {
     projectile: { speed_mps: 140 }, explosive: { blast_radius_m: 1.2 } },
 };
 
+// A vehicle's windows drawn see-through (the owner, 2026-12-24: "some vehicles I can't see through the windshield"):
+// store models name them glass/window/windshield/canopy, and some are opaque (BRDM-2), blended at full opacity
+// (M-ATV) or drawn by transmission (P6 ATAV, cloudy from inside). Lights' and screens' glass is left as it is.
+const WINDOW = /glass|window|wind.?shield|wind.?screen|canopy|visor/i, NOT_WINDOW = /light|lamp|head|tail|mirror|mfd|display|gauge|dial|lens/i;
+export function clearWindows(model) {
+  const seen = new Set();
+  model.traverse((o) => {
+    if (!o.isMesh) return;
+    for (const m of Array.isArray(o.material) ? o.material : [o.material]) {
+      if (!m || seen.has(m) || !WINDOW.test(m.name || '') || NOT_WINDOW.test(m.name || '')) continue;
+      seen.add(m);
+      if (m.transparent && m.opacity <= 0.45 && !m.transmission) continue;   // already see-through
+      m.transparent = true; m.opacity = Math.min(m.transparent && m.opacity < 1 ? m.opacity : 1, 0.28);
+      if ('transmission' in m) m.transmission = 0;
+      m.depthWrite = false;
+      if ('roughness' in m) m.roughness = Math.min(m.roughness, 0.1);
+      if ('metalness' in m) m.metalness = Math.min(m.metalness, 0.2);
+      m.needsUpdate = true;
+    }
+  });
+}
 export function buildStore(item, model, label, clips = []) {
   const v = item?.vehicle || item?.components?.vehicle;
   if (!v || !model) return null;
+  clearWindows(model);
   const g = new THREE.Group(), inner = new THREE.Group();
   inner.rotation.y = Math.PI; inner.add(model); g.add(inner);
   g.updateMatrixWorld(true);

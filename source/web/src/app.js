@@ -565,7 +565,22 @@ function roomUses() { return stageSet.doc ? stageSet.uses().map((u) => ({ ...u, 
 const WALKS = ['walk', 'walk-loop', 'walking', 'strut-walk', 'catwalk', 'sultry-walk'];
 const WALK_SPEED = 1.25, WALK_TURN = 4.5, WALK_RAD = Math.PI / 180;
 let walking = null;  // { to: Vector2 (room x, z), face: radians (the room's turn at the end), arrive, clip, stuck, label }
-function walkClip() { const have = new Set(state?.animations || []); return WALKS.find((n) => have.has(n) && !refused(n)) || ''; }
+// With a gun out (worn), the agent walks with it up: the gun's own walking clip, its fire loop while it shoots (the
+// owner, 2026-12-24: "missing or not using the gun in hand + walk animation, or aiming + walk"; the store fits guns
+// walking-aim clips only). Its body's own (store-unsupported) ones skipped. His own body walks plain (gun = false).
+function walkClip(gun = true) {
+  const have = new Set(state?.animations || []);
+  const g = gun && (state?.worn || []).find((n) => { const it = itemSounds.itemOf(n); return it?.weapon && it.class !== 'shield' && it.class !== 'melee'; });
+  if (g) {
+    const p = (state?.props || []).find((x) => x.name === g), off = (n) => !!(p && motion?.props?.unsupported?.(p, n));
+    const firing = !!npcFight?.holding;
+    for (const k of [...(firing ? ['walking-aim-fire_loop', 'walking-aim-auto'] : []), 'walking-aim-idle', 'walking-aim-aim', 'walking-idle']) {
+      const n = `weapon-${g}-${k}`;
+      if (have.has(n) && !refused(n) && !off(n)) return n;
+    }
+  }
+  return WALKS.find((n) => have.has(n) && !refused(n)) || '';
+}
 // A change to the room's place, with his VR rig carried along (so the room does not move round him).
 // When the room last moved (the agent walking turns and slides it): the headset's head pose is a frame behind it
 // until the next render, so a check of where he stands against the room waits it out (#4784 610).
@@ -3665,7 +3680,7 @@ function pickIdle() {
   // talk-loop, and the SPR4's seated hold is one too, #4784 945).
   const gunSit = riding && (state?.worn || []).flatMap((w) => [`weapon-${w}-seated-idle`, `weapon-${w}-seated-talk-loop`]).find((n) => (state?.animations || []).includes(n) && !refused(n));
   const sitClip = riding && (/-seated-(aim|fire)$/.test(gameAim?.clip || '') ? gameAim.clip : gunSit || ['seated-idle-loop', 'sitting-idle'].find((n) => (state?.animations || []).includes(n)));
-  const idle = sitClip ? sitClip : spinWas?.looping ? `${spinWas.base}fire_loop` : gameAim?.clip ? gameAim.clip : walking ? walking.clip : roomUse?.play ? roomUse.play : carryIdle() || (refused(state?.idle || '') ? '' : state?.idle || '');
+  const idle = sitClip ? sitClip : spinWas?.looping ? `${spinWas.base}fire_loop` : gameAim?.clip && !(walking && /^weapon-.+-walking/.test(walking.clip)) ? gameAim.clip : walking ? walking.clip : roomUse?.play ? roomUse.play : carryIdle() || (refused(state?.idle || '') ? '' : state?.idle || '');
   pickTalk(idle);
   if (!motion || motion.idleName === idle) return;
   motion.useIdle(idle).catch((err) => addMsg('error', `That idle did not play: ${err.message}`));
@@ -9360,7 +9375,7 @@ window.__die = () => npcs.hurt(1e6);
 window.__death = () => (death ? { shown: true, kind: death.mesh ? '3d' : '2d', t: +((performance.now() - death.t0) / 1000).toFixed(2) } : { shown: false });
 const ownerBody = new OwnerBody(scene);
 // His own body's legs on foot: the page's walk (as the agent's) and a calm idle.
-ownerBody.clips = () => { const have = new Set(state?.animations || []); return { walk: walkClip() || null, idle: ['idle-relaxed', 'idle-confident', 'idle-attentive', 'idle'].find((n) => have.has(n) && !refused(n)) || null }; };
+ownerBody.clips = () => { const have = new Set(state?.animations || []); return { walk: walkClip(false) || null, idle: ['idle-relaxed', 'idle-confident', 'idle-attentive', 'idle'].find((n) => have.has(n) && !refused(n)) || null }; };
 window.__ownerGait = () => ownerBody.gaitNow();
 // A body nobody has seen yet has its textures sent to the graphics chip and its shaders built on the first frame it
 // is drawn: for a big body that froze the page for seconds on Enter VR ("page not responding", 2026-12-03). Done
