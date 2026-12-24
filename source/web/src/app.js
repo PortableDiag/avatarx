@@ -3585,7 +3585,7 @@ function pickTalk(idle = motion?.idleName) {
   const names = (state?.animations || []).filter((n) => !refused(n));
   const want = postureOf(idle), has = (n) => (names.includes(n) ? n : names.includes(`bnb-${n}`) ? `bnb-${n}` : '');
   // A gun worn and held at the carry: its own talk loop (#4784 602, 603), one of its variants, kept while it is worn.
-  const gun = idle && idle === carryIdle() ? weaponTalk(idle) : '';
+  const carrying = !!idle && idle === carryIdle(), gun = carrying ? weaponTalk(idle) : '';
   // Aiming or firing in a fight: the fight clip stays on the body and the face talks (#4784 675: "when you start
   // talking while you're shooting, there's no animation for that"; the plain talk loop took the gun's pose away).
   // BnB #4784 677.
@@ -3596,6 +3596,14 @@ function pickTalk(idle = motion?.idleName) {
   try { aiming = !!gameAim || !!spinWas || !!npcFight || FIRING.test(idle || '') || FIRING.test(motion.clip?.name || ''); } catch { /* before the fight code loads */ }
   // With its own aim-talk or fire-talk loop for the stance (#4784 728), that loop: the gun stays up and the body talks.
   const upTalk = aiming ? gunUpTalk(motion.clip?.name && FIRING.test(motion.clip.name) ? motion.clip.name : idle) : '';
+  // A gun held with no standing talk loop of its own (the newer guns serve a seated one only, #4784 974, the owner:
+  // "they disappear when you start talking"): its carry stays on the body and the face and hands talk; the plain
+  // talk loop holds no gun and put it away for the line.
+  if (carrying && !gun && want === 'standing' && !aiming) {
+    window.__talkPick = { idle, posture: want, talk: '' };
+    if (motion.talkName) { vrNote('talk_loop', `none (${idle} kept)`); motion.useTalk('').catch((err) => report('motion_failed', `talk loop: ${err.message}`)); }
+    return;
+  }
   // Seated with a gun in hand (riding in a vehicle): the gun's own seated talk loop, one of its variants (the owner,
   // 2026-12-21, #4784 920: "you're not using the sitting with a pistol in hand and talking animation because the grip's
   // all wrong"); never a standing one over a seated body.
@@ -6361,26 +6369,48 @@ window.__loadout = () => loadoutPage().map((x) => x.label);
 window.__gunParts = (gun) => { const g = (state?.props || []).find((x) => x.name === gun); return g ? partsFor(g).map((q) => ({ part: q.name, on: partOnGun(g, q) })) : null; };
 window.__setGunPart = (gun, part, on) => { const g = (state?.props || []).find((x) => x.name === gun), q = (state?.props || []).find((x) => x.name === part); return g && q ? setGunPart(g, q, on).then(() => true) : Promise.resolve(false); };
 window.__heldParts = (gun) => { const x = hands.loose.find((y) => y.prop === gun); const out = []; x?.node.traverse((o) => { if (o.userData.ownerPart) out.push({ part: o.userData.ownerPart, on: o.parent?.name }); }); return out; };
+// The page a click came from, shown again when its action is done (a part put on or off): where it is, in place.
+// Re-opened after the wait instead, it came out as one more panel when it was a page inside a panel (#4784 973, the
+// owner: "two .50 Magnum Pistol interfaces because I added a suppressor") and raised the main menu he had closed
+// when the watch's own menu had shut meanwhile ("opening stuff on my watch shouldn't make the main UI open").
+function shownAgain(build, title) {
+  const sd = sideCtx, wrist = !sd && onWrist(), main = !sd && !wrist && !!vrMenu && !vr?.panelHidden;
+  return () => {
+    if (vr) vr.lastDrawn = '';
+    if (sd) { if (vr?.sides.includes(sd)) showSide(sd); return; }
+    if (wrist) { if (onWrist()) showWrist(); return; }
+    if (main && vrMenu && !vr?.panelHidden) openMenu(build, title);
+  };
+}
+window.__shownAgain = shownAgain;
+// A gun handed to the agent goes with the parts he fitted on it (#4784 977, the owner: "I had a pistol with a
+// suppressor and a red dot on it ... when you received it there was no suppressor and no red dot"): his parts are his
+// hand's alone, so the agent wears each of them too, and its gun mounts them and fires through them.
+function agentTakesGun(p) {
+  const parts = partsFor(p).filter((q) => partOnGun(p, q));
+  return parts.reduce((pr, q) => pr.then(() => api('POST', '/api/wear', { prop: q.name })), api('POST', '/api/wear', { prop: p.name }));
+}
+window.__agentTakesGun = (gun) => { const g = (state?.props || []).find((x) => x.name === gun); return g ? agentTakesGun(g).then(() => true) : Promise.resolve(false); };
 function weaponMenu(p) {
   const on = (state?.worn || []).includes(p.name), hand = loadoutHand(p);
   return [
     { label: 'In my hand', caption: hand === handIndex('left') ? 'left hand' : 'right hand', fn: () => { spawnProp(p, hand, vr.gripOf(hand)); watchMenuTo(null); } },
     // The parts that fit it (a suppressor, a sight): on it or off.
     ...partsFor(p).map((q) => { const is = partOnGun(p, q); return { label: propLabel(q), image: propThumb(q), caption: is ? 'on this gun' : 'off', on: is,
-      fn: () => setGunPart(p, q, !is).then(() => openMenu(() => weaponMenu(p), propLabel(p))).catch((e) => report('part', e.message)) }; }),
+      fn: () => { const back = shownAgain(() => weaponMenu(p), propLabel(p)); return setGunPart(p, q, !is).then(back).catch((e) => report('part', e.message)); } }; }),
     // Its parts that switch (#3910 9372: the MAC-10's stock out for the SMG hold, its suppressor off).
     ...partsOf(p.item).filter(([, a]) => switchable(a)).map(([k, a]) => {
       const is = partOn(p.name, p.item, k), label = k.replace(/[_-]+/g, ' ').replace(/^./, (c) => c.toUpperCase());
       return { label, caption: a.clips_when_on ? (is ? 'out: held as an SMG' : 'folded: held as a pistol') : (is ? 'on' : 'off'), on: is,
-        fn: () => patch({ part: { prop: p.name, part: k, on: !is } }).then(() => { if (vr) vr.lastDrawn = ''; openMenu(() => weaponMenu(p), propLabel(p)); }).catch((e) => report('part', e.message)) };
+        fn: () => { const back = shownAgain(() => weaponMenu(p), propLabel(p)); return patch({ part: { prop: p.name, part: k, on: !is } }).then(back).catch((e) => report('part', e.message)); } };
     }),
     // Its installed light and laser (#3910 9566): on by the part's default until switched here.
     ...modsOf(p.item).flatMap((a) => ['light', 'laser'].filter((k) => a.effects[k]).map((k) => {
       const is = modOn(state?.parts, p.name, a, k);
       return { label: modLabel(a, k), caption: is ? 'on' : 'off', on: is,
-        fn: () => patch({ part: { prop: p.name, part: modKey(a, k), on: !is } }).then(() => { if (vr) vr.lastDrawn = ''; openMenu(() => weaponMenu(p), propLabel(p)); }).catch((e) => report('part', e.message)) };
+        fn: () => { const back = shownAgain(() => weaponMenu(p), propLabel(p)); return patch({ part: { prop: p.name, part: modKey(a, k), on: !is } }).then(back).catch((e) => report('part', e.message)); } };
     })),
-    { label: on ? 'Agent puts it away' : 'Agent holds it', fn: () => api('POST', '/api/wear', { prop: p.name, off: on }).then(() => { if (onWrist()) showWrist(); }).catch((e) => report('wear', e.message)) },
+    { label: on ? 'Agent puts it away' : 'Agent holds it', fn: () => (on ? api('POST', '/api/wear', { prop: p.name, off: true }) : agentTakesGun(p)).then(() => { if (onWrist()) showWrist(); }).catch((e) => report('wear', e.message)) },
     { label: 'Back', fn: () => openMenu(loadoutPage, 'Loadout') },
   ];
 }
@@ -6650,6 +6680,7 @@ window.__wristPage = () => vr && vr.sides.length ? (() => { const sd = vr.sides[
 window.__wristButtonAt = (label, own) => { const sdt = own ? null : vr?.sides[vr.sides.length - 1], sb = sdt?.buttons.find((x) => x.label.startsWith(label)); if (sb) { const p = sdt.mesh, W = p.geometry.parameters.width, H = p.geometry.parameters.height; p.updateMatrixWorld(true); return p.localToWorld(new THREE.Vector3(((sb.x + sb.w / 2) / 560 - 0.5) * W, (0.5 - (sb.y + sb.h / 2) / 720) * H, 0)).toArray(); } const p = vr?.wpanel, b = vr?.wbuttons.find((x) => x.label.startsWith(label)); if (!p || !b) return null; const card = vr.wcards?.children.find((m) => m.userData.label === b.label); if (card) { card.updateMatrixWorld(true); return card.getWorldPosition(new THREE.Vector3()).toArray(); } const W = p.geometry.parameters.width, H = p.geometry.parameters.height, c = p.material.map.image; p.updateMatrixWorld(true); return p.localToWorld(new THREE.Vector3(((b.x + b.w / 2) / c.width - 0.5) * W, (0.5 - (b.y + b.h / 2) / c.height) * H, 0)).toArray(); };
 window.__panelButtonAt = (label) => { const p = vr?.panel, b = vr?.buttons.find((x) => x.label.startsWith(label)); if (!p || !b || !p.visible) return null; const W = p.geometry.parameters.width, H = p.geometry.parameters.height, c = p.material.map.image; p.updateMatrixWorld(true); return p.localToWorld(new THREE.Vector3(((b.x + b.w / 2) / c.width - 0.5) * W, (0.5 - (b.y + b.h / 2) / c.height) * H, 0)).toArray(); };
 window.__panelItems = () => vr && !vr.panelHidden ? vr.buttons.map((b) => b.label) : null;
+window.__openLoadoutSide = () => !!openSide('Loadout', asBuild(loadoutPage));   // tests: the Loadout page out as a watch panel
 window.__wristMenu = () => vr?.wristMenu && vr.wristMenu.items.map((c) => c.label);
 window.__watch = () => watch.root && { on: watch.on, shown: watch.root.visible, awake: watch.awake, level: +watch.level.toFixed(2), unread: watch.unread, settings: watch.settings, at: watch.root.getWorldPosition(new THREE.Vector3()).toArray().map((x) => +x.toFixed(3)), face: !!watch.face, drawn: watch.drawn };
 window.__ownerBodyVrm = () => ownerBody?.vrm || null;
