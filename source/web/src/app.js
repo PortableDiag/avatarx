@@ -1941,6 +1941,45 @@ function waterTop(at, y) {
   const over = stageSet.cast(waterRay.ray.origin, waterRay.ray.direction, Math.max(0.1, h.distance - 0.05));
   return over && !watery(over.object) && !over.object.userData?.vehicle ? null : h.point.y;
 }
+// Under the water (a sub's view, a dive; the store's sea map #3910 10366, drive.water[].underwater.fog: its stops by
+// depth): the room's fog becomes the sea's, its colour and how far one sees there by the depth of his eye; the sky
+// gives way to it. Checked five times a second (two casts), eased between. None given: a sea's blue-green, 40 m at the
+// top closing to 8 m deep down. Back out of it, the room's own fog and sky again.
+const uw = { t: 0, depth: null, fog: null, saved: null, k: 0 };
+function uwStops(f) {
+  const raw = Array.isArray(f) ? f : Array.isArray(f?.stops) ? f.stops : [];
+  const col = (c) => (Array.isArray(c) ? new THREE.Color(...c.slice(0, 3).map((x) => (x > 1 ? x / 255 : x))) : /^#?[0-9a-f]{6}$/i.test(String(c || '')) ? new THREE.Color(String(c).replace(/^#?/, '#')) : null);
+  return raw.map((x) => ({ d: +(x.depth_m ?? x.depth ?? x.at_m ?? 0), c: col(x.color ?? x.colour ?? x.rgb), v: +(x.visibility_m ?? x.far_m ?? x.range_m ?? (x.density ? 3 / x.density : NaN)) }))
+    .filter((x) => Number.isFinite(x.d) && x.c && x.v > 0).sort((a, b) => a.d - b.d);
+}
+function uwAt(depth) {
+  const w = (stageSet.doc?.drive?.water || []).find((x) => x?.underwater) || null;
+  const st = uwStops(w?.underwater?.fog);
+  if (!st.length) return { c: new THREE.Color(0x1d5566).lerp(new THREE.Color(0x041018), Math.min(1, depth / 200)), v: Math.max(8, 40 - depth * 0.16) };
+  if (depth <= st[0].d) return st[0];
+  for (let i = 1; i < st.length; i++) if (depth <= st[i].d) { const a = st[i - 1], b = st[i], f = (depth - a.d) / Math.max(1e-3, b.d - a.d); return { c: a.c.clone().lerp(b.c, f), v: a.v + (b.v - a.v) * f }; }
+  return st.at(-1);
+}
+function underwaterView(dt) {
+  uw.t -= dt;
+  if (uw.t <= 0) {
+    uw.t = 0.2;
+    const cam = renderer.xr.isPresenting ? renderer.xr.getCamera() : camera, e = cam.matrixWorld.elements, eye = new THREE.Vector3(e[12], e[13], e[14]);
+    const top = stageSet.world && (stageSet.doc?.drive?.water || []).length ? waterTop(eye, eye.y) : null;
+    const sc = stageSet.world?.getWorldScale(new THREE.Vector3()).x || 1;
+    uw.depth = top != null && eye.y < top - 0.05 ? (top - eye.y) / sc : null;
+  }
+  if (uw.depth == null) {
+    if (uw.saved) { if (scene.fog === uw.fog) scene.fog = uw.saved.fog; if (scene.background === uw.bg) scene.background = uw.saved.bg; uw.saved = null; }
+    return;
+  }
+  const sc = stageSet.world?.getWorldScale(new THREE.Vector3()).x || 1, at = uwAt(uw.depth);
+  if (!uw.saved) { uw.saved = { fog: scene.fog, bg: scene.background }; uw.fog = new THREE.Fog(at.c.clone(), 0, at.v * sc); uw.bg = at.c.clone(); }
+  const k = Math.min(1, dt * 4);
+  uw.fog.color.lerp(at.c, k); uw.fog.far += (at.v * sc - uw.fog.far) * k; uw.bg.copy(uw.fog.color);
+  scene.fog = uw.fog; scene.background = uw.bg;
+}
+window.__underwater = () => ({ depth: uw.depth == null ? null : +uw.depth.toFixed(2), far: uw.saved ? +uw.fog.far.toFixed(1) : null, color: uw.saved ? '#' + uw.fog.color.getHexString() : null });
 // A boat's dry volumes (vehicle.js): the room's water is drawn after them (their depth hides it inside the hull), and
 // when the eye is inside one, that volume's box clips the water away (BnB #3910 10213: "water never inside a boat hull").
 const dryClip = Array.from({ length: 6 }, () => new THREE.Plane());
@@ -3133,6 +3172,7 @@ function animate() {
   carryAgent();
   comfortRing(dt);
   vrGauge();
+  underwaterView(dt);
   groundOwner(dt);
   fallOwner(dt);
   // Driving, his body's hands are on the wheel (the screen's hands are wherever the view keeps them).
