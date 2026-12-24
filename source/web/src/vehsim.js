@@ -392,7 +392,10 @@ export class VehSim {
       // Let go: an electric drive slows itself on its motor (one-pedal driving, about 0.3 g, more going downhill so it
       // never runs away) and holds at a stop; an engine coasts on its engine braking and holds only at a crawl.
       const down = Math.max(0, -this.v.clone().normalize().y);
-      this.brake = Math.abs(v) < 0.6 ? 1 : this.s.engine.kind === 'electric' ? clamp(0.33 + down * 1.4, 0, 1) : 0;
+      // (Its pull by what it slows, not a share of its brakes: a third of the H500's 9,000 Nm on eight wheels was 0.46 g,
+      // a stop, not a coast, #3910 10373.)
+      const S = this.s, nb = S.wheels.filter((x) => x.brake).length || 1, full = (S.brakes.torque * nb) / (S.wheels[0]?.r || 0.35);
+      this.brake = Math.abs(v) < 0.6 ? 1 : S.engine.kind === 'electric' ? clamp(((0.09 + down * 1.4) * S.mass * G) / Math.max(1, full), 0, 1) : 0;
     }
     if (this.s.limit && Math.abs(v) > this.s.limit - 0.5) this.throttle *= clamp((this.s.limit - Math.abs(v)) / 0.5, 0, 1);
     if (this.s.ride) {
@@ -568,6 +571,18 @@ export class VehSim {
         const R = base / Math.tan(Math.abs(this.steer)), inner = Math.sign(this.steer) === -W.side * s.fwd;
         const ack = Math.atan(base / (R + (inner ? -1 : 1) * track / 2));
         a = -Math.sign(this.steer) * lerp(Math.abs(this.steer), ack, s.steer.ack) * (W.front ? 1 : -1);
+        // A second steered axle (an 8x8's, #3910 10373: the H500's at about 55 % of the first) turns by its own distance
+        // from the turn's pivot (the middle of the unsteered axles): every wheel rolls round the one centre, none scrubs.
+        const ax = this.steerAxles ||= (() => {
+          const free = s.wheels.filter((x) => !x.steer), st = s.wheels.filter((x) => x.steer);
+          if (!free.length || new Set(st.map((x) => x.at.z.toFixed(2))).size < 2) return null;
+          const pz = free.reduce((q, x) => q + x.at.z, 0) / free.length;
+          return { pz, dmax: Math.max(...st.map((x) => Math.abs(x.at.z - pz))) };
+        })();
+        if (ax) {
+          const d = Math.abs(W.at.z - ax.pz), R = ax.dmax / Math.tan(Math.max(1e-4, Math.abs(a)));
+          a = Math.sign(a) * Math.atan(d / R);
+        }
       }
       wh.angle = a;
       if (!wh.contact) { wh.spin = lerp(wh.spin, (W.driven ? driveF : 0) > 0 ? wh.spin + 0.5 : wh.spin * 0.99, 0.1); wh.skid = 0; continue; }
