@@ -22,6 +22,8 @@ export const CLASSES = {
     seats: [[-0.42, -0.3], [0.42, -0.3], [-0.42, 0.55], [0.42, 0.55]], roles: ['driver', 'passenger', 'passenger', 'passenger'], modes: ['drive', 'fly', 'water'], phys: SAUCER,
     ride: 0.58, wheel: 0.3, strut: 0.4 },
 };
+const clamp = THREE.MathUtils.clamp;
+const BURN_EVERY_S = 3;   // (a burning vehicle: 1 hp lost each this many seconds)
 export const MODES = { drive: 'Drive', fly: 'Fly', water: 'Water' };
 const EYES = 0.78;   // seated eyes above the seat
 const ease = (t) => t * t * (3 - 2 * t);
@@ -54,7 +56,11 @@ export function buildStore(item, model, label) {
   const upIn = (o) => { const pa = o.parent; const a = pa.worldToLocal(new THREE.Vector3()), b = pa.worldToLocal(new THREE.Vector3(0, 1, 0)); return b.sub(a); };
   const axis = (x) => ({ '+X': [1, 0, 0], '-X': [-1, 0, 0], '+Y': [0, 1, 0], '-Y': [0, -1, 0], '+Z': [0, 0, 1], '-Z': [0, 0, -1] }[String(x || '+X').toUpperCase()] || [1, 0, 0]);
   const wheels = phys.wheels.map((w) => {
-    const def = (v.wheels || []).find((x) => x.node === w.node) || {}, o = node(w.node), s = node(def.steer_node);
+    const def = (v.wheels || []).find((x) => x.node === w.node) || {}, s = node(def.steer_node);
+    // (A wheel the sim made up, a plane's or a helicopter's gear with no node of its own in the model: an empty in
+    // its place, so it is moved like the rest and nothing is drawn.)
+    let o = node(w.node);
+    if (!o) { o = new THREE.Object3D(); o.name = `${w.node}~sim`; o.position.set(-w.at[0], w.at[1], -w.at[2]); g.add(o); o.updateMatrixWorld(true); }
     return { o, base: o.position.clone(), baseQ: o.quaternion.clone(), up: upIn(o), axis: new THREE.Vector3(...axis(def.spin_axis)), ang: 0,
       s, sBaseQ: s?.quaternion.clone() || null, sUp: s ? s.parent.worldToLocal(new THREE.Vector3(0, 1, 0)).sub(s.parent.worldToLocal(new THREE.Vector3())).normalize() : null };
   });
@@ -150,7 +156,11 @@ export function buildStore(item, model, label) {
   const rotors = (An.rotors || []).map((x) => { const o = node(x.node); return o && { o, baseQ: o.quaternion.clone(), ax: new V3(...axis(x.axis || '+Y')), idle: +x.rpm_idle || 0, max: +x.rpm_max || 300, ang: 0 }; }).filter(Boolean);
   const gearL = (An.landing_gear || []).map((x) => { const o = node(x.node); return o && { o, baseQ: o.quaternion.clone(), ax: new V3(...axis(x.axis || '+X')), deg: +x.retract_deg || 80, s: Math.max(0.5, +x.retract_s || 4), k: 0 }; }).filter(Boolean);
   const surfaces = (An.control_surfaces || []).map((x) => { const o = node(x.node); const lim = x.limit_deg || [-15, 15]; return o && { o, baseQ: o.quaternion.clone(), ax: new V3(...axis(x.axis || '+X')), input: x.input || 'pitch', lo: +lim[0], hi: +lim[1], k: 0 }; }).filter(Boolean);
-  const parts = { g, wheels, grips, hatches, implements: implementsL, links, stand, rotors, gear: gearL, surfaces, rudder, helm, dry, rim: sw ? { o: sw, baseQ: sw.quaternion.clone(), axis: new THREE.Vector3(...axis(v.steering?.wheel_axis || '+Y')), ratio: v.steering?.ratio || 15 } : null, rest: phys.rest_m };
+  // Its props (animated.props: a submarine's screw, a plane's propeller): idle to their rpm_max by the throttle, eased
+  // over spin_up_s; a submarine's dive planes (submarine.dive_plane_nodes) about their own +X by the sim's planes.
+  const propsL = (An.props || []).map((x) => { const o = node(x.node); return o && { o, baseQ: o.quaternion.clone(), ax: new V3(...axis(x.axis || '+Z')), idle: +x.rpm_idle || 0, max: +x.rpm_max || 300, up: Math.max(0.3, +x.spin_up_s || 3), f: 0, ang: 0 }; }).filter(Boolean);
+  const planesL = (v.submarine?.dive_plane_nodes || []).map((n) => { const o = node(n); return o && { o, baseQ: o.quaternion.clone() }; }).filter(Boolean);
+  const parts = { g, wheels, grips, hatches, implements: implementsL, links, stand, rotors, props: propsL, planes: planesL, gear: gearL, surfaces, rudder, helm, dry, rim: sw ? { o: sw, baseQ: sw.quaternion.clone(), axis: new THREE.Vector3(...axis(v.steering?.wheel_axis || '+Y')), ratio: v.steering?.ratio || 15 } : null, rest: phys.rest_m };
   return { c, parts, g };
 }
 
@@ -164,7 +174,7 @@ function seatMesh(flat, c, x, z) {
 }
 
 // The saucer: its hull's bottom at its own y 0 (the wheels reach below that), its front -Z.
-function buildCraft(c) {
+export function buildCraft(c) {
   const g = new THREE.Group(), body = new THREE.Group(); g.add(body);
   const flat = (color, o = {}) => new THREE.MeshStandardMaterial({ color, roughness: 0.55, metalness: 0.35, ...o });
   const glow = (color) => new THREE.MeshStandardMaterial({ color: 0x111111, emissive: color, emissiveIntensity: 2.2, roughness: 0.4 });
@@ -416,7 +426,9 @@ export class Vehicle {
     const yaw = Math.atan2(-(to.x - p.x), -(to.z - p.z));   // its -Z along his look
     sp.add(this.g);
     // (A helicopter flies from its gear: its one mode.)
-    this.mode = this.c.phys?.modes?.[0] === 'heli' ? 'heli' : 'drive'; this.t = { wheels: 1, pods: 0 };
+    // (A plane flies from its wheels, a space craft from its hull: theirs too.)
+    const m0 = this.c.phys?.modes?.[0];
+    this.mode = m0 === 'heli' || m0 === 'plane' || (m0 === 'fly' && this.c.phys?.fly?.space) ? m0 : 'drive'; this.t = { wheels: 1, pods: 0 };
     this.sim = new VehSim(this.c.phys, this.world());
     this.sim.place(p, yaw);
     this.hpReset();
@@ -648,6 +660,8 @@ export class Vehicle {
     if (!this.shown || !this.sim) return;
     this.clock += dt;
     if (this.wrecked) { this.wreckTick(dt); if (!this.shown || !this.sim) return; }
+    this.burnTick(dt);
+    this.depthTick(dt);
     this.dtLast = Math.min(dt, 0.05);
     const cam = this.h.head?.(), rig = this.h.rig();
     if (this.driving && cam) {
@@ -661,7 +675,7 @@ export class Vehicle {
     // back; someone on it rides it (balance, weight), no one on it, it rests on its stand or falls over.
     if (this.sim.s.ride) { input.lean = input.rise || 0; input.rise = 0; input.rider = !!(this.driving || auto); }
     // A helicopter: someone at its controls keeps its engine running (no one: its rotor winds down).
-    if (this.sim.s.heli) input.pilot = !!(this.driving || auto);
+    if (this.sim.s.heli || this.sim.s.plane || this.sim.s.fly?.space) input.pilot = !!(this.driving || auto);
     // Head steering, when he has turned it on: his look off its front turns it, his look up or down climbs or dives.
     if (his && this.headSteer && cam) {
       const e = cam.matrixWorld.elements, look = new THREE.Vector3(-e[8], -e[9], -e[10]), f = this.seatAt(0).fwd;
@@ -842,6 +856,14 @@ export class Vehicle {
         r.o.quaternion.copy(r.baseQ).multiply(Q.setFromAxisAngle(r.ax, r.ang));
       }
     }
+    for (const r of P.props || []) {
+      const go = sim.in.go || 0, want = this.driving || this.pilot === 'agent' ? Math.abs(go) : 0;
+      r.f += clamp(want - r.f, -dt / r.up, dt / r.up);
+      r.dir = go < -0.05 ? -1 : go > 0.05 ? 1 : (r.dir || 1);
+      r.ang = (r.ang + r.dir * ((r.idle + (r.max - r.idle) * r.f) / 60) * Math.PI * 2 * dt) % (Math.PI * 2);
+      r.o.quaternion.copy(r.baseQ).multiply(Q.setFromAxisAngle(r.ax, r.ang));
+    }
+    for (const x of P.planes || []) x.o.quaternion.copy(x.baseQ).multiply(Q.setFromAxisAngle(new THREE.Vector3(1, 0, 0), sim.planes || 0));
     for (const x of P.gear || []) {
       const want = sim.gearUp ? 1 : 0;
       if (x.k === want) continue;
@@ -849,7 +871,8 @@ export class Vehicle {
       x.o.quaternion.copy(x.baseQ).multiply(Q.setFromAxisAngle(x.ax, THREE.MathUtils.degToRad(x.deg * x.k)));
     }
     for (const x of P.surfaces || []) {
-      const u = x.input === 'roll' || x.input === 'yaw' ? sim.in.steer || 0 : sim.in.go || 0, want = u >= 0 ? u * x.hi : -u * x.lo;
+      // (A plane's elevator by the stick back and forth, Space and Control; its flaps as the sim lowers them.)
+      const u = x.input === 'roll' || x.input === 'yaw' ? sim.in.steer || 0 : x.input === 'flaps' ? sim.flaps || 0 : sim.s.plane ? sim.in.rise || 0 : sim.in.go || 0, want = u >= 0 ? u * x.hi : -u * x.lo;
       x.k += (want - x.k) * Math.min(1, dt * 4);
       x.o.quaternion.copy(x.baseQ).multiply(Q.setFromAxisAngle(x.ax, THREE.MathUtils.degToRad(x.k)));
     }
@@ -1045,6 +1068,34 @@ export class Vehicle {
     if (this.hp <= 0) this.wreck();
     return amount;
   }
+  // On fire it burns on by itself, 1 hp every few seconds till it blows up (the owner, 2026-12-23: "when a vehicle
+  // reaches the point where its on fire, have it slowly lose 1 hp every few seconds like a real fire burning, before
+  // the vehicle breaks/explodes"). Water over its hull puts it out where the store says water does (burn.
+  // extinguished_by_water): back to smoking, at the hp it had.
+  burnTick(dt) {
+    if (this.stage !== 'fire' || this.wrecked || !this.shown) { this.burnT = 0; return; }
+    const B = this.c.health?.burn || {};
+    if (B.extinguished_by_water !== false && this.sim && (this.sim.wading?.() || 0) > 0.5) {
+      this.stage = 'smoke'; this.burnT = 0;
+      this.h.damaged?.({ stage: 'smoke', hp: this.hp, max: this.hpMax, doused: true });
+      this.h.note?.(`${this.c.title}: the water put its fire out (${Math.round(this.hp)}/${this.hpMax} hp)`);
+      return;
+    }
+    this.burnT = (this.burnT || 0) + Math.min(dt, 1);
+    while (this.burnT >= BURN_EVERY_S && this.stage === 'fire' && !this.wrecked) { this.burnT -= BURN_EVERY_S; this.burn(1); }
+  }
+  // A submarine past its rated depth: a warning once; past its crush depth its hull gives, hp off faster the deeper.
+  depthTick(dt) {
+    const sim = this.sim; if (!sim?.s?.water?.sub || this.wrecked) return;
+    if (sim.overDepth && !this.overWarned) { this.overWarned = true; this.h.note?.(`${this.c.title}: past its rated depth (${sim.s.water.sub.max_depth} m); its hull gives at ${sim.s.water.sub.crush_depth} m`); }
+    if (!sim.overDepth) this.overWarned = false;
+    if (sim.crushing > 0 && this.h.damageOn?.('crash') !== false) this.burn(this.hpMax * 0.04 * (1 + sim.crushing / 20) * Math.min(dt, 0.25));
+  }
+  // Fire's own hp off: as a hit, but not stopped by the damage settings (it is on fire already) or armor.
+  burn(amount) {
+    this.hp = Math.max(0, this.hp - amount); this.dmg.fire = (this.dmg.fire || 0) + amount;
+    if (this.hp <= 0) { this.stage = 'wrecked'; this.h.note?.(`${this.c.title}: burned out`); this.wreck(); }
+  }
   // A hit from a weapon or an enemy: through its armor on the face it came in on. Returns the hp it took.
   hit(base, { dir = null, pen = 0.3, type = 'ballistic', face = null } = {}) {
     const fc = face || (dir ? this.face(dir) : 'side'), k = this.through(fc, pen, type, dir);
@@ -1076,13 +1127,13 @@ export class Vehicle {
   snapshot() {
     if (!this.shown) return { shown: false, driving: false };
     this.g.updateMatrixWorld(true);
-    const w = this.g.getWorldPosition(new THREE.Vector3()), P = this.parts, st = this.sim.state();
+    const w = this.g.getWorldPosition(new THREE.Vector3()), P = this.parts, sim = this.sim, st = sim.state();
     const gy = this.h.ground?.(w.clone().setY(w.y + 0.5), w.y), wy = this.h.water?.(w, w.y + 2);
     return { shown: true, driving: this.driving, cls: this.cls, at: w.toArray().map((v) => +v.toFixed(3)), yaw: +this.yawNow.toFixed(3), speed: +this.speed.toFixed(2),
       mode: this.mode, pilot: this.pilot, seat: this.ownerSeat, seats: this.c.seats.length, wheels: +this.t.wheels.toFixed(2), pods: +this.t.pods.toFixed(2), depth: +this.sim.depth().toFixed(2),
       above_ground: gy == null ? null : +(w.y - gy).toFixed(2), water_top: wy == null ? null : +wy.toFixed(2),
       lights: P.headL ? { head: P.headL.visible, fly: P.flyL.visible, pods: P.podLight.visible } : null, store: this.storeName || null, tilt: [+THREE.MathUtils.degToRad(st.pitch).toFixed(3), +THREE.MathUtils.degToRad(st.roll).toFixed(3)],
       springs: st.wheels.map((x) => x.c), space: !!this.g.parent, hold: this.hold, head_steer: this.headSteer, motion: +this.motion.toFixed(2),
-      hp: this.hpInfo(), dmg: this.dmg, yaw_rate: +this.sim.av.y.toFixed(3), phys: { gear: st.gear, low: st.low, rpm: st.rpm, throttle: st.throttle, brake: st.brake, steer_deg: st.steer, contacts: st.contacts, asleep: st.sleeping, landing: st.landing, skid: Math.max(...st.wheels.map((x) => x.skid)), v: st.v } };
+      air: sim.s.plane || sim.s.fly?.space ? st.air : undefined, hp: this.hpInfo(), dmg: this.dmg, yaw_rate: +this.sim.av.y.toFixed(3), phys: { gear: st.gear, low: st.low, rpm: st.rpm, throttle: st.throttle, brake: st.brake, steer_deg: st.steer, contacts: st.contacts, asleep: st.sleeping, landing: st.landing, skid: Math.max(...st.wheels.map((x) => x.skid)), v: st.v } };
   }
 }

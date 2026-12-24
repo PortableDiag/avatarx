@@ -599,6 +599,23 @@ export class WeaponFx {
       v: new THREE.Vector3((Math.random() - 0.5) * 0.3, rise * (0.7 + Math.random() * 0.6), (Math.random() - 0.5) * 0.3), drag: 0.4 });
     return g;
   }
+  // Water thrown up (a vehicle into a lake, its bow spray: the owner, 2026-12-23, the water "was just like a top layer
+  // or texture"): drops that fly up and out, fall back under gravity and shrink away, and a white mist over them.
+  // Two shared materials (a drop shrinks, it does not fade: no material per drop).
+  splash(at, { n = 20, speed = 4, spread = 1, r = 0.06, mist = 0, along = null } = {}) {
+    if ((this.drops || 0) > 240) return;
+    this.dropMats ||= [this.glow(0xcfe6f2, 0.8), this.glow(0xf4f9fc, 0.7)];
+    for (let i = 0; i < n; i++) {
+      const g = this.spawn(null, null, () => { const m = new THREE.Mesh(this.std.flash, this.dropMats[i & 1]); m.scale.setScalar(r * (0.6 + Math.random() * 0.9)); return m; });
+      const a = Math.random() * Math.PI * 2, out = spread * (0.3 + Math.random());
+      g.position.copy(at).add(new THREE.Vector3(Math.cos(a) * out * 0.4, 0, Math.sin(a) * out * 0.4));
+      const v = new THREE.Vector3(Math.cos(a) * out * speed * 0.35, speed * (0.55 + Math.random() * 0.7), Math.sin(a) * out * speed * 0.35);
+      if (along) v.addScaledVector(along, 0.6 + Math.random() * 0.4);
+      this.drops = (this.drops || 0) + 1; this.splashes = (this.splashes || 0) + 1;
+      this.live.push({ obj: g, t: 0, life: 0.5 + Math.random() * 0.9, v, up: -9.81, grow: 0.25, onEnd: () => { this.drops--; } });
+    }
+    for (let i = 0; i < mist; i++) this.emitFire(at.clone().add(new THREE.Vector3((Math.random() - 0.5) * spread, 0.15 + Math.random() * 0.4, (Math.random() - 0.5) * spread)), { r: 0.3 + spread * 0.25, heat: 0.06, life: 1.4, rise: 0.5, smoke: 0xe6edf1, alpha: 0.4 });
+  }
   burst(at, R = 2) {
     this.bursts = (this.bursts || 0) + 1;
     for (let i = 0; i < 10; i++) {

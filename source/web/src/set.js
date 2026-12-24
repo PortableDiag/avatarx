@@ -288,6 +288,14 @@ function steadyWorld(world) {
   };
 }
 
+// A collision mesh that is ground or a wall (collision_*), not a water collider (collision_water_*).
+const WATER_COLLIDER = /^(collision|collider|col)[_ -]water/i;
+function groundCollider(o) {
+  if (!o.userData.collider) return false;
+  for (let q = o; q; q = q.parent) if (WATER_COLLIDER.test(q.name || '')) return false;
+  return true;
+}
+
 export class StageSet {
   constructor(scene, pageLights, maxTexture) {
     Object.assign(this, { scene, pageLights, maxTexture, doc: null, group: null, limits: null, shadow: null });
@@ -768,14 +776,16 @@ export class StageSet {
     if (!this.group || this.solid || this.doc?.kind === 'equirect') return;
     this.solid = [];
     this.group.traverse((o) => { if (o.isMesh && o !== this.shadow && !o.userData.beam) this.solid.push(o); });
-    // A room with collision meshes (collision_*): they alone are walked on and met, its drawn meshes are not.
-    if (this.solid.some((o) => o.userData.collider)) this.solid = this.solid.filter((o) => o.userData.collider || o.userData.solidAnyway);
+    // A room with collision meshes (collision_*): they alone are walked on and met, its drawn meshes are not. A water
+    // collider alone is no such room (a lake's top is no ground: with only that, a room lost all its land and a
+    // vehicle fell through it, 2026-12-23).
+    if (this.solid.some(groundCollider)) this.solid = this.solid.filter((o) => o.userData.collider || o.userData.solidAnyway);
     for (const o of this.solid) if (!o.isSkinnedMesh) bvh(o.geometry);
     // A room with colliders: its drawn meshes (what the eye, the pointer and the chase camera meet) get their bounds
     // trees too, a few at a time after it is up, so a cast at them is no walk over every triangle (the Vehicle Proving
     // Ground, 1.26 M triangles: his aim line and the camera each went over all of them a frame, 3-4 fps, the owner
     // 2026-12-21: "this map is too laggy to use right now").
-    if (this.solid.length && this.solid.some((o) => o.userData.collider)) {
+    if (this.solid.length && this.solid.some(groundCollider)) {
       const todo = [], g = this.group;
       // (Only what is shown: a destructible's wreck and its stages stay hidden until it breaks, and their trees, built
       // at load for all 1143 of the Proving Ground's shapes, were memory its page did not have, 2026-12-23. Cast at
@@ -804,7 +814,7 @@ export class StageSet {
     this.index();
     if (!this.solid) return;
     this.world.updateMatrixWorld(true);
-    const inv = this.world.matrixWorld.clone().invert(), colliders = this.solid.some((o) => o.userData.collider);
+    const inv = this.world.matrixWorld.clone().invert(), colliders = this.solid.some(groundCollider);
     for (const root of objs) root?.traverse((o) => {
       if (!o.isMesh || o.isSkinnedMesh) return;
       const i = this.solid.indexOf(o);

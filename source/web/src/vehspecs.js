@@ -48,6 +48,9 @@ export function storeSpec(v, at) {
   const electric = /electric/.test(String(en.kind || ''));
   if (String(mv.class || '') === 'boat' && v.boat) return boatSpec(v, ph, mv);
   if (String(mv.class || '') === 'air_rotor' && v.rotor) return heliSpec(v, ph, mv, at);
+  if (String(mv.class || '') === 'submarine' && v.submarine) return subSpec(v, ph, mv);
+  if (String(mv.class || '') === 'air_fixed_wing') return planeSpec(v, ph, mv, at, false);
+  if (String(mv.class || '') === 'space') return v.space?.hover === false ? planeSpec(v, ph, mv, at, true) : spaceSpec(v, ph, mv);
   return {
     title: v.title, mass_kg: ph.mass_kg || 1500, size_m: ph.size_m || [1.8, 1.5, 4], forward: -1, origin_above_ground_m: 0,
     center_of_mass: [-cx, cy, -cz], drag_cd: ph.drag_cd, frontal_area_m2: ph.frontal_area_m2, ground_clearance_m: mv.ground_clearance_m,
@@ -83,8 +86,10 @@ export function heliSpec(v, ph, mv, at) {
   const fus = [Math.max(1.6, Math.min(size[0], size[2]) * 0.16), Math.max(1.5, hub * 0.85), Math.max(4, size[2] * 0.9)];
   const wr = 0.33, travel = 0.25, sag = 0.1;
   let gear = (A.landing_gear || []).map((g) => ({ g, p: at(g.node) })).filter((x) => x.p);
-  // Without its gear's nodes: a nose wheel and two mains under the box.
-  if (gear.length < 3) gear = [[0, fus[2] * 0.38], [-fus[0] * 0.9, -fus[2] * 0.08], [fus[0] * 0.9, -fus[2] * 0.08]].map(([x, z], i) => ({ g: { node: `gear_${i}` }, p: { x, y: 0, z } }));
+  // Without its gear's nodes: a nose wheel and two mains under the box, the mains always behind its centre of mass
+  // (an EC135's sits well aft: under a fixed spot it sat back on its tail).
+  const comZ = -(ph.center_of_mass?.[2] ?? 0), mainZ = Math.min(-fus[2] * 0.08, comZ - fus[2] * 0.06), noseZ = Math.max(fus[2] * 0.38, comZ + fus[2] * 0.3);
+  if (gear.length < 3) gear = [[0, noseZ], [-fus[0] * 0.9, mainZ], [fus[0] * 0.9, mainZ]].map(([x, z], i) => ({ g: { node: `gear_${i}` }, p: { x, y: 0, z } }));
   const front = Math.max(...gear.map((x) => x.p.z));
   const wheels = gear.map((x) => ({ at: [x.p.x, wr + travel - sag, x.p.z], radius_m: wr, steer: x.p.z === front, driven: false, brake: x.p.z !== front, handbrake: x.p.z !== front, node: x.g.node }));
   const [cx, cy, cz] = ph.center_of_mass || [0, fus[1] * 0.45, 0];
@@ -106,6 +111,67 @@ export function heliSpec(v, ph, mv, at) {
       spin_up_s: Math.max(3, (+rot.spin_up_s || 24) / 4), idle: rot.rpm_idle && rot.rpm_max ? rot.rpm_idle / rot.rpm_max : 0.65,
       autorotation: r.autorotation !== false,
     },
+  };
+}
+
+// A fixed-wing plane (movement.class air_fixed_wing, the Cessna) or a space fighter that cannot hover (space.hover
+// false): wings that lift by their angle to the air and the air's speed squared and stall past ~15 deg, drag (its
+// own plus what the lift costs), a propeller's thrust (its power over its speed, capped at its static pull) or a
+// jet's (the same at any speed); the stick pitches and rolls it, it turns by banking, it weathervanes into its flight
+// path; on the ground a tricycle undercarriage (the nose wheel steers, the mains brake) or, a fighter with none, its
+// skids. Its wing by its span (the size's width) at a light plane's aspect ratio; the fighter's by its stall speed.
+export function planeSpec(v, ph, mv, at, jet) {
+  const mass = ph.mass_kg || 1000, size = ph.size_m || [11, 2.7, 8.3], [span, hgt, len] = size, en = v.engine || {};
+  const vmax = +mv.max_speed_mps || (jet ? 250 : 60), rhoA = 1.225, clmax = 1.5;
+  const vstall = jet ? Math.max(45, vmax * 0.2) : Math.max(20, vmax * 0.42);
+  const S = jet ? (mass * 9.81) / (0.5 * rhoA * vstall * vstall * clmax) : (span * span) / 7.4, AR = jet ? 3.5 : 7.4;
+  // Thrust: a jet's fixed (enough for its top speed and a climb); a propeller's power x 0.8 over its speed.
+  const P = (+en.power_kw || (jet ? 20000 : 120)) * 1000, static_n = jet ? mass * 9.81 * 0.9 : Math.min(P * 0.8 / 18, mass * 9.81 * 0.35);
+  // Its own drag: what its top speed's thrust holds level there.
+  const qv = 0.5 * rhoA * vmax * vmax, clv = (mass * 9.81) / (qv * S), ind = clv * clv / (Math.PI * 0.8 * AR);
+  const tv = jet ? static_n : Math.min(static_n, P * 0.8 / vmax), cd0 = Math.max(0.015, tv / (qv * S) - ind);
+  const wr = jet ? 0.45 : 0.25, travel = jet ? 0.3 : 0.15, sag = travel * 0.4;
+  const [cx, cy, cz] = ph.center_of_mass || [0, hgt * 0.45, 0];
+  // Its gear: a nose wheel at its front, mains a little behind its centre of mass (as on any tricycle plane).
+  const nose = -len * 0.36, mains = -cz + Math.max(0.35, len * 0.06), track = Math.min(span * 0.25, 1.4 + (jet ? 2 : 0));
+  // (A fighter with no gear nodes gets the same: a jet slid on its belly would never get away.)
+  const wheels = [[0, nose, true], [-track, mains, false], [track, mains, false]].map(([x, z, st], i) => ({ at: [x, wr + travel - sag, z], radius_m: wr, steer: st, driven: false, brake: !st, handbrake: !st, node: `gear_${i}` }));
+  return {
+    title: v.title, mass_kg: mass, size_m: [Math.min(span, Math.max(1.4, span * 0.14)), hgt, len], forward: -1, origin_above_ground_m: 0,
+    center_of_mass: [-cx, cy, -cz], drag_cd: 0.02, frontal_area_m2: 0.5, inertia_kgm2: ph.inertia_kgm2 || [mass * (len * len) / 14, mass * (span * span + len * len) / 16, mass * (span * span) / 14],
+    ground_clearance_m: mv.ground_clearance_m ?? 0.25,
+    wheels, suspension: { travel_m: travel, spring_n_m: wheels.length ? (mass / wheels.length) * 9.81 / sag : 1 },
+    tyres: { mu: 0.8, crr: 0.02 }, steering: { max_deg: 30 },
+    engine: { kind: 'electric', torque_nm: 1, power_kw: 1 }, gearbox: { ratios: [1], final_drive: 1, reverse: 1, shift_s: 0 }, brakes: {},
+    max_speed_mps: vmax, modes: ['plane'], rest_m: sag,
+    plane: {
+      // (Trimmed hands-off: a jet level at 60% of its top speed, a light plane at its cruise by its camber.)
+      S, AR, cl0: jet ? (mass * 9.81) / (0.5 * rhoA * (vmax * 0.6) ** 2 * S) : 0.3, cla: (2 * Math.PI * AR) / (AR + 2), clmax, stall_deg: 15, cd0, e: 0.8, P, static_n, jet,
+      vstall, vmax, ceiling_m: +v.space?.ceiling_m || 4200, roll_rad_s: rad(+v.space?.roll_dps || (jet ? 120 : 60)),
+      pitch_rad_s: jet ? 0.9 : 0.45, bank_max: rad(jet ? 85 : 60), side_area: len * hgt * 0.5, flaps: (v.animated?.control_surfaces || []).some((x) => x.input === 'flaps'),
+    },
+  };
+}
+
+// A space craft that hovers (movement.class space, space.hover not false: the dropship, the shuttle, the hauler, the
+// VTOL gunship): it flies as the saucer does, on thrust along its own up (it leans to go, its floor kept over the
+// ground), up to its top speed, its climb a tenth of that, its lean by how fast it may speed up.
+export function spaceSpec(v, ph, mv) {
+  const mass = ph.mass_kg || 20000, size = ph.size_m || [10, 4, 20], vmax = +mv.max_speed_mps || 120;
+  const [cx, cy, cz] = ph.center_of_mass || [0, size[1] * 0.4, 0];
+  // Its landing pads: four sprung legs round its centre of mass, braked, under its hull (on bare hull points a
+  // 20 t craft rocked and bounced on the page once its thrusters went off).
+  const pr = 0.3, travel = 0.3, sag = 0.1, px = size[0] * 0.3, pz = size[2] * 0.28;
+  const wheels = [[-px, -cz - pz], [px, -cz - pz], [-px, -cz + pz], [px, -cz + pz]].map(([x, z], i) => ({ at: [x, pr + travel - sag, z], radius_m: pr, steer: false, driven: false, brake: true, handbrake: true, node: `pad_${i}` }));
+  return {
+    title: v.title, mass_kg: mass, size_m: size, forward: -1, origin_above_ground_m: 0,
+    center_of_mass: [-cx, cy, -cz], drag_cd: ph.drag_cd ?? 0.5, frontal_area_m2: ph.frontal_area_m2 ?? size[0] * size[1] * 0.5, inertia_kgm2: ph.inertia_kgm2,
+    ground_clearance_m: Math.max(mv.ground_clearance_m ?? 0.3, 0.3), wheels, rest_m: sag,
+    suspension: { travel_m: travel, spring_n_m: (mass / 4) * 9.81 / sag }, tyres: { mu: 1.0, crr: 0.05 }, steering: { max_deg: 0 },
+    engine: { kind: 'electric', torque_nm: 1, power_kw: 1 }, gearbox: { ratios: [1], final_drive: 1, reverse: 1, shift_s: 0 }, brakes: {},
+    max_speed_mps: vmax, modes: ['fly'],
+    fly: { thrust_n: mass * 9.81 * 3, main_n: mass * 9.81 * 1.5, space_reverse: true, climb_mps: Math.max(6, vmax / 10), max_mps: vmax, floor_m: 1.5, ceiling_m: Math.min(+v.space?.ceiling_m || 5000, 5000),
+      max_tilt_deg: 32, turn_rad_s: Math.min(1.2, rad(+v.space?.roll_dps || 60) * 0.8), space: true },
   };
 }
 
@@ -141,7 +207,51 @@ export function boatSpec(v, ph, mv) {
     modes: ['water'], boat: true,
   };
 }
-const RHO = 1000;
+const RHO = 1000, rad = (d) => (d * Math.PI) / 180;
+// A submarine (movement.class submarine, the store's submarine block: displacement, ballast, buoyancy points, prop
+// thrust, dive planes, depths). Afloat on its buoyancy points with its tanks blown; flooded it dives, blown it
+// surfaces, and between them trimmed it holds its depth; its planes pitch it by its speed, its rudder turns it.
+export function subSpec(v, ph, mv) {
+  const S = v.submarine, mass = ph.mass_kg || 20000, size = ph.size_m || [3, 3, 12], [w, hgt, l] = size;
+  const disp = Math.max(mass / RHO * 1.02, +S.displacement_m3 || mass / RHO * 1.12);
+  const pts = Array.isArray(S.buoyancy_points) && S.buoyancy_points.length >= 3 ? S.buoyancy_points : [[0, hgt * 0.4, -l / 3], [0, hgt * 0.4, 0], [0, hgt * 0.4, l / 3]];
+  const ys = pts.map((p) => p[1]).sort((a, b) => a - b), mid = ys[Math.floor(ys.length / 2)];
+  // Each point a slab of the hull its own share of the displacement, as tall as the pressure hull (twice its middle).
+  const ph2 = Math.min(hgt, Math.max(0.5, 2 * mid)), vol = disp / pts.length;
+  const [cx, cy, cz] = ph.center_of_mass || [0, mid, 0];
+  const thrust = +S.prop_thrust_n || mass * 2, vmax = +mv.max_speed_mps || 8, vsurf = +S.surface_speed_mps || vmax * 0.6;
+  const small = vmax < 3;
+  return {
+    title: v.title, mass_kg: mass, size_m: size, forward: -1, origin_above_ground_m: 0,
+    center_of_mass: [-cx, cy, -cz], drag_cd: ph.drag_cd ?? 0.3, frontal_area_m2: ph.frontal_area_m2, inertia_kgm2: ph.inertia_kgm2,
+    hull_points: hullBox(w, hgt, l, 0).map(([x, y, z]) => [x, y + 0, z]),
+    wheels: [],
+    water: {
+      sub: {
+        ballast_kg: (+S.ballast_m3 || disp * 0.14) * RHO, fill_kg_s: (+S.fill_m3_s || disp * 0.004) * RHO, vent_kg_s: (+S.vent_m3_s || disp * 0.006) * RHO,
+        max_depth: +S.max_depth_m || 200, crush_depth: +S.crush_depth_m || (+S.max_depth_m || 200) * 2, periscope: +S.periscope_depth_m || null,
+        planes_deg: +S.dive_plane_max_deg || 20, trim_deg: +S.trim_max_deg || 10, small, hull_h: ph2,
+        // Its prop at full is its top speed's drag under (and its surface speed's at the surface, the bow wave).
+        drag_long: thrust / (vmax * vmax), drag_long_surf: thrust / (vsurf * vsurf), reverse: Math.min(0.5, (+mv.reverse_speed_mps || vmax * 0.3) / vmax),
+      },
+      // Its trim tanks keep its weight over its buoyancy: the points' middle set under its centre of mass, along and across.
+      // And its buoyancy's middle over its weight (as on any real boat: under it, it would roll over), by a tenth of its
+      // height at least.
+      thrust_n: thrust, points: (() => {
+        const n = pts.length, mx = pts.reduce((a, p) => a - p[0], 0) / n + cx, mz = pts.reduce((a, p) => a - p[2], 0) / n + cz;
+        const lift = Math.max(0, cy + 0.1 * hgt - pts.reduce((a, p) => a + p[1], 0) / n);
+        return pts.map(([x, y, z]) => ({ at: [-x - mx, y + lift, -z - mz], vol, h: ph2 }));
+      })(),
+      drag_side: 0.5 * RHO * 1.0 * l * ph2, drag_up: 0.5 * RHO * 1.0 * w * l,
+      rudder: { max_deg: 30, radius_m: small ? 0 : +mv.turn_radius_m || l * 4 },
+      // (Its up-and-down drag is its hull's, along its own frame, drag_up: no world-frame damping that would stop a
+      // pitched boat gliding up or down as it goes.)
+      heave_damp: 15, turn_damp: mass * (small ? 2 : 0.6),
+    },
+    max_speed_mps: vmax,
+    modes: ['water'], boat: true, sub: true,
+  };
+}
 // A box's bottom edge at the keel and its sides up to the gunwale: what meets a shore.
 function hullBox(w, h, l, draft) {
   const out = [], y0 = -draft, y1 = h - draft;

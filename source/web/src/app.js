@@ -41,7 +41,7 @@ import { Optics } from './optics.js';
 import { Turrets, isTurret } from './turrets.js';
 import { Mods, modsOf, modOn, modKey, modLabel, modOptic, modReflex } from './mods.js';
 import { VehAudio } from './vehaudio.js';
-import { Vehicle, buildStore, CLASSES as VEHICLES, MODES as VEHICLE_MODES, CRAFT_GUN } from './vehicle.js';
+import { Vehicle, buildStore, buildCraft, CLASSES as VEHICLES, MODES as VEHICLE_MODES, CRAFT_GUN } from './vehicle.js';
 import { Patches } from './patch.js';
 import { Fx, muzzleOf, emitterOf, aimOf } from './fx.js';
 import { TOYS, makeToy } from './toys.js';
@@ -3129,7 +3129,7 @@ function animate() {
   pm('vehicle-destruct');
   ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, ownerHands());
   pm('owner-body');
-  vehicleFx(dt);
+  vehicleFx(dt); vehicleWaterFx(dt);
   vehicleRam(dt);
   driveLog(dt);
   deathTick();
@@ -3640,6 +3640,7 @@ window.__vehAudio = () => vehAudio.state();
 // owner's trigger in VR, and the agent's clip's fire events, both come here.
 const wfx = new WeaponFx({ scene, fx, items: itemSounds, report, groundBelow: casingGround, buzz: (o) => { const i = [0, 1].find((k) => hands.held.get(vr?.gripOf(k))?.node === o); if (i !== undefined) vr?.buzz?.(i, 0.5, 25); } });
 window.__wfx = () => wfx.snapshot();
+window.__wfxSplashes = () => wfx.splashes || 0;
 // His turrets (turrets.js): put down from Things (or Y on the screen), auto ones on the enemies, a manned one by its
 // grips in the headset or E on the screen.
 const turrets = new Turrets({
@@ -3988,7 +3989,7 @@ window.__headsetShot = () => headsetShot({ by: 'owner' }).then((v) => v.id);
 window.__menuThumbs = () => [...menuThumbs.entries()].map(([k, c]) => [k, c.width]);
 window.__menuThumbCanvas = (k) => menuThumbs.get(k);
 // For the tests: every menu's pictures asked for (props, toys, bodies), and all drawn so far on one sheet.
-window.__thumbAll = () => { for (const p of state?.props || []) propThumb(p); for (const t of TOYS) toyThumb(t); for (const a of state?.avatars || []) avatarThumb(a); return menuThumbs.size; };
+window.__thumbAll = () => { craftThumb(); for (const p of state?.props || []) propThumb(p); for (const t of TOYS) toyThumb(t); for (const a of state?.avatars || []) avatarThumb(a); return menuThumbs.size; };
 window.__thumbSheet = () => {
   const all = [...menuThumbs.entries()], cols = 4, sh = document.createElement('canvas'); sh.width = cols * 330; sh.height = Math.ceil(all.length / cols) * 230;
   const g = sh.getContext('2d'); g.fillStyle = '#1b2230'; g.fillRect(0, 0, sh.width, sh.height); g.fillStyle = '#fff'; g.font = '14px sans-serif';
@@ -4536,6 +4537,48 @@ function vehicleRam(dt) {
     window.__rams = (window.__rams || 0) + 1;
   }
 }
+// A vehicle meeting water (vehsim wadeForces): its splash going in (by its speed: a wall of water from a lake hit
+// flat out), a sound to it, and spray off its front corners while it pushes through.
+let wadeFxT = 0, lastSplash = null;
+function vehicleWaterFx(dt) {
+  const sim = vehicle.sim;
+  if (!vehicle.shown || !vehicle.g || !sim?.wading) return;
+  const g = vehicle.g, [w, , d] = vehicle.c.size || [1.8, 1.5, 4];
+  const onWater = (x, z) => { const p = g.localToWorld(new THREE.Vector3(x, 0, z)), t = waterTop(p, p.y + 3); return t == null ? null : p.setY(t + 0.05); };
+  const sp = sim.splash;
+  if (sp && sp !== lastSplash) {
+    lastSplash = sp; g.updateMatrixWorld(true);
+    const k = Math.min(1, sp.speed / 12);
+    for (const [x, z] of [[-w / 2, -d / 2], [w / 2, -d / 2], [0, -d / 2], [-w / 2, 0], [w / 2, 0]]) {
+      const at = onWater(x, z);
+      if (at) wfx.splash(at, { n: Math.round(6 + 22 * k), speed: 2.5 + 7 * k, spread: 0.5 + w * 0.4 * k, r: 0.05 + 0.05 * k, mist: Math.round(1 + 3 * k) });
+    }
+    splashSound(k);
+    window.__splashes = (window.__splashes || 0) + 1;
+  }
+  const rate = sim.sprayRate || 0;
+  if ((sim.wet || 0) > 0.02 && rate > 1) {
+    wadeFxT -= dt; if (wadeFxT > 0) return; wadeFxT = 0.07;
+    g.updateMatrixWorld(true);
+    const fw = new THREE.Vector3(0, 0, -1).transformDirection(g.matrixWorld).multiplyScalar(Math.sign(vehicle.speed || 1));
+    const k = Math.min(1, rate / 8);
+    for (const x of [-w / 2, w / 2]) {
+      const at = onWater(x, -Math.sign(vehicle.speed || 1) * d / 2);
+      if (at) wfx.splash(at, { n: Math.round(2 + 5 * k), speed: 1.5 + 4 * k, spread: 0.4, r: 0.04 + 0.03 * k, along: fw.clone().multiplyScalar(vehSpeed() * 0.5).add(new THREE.Vector3(x * 1.5, 0, 0).transformDirection(g.matrixWorld).multiplyScalar(1 + 2 * k)) });
+    }
+  }
+}
+// Water hit: a low thump and a wash of noise, by how hard (0..1).
+function splashSound(k) {
+  const out = sound.sfx(), ctx = sound.ctx;
+  if (!out || !ctx) return;
+  const t = ctx.currentTime, len = 0.6 + 1.2 * k, n = ctx.createBufferSource(), buf = ctx.createBuffer(1, Math.round(ctx.sampleRate * len), ctx.sampleRate), dd = buf.getChannelData(0);
+  for (let i = 0; i < dd.length; i++) dd[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * (0.12 + 0.3 * k)));
+  const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.Q.value = 0.7; bp.frequency.setValueAtTime(2400, t); bp.frequency.exponentialRampToValueAtTime(500, t + len);
+  const g = ctx.createGain(); g.gain.setValueAtTime(0.25 + 0.6 * k, t); n.buffer = buf; n.connect(bp).connect(g).connect(out); n.start(t);
+  const o = ctx.createOscillator(), og = ctx.createGain(); o.frequency.setValueAtTime(90, t); o.frequency.exponentialRampToValueAtTime(35, t + 0.4);
+  og.gain.setValueAtTime(0.5 * k, t); og.gain.exponentialRampToValueAtTime(0.001, t + 0.45); o.connect(og).connect(out); o.start(t); o.stop(t + 0.5);
+}
 function vehicleFx(dt) {
   if (!vehicle.shown || vehicle.stage === 'ok' || !vehicle.stage) return;
   vehFxT -= dt; if (vehFxT > 0) return;
@@ -4951,7 +4994,8 @@ function vehicleDamageItems(again) {
 }
 function vehiclePage() {
   const c = VEHICLES[vehicle.cls] || VEHICLES.craft, again = () => { if (onWrist()) showWrist(); };
-  if (!vehicle.shown) return [{ label: VEHICLES.craft.title, icon: 'move', caption: 'drives, flies and swims; put it in front of me', fn: () => { vehicle.spawn('craft'); again(); } },
+  // (The saucer's picture too, the owner 2026-12-23: one drawn from a saucer made just for it, never the one out.)
+  if (!vehicle.shown) return [{ label: VEHICLES.craft.title, image: craftThumb(), caption: 'drives, flies and swims; put it in front of me', fn: () => { vehicle.spawn('craft'); again(); } },
     ...storeVehicles().sort(byName(propLabel)).map((p) => ({ label: propLabel(p), image: propThumb(p), caption: 'put it in front of me', fn: () => { spawnStoreVehicle(p.name).then(again); } }))];
   const how = { drive: 'left stick drives, either stick steers', fly: 'left stick flies, right stick up and down climbs and dives', water: 'left stick goes, right stick up and down dives and comes up' }[vehicle.mode] || 'left stick drives, either stick steers';
   if (vehicle.wrecked) return vehicleDamageItems(again).concat([{ label: 'Bring a new one', caption: 'in front of me', fn: () => { if (vehicle.storeName) spawnStoreVehicle(vehicle.storeName).then(again); else { vehicle.spawn(vehicle.cls); again(); } } }, { label: 'Put it away', fn: () => { vehicle.away(); again(); } }]);
@@ -6621,6 +6665,8 @@ function propThumb(p) {
   return menuThumb(`prop.${p.name}.${p.rev || 0}`, () => loadModel(p.name, p.rev).then((m) => m.root.clone(true)), gun ? 'side' : 'three');
 }
 const weaponThumb = (p) => menuThumb(`prop.${p.name}.${p.rev || 0}`, () => loadModel(p.name, p.rev).then((m) => m.root.clone(true)), 'side');
+// The saucer's picture: one built just for it.
+const craftThumb = () => menuThumb('vehicle.craft.1', () => Promise.resolve(buildCraft(VEHICLES.craft).g), 'three');
 // A toy's picture: one made just for it (no hand, no room: nothing it does starts).
 const toyThumb = (t) => menuThumb(`toy.${t.id}.1`, () => Promise.resolve(makeToy(t.id, {})?.obj || null), 'three');
 // A body's picture: the plain file (never the detail one), its textures small, seen from the front.
@@ -8805,7 +8851,7 @@ if (fpsDevice) {
       state: () => {
         if (!vehicle.shown || !vehicle.g) return null;
         const title = vehicle.c.title || 'vehicle';
-        if (vehicle.driving) return { in: true, title };
+        if (vehicle.driving) return { in: true, title, space: !!vehicle.sim?.s?.fly?.space };
         const at = vehicle.g.getWorldPosition(new THREE.Vector3()), eye = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
         const near = !vehicle.wrecked && Math.hypot(at.x - eye.x, at.z - eye.z) < (vehicle.c.size?.[2] || 3) / 2 + 2 && Math.abs(at.y - eye.y) < 3;
         // The seat nearest him (the driver's door, the passenger's, the gun's: the owner, 2026-12-20: "walk up and
@@ -8838,6 +8884,17 @@ if (fpsDevice) {
       // The crew: the agent at the wheel or not (L), on the gun or not (U), and where it drives (G: where he looks).
       pilot: () => (vehicle.pilot === 'agent' ? agentDrive(false) : agentDrive(true)),
       gunner: () => agentGun(!agentOnGun()),
+      // The windshield folded or raised (the owner, 2026-12-23), else its doors and hatches all opened or shut.
+      hasHatch: () => vehicle.hatches().some((x) => x.id === 'windshield') ? 'windshield' : vehicle.hatches().length ? 'doors' : '',
+      hatch: () => {
+        const hs = vehicle.hatches();
+        if (!hs.length) return { ok: false, why: 'it has no windshield, doors or hatches' };
+        const ws = hs.find((x) => x.id === 'windshield');
+        if (ws) { vehicle.hatch(ws.id); return { ok: true, label: hatchLabel(ws) }; }
+        const open = !hs.some((x) => x.open);
+        for (const x of hs) vehicle.hatch(x.id, open);
+        return { ok: true, label: open ? 'Opened its doors and hatches' : 'Shut its doors and hatches' };
+      },
       seat: () => ownerNextSeat(),
       there: () => { if (vehicle.pilot !== 'agent') return { ok: false, why: 'you have the wheel' }; const p = lookPoint(); if (!p) return { ok: false, why: 'look at the ground to send it there' }; autopilot.goTo(p, 'where he looks'); return { ok: true }; },
       crew: () => ({ pilot: vehicle.pilot, seat: vehicle.ownerSeat, agentGun: agentOnGun(), gun: !!liveGuns()[0], auto: autopilot.state }),

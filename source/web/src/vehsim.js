@@ -97,7 +97,7 @@ export function normalize(s) {
     // car on a dry road; the store's jeep, 600 Nm, gave half a g and could not stop rolling back down a steep hill).
     brakes: { torque: Math.max(s.brakes?.torque_nm ?? 0, (mass * G * (s.tyres?.mu ?? 1.0) * 1.15 * (wheels[0]?.r || 0.3)) / Math.max(1, wheels.length)), bias: s.brakes?.front_bias ?? 0.6 },
     limit: s.max_speed_mps ?? null,
-    fly: s.fly || null, water: s.water || null, heli: s.heli || null,
+    fly: s.fly || null, water: s.water || null, heli: s.heli || null, plane: s.plane || null, clr: s.ground_clearance_m ?? 0.25,
     modes: s.modes || ['drive'], lift: s.origin_above_ground_m ?? 0.02,
     ride, rider: ride ? { kg: riderKg, shift: s.rider_shift_m ?? 0.28 } : null,
     // A motorcycle (the store's two_wheel): how far it leans and how fast, its countersteer, the speed under which it
@@ -239,9 +239,10 @@ export class VehSim {
       this.planes.push({ p: hit.point.clone(), n: hit.normal.clone() });
     }
     // Under it, for the flying floor and the water.
-    const down = this.w.ray(this.p.clone(), new THREE.Vector3(0, -1, 0), 200);
+    const down = this.w.ray(this.p.clone(), new THREE.Vector3(0, -1, 0), s.plane || s.fly || s.heli ? 3000 : 200);
     this.groundY = down ? down.point.y : null;
-    this.waterTop = s.water || s.fly ? this.w.water?.(this.p) ?? null : null;
+    // (Every vehicle: one that cannot swim still meets the water it drives into: wadeForces.)
+    this.waterTop = this.w.water?.(this.p) ?? null;
     if (this.sleeping && this.wheels.some((x, i) => !!x.plane !== x.contact)) this.wake();
   }
 
@@ -253,15 +254,16 @@ export class VehSim {
     const anyIn = Math.abs(this.in.go) > 0.02 || Math.abs(this.in.steer) > 0.02 || Math.abs(this.in.rise) > 0.02 || (!!s.bike && Math.abs(this.leanCmd - this.frame().lean) > 0.02) || (!!s.ride && this.in.rider === false && !this.parkedOnce);
     // (A helicopter's rotor winding up or down keeps it awake.)
     const spinning = !!s.heli && (this.in.pilot !== false ? (this.rotor ?? 0) < 1 : (this.rotor ?? 0) > 0);
-    if (anyIn || spinning) this.wake();
+    if (anyIn || spinning || (this.thr || 0) > 0.01 || (!!s.plane && this.v.lengthSq() > 0.25)) this.wake();
     if (this.sleeping) return;
     const F = new THREE.Vector3(0, -s.mass * G, 0), T = V();
     const add = (f, at) => { F.add(f); T.add(at.clone().sub(this.p).cross(f)); };
-    this.contacts = 0;
+    this.lastContacts = this.contacts || 0; this.contacts = 0;
     if (this.mode === 'drive' || this.landing) this.wheelForces(add);
     if (this.mode === 'heli') this.heliForces(add, T);
+    if (this.mode === 'plane') this.planeForces(add, T);
     if (this.mode === 'fly' || this.landing) this.flyForces(add, T);
-    if (this.mode === 'water') this.waterForces(add, T);
+    if (this.mode === 'water') this.waterForces(add, T); else this.wadeForces(add);
     if (s.ride && this.mode === 'drive') this.riderForces(T);
     // Air drag, its rotation damped a little (bearings, air).
     const sp = this.v.length();
@@ -275,7 +277,7 @@ export class VehSim {
     const w = this.av, dq = new THREE.Quaternion(w.x * H * 0.5, w.y * H * 0.5, w.z * H * 0.5, 0).multiply(this.q);
     this.q.set(this.q.x + dq.x, this.q.y + dq.y, this.q.z + dq.z, this.q.w + dq.w).normalize();
     // At rest with no one at the controls for a second: asleep, exactly still, till something changes.
-    const still = this.v.lengthSq() < 0.0025 && this.av.lengthSq() < 0.0025 && !anyIn && (this.mode !== 'fly') && (this.mode !== 'heli' || this.rotor < 0.02) && this.contacts >= (s.bike ? 2 : 3);
+    const still = this.v.lengthSq() < 0.0025 && this.av.lengthSq() < 0.0025 && !anyIn && (this.mode !== 'fly' || !!this.spaceParked) && (this.mode !== 'heli' || this.rotor < 0.02) && this.contacts >= (s.bike ? 2 : 3);
     this.asleep = still ? this.asleep + H : 0;
     if (this.asleep > 1) { this.sleeping = true; this.v.set(0, 0, 0); this.av.set(0, 0, 0); }
   }
@@ -310,6 +312,8 @@ export class VehSim {
   pedals() {
     const go = this.in.go, v = this.speed;
     this.hill = 0;
+    // A plane's wheels roll free: its brakes only when he brakes (its engine pulls by its prop, planeForces).
+    if (this.s.plane) { this.throttle = 0; this.brake = this.in.hand ? 1 : 0; this.reverse = false; return; }
     if (go > 0.02) {
       if (v < -0.15) { this.throttle = 0; this.brake = go; } else { this.reverse = false; this.throttle = go; this.brake = v < 1 ? 1 : 0; this.hill = v < 1 ? 1 : 0; }
     } else if (go < -0.02) {
@@ -428,7 +432,8 @@ export class VehSim {
     let wheelSpeed = 0;
     for (const i of driven) wheelSpeed += this.wheels[i].vlong || 0;
     wheelSpeed = driven.length ? wheelSpeed / driven.length : this.speed;
-    const driveF = this.mode === 'drive' ? this.drive(wheelSpeed) : 0; this.lastDriveF = driveF;
+    // (Its engine drowned in deep water: no drive till it is out.)
+    const driveF = this.mode === 'drive' && !this.drowned ? this.drive(wheelSpeed) : 0; this.lastDriveF = driveF;
     for (const w of this.wheels) w.lastLoad = w.load;
     const pitchUp = new THREE.Vector3(0, 0, s.fwd).applyQuaternion(this.q).y * Math.sign(driveF || 1);
     this.climbing = pitchUp > Math.sin(THREE.MathUtils.degToRad(10)) && Math.abs(this.speed) < 5 && Math.abs(driveF) > 1;
@@ -726,6 +731,73 @@ export class VehSim {
     this.feather = 1; this.easeBrake = 1;
   }
 
+  // --- a plane (vehspecs planeSpec; the owner, 2026-12-23: "the user needs to be able to take off and land planes,
+  // jets, choppers"): W and S set its throttle (it stays where it is put; S at idle on the ground holds the brakes),
+  // A and D roll it (it turns by banking; on the ground the nose wheel steers), Space pulls the nose up and Control
+  // pushes it down. Its wings lift by their angle of attack and the air's speed squared (thinner air higher up) and
+  // stall past 15 deg; drag its own plus the lift's; its flaps come down by themselves slow and low. It weathervanes
+  // into its flight path, holds its bank when let go a little, and levels slowly. A jet's thrust is the same at any
+  // speed, a propeller's its power over its speed (capped at its static pull).
+  planeForces(add, T) {
+    const s = this.s, A = s.plane, m = s.mass, I = s.inertia, f = this.forward, up = this.up;
+    const right = new THREE.Vector3().crossVectors(f, up).normalize();
+    const go = clamp(this.in.go || 0, -1, 1), rise = clamp(this.in.rise || 0, -1, 1), steer = clamp(this.in.steer || 0, -1, 1);
+    this.thr ??= 0;
+    if (Math.abs(go) > 0.05) this.thr = clamp(this.thr + go * H * 1.0, 0, 1);   // (idle to full in a second, as a hand pushes it)
+    if (this.in.pilot === false) this.thr = Math.max(0, this.thr - H * 0.5);
+    const brake = go < -0.05 && this.thr <= 0.01;
+    const keep = this.in; this.in = { ...keep, go: 0, steer, rise: 0, hand: brake };
+    if (s.wheels.length) this.wheelForces(add); this.in = keep;
+    const V = this.v.length(), rho = RHO_AIR * Math.exp(-Math.max(0, this.p.y) / 8500);
+    const floor = this.groundY; this.planeH = floor == null ? 999 : this.p.y - this.s.com.y - floor;
+    // Thrust along its nose (none past its ceiling).
+    const tN = (A.jet ? A.static_n : Math.min(A.static_n, (A.P * 0.8) / Math.max(V, 1))) * this.thr * (rho / RHO_AIR) * (this.p.y > A.ceiling_m ? 0 : 1);
+    add(f.clone().multiplyScalar(tN), this.p);
+    this.stalled = false; this.aoa = 0;
+    if (V > 0.5) {
+      const vh = this.v.clone().divideScalar(V), along = this.v.dot(f), vUp = this.v.dot(up), vSide = this.v.dot(right);
+      const alpha = Math.atan2(-vUp, Math.max(0.1, along)), beta = Math.atan2(vSide, Math.max(0.1, Math.abs(along)));
+      this.aoa = alpha;
+      const q = 0.5 * rho * V * V, flaps = A.flaps && V < A.vstall * 1.7 && this.planeH < 80 ? 1 : 0, stall = THREE.MathUtils.degToRad(A.stall_deg);
+      this.flaps = flaps;
+      let CL = A.cl0 + flaps * 0.4 + A.cla * alpha;
+      if (Math.abs(alpha) > stall) { this.stalled = along > 0; CL = Math.sign(alpha) * (A.clmax + flaps * 0.4) * Math.max(0.3, 1 - (Math.abs(alpha) - stall) / THREE.MathUtils.degToRad(20)); }
+      CL = clamp(CL, -A.clmax, A.clmax + flaps * 0.4);
+      if (along <= 0) CL = 0;
+      const liftDir = new THREE.Vector3().crossVectors(right, vh).normalize();
+      add(liftDir.multiplyScalar(q * A.S * CL), this.p);
+      const CD = A.cd0 + flaps * 0.03 + (CL * CL) / (Math.PI * A.e * A.AR) + (this.stalled ? 0.25 : 0);
+      add(vh.clone().multiplyScalar(-q * A.S * CD), this.p);
+      add(right.clone().multiplyScalar(-q * A.side_area * 0.8 * Math.sin(beta)), this.p);
+      // Its controls by the air over them (none at a standstill: on the ground the wheels have it).
+      const qn = clamp(q / (0.5 * RHO_AIR * A.vstall * A.vstall), 0, 1.5), qc = Math.min(qn, 1);
+      const wp = this.av.dot(right), wr = this.av.dot(f), wy = this.av.dot(up);
+      // Stall protection on every plane (he holds Space to climb, as he would in a game): the stick back never takes
+      // it past 3 deg short of its stall...
+      let pull = rise;
+      if (pull > 0) pull *= clamp((stall - THREE.MathUtils.degToRad(3) - alpha) / THREE.MathUtils.degToRad(4), 0, 1);
+      // ... nor, off the ground, lets a held pull climb it till it is slower than 1.1 x its stall speed (held back on
+      // the stick a jet once went up near vertical, fell under its stall speed and sank back on to the field).
+      if (pull > 0 && (this.planeH ?? 0) > 4) pull *= clamp((V - 1.1 * A.vstall) / (0.3 * A.vstall), 0, 1);
+      // Slow and nose high, it lowers its nose itself (to level its climb and get its speed back).
+      if ((this.planeH ?? 0) > 4 && V < 1.1 * A.vstall && f.y > 0.2) pull = Math.min(pull, -0.3);
+      // Pitch: the elevator's rate, the tail pulling its nose toward its flight path (alpha).
+      T.addScaledVector(right, I.x * ((pull * A.pitch_rad_s * qc - wp) * 4 * qc - alpha * 2.5 * qn));
+      // Roll: the ailerons' rate; let go, its bank eases back level.
+      // (Its bank the whole way round: past 90 deg an arcsine read it as coming back, and a fast roll went right over.)
+      const bank = Math.atan2(right.y, up.y);
+      // (No further than its bank limit: held there, past it eased back.)
+      let rollWant = Math.abs(steer) > 0.05 ? steer * A.roll_rad_s : clamp(bank * 0.4, -0.3, 0.3);
+      // (Rolling further into its bank slows over the last 30 deg, to none at its limit, and past it rolls it back.)
+      if (Math.abs(steer) > 0.05 && Math.sign(rollWant) !== Math.sign(bank) && bank !== 0) rollWant *= clamp((A.bank_max - Math.abs(bank)) / 0.5, -1, 1);
+      if (Math.abs(bank) > A.bank_max + 0.05) rollWant = Math.sign(bank) * 0.6;   // (back toward level: a roll opposite to its bank deepens it)
+      T.addScaledVector(f, I.z * (rollWant * qc - wr) * 4 * qc);
+      // Yaw: its fin into the flight path.
+      T.addScaledVector(up, I.y * (-beta * 2.5 * qn - wy * 1.5 * qc));
+    }
+    T.addScaledVector(this.av, -0.2 * (I.x + I.y + I.z) / 3);
+  }
+
   // --- a helicopter: its main rotor's thrust along its up, the stick tilting it (and the thrust with it) to go, the
   // pedals its tail rotor's yaw, the collective its climb; the pilot's hands are helped as a modern stability system
   // does (let go, it holds its height and comes level), but what it can do is the rotor's: its thrust by rpm, the air's
@@ -777,13 +849,19 @@ export class VehSim {
     // The stick: forward tips its nose down (up to 22 deg), back raises it (a stop, then a slow back-up); the pedals
     // turn it, and at speed it banks into the turn as it must to come round (the bank its turn needs, up to 35 deg).
     const go = this.in.go || 0;
-    const pitch = go >= 0 ? go * THREE.MathUtils.degToRad(22) : go * THREE.MathUtils.degToRad(16);
+    let pitch = go >= 0 ? go * THREE.MathUtils.degToRad(22) : go * THREE.MathUtils.degToRad(16);
+    // Let go in the hover (under 12 m/s) its stability system holds it still over the ground: it tilts against its
+    // drift (up to 10 deg), as a pilot does, so it stops where he let go instead of sliding on level.
+    const hold = 1 - smooth(clamp((vh - 8) / 4, 0, 1));
+    if (Math.abs(go) < 0.05) pitch -= clamp(this.v.dot(fwd) * 0.06, -0.17, 0.17) * hold;
     // In the hover the pedals turn it on the spot; at speed the same stick banks it (up to 45 deg) and its nose comes
     // round with its flight as an aircraft's does (the bank's own turn rate, g tan(bank) / v), its slip weathervaned out.
     const steer = this.in.steer || 0, fast = smooth(clamp((vh - 12) / 15, 0, 1));
     // (Never past the bank its spare thrust holds level, as a pilot flies it: a heavy one high up banks less.)
     const bankMax = Math.min(0.785, Math.acos(clamp(W / Math.max(1, avail * 0.97), 0, 1)));
-    const roll = steer * bankMax * fast, bankNow = Math.asin(clamp(up.dot(right), -1, 1));
+    let roll = steer * bankMax * fast;
+    if (Math.abs(steer) < 0.05 || fast < 0.05) roll -= clamp(this.v.dot(right) * 0.06, -0.17, 0.17) * hold;
+    const bankNow = Math.asin(clamp(up.dot(right), -1, 1));
     const slip = Math.atan2(this.v.dot(right), Math.max(1, this.v.dot(fwd)));
     const rate = -steer * 0.9 * (1 - fast) + fast * (-(G * Math.tan(bankNow)) / Math.max(vh, 5) - slip * 1.5);
     const upDes = new THREE.Vector3(0, 1, 0).multiplyScalar(Math.cos(pitch)).addScaledVector(fwd, Math.sin(pitch));
@@ -821,19 +899,56 @@ export class VehSim {
     } else vy = (this.in.rise || 0) * F.climb_mps;
     const floor = this.waterTop != null ? Math.max(this.groundY ?? -1e9, this.waterTop) : this.groundY;
     const h = floor != null ? this.p.y - floor : 999;
+    // A space craft (vehspecs spaceSpec) lands and takes off: Control takes it down (eased over its last metres) onto
+    // its hull, where it rests with its thrusters off (and with nobody at its controls it comes down by itself and
+    // stays); Space lifts it off. No floor kept under it as the saucer has.
+    if (F.space) {
+      // Its hull's lowest point over the ground (its origin may be anywhere in it).
+      let bottom = Infinity; for (const b of s.hull) bottom = Math.min(bottom, this.toWorld(b).y);
+      const low = floor != null ? bottom - floor : 999, pilot = this.in.pilot !== false, rise = this.in.rise || 0;
+      this.parked ??= low < 0.6;   // (put down on the ground: it rests there till he lifts it)
+      // Its pads on the ground near it, braked.
+      if (s.wheels.length && low < 2.5) { const keep = this.in; this.in = { ...keep, go: 0, steer: 0, rise: 0, hand: true }; this.wheelForces(add); this.in = keep; }
+      if (!pilot && !this.parked) vy = -clamp(low * 0.15, 1.5, 12);
+      // (Down when it touches still and level: the thrusters off only once it sits square on the ground.)
+      if ((this.lastContacts > 0 || this.contacts > 0 || low < 0.08) && low < 0.9 && rise <= 0.05 && (vy <= 0 || !pilot) && this.v.length() < 1.2 && up.y > 0.995) { this.parked = true; }
+      if (rise > 0.2 && pilot) this.parked = false;
+      if (this.parked) { this.thrust = 0; this.spaceParked = true; return; }
+      this.spaceParked = false;
+      if (vy < 0) vy = Math.max(vy, -Math.sqrt(2 * 1.6 * Math.max(0, low - 0.1)) - 0.35);
+      if (this.p.y > (floor ?? 0) + F.ceiling_m) vy = Math.min(vy, 0);
+      return this.flyTo(add, T, vy, h);
+    }
     // Its floor: coming down at it, it eases off in time (3 m/s/s, as its thrust allows), under it, it climbs back.
     const over = h - (F.floor_m + s.com.y);
     if (!this.landing && vy < 0) vy = Math.max(vy, -Math.sqrt(2 * 3 * Math.max(0, over)));
     if (!this.landing && over < 0) vy = Math.max(vy, -over * 2.5);
     if (!this.landing && this.p.y > (floor ?? 0) + F.ceiling_m) vy = Math.min(vy, 0);
+    return this.flyTo(add, T, vy, h);
+  }
+  // Toward a speed along its heading by the stick and the climb asked (vy): thrust along its own up, leaning to go.
+  flyTo(add, T, vy, h) {
+    const s = this.s, F = s.fly, up = this.up, m = s.mass;
+    const fwd = this.forward.setY(0); if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, 1); fwd.normalize();
     const vDes = fwd.clone().multiplyScalar((this.landing ? 0 : this.in.go) * F.max_mps);
     vDes.y = vy;
     // The acceleration it wants (its speed toward that), within what it can do sideways.
     const aDes = vDes.sub(this.v).multiply(new THREE.Vector3(1.1, 2.2, 1.1));
     const side = Math.hypot(aDes.x, aDes.z), aMax = G * Math.tan(THREE.MathUtils.degToRad(F.max_tilt_deg ?? 24));
     if (side > aMax) { aDes.x *= aMax / side; aDes.z *= aMax / side; }
-    aDes.y = clamp(aDes.y, -G * 0.6, G * 0.8);
+    aDes.y = clamp(aDes.y, F.space ? -G * 0.95 : -G * 0.6, G * 0.8);
     const want = aDes.clone().add(new THREE.Vector3(0, G, 0));
+    // A space craft's thrusters also carry its air drag (its top speed is its own, not where the drag stops it).
+    // Ahead it flies on its main engines, not by leaning (the hover thrusters keep it up and level; a lean only turns
+    // it aside), so it reaches its own top speed through the air.
+    if (F.space) {
+      const sp = this.v.length(); want.addScaledVector(this.v, 0.5 * RHO_AIR * s.cdA * sp / m);
+      const f3 = this.forward.clone(), along = want.dot(f3);
+      const main = clamp(m * along, F.space_reverse ? -F.main_n : 0, F.main_n);
+      add(f3.clone().multiplyScalar(main), this.p);
+      want.addScaledVector(f3, -main / m);
+      this.mainThrust = main;
+    }
     // Thrust along its own up: only the part of what it wants that its tilt allows (so it must lean to go).
     const thrust = clamp(m * want.dot(up), 0, F.thrust_n) * (this.landing ? (this.landThrust ?? 1) : 1);
     add(up.clone().multiplyScalar(thrust), this.p);
@@ -855,6 +970,7 @@ export class VehSim {
     const s = this.s, W = s.water, up = this.up, m = s.mass;
     const top0 = this.waterTop;
     if (top0 == null) return;
+    if (W.sub) return this.subForces(add, T);
     let sub = 0;
     // Diving: ballast floods to neutral when he takes it down; blown out at the surface when he brings it up (a boat
     // has none: it never dives).
@@ -910,11 +1026,116 @@ export class VehSim {
     if (this.ballast > neutral * 0.5) add(new THREE.Vector3(0, clamp((wantUp - vUp) * mm * 2, -mm * G * 0.3, mm * G * 0.3), 0), this.p);
   }
 
+  // --- a submarine (vehspecs subSpec; the owner, 2026-12-23: "the water ones float/sink/move properly in the water"):
+  // its buoyancy points hold it up by how much of each is under; its tanks' water (ballast) weighs it down: flooded
+  // (Control) it dives, blown (Space) it rises, and let go its trim holds the depth it is at (water let in or blown
+  // out within its pumps' rates, as a trim system does). Its prop drives it to its top speed under, less at the
+  // surface (its bow wave); its rudder turns it by the water past it; its dive planes pitch it by speed squared
+  // (and the stick's up and down tilts it to dive or climb as it goes); a small one has thrusters to go up and down
+  // and to turn on the spot. Past its rated depth a warning, past its crush depth its hull gives (crush).
+  subForces(add, T) {
+    const s = this.s, W = s.water, S = W.sub, up = this.up, m = s.mass, top0 = this.waterTop;
+    const rise = clamp(this.in.rise || 0, -1, 1), go = clamp(this.in.go || 0, -1, 1);
+    // Depth: of its middle (its points' height) under the top.
+    const mid = this.toWorld(new THREE.Vector3(0, S.hull_h / 2, 0)).y, depth = Math.max(0, top0 - mid);
+    this.subDepth = depth;
+    this.ballast ??= 0;
+    const vy = this.v.y;
+    if (rise < -0.2) { this.ballast = Math.min(S.ballast_kg, this.ballast + S.fill_kg_s * -rise * H); this.holdDepth = null; }
+    else if (rise > 0.2) { this.ballast = Math.max(0, this.ballast - S.vent_kg_s * rise * H); this.holdDepth = null; }
+    else if (depth > S.hull_h * 0.6) {
+      // Trim: hold the depth it was let go at (its sinking or rising stopped first).
+      if (this.holdDepth == null && Math.abs(vy) < 0.15) this.holdDepth = depth;
+      const err = this.holdDepth == null ? 0 : depth - this.holdDepth;
+      const want = clamp(-vy * 3 + err * 0.12, -1, 1);   // >0: lighter (rising), <0: heavier
+      const rate = want > 0 ? S.vent_kg_s : S.fill_kg_s;
+      this.ballast = clamp(this.ballast - want * rate * H, 0, S.ballast_kg);
+    } else this.holdDepth = null;
+    add(new THREE.Vector3(0, -this.ballast * G, 0), this.p);
+    let sub = 0;
+    for (const b of W.points) {
+      const at = this.toWorld(new THREE.Vector3(...b.at));
+      const top = top0 + (depth < S.hull_h ? this.wave(at) : 0);
+      const d = clamp((top - (at.y - b.h / 2)) / b.h, 0, 1);
+      if (d <= 0) continue;
+      sub += d * b.vol;
+      add(new THREE.Vector3(0, RHO_WATER * G * b.vol * d - this.velAt(at).y * W.heave_damp * b.vol * d, 0), at);
+    }
+    this.submerged = sub;
+    const wet = clamp(sub / (m / RHO_WATER), 0, 1);
+    if (wet <= 0) return;
+    const qi = this.q.clone().invert(), vb = this.v.clone().applyQuaternion(qi), fwd = this.forward;
+    // Along it the bow wave at the surface, its smooth hull under.
+    const surf = clamp(1 - (depth - S.hull_h * 0.5) / S.hull_h, 0, 1), dl = S.drag_long + (S.drag_long_surf - S.drag_long) * surf;
+    const fb = new THREE.Vector3(-W.drag_side * vb.x * Math.abs(vb.x), -W.drag_up * vb.y * Math.abs(vb.y) - vb.y * m * 0.25, -dl * vb.z * Math.abs(vb.z)).multiplyScalar(wet);
+    add(fb.applyQuaternion(this.q), this.p);
+    T.addScaledVector(this.av, -W.turn_damp * wet * 4);
+    // The prop: ahead at full, astern at its reverse share.
+    add(fwd.clone().multiplyScalar(go * W.thrust_n * (go < 0 ? S.reverse : 1) * wet), this.p);
+    const along = this.v.dot(fwd), I = s.inertia, steer = clamp(this.in.steer || 0, -1, 1);
+    this.rudder = -steer * THREE.MathUtils.degToRad(W.rudder.max_deg);
+    if (S.small) {
+      // Thrusters: up and down, and round on the spot.
+      add(new THREE.Vector3(0, rise * W.thrust_n * 0.5 * wet, 0), this.p);
+      T.addScaledVector(up, (-steer * 0.35 - this.av.dot(up)) * I.y * 2 * wet);
+    } else {
+      const flow = Math.abs(along), want = -steer * Math.sign(along || go || 1) * flow / W.rudder.radius_m;
+      T.addScaledVector(up, (want - this.av.dot(up)) * I.y * 2 * wet * Math.min(1, flow / 1.5));
+    }
+    // Pitch: the planes toward the trim asked (the stick's up and down while it moves), by speed squared; else level
+    // (its buoyancy points over its centre right it too).
+    const vmax = Math.sqrt(W.thrust_n / S.drag_long), k = clamp((along / vmax) ** 2 * 4, 0, 1);
+    // (Control, rise < 0: the nose down; Space: up. Going astern the planes act the other way.)
+    const pitchWant = depth > S.hull_h * 0.6 || rise < 0 ? rise * THREE.MathUtils.degToRad(S.trim_deg) * Math.sign(along || 1) : 0;
+    this.planes = clamp(-rise, -1, 1) * THREE.MathUtils.degToRad(S.planes_deg) * (k > 0.02 ? 1 : 0);
+    const f = fwd.clone(), pitch = Math.asin(clamp(f.y, -1, 1)), right = new THREE.Vector3().crossVectors(f, up).normalize();
+    // (Level at rest by its trim; the planes' pitch asked comes in as it gathers way.)
+    const wp = this.av.dot(right), target = pitchWant * Math.min(1, k);
+    T.addScaledVector(right, (clamp(target - pitch, -0.3, 0.3) * 1.5 - wp * 2.5) * I.x * wet);
+    // Roll: kept level (its keel weight).
+    const r = up.dot(right), wr = this.av.dot(f);
+    T.addScaledVector(f, (r * 2 - wr * 2.5) * I.z * wet);
+    // Depths: rated, then crushing (vehicle.js takes hp for it).
+    this.overDepth = depth > S.max_depth; this.crushing = depth > S.crush_depth ? depth - S.crush_depth : 0;
+  }
+
   wave(at) {
     const t = this.time;
     return 0.05 * Math.sin(at.x * 0.6 + t * 1.3) + 0.035 * Math.sin(at.z * 0.9 - t * 1.7) + 0.02 * Math.sin((at.x + at.z) * 1.7 + t * 2.3);
   }
 
+  // --- water it drives into (the owner, 2026-12-23: "the water was not realistic when I hit it with the vehicle it
+  // was just like a top layer or texture"): the share of its hull under the water (wet) holds it up (a car is no
+  // boat: full under, its air lifts 85% of its weight, so it settles and sinks), drags it by its area in the water
+  // (water is 800 times as dense as air: into a lake at speed it slows hard, and bow-waves), and past three quarters
+  // up its sides its engine drowns (no drive till it is out). Its entry and its spray are for the page (splash).
+  wadeForces(add) {
+    const s = this.s, top = this.waterTop;
+    if (top == null) { this.wet = 0; this.drowned = false; return; }
+    const [w, h, l] = s.size, clr = Math.min(s.clr, h * 0.5), oy = this.p.y - s.com.y;
+    const wet = clamp((top - (oy + clr)) / Math.max(0.2, h - clr), 0, 1), was = this.wet || 0;
+    this.wet = wet;
+    if (wet > 0.85) this.drowned = true; else if (wet < 0.3) this.drowned = false;
+    if (wet <= 0) return;
+    const m = s.mass, d = wet * (h - clr);
+    // Afloat by the water it pushes aside, its bob damped; at its middle, a little over its centre (it rights).
+    add(new THREE.Vector3(0, 0.85 * m * G * wet - this.v.y * m * 2.2 * wet, 0), this.p.clone().addScaledVector(this.up, 0.1));
+    // Drag: along it by its width in the water, across it by its length, under it by its plan.
+    const fw = this.forward, side = new THREE.Vector3().crossVectors(fw, this.up).normalize();
+    const vf = this.v.dot(fw), vs = this.v.dot(side), cd = 0.5 * RHO_WATER * 0.9;
+    const vu = this.v.y;
+    const f = fw.clone().multiplyScalar(-cd * w * d * vf * Math.abs(vf)).addScaledVector(side, -cd * l * d * vs * Math.abs(vs)).add(new THREE.Vector3(0, -cd * 1.2 * w * l * vu * Math.abs(vu), 0));
+    // (No more than half its speed off in a step: the drag stops it, never throws it back.)
+    const cap = 0.5 * m * this.v.length() / H;
+    if (f.length() > cap) f.setLength(cap);
+    add(f, this.p);
+    // The splash: going in (from dry, or deeper fast), by its speed then; and its spray while it pushes through.
+    const sp = Math.hypot(vf, vs);
+    if (was < 0.05 && wet >= 0.05 && (sp > 1.5 || this.v.y < -2)) this.splash = { speed: Math.max(sp, -this.v.y), wet, t: this.time };
+    this.sprayRate = sp * wet;
+  }
+  // How much of its hull is under water (0 dry, 1 full under): for the page (a fire put out, the engine drowned).
+  wading() { return this.wet || 0; }
   // How deep its top is under the water (0 at or over the surface).
   // How far under it has gone: the water over its top (0 when its top is out).
   depth() { return this.waterTop == null ? 0 : Math.max(0, this.waterTop - (this.p.y - this.s.com.y + this.s.size[1] * 0.9)); }
@@ -979,6 +1200,10 @@ export class VehSim {
       at: this.p.toArray().map((x) => +x.toFixed(3)), v: +this.v.length().toFixed(3), speed: +this.speed.toFixed(3), yaw: +this.yaw.toFixed(4),
       pitch: +(THREE.MathUtils.radToDeg(e.x) * -this.s.fwd).toFixed(2), roll: +(THREE.MathUtils.radToDeg(e.z) * -this.s.fwd).toFixed(2), mode: this.mode, gear: this.gear, low: !!this.low, rpm: Math.round(this.rpm),
       ...(this.s.heli ? { rotor: +(this.rotor || 0).toFixed(2), height_m: +(this.heliH ?? 0).toFixed(1), gear_up: !!this.gearUp, thrust_share: +((this.thrust || 0) / (this.s.mass * G)).toFixed(2), spare_thrust: +((this.thrustAvail || 0) / (this.s.mass * G)).toFixed(2) } : {}),
+      // (A plane's and a space craft's flight: its airspeed, height over the ground, throttle, angle of attack.)
+      ...(this.s.plane ? { air: { airspeed_mps: +this.v.length().toFixed(1), height_m: +(this.planeH ?? 0).toFixed(1), throttle: +(this.thr || 0).toFixed(2), aoa_deg: +THREE.MathUtils.radToDeg(this.aoa || 0).toFixed(1), stalled: !!this.stalled, flaps: +(this.flaps || 0).toFixed(2), stall_mps: +this.s.plane.vstall.toFixed(0) } } : {}),
+      ...(this.s.fly?.space ? { space: true, air: { airspeed_mps: +this.v.length().toFixed(1), parked: !!this.spaceParked, thrust_share: +((this.thrust || 0) / (this.s.mass * G)).toFixed(2), main_share: +((this.mainThrust || 0) / (this.s.mass * G)).toFixed(2) } } : {}),
+      ...(this.s.water?.sub ? { depth_m: +(this.subDepth ?? 0).toFixed(1), ballast_share: +((this.ballast || 0) / this.s.water.sub.ballast_kg).toFixed(2), hold_depth_m: this.holdDepth == null ? null : +this.holdDepth.toFixed(1), over_rated_depth: !!this.overDepth, crushing: !!this.crushing } : {}),
       ...(this.s.ride ? { lean: +THREE.MathUtils.radToDeg(this.frame().lean).toFixed(1), leanCmd: +THREE.MathUtils.radToDeg(this.leanCmd).toFixed(1), air: +this.air.toFixed(2), crashed: this.crashed?.why || null, landing: this.lastLanding || null } : {}),
       throttle: +this.throttle.toFixed(2), brake: +this.brake.toFixed(2), steer: +THREE.MathUtils.radToDeg(this.steer).toFixed(1), contacts: this.contacts, sleeping: this.sleeping,
       wheels: this.wheels.map((w) => ({ c: +w.c.toFixed(3), load: Math.round(w.load), skid: +w.skid.toFixed(2), slide: w.locked ? 'locked' : w.spinning ? 'spin' : w.slide ? 'slide' : null, contact: w.contact })), landing: this.landing,
