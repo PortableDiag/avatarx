@@ -9,8 +9,11 @@ const MB = 1e6;
 const MAGIC = 0x46546c67;
 
 // Texture memory a page may take on the graphics chip (the page holds about as much again).
-export function textureBudget({ render = false, ua = navigator.userAgent, mobile = navigator.userAgentData?.mobile, gb = navigator.deviceMemory } = {}) {
-  if (mobile || /Android|iPhone|iPad|iPod|Quest|OculusBrowser/i.test(ua)) return (!gb || gb >= 8 ? 400 : gb >= 4 ? 250 : 150) * MB;
+// (A touch screen with no mouse is a phone too: the owner's phone browser says neither Android nor Mobile, 2026-12-23,
+// and it took a desktop's 1200 MB and crashed.)
+const touchOnly = () => { try { return matchMedia('(pointer: coarse)').matches && !matchMedia('(any-pointer: fine)').matches; } catch { return false; } };
+export function textureBudget({ render = false, ua = navigator.userAgent, mobile = navigator.userAgentData?.mobile, gb = navigator.deviceMemory, touch = touchOnly() } = {}) {
+  if (mobile || touch || /Android|iPhone|iPad|iPod|Quest|OculusBrowser/i.test(ua)) return (!gb || gb >= 8 ? 400 : gb >= 4 ? 250 : 150) * MB;
   if (render) return 600 * MB;
   return (gb && gb <= 4 ? 500 : 1200) * MB;
 }

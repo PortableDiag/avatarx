@@ -87,7 +87,7 @@ const reportBudget = new Map();
 // What this page runs on, as the store names devices (its fault collection groups by it).
 function deviceKind() {
   try { if (HOLO || renderer.xr.isPresenting) return 'vr'; } catch { /* asked before the renderer is made */ }
-  return /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) ? 'mobile' : 'desktop';
+  return /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) || isTouchOnly() ? 'mobile' : 'desktop';
 }
 function report(kind, note) {
   const ui = /^(watch_hud|vr_panel|watch)$/.test(kind), k = ui ? 'ui' : /error|failed/.test(kind) ? 'error' : 'other';
@@ -231,7 +231,10 @@ function viewFar() {
   return Number.isFinite(v) && v > 0 ? Math.min(5000, Math.max(50, v)) : 1000;
 }
 // (On a phone a room's textures are 1024 at most: lightTextures, gltf.js.)
-const stageSet = new StageSet(scene, [fill0, key], /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ? 1024 : 0);
+// A phone: by its user agent, or a touch screen with no mouse (the owner's phone browser says neither Android nor
+// Mobile, 2026-12-23: its textures went uncapped and it went on crashing).
+const onPhone = () => /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) || isTouchOnly();
+const stageSet = new StageSet(scene, [fill0, key], onPhone() ? 1024 : 0);
 stageSet.renderer = renderer;  // a set's live surfaces draw into their pictures with it
 // Someone who asked their device for less motion sees a set's screens still.
 if (!RENDER) { const less = matchMedia('(prefers-reduced-motion: reduce)'); stageSet.still = less.matches; less.addEventListener?.('change', () => { stageSet.still = less.matches; }); }
@@ -8951,6 +8954,7 @@ VR.supported('immersive-ar').then((yes) => { $('ar').hidden = !yes; });
 // Each step of starting VR goes to the server's log (no words, no keys): a headset that hangs the page says where.
 function vrNote(kind, note) {
   const body = JSON.stringify({ kind, note: String(note).slice(0, 200), device: deviceKind() });
+  const ns = (window.__notes ||= []); ns.push(`${kind} ${String(note).slice(0, 200)}`); if (ns.length > 200) ns.shift();   // (the tests read them)
   if (!navigator.sendBeacon?.('/api/client-log', new Blob([body], { type: 'application/json' }))) report(kind, note);
 }
 // A phone's own record of how it goes (the owner, 2026-12-23: "mobile still crashes for me"; its page died with
@@ -8958,8 +8962,8 @@ function vrNote(kind, note) {
 // so the last one before it dies is in the server's log; a lost WebGL context and the page going away said at once.
 let phoneBeat = null;
 function phoneWatch(stage) {
-  if (deviceKind() !== 'mobile' && !/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent)) return;
-  vrNote('phone', `${stage}: ${gpuName()}, ${navigator.deviceMemory ?? '?'} GB, ${innerWidth}x${innerHeight} at ${devicePixelRatio}`);
+  if (!onPhone()) return;
+  vrNote('phone', `${stage}: ${gpuName()}, ua ${/Android|Mobile/i.test(navigator.userAgent) ? 'mobile' : 'desktop-mode'}, room textures capped ${stageSet.maxTexture || 'no'}, avatar budget ${Math.round(textureBudget() / 1e6)} MB, ${navigator.deviceMemory ?? '?'} GB, ${innerWidth}x${innerHeight} at ${devicePixelRatio}`);
   if (phoneBeat) return;
   const t0 = performance.now(); let last = 0, frames0 = 0;
   const beat = () => {
