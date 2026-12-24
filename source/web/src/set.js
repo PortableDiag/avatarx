@@ -28,7 +28,7 @@ function bvh(geo) {
 }
 
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { roomLoader, prepRoom } from './gltf.js';
+import { roomLoader, prepRoom, lightTextures } from './gltf.js';
 
 const RAD = Math.PI / 180;
 
@@ -332,6 +332,7 @@ export class StageSet {
     } else {
       const gltf = await roomLoader().loadAsync(url), room = gltf.scene;
       this.prep = await prepRoom(gltf);
+      this.prep.textures = lightTextures(room, this.maxTexture || 0);
       world.userData.colliders = room.userData.colliders;
       // Its pieces never move in it (a set has no animation; the room moves as a whole): each one's matrix made once,
       // not again every frame for every node (the Proving Ground: 17% of a frame went on that, the owner 2026-12-21).

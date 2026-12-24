@@ -4,20 +4,27 @@
 // (in a vehicle too: the held gun aims where he looks), each stick put down where the thumb lands on its side; buttons on the right fire (held), aim, jump, use
 // (get in or out, pick up), reload, crouch, the next weapon, a grenade, the menu, the view, the next seat. The page is
 // played sideways, full screen. Each touch is the page's own: none becomes a mouse click.
-const BTN = [
-  // [id, label, the Fps action (a key's) or 'fire' / 'aim', where: right, bottom in vmin]
-  ['fire', 'FIRE', 'fire', 6, 8, 20],
-  ['aim', 'AIM', 'aim', 28, 6, 13],
-  ['jump', 'JUMP', 'jump', 6, 30, 13],
-  ['use', 'USE', 'use', 22, 22, 12],
-  ['reload', 'R', 'reload', 40, 5, 10],
-  ['crouch', 'DUCK', 'crouchToggle', 21, 37, 10],
-  ['weapon', 'GUN', 'nextWeapon', 6, 46, 11],
-  ['grenade', 'NADE', 'grenade', 34, 19, 10],
-  ['seat', 'SEAT', 'seat', 35, 33, 10],
-  ['view', 'VIEW', 'view', 4, 64, 9],
-  ['menu', 'MENU', 'watch', 16, 64, 9],
+// The layout (the owner, 2026-12-23: "the mobile ui is total slop, clean it up"): FIRE in the right thumb's corner,
+// the four used most on a ring round it (AIM, reload, USE, JUMP), four more on a ring behind (DUCK, NADE, SEAT, GUN),
+// each ring's buttons spaced so none touch; MENU, VIEW and full screen as small pills in the top right corner.
+// Placed by angle round FIRE's middle (0: to its left, 90: above), in vmin from the screen's bottom right.
+const FIRE_AT = [15, 15], FIRE_S = 20;
+const RING = [
+  // [id, label, the Fps action (a key's) or 'fire' / 'aim', angle, radius, size]
+  ['aim', 'AIM', 'aim', 2, 26, 12],
+  ['reload', 'R', 'reload', 32, 26, 11],
+  ['use', 'USE', 'use', 61, 26, 11],
+  ['jump', 'JUMP', 'jump', 92, 26, 12],
+  ['crouch', 'DUCK', 'crouchToggle', 8, 43, 10],
+  ['grenade', 'NADE', 'grenade', 32, 43, 10],
+  ['seat', 'SEAT', 'seat', 56, 43, 10],
+  ['weapon', 'GUN', 'nextWeapon', 80, 43, 10],
 ];
+const BTN = [['fire', 'FIRE', 'fire', FIRE_AT[0] - FIRE_S / 2, FIRE_AT[1] - FIRE_S / 2, FIRE_S],
+  ...RING.map(([id, label, act, deg, r, sz]) => { const a = (deg * Math.PI) / 180;
+    return [id, label, act, +(FIRE_AT[0] + Math.cos(a) * r - sz / 2).toFixed(1), +(FIRE_AT[1] + Math.sin(a) * r - sz / 2).toFixed(1), sz]; })];
+// The pills along the top right: [id, label, action].
+const TOP = [['menu', 'MENU', 'watch'], ['view', 'VIEW', 'view']];
 
 export function isTouchOnly() {
   try { return matchMedia('(pointer: coarse)').matches && !matchMedia('(any-pointer: fine)').matches; } catch { return false; }
@@ -37,33 +44,39 @@ export class TouchPlay {
   build() {
     const el = document.createElement('div');
     el.id = 'touch-play';
-    el.innerHTML = `<div class="tp-move"></div><div class="tp-look"></div><div class="tp-stick"><i></i></div><div class="tp-stick tp-aim"><i></i></div>
+    el.innerHTML = `<div class="tp-move"></div><div class="tp-look"></div><div class="tp-stick"><i></i></div><div class="tp-stick tp-lookstick"><i></i></div>
 ${BTN.map(([id, label, , r, b, s]) => `<button type="button" class="tp-btn tp-${id}" data-id="${id}" style="right:${r}vmin;bottom:${b}vmin;width:${s}vmin;height:${s}vmin">${label}</button>`).join('')}
-<button type="button" class="tp-full">⛶</button>`;
+<div class="tp-top">${TOP.map(([id, label]) => `<button type="button" class="tp-pill tp-${id}" data-id="${id}">${label}</button>`).join('')}<button type="button" class="tp-pill tp-full" aria-label="full screen">⛶</button></div>`;
     document.body.append(el);
     this.el = el;
     const style = document.createElement('style');
-    style.textContent = `#touch-play{position:fixed;inset:0;z-index:2147483646;touch-action:none;user-select:none;-webkit-user-select:none}
-#touch-play .tp-move{position:absolute;left:0;top:12%;width:42%;height:88%}
-#touch-play .tp-look{position:absolute;right:0;top:12%;width:58%;height:88%}
-#touch-play .tp-stick{position:absolute;left:6vmin;bottom:6vmin;pointer-events:none;opacity:.55;transition:opacity .15s}
+    style.textContent = `#touch-play{position:fixed;inset:0;z-index:2147483646;touch-action:none;user-select:none;-webkit-user-select:none;font-family:system-ui,sans-serif}
+#touch-play .tp-move{position:absolute;left:0;top:14%;width:42%;height:86%}
+#touch-play .tp-look{position:absolute;right:0;top:14%;width:58%;height:86%}
+#touch-play .tp-stick{position:absolute;left:7vmin;bottom:7vmin;width:32vmin;height:32vmin;border-radius:50%;background:rgba(255,255,255,.06);border:1.5px solid rgba(255,255,255,.22);pointer-events:none;opacity:.6;transition:opacity .2s}
+#touch-play .tp-stick i{position:absolute;left:50%;top:50%;width:13vmin;height:13vmin;margin:-6.5vmin 0 0 -6.5vmin;border-radius:50%;background:rgba(255,255,255,.3);box-shadow:0 1px 4px rgba(0,0,0,.3)}
 #touch-play .tp-stick.live{opacity:1;transition:none}
-#touch-play .tp-aim{left:auto;right:54vmin;bottom:8vmin;width:30vmin;height:30vmin}
-#touch-play .tp-aim i{width:12vmin;height:12vmin;margin:-6vmin 0 0 -6vmin}
-#touch-play .tp-stick{width:34vmin;height:34vmin;border-radius:50%;background:rgba(255,255,255,.08);border:2px solid rgba(255,255,255,.25)}
-#touch-play .tp-stick i{position:absolute;left:50%;top:50%;width:14vmin;height:14vmin;margin:-7vmin 0 0 -7vmin;border-radius:50%;background:rgba(255,255,255,.35)}
-#touch-play .tp-btn{position:absolute;border-radius:50%;border:2px solid rgba(255,255,255,.4);background:rgba(20,24,32,.45);color:#fff;font:700 2.6vmin system-ui,sans-serif;padding:0}
-#touch-play .tp-btn.on{background:rgba(56,189,248,.55)}
-#touch-play .tp-fire{background:rgba(185,28,28,.5);font-size:3.4vmin}
-#touch-play .tp-full{position:absolute;top:2vmin;width:9vmin;height:9vmin;border-radius:2vmin;border:1px solid rgba(255,255,255,.35);background:rgba(20,24,32,.45);color:#fff;font-size:4vmin}
+#touch-play .tp-lookstick{width:26vmin;height:26vmin;opacity:0}
+#touch-play .tp-lookstick i{width:10vmin;height:10vmin;margin:-5vmin 0 0 -5vmin}
+#touch-play .tp-btn{position:absolute;box-sizing:border-box;border-radius:50%;border:1.5px solid rgba(255,255,255,.35);background:rgba(15,20,28,.42);color:rgba(255,255,255,.92);font-weight:700;font-size:2.4vmin;letter-spacing:.04em;padding:0;line-height:1;display:flex;align-items:center;justify-content:center;overflow:hidden;white-space:nowrap;-webkit-backdrop-filter:blur(2px);backdrop-filter:blur(2px);transition:transform .08s,background .08s}
+#touch-play .tp-btn.on{background:rgba(56,189,248,.5);transform:scale(.94)}
+#touch-play .tp-fire{background:rgba(220,38,38,.55);border-color:rgba(255,255,255,.5);font-size:3.2vmin}
+#touch-play .tp-fire.on{background:rgba(248,113,113,.7)}
+#touch-play .tp-jump,#touch-play .tp-btn.tp-aim{font-size:2.5vmin}
+#touch-play .tp-crouch,#touch-play .tp-grenade,#touch-play .tp-seat,#touch-play .tp-weapon{font-size:2vmin;opacity:.85}
+#touch-play .tp-top{position:absolute;top:2.5vmin;right:3vmin;display:flex;gap:2vmin}
+#touch-play .tp-pill{height:8vmin;min-width:13vmin;padding:0 3vmin;border-radius:4vmin;box-sizing:border-box;border:1px solid rgba(255,255,255,.3);background:rgba(15,20,28,.5);color:#fff;font-weight:700;font-size:2.3vmin;letter-spacing:.05em;line-height:1}
+#touch-play .tp-pill.on{background:rgba(56,189,248,.5)}
+#touch-play .tp-full{min-width:8vmin;padding:0;font-size:3.6vmin}
 #touch-play.menu-open{pointer-events:none;opacity:.15}
 #fps-hud.fps-touch .fps-help{display:none}
+#fps-hud.fps-touch .fps-rate{display:none}
 #fps-hud.fps-touch .fps-prompt.drive{display:none}
-#fps-hud.fps-touch .fps-health{left:170px;bottom:auto;top:8px;transform:scale(.75);transform-origin:left top}
+#fps-hud.fps-touch .fps-radar{left:2.5vmin;top:2.5vmin;width:24vmin;height:24vmin}
+#fps-hud.fps-touch .fps-health{left:29vmin;bottom:auto;top:2.5vmin;transform:scale(.7);transform-origin:left top}
 #fps-hud.fps-touch .fps-veh{top:44px}
-#fps-hud.fps-touch .fps-speed{left:170px;bottom:auto;top:80px;transform:scale(.75);transform-origin:left top}
-#fps-hud.fps-touch .fps-ammo{right:210px;bottom:auto;top:8px;transform:scale(.8);transform-origin:right top}
-#touch-play .tp-full{left:50%;margin-left:-4.5vmin}`;
+#fps-hud.fps-touch .fps-speed{left:29vmin;bottom:auto;top:13vmin;transform:scale(.7);transform-origin:left top}
+#fps-hud.fps-touch .fps-ammo{right:3vmin;bottom:auto;top:13vmin;transform:scale(.75);transform-origin:right top}`;
     document.head.append(style);
     // Two sticks, each where his thumb lands on its side (the owner, 2026-12-23: "a joystick like control for both
     // hands"): the left walks (analog: a little push, a slow walk; to the rim, a run); the right looks two ways at once:
@@ -98,8 +111,8 @@ ${BTN.map(([id, label, , r, b, s]) => `<button type="button" class="tp-btn tp-${
       }
     };
     el.addEventListener('touchend', end); el.addEventListener('touchcancel', end);
-    for (const b of el.querySelectorAll('.tp-btn')) {
-      const id = b.dataset.id, def = BTN.find((x) => x[0] === id);
+    for (const b of el.querySelectorAll('.tp-btn, .tp-pill[data-id]')) {
+      const id = b.dataset.id, def = BTN.find((x) => x[0] === id) || TOP.find((x) => x[0] === id);
       b.addEventListener('touchstart', (e) => { e.preventDefault(); e.stopPropagation(); b.classList.add('on'); this.press(def[2], true); }, { passive: false });
       const up = (e) => { e.preventDefault(); b.classList.remove('on'); this.press(def[2], false); };
       b.addEventListener('touchend', up); b.addEventListener('touchcancel', up);

@@ -81,7 +81,10 @@ export function normalize(s) {
   return {
     mass, inertia: new THREE.Vector3(...inertia), com: new THREE.Vector3(...(s.center_of_mass || [0, h * 0.35, 0])), size: [w, h, l], fwd,
     cdA: (s.drag_cd ?? 0.5) * (s.frontal_area_m2 ?? w * h * 0.8),
-    hull: (s.hull_points || (s.two_wheel ? bikeHull(w, h, l, s.ground_clearance_m ?? 0.3) : null) || shapeUnder(boxPoints(w, h, l, s.ground_clearance_m ?? 0.25), wheels, s.ground_clearance_m ?? 0.25, h, s.approach_deg ?? 38, s.departure_deg ?? 34, fwd, restDrop)).map((p) => new THREE.Vector3(...p)),
+    hull: (s.hull_points || (s.two_wheel ? bikeHull(w, h, l, s.ground_clearance_m ?? 0.3) : null) || shapeUnder(boxPoints(w, h, l, s.ground_clearance_m ?? 0.25), wheels, s.ground_clearance_m ?? 0.25, h, s.approach_deg ?? 38, s.departure_deg ?? 34, fwd, restDrop)).map((p) => new THREE.Vector3(...p))
+      // (None inside a tyre: there the tyre meets the ground, on its springs. A point 0.18 m ahead of the jeep's front
+      // hub at 0.22 m, inside its 0.36 m tyre, met a bank before the tyre did, rigid: 48 g in one step, 2026-12-23.)
+      .filter((p) => s.two_wheel || !wheels.some((wh) => Math.abs(p.x - wh.at.x) < 0.3 && Math.hypot(p.z - wh.at.z, p.y - (wh.at.y - travel + restDrop)) < wh.r * 1.08)),
     wheels,
     // The tyre in series with the spring (the store's tyres.vertical_stiffness_n_m, else 3.5 times the spring, a
     // light truck's): the pair is softer (kEff), and a wheel past its strut's droop keeps the ground as long as its tyre
@@ -223,6 +226,18 @@ export class VehSim {
       const wh = this.wheels[i], top = this.toWorld(s.wheels[i].at).addScaledVector(up, 0.3);
       const hit = this.w.ray(top, up.clone().negate(), 0.3 + s.susp.travel + s.wheels[i].r + 0.5 + Math.max(0, -this.v.dot(up)) * ahead);
       wh.plane = hit ? { p: hit.point.clone(), n: hit.normal.clone() } : null;
+      // The tyre's front: a ray from its hub ahead and down (the way it rolls), for a face rising ahead of it. One ray
+      // straight down saw a grade only once the hub was over it, and the hull just above the tyre's front met the face
+      // first: a pickup at 25 m/s onto a 25 deg bank lost 5 m/s in one step at 54 g (the owner, 2026-12-23: "if i go
+      // full speed and then hit a slope it slows WAYYY down unrealistically"). A real tyre climbs it on its springs.
+      wh.face = null;
+      const vh = this.v.clone().addScaledVector(up, -this.v.dot(up)), vs = vh.length();
+      if (vs > 1 && !s.bike) {
+        const r = s.wheels[i].r, hub = top.clone().addScaledVector(up, -(0.3 + (wh.len ?? s.susp.travel)));
+        const dir = vh.divideScalar(vs).multiplyScalar(0.82).addScaledVector(up, -0.57).normalize();
+        const f = this.w.ray(hub, dir, r * 1.5 + vs * ahead);
+        if (f && f.normal.dot(dir) < -0.2 && f.normal.dot(up) > 0.35) wh.face = { p: f.point.clone(), n: f.normal.clone() };
+      }
     }
     // The hull: from its centre out to each point, as far as it may get this frame and a little more.
     this.planes = [];
@@ -423,7 +438,11 @@ export class VehSim {
     const track = Math.abs(s.wheels[0].at.x * 2) || 1.6;
     // (A quad's rider turns no tighter than keeps it on its wheels: its track over twice its centre of mass's height,
     // and his hanging off, a little short of that, not its tyres' grip.)
-    const grip = s.ride === 'quad' ? Math.min(s.tyre.mu * 1.15, (track / (2 * Math.max(0.3, s.com.y)) + 0.12) * 0.95) * G : s.tyre.mu * G * 1.15;
+    // (Any other: 85% of the lesser of its tyres' grip and what its track holds before it tips. At 1.15 times its grip a
+    // key held at 20 m/s turned the 8 t TGX at 1.07 g, its inside wheels all but off the ground and its rear let go: the
+    // owner, 2026-12-23, "the vehicles spin out too easily when you turn just a little, doesnt seem realistic".)
+    const ssf = track / (2 * Math.max(0.3, s.com.y));
+    const grip = s.ride === 'quad' ? Math.min(s.tyre.mu * 1.15, (ssf + 0.12) * 0.95) * G : Math.min(s.tyre.mu, ssf) * G * 0.85;
     const lock = v > 1 ? Math.min(s.steer.max, Math.atan((base * grip) / (v * v))) : s.steer.max;
     const want = s.bike ? this.bikeSteer(base) : clamp(this.in.steer, -1, 1) * lock;
     this.steer += clamp(want - this.steer, -s.steer.rate * H * (s.bike ? 3 : 1), s.steer.rate * H * (s.bike ? 3 : 1));
@@ -462,6 +481,17 @@ export class VehSim {
           }
         }
       }
+      // The face ahead (gather): its hub kept a radius off that plane, along its strut. Where that is shorter than over
+      // the ground below, the tyre is on the face: its spring takes it up the grade.
+      if (wh.face) {
+        const fp = wh.face, dn = -up.clone().negate().dot(fp.n);
+        if (dn > 0.25) {
+          const Lf = (top.clone().sub(fp.p).dot(fp.n) - W.r) / dn;
+          if (Lf < len - 0.002 && Lf < s.susp.travel + s.susp.tyreE && Lf > -0.5 * W.r) {
+            wh.contact = true; len = Lf; wh.plane = fp; rate = -this.velAt(top).dot(fp.n) / dn;
+          }
+        }
+      }
       const c = s.susp.travel + (wh.contact ? s.susp.tyreE : 0) - len;
       wh.cv = wh.contact ? rate : 0; wh.c = c; wh.len = len;
       loads.push(c);
@@ -497,8 +527,10 @@ export class VehSim {
       // up): a rigid stop threw the jeep's 10 cm of travel off every bump on rough ground, two wheels in the air half
       // the time.
       if (wh.len < 0) fs += s.susp.stop * -wh.len + (wh.cv > 0 ? s.susp.bump * 2 * wh.cv : 0);
-      // Its bump stop is rubber, its tyre gives: no more than 4 g through one wheel.
-      fs = clamp(fs, 0, mShare * G * 4);
+      // Its bump stop is rubber, its tyre gives: no more than 8 g through one wheel. (At 4 g a pickup at 30 m/s onto a
+      // 20 deg grade, 3.3 g of it the curve's, hit its stops' limit and its belly took the rest at 18 g in one step:
+      // the owner, 2026-12-23, "if i go full speed and then hit a slope it slows WAYYY down unrealistically".)
+      fs = clamp(fs, 0, mShare * G * (s.ride === 'bike' || s.two_wheel ? 4 : 8));   // (a bike: 4 g, its landings tuned so)
       wh.load = fs;
       // Along the ground's normal, not the body's up: the ground pushes only out of its face (the tyre's grip does the
       // rest). Along a body pitched 1 degree the strut pushed it on at 0.02 g with no one at the throttle: a 16 t APC
@@ -1162,14 +1194,14 @@ export class VehSim {
           hardest = Math.max(hardest, -vn);
           this.contacts++;
         }
-        // Friction along the surface: as much as the push this step allows, and resting on it, its weight's share
+        // Friction along the surface (steel scraping at speed 0.35, slower 0.6, near rest 0.9): as much as the push this step allows, and resting on it, its weight's share
         // (a hull lying on rock does not creep off it: grip at rest is the weight pressing it, not a speed into it).
         const rest = Math.max(0, pl.n.y) * s.mass * G * H / 3;
         if (j > 0 || pen > 0) {
           const vt = this.velAt(at), tan = vt.addScaledVector(pl.n, -vt.dot(pl.n));
           const ts = tan.length();
           if (ts > 1e-4) {
-            const dir = tan.divideScalar(ts), jt = Math.min(ts / this.kAt(at, dir), (ts < 0.3 ? 0.9 : 0.6) * (j + rest));
+            const dir = tan.divideScalar(ts), jt = Math.min(ts / this.kAt(at, dir), (ts < 0.3 ? 0.9 : ts < 3 || s.ride || s.two_wheel || s.bike ? 0.6 : 0.35) * (j + rest));
             this.apply(dir.multiplyScalar(-jt), at);
           }
         }

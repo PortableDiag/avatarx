@@ -105,6 +105,32 @@ export async function prepRoom(gltf) {
   return did;
 }
 
+// A room's textures lighter (the owner, 2026-12-23: "fps crashes on mobile"; the Proving Ground held 115 MB of its
+// GPU-compressed textures in the page's memory as well as on the GPU, its phone tab killed a minute in): on a phone
+// its top mip levels go until it is no bigger than maxDim (each a quarter of its memory), and once on the GPU its
+// copy in the page goes (a room's textures are never sent again: a lost context reloads the page).
+export function lightTextures(root, maxDim = 0) {
+  const seen = new Set(), did = { textures: 0, dropped: 0, freedMB: 0 };
+  root.traverse((o) => {
+    for (const m of [].concat(o.material || [])) for (const t of Object.values(m)) {
+      if (!t?.isTexture || seen.has(t)) continue;
+      seen.add(t); did.textures++;
+      if (!t.isCompressedTexture || !Array.isArray(t.mipmaps) || !t.mipmaps.length || t.isCompressedArrayTexture) continue;
+      if (maxDim) {
+        while (t.mipmaps.length > 1 && Math.max(t.mipmaps[0].width, t.mipmaps[0].height) > maxDim) { t.mipmaps.shift(); did.dropped++; }
+        t.image = { ...t.image, width: t.mipmaps[0].width, height: t.mipmaps[0].height };
+      }
+      const prev = t.onUpdate;
+      t.onUpdate = function (tex) {
+        prev?.call(this, tex);
+        for (const mm of this.mipmaps || []) { did.freedMB += (mm.data?.byteLength || 0) / 1e6; mm.data = null; }
+        this.userData.freed = true;
+      };
+    }
+  });
+  return did;
+}
+
 // Levels in place of the first: a THREE.LOD where it was, the levels at its own place each.
 function makeLod(first, levels, dist) {
   const parent = first.parent, lod = new THREE.LOD();

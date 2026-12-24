@@ -135,7 +135,25 @@ export function planeSpec(v, ph, mv, at, jet) {
   // Its gear: a nose wheel at its front, mains a little behind its centre of mass (as on any tricycle plane).
   const nose = -len * 0.36, mains = -cz + Math.max(0.35, len * 0.06), track = Math.min(span * 0.25, 1.4 + (jet ? 2 : 0));
   // (A fighter with no gear nodes gets the same: a jet slid on its belly would never get away.)
-  const wheels = [[0, nose, true], [-track, mains, false], [track, mains, false]].map(([x, z, st], i) => ({ at: [x, wr + travel - sag, z], radius_m: wr, steer: st, driven: false, brake: !st, handbrake: !st, node: `gear_${i}` }));
+  let wheels = [[0, nose, true], [-track, mains, false], [track, mains, false]].map(([x, z, st], i) => ({ at: [x, wr + travel - sag, z], radius_m: wr, steer: st, driven: false, brake: !st, handbrake: !st, node: `gear_${i}` }));
+  // Its own gear when the model has it (animated.landing_gear: the store's C172 v2, #3910 10348): a wheel at each hub
+  // (its radius its hub's height over the ground), the one nearest its middle line the nose wheel, steered; the rest
+  // the mains, braked.
+  const gearAt = (v.animated?.landing_gear || []).map((g) => ({ g, p: at(g.node) })).filter((x) => x.p);
+  if (gearAt.length >= 3) {
+    const nose = gearAt.reduce((a, b) => (Math.abs(b.p.x) < Math.abs(a.p.x) ? b : a));
+    wheels = gearAt.map(({ g, p }) => { const st = g === nose.g; return { at: [p.x, p.y + travel - sag, p.z], radius_m: +g.radius_m || Math.max(0.12, p.y), steer: st, driven: false, brake: !st, handbrake: !st, node: g.node }; });
+  }
+  // Each strut by its own load (the lever rule about its centre of mass: the C172's nose carries 8%): all springs
+  // alike, the mains sink further, so each is mounted that much higher and it rests level on its hubs as drawn.
+  {
+    const comZ = -cz, k = (mass / wheels.length) * 9.81 / sag, front = wheels.find((w) => w.steer), rear = wheels.filter((w) => !w.steer);
+    if (front && rear.length) {
+      const mz = rear.reduce((a, w) => a + w.at[2], 0) / rear.length, span_ = front.at[2] - mz;
+      const fs = Math.abs(span_) > 0.1 ? clampN((comZ - mz) / span_, 0.03, 0.6) : 1 / wheels.length;
+      for (const w of wheels) { const share = w.steer ? fs : (1 - fs) / rear.length; w.at[1] += sag - Math.min(travel * 0.9, (share * mass * 9.81) / k); }
+    }
+  }
   return {
     title: v.title, mass_kg: mass, size_m: [Math.min(span, Math.max(1.4, span * 0.14)), hgt, len], forward: -1, origin_above_ground_m: 0,
     center_of_mass: [-cx, cy, -cz], drag_cd: 0.02, frontal_area_m2: 0.5, inertia_kgm2: ph.inertia_kgm2 || [mass * (len * len) / 14, mass * (span * span + len * len) / 16, mass * (span * span) / 14],
@@ -207,7 +225,7 @@ export function boatSpec(v, ph, mv) {
     modes: ['water'], boat: true,
   };
 }
-const RHO = 1000, rad = (d) => (d * Math.PI) / 180;
+const RHO = 1000, rad = (d) => (d * Math.PI) / 180, clampN = (x, a, b) => Math.max(a, Math.min(b, x));
 // A submarine (movement.class submarine, the store's submarine block: displacement, ballast, buoyancy points, prop
 // thrust, dive planes, depths). Afloat on its buoyancy points with its tanks blown; flooded it dives, blown it
 // surfaces, and between them trimmed it holds its depth; its planes pitch it by its speed, its rudder turns it.

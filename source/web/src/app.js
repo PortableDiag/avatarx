@@ -230,7 +230,8 @@ function viewFar() {
   const v = Number(d.view_distance_m);
   return Number.isFinite(v) && v > 0 ? Math.min(5000, Math.max(50, v)) : 1000;
 }
-const stageSet = new StageSet(scene, [fill0, key]);
+// (On a phone a room's textures are 1024 at most: lightTextures, gltf.js.)
+const stageSet = new StageSet(scene, [fill0, key], /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ? 1024 : 0);
 stageSet.renderer = renderer;  // a set's live surfaces draw into their pictures with it
 // Someone who asked their device for less motion sees a set's screens still.
 if (!RENDER) { const less = matchMedia('(prefers-reduced-motion: reduce)'); stageSet.still = less.matches; less.addEventListener?.('change', () => { stageSet.still = less.matches; }); }
@@ -4620,6 +4621,7 @@ function driveHands() {
 }
 
 window.__vehicle = () => vehicle.snapshot();
+window.__vehSim = () => vehicle.sim;
 window.__vehicleDo = (what, a) => (what === 'spawn' ? vehicle.spawn(a || 'craft') : what === 'board' ? vehicle.board() : what === 'leave' ? vehicle.leave() : what === 'away' ? (vehicle.away(), true)
   : what === 'mode' ? vehicle.setMode(a) : what === 'next' ? vehicle.nextMode() : what === 'hold' ? vehicle.setHold(a !== false) : what === 'headsteer' ? vehicle.setHeadSteer(a !== false)
   : what === 'agent' ? rideAlong(a !== false) : false);
@@ -8931,7 +8933,8 @@ if (fpsDevice) {
     if (renderer.xr.isPresenting) { clearInterval(go); return; }
     if (!state || !vr) return;
     clearInterval(go);
-    vr.enter('vr').then(() => vrNote('fps', 'first person started')).catch((e) => { report('fps', `first person did not start: ${e.message}`); addMsg('error', `First person did not start: ${e.message}`); });
+    phoneWatch('first person starting');
+    vr.enter('vr').then(() => { vrNote('fps', 'first person started'); phoneWatch('first person started'); }).catch((e) => { report('fps', `first person did not start: ${e.message}`); addMsg('error', `First person did not start: ${e.message}`); });
   }, 500);
 }
 try { navigator.xr?.addEventListener('devicechange', vrCheck); } catch { /* older browsers */ }
@@ -8949,6 +8952,28 @@ VR.supported('immersive-ar').then((yes) => { $('ar').hidden = !yes; });
 function vrNote(kind, note) {
   const body = JSON.stringify({ kind, note: String(note).slice(0, 200), device: deviceKind() });
   if (!navigator.sendBeacon?.('/api/client-log', new Blob([body], { type: 'application/json' }))) report(kind, note);
+}
+// A phone's own record of how it goes (the owner, 2026-12-23: "mobile still crashes for me"; its page died with
+// nothing said): from the start of loading, every 10 s for 3 minutes, what it holds and how it draws, sent by beacon
+// so the last one before it dies is in the server's log; a lost WebGL context and the page going away said at once.
+let phoneBeat = null;
+function phoneWatch(stage) {
+  if (deviceKind() !== 'mobile' && !/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent)) return;
+  vrNote('phone', `${stage}: ${gpuName()}, ${navigator.deviceMemory ?? '?'} GB, ${innerWidth}x${innerHeight} at ${devicePixelRatio}`);
+  if (phoneBeat) return;
+  const t0 = performance.now(); let last = 0, frames0 = 0;
+  const beat = () => {
+    const t = (performance.now() - t0) / 1000, m = performance.memory, r = renderer.info, vs = window.__vrState?.() || {};
+    const fpsNow = vs.frames != null ? Math.round((vs.frames - frames0) / Math.max(1, t - last)) : null; frames0 = vs.frames ?? 0; last = t;
+    vrNote('phone', `${Math.round(t)} s: heap ${m ? Math.round(m.usedJSHeapSize / 1e6) : '?'} of ${m ? Math.round(m.jsHeapSizeLimit / 1e6) : '?'} MB, ${fpsNow ?? '?'} fps, ${r.render.calls} draws, ${Math.round(r.render.triangles / 1e3)}k tris, ${r.memory.textures} textures, ${r.memory.geometries} geometries, room ${stageSet?.doc?.id || '-'}${stageSet?.loading ? ' (loading)' : ''}`);
+    if (t > 180) { clearInterval(phoneBeat); phoneBeat = true; }
+  };
+  phoneBeat = setInterval(beat, 10000);
+  renderer.domElement.addEventListener('webglcontextlost', () => vrNote('phone', `WebGL context lost at ${Math.round((performance.now() - t0) / 1000)} s`));
+  addEventListener('pagehide', () => vrNote('phone', `page going away at ${Math.round((performance.now() - t0) / 1000)} s`));
+  document.addEventListener('visibilitychange', () => { if (document.hidden) vrNote('phone', `page hidden at ${Math.round((performance.now() - t0) / 1000)} s`); });
+  addEventListener('error', (e) => vrNote('phone', `error: ${String(e.message).slice(0, 150)}`));
+  addEventListener('unhandledrejection', (e) => vrNote('phone', `rejection: ${String(e.reason?.message || e.reason).slice(0, 150)}`));
 }
 function gpuName() {
   try { const gl = renderer.getContext(), x = gl.getExtension('WEBGL_debug_renderer_info'); return x ? gl.getParameter(x.UNMASKED_RENDERER_WEBGL) : '?'; } catch { return '?'; }
