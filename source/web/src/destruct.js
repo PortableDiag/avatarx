@@ -33,7 +33,9 @@ export class Destructibles {
     // three.js names a node as the file does, dots and spaces taken out.
     const find = (n) => (n ? byName.get(n) || byName.get(String(n).replace(/[.\s]/g, '_')) || byName.get(String(n).replace(/[\s.]/g, '')) || null : null);
     const finds = (x) => arr(x).map(find).filter(Boolean);
-    doc.destructibles.forEach((d, i) => {
+    // Shared fields once (destructible_defaults, BnB #3910 10433), each entry's own kept.
+    const base = doc.destructible_defaults && typeof doc.destructible_defaults === 'object' ? doc.destructible_defaults : {};
+    doc.destructibles.map((d) => ({ ...base, ...d })).forEach((d, i) => {
       const od = d.on_destroy || {};
       const hit = finds(d.hit_nodes?.length ? d.hit_nodes : d.node);
       if (!hit.length) return;

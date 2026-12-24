@@ -274,16 +274,16 @@ export class Turrets {
     u.kick = 1;
     u.shots++; this.count.shots++;
     if (u.man?.kind === 'vr') for (const i of u.man.hands) this.h.buzz?.(i, 0.6, 30);
-    this.h.sound?.(u.p.name, ['fire']);
+    this.h.sound?.(u.p.name, ['fire'], u.root);
     if (order === 'salvo' && f.salvo) {
       u.salvo++;
       u.wait = u.salvo < num(f.salvo.rounds, 2) ? num(f.salvo.interval_s, 0.2) : (u.salvo = 0, 1 / rate);
     } else u.wait = 1 / rate;
     if (t.ammo) { u.rounds--; if (u.rounds <= 0) this.startReload(u); }
-    if (t.heat) { u.heat += num(t.heat.per_shot, 0.05); if (u.heat >= 1) { u.lock = num(t.heat.overheat_lockout_s, 3); u.heat = 1; this.h.sound?.(u.p.name, ['overheat']); } }
+    if (t.heat) { u.heat += num(t.heat.per_shot, 0.05); if (u.heat >= 1) { u.lock = num(t.heat.overheat_lockout_s, 3); u.heat = 1; this.h.sound?.(u.p.name, ['overheat'], u.root); } }
   }
 
-  startReload(u) { u.reload = num(u.t.ammo?.reload_s, 4); this.h.sound?.(u.p.name, ['reload']); }
+  startReload(u) { u.reload = num(u.t.ammo?.reload_s, 4); this.h.sound?.(u.p.name, ['reload'], u.root); }
 
   round(u, m, pivotW) {
     const w = u.w, at = m.getWorldPosition(new THREE.Vector3()), dir = Z.clone().transformDirection(m.matrixWorld).normalize();

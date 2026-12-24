@@ -50,11 +50,12 @@ import { popSound } from './propphys.js';
 import { Destructibles } from './destruct.js';
 import { ChatPad } from './chatpad.js';
 import { stowed as stowedOf, HairGuard } from './backpack.js';
-import { freeModel, loadModel, modelForPicture, mountOn, partEffects, partSocket, Props, setFrameSpan, weaponTalk as propWeaponTalk } from './props.js';
+import { coverFor, freeModel, loadModel, modelForPicture, mountOn, partEffects, partNode, partSocket, Props, setFrameSpan, weaponTalk as propWeaponTalk } from './props.js';
 import { setPicks, partsOf, switchable, partOn, partClip, showParts } from './parts.js';
 import { Shooter } from './capture.js';
 import { Watch } from './watch.js';
 import { Npcs, OWNER_HEALTH } from './npcs.js';
+import { Blood, bloodColor } from './blood.js';
 import { cast as dungeonCast, doc as dungeonDoc } from './dungeon.js';
 import { doc as forestDoc } from './forest.js';
 // The rooms made new from a seed each time they are put up (dungeon.js, forest.js).
@@ -663,10 +664,50 @@ function walkTo(x, z, faceRad, arrive, label) {
 }
 // NPC enemies (#4784 566): in the room, coming for him (his head in VR, the camera on a screen).
 const npcHome = new THREE.Group(); scene.add(npcHome);
-const npcHead = () => (renderer.xr.isPresenting ? new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld) : camera.getWorldPosition(new THREE.Vector3()));
+// The fight show (the owner, 2026-12-24: "turning on attack mode then exiting the vr and just watching the avatar fend
+// off advancing targets while i work nearby ... like a screensaver"): on the page, out of the headset, the enemies come
+// for the agent and from round it, he cannot go down, the waves never end, and the view slowly circles the fight.
+let fightShow = false, showStopping = false;
+const agentHeadAt = () => vrm.scene.getWorldPosition(new THREE.Vector3()).add(new THREE.Vector3(0, 1.5, 0));
+const npcHead = () => (renderer.xr.isPresenting ? new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld) : fightShow && vrm ? agentHeadAt() : camera.getWorldPosition(new THREE.Vector3()));
 let npcDoc = null, npcHurt = null;
 // The gun a hit's weapon label names (the worn props, then the item's name; or the prop, id, name and class): the
 // first of its words that is a prop with a store weapon part that shoots.
+// Special rounds (the store's Incendiary, Cryo, Shock, Toxic and Corrosive rounds, and the energy cores of the same
+// kinds): loaded in a gun from its menu, their status on each landed hit. The store's own on_hit when the item has one
+// (effects.on_hit or weapon.on_hit); else these (dps in the store's HP, a gun's hit about 25). Bullets for a gun that
+// fires rounds, a core for an energy gun.
+const AMMO_HITS = {
+  incendiary: [{ status: 'burn', chance: 1, ignite_hits: 3, heat_s: 4, duration_s: 6, stacks_max: 3, dps: 8, spread_m: 1.5, extinguished_by_water: true }],
+  cryo: [{ status: 'freeze', chance: 1, duration_s: 4, stacks_max: 3, slow: 0.45, freeze_at_stacks: 3, frozen_s: 2 }],
+  shock: [{ status: 'shock', chance: 0.6, duration_s: 1.5, stacks_max: 1, chain_count: 2, chain_range_m: 5, stun_s: 0.6 }],
+  toxic: [{ status: 'poison', chance: 1, duration_s: 6, stacks_max: 3, dps: 4 }],
+  corrosive: [{ status: 'corrode', chance: 1, duration_s: 5, stacks_max: 3, dps: 5 }],
+};
+const ammoKind = (p) => { const m = /^(ammo|core)-([a-z]+)/.exec(p?.item?.def || p?.name || ''); return m && AMMO_HITS[m[2]] ? { family: m[1], kind: m[2] } : null; };
+const energyGun = (g) => /plasma|rail|energy|pulse|laser|ion\b|tesla|arc/i.test(`${g?.item?.def || g?.name || ''} ${g?.item?.weapon?.projectile?.kind || ''}`);
+const ammoFor = (g) => (g?.item?.weapon && g.item.class === 'ranged' && !/flame|water|grenade|rocket|launcher/i.test(g.item.def || g.name || '')
+  ? (state?.props || []).filter((q) => {
+    const k = ammoKind(q); if (!k) return false;
+    // The store's fits by the gun's family (cores: class energy), else bullets for guns, cores for energy guns.
+    const own = Array.isArray(q.item?.attachment?.fits) ? q.item.attachment.fits.filter((f) => f?.class) : [];
+    return own.length ? own.some((f) => String(f.class).toLowerCase() === String(g.item.weapon.family || '').toLowerCase()) : (k.family === 'core') === energyGun(g);
+  }) : []);
+const ammoPicks = (() => { try { return JSON.parse(localStorage.getItem('ammo-picks') || '{}'); } catch { return {}; } })();
+const loadedAmmo = (gun) => { const n = ammoPicks[gun]; return n ? (state?.props || []).find((q) => q.name === n) || null : null; };
+function loadAmmo(gun, part) {
+  if (part) ammoPicks[gun] = part; else delete ammoPicks[gun];
+  try { localStorage.setItem('ammo-picks', JSON.stringify(ammoPicks)); } catch { /* kept for this visit */ }
+}
+function ammoHits(gun) {
+  const q = loadedAmmo(gun), k = ammoKind(q);
+  if (!k) return [];
+  const own = q.item?.attachment?.ammo?.on_hit || q.item?.effects?.on_hit || q.item?.weapon?.on_hit;
+  // The store's numbers, with the page's ignite rule on its burn (its schema has none, #3910 10434).
+  return Array.isArray(own) && own.length ? own.map((e) => (e?.status === 'burn' && e.ignite_hits == null ? { ...e, ignite_hits: 3, heat_s: 4, extinguished_by_water: e.extinguished_by_water ?? true } : e)) : AMMO_HITS[k.kind];
+}
+window.__loadAmmo = (gun, part) => { loadAmmo(gun, part || null); return loadedAmmo(gun)?.name || null; };
+window.__ammoFor = (gun) => ammoFor((state?.props || []).find((x) => x.name === gun)).map((q) => q.name);
 function gunOfLabel(w) {
   for (const t of String(w || '').split(/\s+/)) {
     const item = t && itemSounds.itemOf(t);
@@ -674,11 +715,15 @@ function gunOfLabel(w) {
   }
   return null;
 }
+const blood = new Blood(() => stageSet.world || scene, { cast: (from, dir, far) => (stageSet.world ? stageSet.cast(from, dir, far) : null) });
+window.__blood = () => blood.info();
+window.__bloodColor = (id) => { const d = npcs.defs.get(id); return d ? bloodColor(d) : undefined; };
 const npcs = new Npcs({
+  bleed: (n, at, dir, k) => blood.spray(at, dir, bloodColor(n.def), k),
   world: () => stageSet.world || npcHome,
   seaLevel: () => seaLevel(),
   // On-hit statuses (store 0.117.0): the weapon's on_hit and base damage, its sounds, and water that puts out a fire.
-  onHit: (w) => gunOfLabel(w)?.item.weapon?.on_hit || null,
+  onHit: (w) => { const g = gunOfLabel(w); if (!g) return null; const own = g.item.weapon?.on_hit || [], add = ammoHits(g.prop); return add.length ? [...add, ...own] : own.length ? own : null; },
   medium: (w) => gunOfLabel(w)?.item.weapon?.projectile?.medium || null,
   baseDamage: (w) => gunOfLabel(w)?.item.weapon?.damage?.base,
   sound: (w, a) => { const g = gunOfLabel(w); if (g) itemSounds.play(g.prop, [a]); },
@@ -795,9 +840,24 @@ function npcFree(from, dir, far) {
   return hit.distance;
 }
 // The enemies' own sounds (npcaudio.js): heard where they are, from his head (in VR, first or third person alike).
+// (The headset's camera is read as the XR manager set it: its matrixWorld holds the rig; recomputing it loses that.)
+const earOf = () => { const xr = renderer.xr.isPresenting, c = xr ? renderer.xr.getCamera() : camera; if (!xr) c.updateMatrixWorld?.(); const e = c.matrixWorld.elements; return { p: new THREE.Vector3(e[12], e[13], e[14]), fwd: new THREE.Vector3(-e[8], -e[9], -e[10]).normalize(), up: new THREE.Vector3(e[4], e[5], e[6]).normalize() }; };
+sound.setEar(earOf);   // his ears, for every sound heard from where it is (sound.spot)
+// Tests: where his ears are and face; and how loud each ear hears the effects over ms (sfx through a splitter).
+window.__earView = () => { const L = sound.ctx?.listener; return L?.positionX ? { p: [L.positionX.value, L.positionY.value, L.positionZ.value], fwd: [L.forwardX.value, L.forwardY.value, L.forwardZ.value], follows: sound.follow?.size || 0 } : null; };
+window.__earProbe = (ms = 400) => new Promise((done) => {
+  const bus = sound.sfx(); if (!bus) { done(null); return; }
+  const ctx = sound.ctx, sp = ctx.createChannelSplitter(2), an = [ctx.createAnalyser(), ctx.createAnalyser()], buf = new Float32Array(2048), sum = [0, 0];
+  bus.connect(sp); an.forEach((a, i) => { a.fftSize = 2048; sp.connect(a, i); });
+  const t0 = performance.now(), tick = () => { an.forEach((a, i) => { a.getFloatTimeDomainData(buf); for (const v of buf) sum[i] += v * v; });
+    if (performance.now() - t0 < ms) setTimeout(tick, 20); else { bus.disconnect(sp); done({ left: +Math.sqrt(sum[0]).toFixed(3), right: +Math.sqrt(sum[1]).toFixed(3) }); } };
+  tick();
+});
+window.__playAt = (prop, action, x, y, z) => itemSounds.play(prop, [action], 0, null, { at: new THREE.Vector3(x, y, z) });
+window.__npcVoices = () => npcs.live.map((n) => ({ id: n.def.id, at: n.holder.getWorldPosition(new THREE.Vector3()).toArray(), voices: [...(n.sndV || []), ...Object.values(n.sndLoops || {})].map((v) => [v.pan.positionX.value, v.pan.positionY.value, v.pan.positionZ.value]) }));
 const npcAudio = new NpcAudio(sound, {
   world: () => stageSet.world || npcHome,
-  ear: () => { const c = renderer.xr.isPresenting ? renderer.xr.getCamera() : camera; c.updateMatrixWorld?.(); const e = c.matrixWorld.elements; return { p: new THREE.Vector3(e[12], e[13], e[14]), fwd: new THREE.Vector3(-e[8], -e[9], -e[10]).normalize(), up: new THREE.Vector3(e[4], e[5], e[6]).normalize() }; },
+  ear: earOf,
   surface: () => null,
   report: (k, t) => report(k, t),
 });
@@ -847,11 +907,14 @@ function npcTick(dt) {
   if (npcDoc !== (stageSet.doc?.id || null)) {
     npcDoc = stageSet.doc?.id || null;
     npcs.clear();
+    blood.clear();
     if (npcs.attack) npcAttack(true, true);   // the new room's spawn points
     else if (npcAttackKept()) npcAttack(true, true);
   }
   pm('npc-fight-note');
   npcs.update(dt);
+  blood.step(dt);
+  shieldMarksTick();
   pm('npcs');
   try { npcAudio.update(dt, npcs.live); } catch (e) { if (!npcAudio.fault) { npcAudio.fault = true; report('npc_sound', `failed: ${e.message}`); } }
   npcAgentFight(dt);
@@ -892,6 +955,7 @@ window.__gripCheck = (n) => {
 // Tests: the camera beside the body, looking at its chest from the side it faces right of (a gun seen side on).
 window.__camSide = (m = 1.6) => { const v = vrm?.scene; if (!v) return false; const c = v.getWorldPosition(new THREE.Vector3()).add(new THREE.Vector3(0, 1.3, 0)); const right = new THREE.Vector3(-1, 0, 0).applyQuaternion(v.getWorldQuaternion(new THREE.Quaternion())); camera.position.copy(c).addScaledVector(right, m); camera.lookAt(c); if (typeof controls !== 'undefined' && controls?.target) { controls.target.copy(c); controls.update?.(); } return true; };
 window.__gunShown = (n) => !!motion?.props?.held.get(n)?.frame?.visible;
+window.__agentProps = () => motion?.props || null;   // tests: the agent's held props
 window.__itemsPlayed = () => itemSounds.played.map((p) => `${p.prop}:${p.action}`);
 // The agent's gun run dry is reloaded, in a fight or after it (#4784 676: "you often leave your gun in the discharged
 // and empty position"): the slide locks back on the last round as the real one does, and the reload (its sound, its
@@ -1332,8 +1396,22 @@ function wavePick(k, pack) {
 window.__wavePlan = () => wavePlan();
 window.__setWave = (k, ids) => setWaveIds(k, ids);
 window.__wavesPage = () => wavesPage().map((x) => `${x.label} | ${x.caption || ''}`);
+function setFightShow(on) {
+  if (on && !npcs.defs.size) { vrNote('npc', 'fight show: no enemies on this page yet'); return false; }
+  fightShow = !!on;
+  if (fightShow) { if (!npcs.attack && !npcAttack(true, false, 'owner')) { fightShow = false; return false; } npcs.health = 1e9; }
+  else { npcAttack(false); npcs.health = OWNER_HEALTH; }
+  if (controls) { controls.autoRotate = fightShow; controls.autoRotateSpeed = 0.6; }
+  if ($('show')) { $('show').textContent = fightShow ? 'Stop show' : 'Fight show'; $('show').setAttribute('aria-pressed', String(fightShow)); }
+  vrNote('npc', `fight show ${fightShow ? 'on: the agent holds them off, you watch' : 'off: enemies cleared'}`);
+  return fightShow;
+}
+window.__controlsObj = controls;
+window.__fightShow = (on) => (on === undefined ? fightShow : setFightShow(on));
+$('show')?.addEventListener('click', () => setFightShow(!fightShow));
 function npcAttack(on, quiet, by = 'owner') {
   try { localStorage.setItem(npcKey(), on ? '1' : '0'); } catch { /* private mode */ }
+  if (!on && fightShow && !showStopping) { showStopping = true; try { setFightShow(false); } finally { showStopping = false; } return false; }
   if (!on) { npcs.attackOff(); if (!quiet) { vrNote('npc', 'attack stopped: enemies cleared'); fightNote('attack_off', { by }); } return false; }
   const am = stageSet.doc?.attack_mode || {};
   npcs.warmUp(fightIds()).then((w) => w.length && vrNote('npc', `ready: ${w.join(', ')}`));
@@ -1352,6 +1430,7 @@ function npcMenu() {
     npcs.attack
       ? { label: 'Stop attack', icon: 'close', on: true, caption: `no more come, all cleared · wave ${npcs.attack.wave}`, fn: () => { npcAttack(false); if (onWrist()) showWrist(); } }
       : { label: 'Start attack', icon: 'sword', caption: 'waves come for you', fn: () => { npcAttack(true); if (onWrist()) showWrist(); } },
+    { label: fightShow ? 'Stop fight show' : 'Fight show', icon: 'sword', on: fightShow, caption: fightShow ? 'the agent holds off the waves: tap to stop' : 'waves for the agent alone, no end: watch it from the page', fn: () => { setFightShow(!fightShow); if (onWrist()) showWrist(); } },
     ...(!npcs.attack && npcs.live.some((n) => !n.dead) ? [{ label: 'Clear enemies', icon: 'trash', caption: `${npcs.live.filter((n) => !n.dead).length} about`, fn: () => { npcs.clear(); vrNote('npc', 'enemies cleared'); fightNote('clear', { by: 'owner' }); if (onWrist()) showWrist(); } }] : []),
     // A pack (BnB #3910 9038: 49 monsters) is one key that opens its own page, not 49 on this one.
     ...[...new Map(list.filter((d) => d.pack?.id).map((d) => [d.pack.id, d.pack])).values()].map((pk) => ({ icon: 'sword', label: pk.title || pk.id, caption: `${list.filter((d) => d.pack?.id === pk.id).length} in the pack`, fn: () => openMenu(() => list.filter((d) => d.pack?.id === pk.id).map(npcRow), pk.title || pk.id) })),
@@ -2672,6 +2751,8 @@ function showSet(doc) {
     renderer.compileAsync?.(scene, camera).catch(() => {});
     destruct.load(doc, stageSet.group);
     stageSet.downOf = (id) => destruct.list.some((e) => e.id === id && e.dead);
+    // A lamp is out when its destructible (named, else the one on its node) is broken.
+    stageSet.lampDown = (id, node) => destruct.list.some((e) => e.dead && ((id && e.id === id) || (node && (e.def.node === node || [].concat(e.def.hit_nodes || []).includes(node)))));
     adventure.start(doc);  // an escape room starts in its start state
     if (doc.kind === 'dungeon') setTimeout(() => { if (stageSet.doc === doc) fillDungeon(doc).catch((e) => report('dungeon', e.message)); }, 1500);
     setSndLoad(doc);
@@ -3310,6 +3391,7 @@ function animate() {
     puppet?.update(dt);  // the agent's live pose: after the clip and the page's own face, before the VRM update
     hairGuard.step();  // the backpack's hair collider where the chest is now, before the springs move
     vrm.update(dt);
+    window.__onFrame?.(dt);   // tests: the agent's pose as it is drawn this frame
     wornLook?.apply(vrm);  // the look's shape keys, again after the expressions
   }
   if (stageSet.group) {
@@ -3321,6 +3403,8 @@ function animate() {
     if (stageSet.dungeonStep && stageSet.world) { const c = (renderer.xr.isPresenting && headCam()) || camera; stageSet.dungeonStep(dt, stageSet.world.worldToLocal(new THREE.Vector3().setFromMatrixPosition(c.matrixWorld)), (npcs?.live || []).filter((n) => !n.dead && n.holder).map((n) => n.holder.position)); }
     if (controls && !renderer.xr.isPresenting && !ownerSeat) stageSet.clampControls(controls);  // a viewer seat is outside the set's camera arc
   }
+  // The fight show: the view's middle follows the agent, the orbit turning slowly round it.
+  if (fightShow && controls && vrm && !renderer.xr.isPresenting) controls.target.lerp(vrm.scene.getWorldPosition(new THREE.Vector3()).setY(vrm.scene.getWorldPosition(new THREE.Vector3()).y + 1), 0.04);
   if (controls && !renderer.xr.isPresenting) controls.update();
   // In the frame, before it is drawn, with the camera's layers (in the headset a picture taken between frames was black).
   // Taken again when what it wears changes, and twice more after a load (the owner, 2026-12-17: the picture was the
@@ -3378,6 +3462,8 @@ function applyState() {
   motion?.props.setBody(state.avatars?.find((a) => a.id === vrmId));
   motion?.props.sync(state.props);
   itemSounds.setProps(state.props);
+  // His fitted parts again on each gun's new item (its shots through his suppressor, its flash hidden).
+  for (const g of state.props || []) if (g.item?.weapon && g.item.sockets) ownerParts(g);
   $('game').hidden = !game.on && !game.guns(itemSounds.items).length;
   wearNow();
   pickIdle();
@@ -3730,6 +3816,7 @@ const destruct = new Destructibles({
 });
 window.__destruct = () => destruct.snapshot();
 window.__destructObj = destruct;
+window.__lamps = () => ({ lamps: stageSet.lamps?.length || 0, lit: stageSet.lampsLit || 0, on: (stageSet.lampPool || []).filter((l) => l.intensity > 0).map((l) => l.position.toArray().map((v) => +v.toFixed(1))) });
 window.__Box3 = THREE.Box3;
 // A weapon's own sounds (Items v1): every shot from anything held goes through fx.fire, so its fire and casing play there.
 const itemSounds = new ItemSounds(sound, report);
@@ -3746,7 +3833,7 @@ window.__wfxSplashes = () => wfx.splashes || 0;
 const turrets = new Turrets({
   scene, fx, npcs,
   load: (p) => loadModel(p.name, p.rev).then((m) => m.root.clone(true)),
-  sound: (n, a) => { try { itemSounds.play(n, a); } catch { /* no such sound */ } },
+  sound: (n, a, at) => { try { itemSounds.play(n, a, 0, null, at ? { at } : {}); } catch { /* no such sound */ } },   // from the turret
   buzz: (i, s, ms) => vr?.buzz(i, s, ms),
   handAt: (i) => vr?.gripOf(i)?.getWorldPosition(new THREE.Vector3()) || null,
   ownerAt: () => (headCam() || camera).getWorldPosition(new THREE.Vector3()),
@@ -3758,7 +3845,20 @@ const turrets = new Turrets({
 });
 window.__turrets = () => turrets.snapshot();
 // A gun's lights and lasers (mods.js), on the guns in his hands and the agent's.
-const mods = new Mods({ wfx, scene, room: () => stageSet.group || null, picks: () => state?.parts || {} });
+// Laser colours he picks, by gun and laser (kept on this page): red, green, orange, pink, blue.
+const LASER_COLORS = [['Red', 0xff1a0d], ['Green', 0x1aff2a], ['Orange', 0xff8a10], ['Pink', 0xff3fb4], ['Blue', 0x2a6bff]];
+const laserPicks = (() => { try { return JSON.parse(localStorage.getItem('laser-colors') || '{}'); } catch { return {}; } })();
+const laserKey = (gun, a) => `${gun}:${modKey(a, 'laser')}`;
+const laserColorName = (gun, a) => laserPicks[laserKey(gun, a)] || 'Red';
+function nextLaserColor(gun, a) {
+  const i = LASER_COLORS.findIndex(([n]) => n === laserColorName(gun, a));
+  laserPicks[laserKey(gun, a)] = LASER_COLORS[(i + 1) % LASER_COLORS.length][0];
+  try { localStorage.setItem('laser-colors', JSON.stringify(laserPicks)); } catch { /* kept for this visit */ }
+}
+const mods = new Mods({ wfx, scene, room: () => stageSet.group || null, picks: () => state?.parts || {},
+  // His pick, else the part's own colour (null: its own).
+  laserColor: (gun, a) => (laserPicks[laserKey(gun, a)] ? LASER_COLORS.find(([n]) => n === laserPicks[laserKey(gun, a)])?.[1] ?? null : null) });
+window.__laserColor = (gun, set) => { const g = (state?.props || []).find((x) => x.name === gun); const a = g && modsOf(g.item).find((x) => x.effects.laser); if (!a) return null; if (set) { laserPicks[laserKey(gun, a)] = set; } return laserColorName(gun, a); };
 window.__mods = () => mods.snapshot();
 // Tests: the agent's held gun's mods at work: its muzzle (in a part or the gun's own), flash, sounds and sight.
 window.__modsOf = (name) => {
@@ -4254,6 +4354,15 @@ function destructShot(wd, at, dir, far, scale = 1) {
 const vehRay = new THREE.Raycaster();
 function vehicleShot(wd, at, dir, far, scale = 1, inside = false) {
   if (!vehicle.shown || vehicle.wrecked || !vehicle.g || inside) return null;
+  // The saucer's force field on: a round from outside stops on it, no damage, a flare and a spark where it met.
+  const fd = vehicle.fieldRay(at, dir, far);
+  if (fd != null) {
+    vehicle.fieldHit();
+    try { if (wd) wfx.h.fx.flash(at.clone().addScaledVector(dir.clone().normalize(), fd), 0.08, 0x88ddff); } catch { /* no spark then */ }
+    vehShots.push({ at: Date.now(), took: 0, hp: vehicle.hpInfo()?.hp ?? null, on: state?.vehicle_attack_damage !== false, field: true });
+    if (vehShots.length > 20) vehShots.shift();
+    return fd;
+  }
   vehRay.set(at, dir.clone().normalize()); vehRay.far = far;
   const out = [];
   vehicle.g.updateMatrixWorld(true);
@@ -4343,6 +4452,8 @@ wfx.h.onExplode = (at, rad, tok, e, wd) => { npcs.blast(at, Math.max(rad, +e?.bl
 // in one), by distance from its hull, through its armor on the side it faces.
 function vehicleBlast(at, rad, wd) {
   if (!vehicle.shown || vehicle.wrecked || !(rad > 0)) return;
+  // The saucer's force field on takes the blast (it flares).
+  if (vehicle.fieldOn) { const c0 = vehicle.g.getWorldPosition(new THREE.Vector3()); if (c0.distanceTo(at) < rad + 4) vehicle.fieldHit(); return; }
   const c = vehicle.g.getWorldPosition(new THREE.Vector3()); c.y += (vehicle.c.size?.[1] || 1.5) / 2;
   const reach = Math.max(...(vehicle.c.size || [2, 1.5, 4])) / 2, d = Math.max(0, c.distanceTo(at) - reach);
   if (d >= rad) return;
@@ -4375,9 +4486,9 @@ const grenades = new Grenades({
   note: (t) => vrNote('grenade', t),
   // What the store says of it, when it does: item.explosive {fuse_s, blast_radius_m, fx, sound_action}.
   block: (node, name) => { const it = (state?.props || []).find((q) => q.name === name)?.item; return it?.explosive || it?.weapon?.explosive || null; },
-  sound: (kind, at, name) => { if (!itemSounds.play(name, grenadeSounds[kind])) madeSound(kind); },
+  sound: (kind, at, name) => { if (!itemSounds.play(name, grenadeSounds[kind], 0, null, at ? { at: at.clone() } : {})) madeSound(kind); },
   explode: (at, rad, block, node, name, agent = false) => {
-    const had = itemSounds.play(name, grenadeSounds.boom);
+    const had = itemSounds.play(name, grenadeSounds.boom, 0, null, { at: at.clone(), ref_m: 6 });
     if (agent) npcs.by = 'agent';
     blastBy = `${name} ${itemSounds.itemOf(name)?.name || ''}`.trim();
     try { wfx.explode({ w: { explosive: { ...(block || {}), blast_radius_m: rad, sound_action: had ? '-' : block?.sound_action } }, prop: name, item: itemSounds.itemOf(name) || {}, root: node }, at); } finally { npcs.by = 'owner'; blastBy = ''; }
@@ -4567,6 +4678,9 @@ function vehicleShield(n, dmg) {
   if (!vehicle.driving || vehicle.wrecked) return 1;
   const A = n.def.attack || {}, ranged = A.kind === 'ranged', D = A.damage || {};
   const from = n.holder.getWorldPosition(new THREE.Vector3()), c = vehicle.g.getWorldPosition(new THREE.Vector3());
+  // The saucer's force field on: what an enemy outside it shoots or strikes stops on the field (it flares): nothing
+  // reaches the saucer or him.
+  if (vehicle.fieldOn && !vehicle.inField(from.clone().setY(from.y + 1))) { vehicle.fieldHit(); return 0; }
   const dir = c.sub(from).setY(0), pen = +D.penetration?.armor || (ranged ? 0.4 : 0.15), type = D.type || (ranged ? 'ballistic' : 'blunt');
   const face = vehicle.face(dir), k = Math.max(0, Math.min(1, vehicle.through(face, pen, type, dir)));
   vehicle.hit(dmg, { dir, pen, type, face });
@@ -4612,6 +4726,7 @@ function driveLog(dt) {
 }
 function hatchLabel(x) {
   if (x.id === 'windshield') return x.open ? 'Raise windshield' : 'Fold windshield';
+  if (x.id === 'top') return x.open ? 'Raise top' : 'Lower top';
   const n = x.id.replace(/^(door|hatch)_?/, '').replace(/_/g, ' ').toUpperCase(), what = x.kind === 'door' ? 'door' : 'hatch';
   const side = { FL: 'front left', FR: 'front right', RL: 'rear left', RR: 'rear right', L: 'left', R: 'right' }[n] || n.toLowerCase();
   return `${x.open ? 'Shut' : 'Open'} ${side ? `${side} ` : ''}${what}`;
@@ -4725,14 +4840,17 @@ window.__vehCrash = (v) => { vehicle.sim.bump = v; vehicle.crashCheck(); return 
 carryVehicle = (m) => vehicle.carry(m); vehicleGrips = () => {
   const g = vehicle.hold ? null : vehicle.grips();
   // A gun in his hand at the wheel: his left hand alone on the wheel, his right with the gun (the seat's pose).
-  return g && fps && heldGun() && !liveGuns().some((u) => u.man?.kind === 'fps') ? [g[0], null] : g;
+  return g && fps && heldGun() && !(vehicleGunForHim() && !agentOnGun()) ? [g[0], null] : g;
 };
 // On the screen, what is in his hands is not drawn while he is on the vehicle's gun (his click is that gun's); at the
 // wheel with no gun to man, his own stays in his hand and fires (one hand on the wheel).
 let handsAway = false;
+const vehicleGunForHim = () => liveGuns().some((u) => u.man?.kind === 'fps' || (u.t.control?.manned && !u.man));
 const heldGun = () => [...hands.held.values()].find((h) => h?.node && wfx.of?.(h.node)) || null;
 function driveHands() {
-  const away = !!fps && vehicle.driving && !vehicle.hold && liveGuns().some((u) => u.man?.kind === 'fps');
+  // From the moment he is aboard with a gun his click takes (his, or free with nobody on it), not only after his first
+  // shot: the AKM stayed in his hands at the wheel of the Flak truck until he fired.
+  const away = !!fps && vehicle.driving && (!vehicle.hold || onGunnerSeat()) && !agentOnGun() && vehicleGunForHim();
   if (away === handsAway) { if (away) for (const h of hands.held.values()) if (h?.node) h.node.visible = false; return; }
   handsAway = away;
   for (const h of hands.held.values()) if (h?.node) { if (away) { h.node.userData.wasShown = h.node.visible; h.node.visible = false; } else { h.node.visible = h.node.userData.wasShown ?? true; delete h.node.userData.wasShown; } }
@@ -4750,6 +4868,7 @@ window.__fromRoom = (at) => (stageSet.world ? stageSet.world.localToWorld(new TH
 window.__roomAt = () => { const w = stageSet.world || stageSet.group; return w ? w.getWorldPosition(new THREE.Vector3()).toArray().map((v) => +v.toFixed(3)) : null; };
 window.__waterTop = (at, y) => waterTop(new THREE.Vector3(...at), y);
 window.__vehicleObj = () => vehicle;
+window.__vehicleField = () => ({ has: !!vehicle.parts?.field, on: vehicle.fieldOn, k: +(vehicle.parts?.field?.k || 0).toFixed(2), hits: vehicle.fieldHits || 0, shown: !!vehicle.parts?.field?.mesh.visible });
 window.__vehicleMenu = () => vehiclePage().map((x) => ({ label: x.label, caption: x.caption, on: x.on }));
 window.__vehicleTo = (at, yaw) => vehicle.putAt(new THREE.Vector3(...at), yaw);
 window.__groundAt = (at, y) => (stageSet.world ? groundHit(new THREE.Vector3(...at), y, true)?.point.y ?? null : null);
@@ -5124,8 +5243,11 @@ const isUnder = (o, top) => { for (let x = o; x; x = x.parent) if (x === top) re
 // shooting the held weapon and it should shoot the main vehicle weapon unless the agent or another player is
 // operating it"): he takes the first manned gun nobody else is on, his look aiming it. None free: no shot (his hands
 // are on the wheel). Returns the gun he is on, or null.
+const onGunnerSeat = () => !!(vehicle.driving && vehicle.role(vehicle.ownerSeat) === 'gunner');
 function driverGun() {
-  if (!fps || !vehicle.driving || vehicle.hold || agentOnGun()) return null;
+  // In the gunner's seat the gun is his while the truck stands parked (nobody at the wheel parks it): his click went
+  // to the pistol in his hand and the Flak never fired from its own seat.
+  if (!fps || !vehicle.driving || (vehicle.hold && !onGunnerSeat()) || agentOnGun()) return null;
   const mine = liveGuns().find((u) => u.man?.kind === 'fps');
   if (mine) return mine;
   const u = liveGuns().find((x) => x.t.control?.manned && !x.man);
@@ -5184,7 +5306,8 @@ function vehiclePage() {
     // Its doors, hatches and the jeep's windshield, each open or shut from here.
     // Its blade, plow, bucket or ripper: up to carry it, down to its edge on the ground.
     ...vehicle.implementsList().map((x) => ({ label: `${x.kind[0].toUpperCase()}${x.kind.slice(1)} ${x.raised ? 'down' : 'up'}`, icon: 'move', on: !x.raised, caption: `${x.raised ? 'carried' : x.lowered ? 'on the ground' : `at ${x.angle_deg} deg`}: tap to ${x.raised ? 'lower' : 'raise'} it (driving: Space up, Control down, held)`, fn: () => { vehicle.implement(x.id, x.raised ? 'lower' : 'raise'); again(); } })),
-    ...vehicle.hatches().map((x) => ({ label: hatchLabel(x), icon: 'move', on: x.open, caption: x.id === 'windshield' ? (x.open ? 'folded flat on the hood: tap to raise it' : 'up: tap to fold it flat') : x.open ? 'open: tap to shut it' : 'shut: tap to open it', fn: () => { vehicle.hatch(x.id); again(); } })),
+    ...(vehicle.parts?.field ? [{ label: 'Force field', icon: 'gear', on: vehicle.fieldOn, caption: vehicle.fieldOn ? 'on: shots, blasts and enemies stop on it' : 'off', fn: () => { vehicle.setField(); again(); } }] : []),
+    ...vehicle.hatches().map((x) => ({ label: hatchLabel(x), icon: 'move', on: x.open, caption: x.id === 'windshield' ? (x.open ? 'folded flat on the hood: tap to raise it' : 'up: tap to fold it flat') : x.id === 'top' ? (x.open ? 'down in the rim, open to the sky: tap to raise the dome' : 'the dome up: tap to lower it into the rim') : x.open ? 'open: tap to shut it' : 'shut: tap to open it', fn: () => { vehicle.hatch(x.id); again(); } })),
     ...(fps ? [] : [{ label: 'Comfort ring', icon: 'gear', on: ringOn, caption: ringOn ? 'on: your view narrows while it turns and speeds up' : 'off', fn: () => { setComfortRing(!ringOn); again(); } }]),
     { label: 'Head steer', icon: 'move', on: vehicle.headSteer, caption: vehicle.headSteer ? 'on: where you look turns it' : 'off: the sticks only', fn: () => { vehicle.setHeadSteer(!vehicle.headSteer); again(); } },
     ...(vehicle.driving ? [] : [{ label: 'Bring it here', caption: 'in front of me', fn: () => { if (vehicle.storeName) spawnStoreVehicle(vehicle.storeName).then(again); else { vehicle.spawn(vehicle.cls); again(); } } }]),
@@ -6189,7 +6312,7 @@ function toggleStay() {
 window.__toggleStay = () => toggleStay();
 function stayItem() { return { label: 'By my side', icon: 'agent', caption: staying() ? 'on: it follows you; tap to let it walk freely' : 'off: it walks freely; tap to keep it by you', on: staying(), fn: () => toggleStay() }; }
 function homeItems(where) {
-  const weapons = (state?.props || []).filter((p) => p.item).length;
+  const weapons = (state?.props || []).filter((p) => p.item && !isAttachment(p)).length;
   return [
     ...(meeting.on ? [{ label: meetStarting ? 'Connecting' : meeting.voice ? 'Stop' : 'Talk', fn: meetVoice },
       // One agent muted on its own (#4784 741): its voice silent for him and given no turns; the others go on.
@@ -6208,6 +6331,7 @@ function homeItems(where) {
     ...(where === 'wrist' ? [{ label: 'Style', icon: 'gear', caption: styleCaption(), fn: nextStyle }] : []),
     ...(where === 'wrist' ? [{ label: 'Alerts', icon: 'bell', caption: watch.unread ? `${watch.unread} new` : 'all read', badge: watch.unread ? 'new' : '', fn: HOLO ? () => { noticeOpen = null; noticePage = 0; showNotices(); } : toggleNotices }] : []),
     roomOnly({ label: 'Things', icon: 'hand', caption: 'into your hand', fn: () => openMenu(() => thingsMenu(0), 'Things') }),
+    ...(turretProps().length ? [roomOnly({ label: 'Turrets', icon: 'sword', caption: turrets.list.some((u) => !u.mounted) ? `${turrets.list.filter((u) => !u.mounted).length} down` : `${turretProps().length} to put down`, fn: () => openMenu(turretsMenu, 'Turrets') })] : []),
     roomOnly(stayItem()),
     ...(weapons || state?.xp ? [{ label: 'Loadout', icon: 'sword', caption: `${weapons} weapon${weapons === 1 ? '' : 's'}${state?.xp ? ` · level ${state.xp.level}` : ''}`, fn: () => openMenu(loadoutPage, 'Loadout') }] : []),
     // Put away, as on the panel (#4784 616): the room's loose things and what the agent wears; shown when there is any.
@@ -6234,7 +6358,7 @@ function homeItems(where) {
   ];
 }
 function loadoutPage() {
-  const x = state?.xp, items = (state?.props || []).filter((p) => p.item && !isPart(p) && p.item.kind !== 'vehicle').sort(byName(propLabel)), worn = state?.worn || [];
+  const x = state?.xp, items = (state?.props || []).filter((p) => p.item && !isAttachment(p) && p.item.kind !== 'vehicle' && !isTurret(p)).sort(byName(propLabel)), worn = state?.worn || [];
   return [
     ...(x && x.enabled !== false ? [{ icon: 'level', label: `Level ${x.level}${x.rank ? ` ${x.rank}` : ''}`, caption: `${x.total} XP${x.xp_to_next_level != null ? ` · ${x.xp_to_next_level} to go` : ''}`, fn: () => {} }] : []),
     ...items.map((p) => ({ icon: 'sword', image: weaponThumb(p), label: propLabel(p), caption: worn.includes(p.name) ? 'held' : '', fn: () => openMenu(() => weaponMenu(p), p.item.name || p.name) })),
@@ -6264,8 +6388,10 @@ function ownerBlock(n) {
     for (const to of [chest, head]) {
       const dir = to.clone().sub(from), far = dir.length();
       blockRay.set(from, dir.normalize()); blockRay.far = far;
-      if (!blockRay.intersectObject(x.node, true).length) continue;
+      const hit = blockRay.intersectObject(x.node, true)[0];
+      if (!hit) continue;
       const keep = n.def.attack?.kind === 'ranged' ? b.ranged : b.melee;
+      shieldMark(x.prop, x.node, hit, n.def.attack?.kind === 'ranged' ? 'shot' : 'blow');
       shieldBlocks++;
       vr.buzz?.(i, 0.8, 60);
       itemSounds.play(x.prop, ['block', 'impact_metal', 'hit']);
@@ -6276,6 +6402,78 @@ function ownerBlock(n) {
   return 1;
 }
 window.__shieldBlocks = () => shieldBlocks;
+// Each hit stays on the shield that took it (the owner, 2026-12-24: "when a shield that we are carrying is shot/hit by
+// an enemy it should retain the shot like it would irl, there should be a reset shield option to clear it back to its
+// state"): a round's strike (a lead splash and dent on a ballistic one, a star crack on a clear one), a blow's scuff,
+// where it struck, on that shield until reset. Kept by shield, in its own frame: picked up again, it still has them.
+const shieldMarks = new Map();   // prop -> [{ p: [x,y,z], n: [x,y,z], kind }] in the shield's frame
+const SHIELD_MARKS = 60;
+let markTex = null;
+function markTextures() {
+  if (markTex) return markTex;
+  const draw = (f) => { const c = document.createElement('canvas'); c.width = c.height = 128; const g = c.getContext('2d'); f(g); const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t; };
+  const dent = draw((g) => {
+    const r = g.createRadialGradient(64, 64, 4, 64, 64, 60);
+    r.addColorStop(0, 'rgba(40,40,44,1)'); r.addColorStop(0.25, 'rgba(150,150,155,0.95)'); r.addColorStop(0.45, 'rgba(90,90,95,0.7)'); r.addColorStop(1, 'rgba(60,60,60,0)');
+    g.fillStyle = r; g.beginPath(); g.arc(64, 64, 60, 0, 7); g.fill();
+  });
+  const crack = draw((g) => {
+    g.strokeStyle = 'rgba(255,255,255,0.9)'; g.lineWidth = 2;
+    for (let i = 0; i < 9; i++) { const a = (i / 9) * 6.283 + Math.random() * 0.4; let x = 64, y = 64; g.beginPath(); g.moveTo(x, y); for (let k = 0; k < 4; k++) { x += Math.cos(a + (Math.random() - 0.5) * 0.6) * 15; y += Math.sin(a + (Math.random() - 0.5) * 0.6) * 15; g.lineTo(x, y); } g.stroke(); }
+    g.lineWidth = 1.2; for (const rr of [14, 30]) { g.beginPath(); g.arc(64, 64, rr, 0, 7); g.stroke(); }
+    g.fillStyle = 'rgba(255,255,255,0.95)'; g.beginPath(); g.arc(64, 64, 5, 0, 7); g.fill();
+  });
+  const scuff = draw((g) => { g.strokeStyle = 'rgba(200,200,200,0.75)'; g.lineWidth = 2; for (let i = 0; i < 6; i++) { g.beginPath(); g.moveTo(20, 40 + i * 9); g.lineTo(108, 30 + i * 11); g.stroke(); } });
+  return (markTex = { dent, crack, scuff });
+}
+function markMesh(prop, m) {
+  const clear = /clear|riot|glass|poly/i.test(prop) && !/ballistic/i.test(prop), T = markTextures();
+  const tex = m.kind === 'blow' ? T.scuff : clear ? T.crack : T.dent, size = m.kind === 'blow' ? 0.09 : clear ? 0.13 : 0.05;
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(size, size), new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4, side: THREE.DoubleSide }));
+  const nrm = new THREE.Vector3(...m.n);
+  mesh.position.fromArray(m.p).addScaledVector(nrm, 0.002);
+  mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), nrm); mesh.rotateZ(Math.random() * 6.283);
+  mesh.userData.ui = true; mesh.userData.shieldMark = true; mesh.raycast = () => {};
+  return mesh;
+}
+// The node's marks made to match the shield's list (new hits, or a fresh node for the same shield).
+function showShieldMarks(prop, node) {
+  const list = shieldMarks.get(prop) || [];
+  let g = node.userData.marks;
+  if (!g || g.parent !== node) { g = new THREE.Group(); g.name = 'shield-marks'; node.add(g); node.userData.marks = g; }
+  if (g.children.length > list.length) for (const c of [...g.children]) { g.remove(c); c.geometry.dispose(); c.material.dispose(); }
+  for (let i = g.children.length; i < list.length; i++) g.add(markMesh(prop, list[i]));
+}
+function shieldMark(prop, node, hit, kind) {
+  node.updateMatrixWorld(true);
+  const inv = new THREE.Matrix4().copy(node.matrixWorld).invert();
+  const at = node.worldToLocal(hit.point.clone());
+  let nrm = hit.face ? hit.face.normal.clone().transformDirection(hit.object.matrixWorld) : blockRay.ray.direction.clone().negate();
+  if (nrm.dot(blockRay.ray.direction) > 0) nrm.negate();   // the face towards the one who struck
+  nrm.transformDirection(inv);
+  const list = shieldMarks.get(prop) || [];
+  list.push({ p: at.toArray(), n: nrm.toArray(), kind });
+  if (list.length > SHIELD_MARKS) {   // the oldest goes: drawn again from the list
+    list.shift();
+    const g = node.userData.marks;
+    if (g) for (const c of [...g.children]) { g.remove(c); c.geometry.dispose(); c.material.dispose(); }
+  }
+  shieldMarks.set(prop, list);
+  showShieldMarks(prop, node);
+}
+function resetShield(prop) {
+  shieldMarks.delete(prop);
+  for (const x of hands?.held?.values?.() || []) if (x.prop === prop && x.node?.userData.marks) showShieldMarks(prop, x.node);
+  for (const x of hands?.loose || []) if (x.prop === prop && x.node?.userData.marks) showShieldMarks(prop, x.node);
+}
+// A shield shown again (picked up, spawned): its marks back on it.
+function shieldMarksTick() {
+  if (!shieldMarks.size) return;
+  for (const x of hands?.held?.values?.() || []) if (x.node?.userData.block && shieldMarks.has(x.prop) && (x.node.userData.marks?.children.length || 0) !== shieldMarks.get(x.prop).length) showShieldMarks(x.prop, x.node);
+}
+window.__shieldMarks = (prop) => ({ kept: (shieldMarks.get(prop) || []).length, shown: [...(hands?.held?.values?.() || [])].filter((x) => x.prop === prop).map((x) => x.node.userData.marks?.children.length || 0) });
+window.__resetShield = (prop) => resetShield(prop);
+window.__ownerBlock = (n) => ownerBlock(n);
 // A shield (store: keep_on hand left, slot hand_left; class shield once the store says so, #3910 9067).
 const isShield = (p) => p?.item?.class === 'shield' || p?.keep_on?.slot === 'hand_left' || /shield/i.test(p?.item?.def || p?.name || '');
 // Which of your hands takes a weapon from the Loadout (the owner, 2026-12-13: sword and shield, pistol and shield,
@@ -6309,11 +6507,21 @@ window.__heldNow = () => ['left', 'right'].map((k) => { const x = hands.held.get
 // each gun it fits, put on there, and drawn on that gun in his hand. Which guns: the store's own fits (families, defs)
 // when it sends them; else a pistol suppressor on pistols, machine pistols and SMGs, a rifle one on rifles and sniper
 // rifles, any other muzzle part on all of those, a sight on any gun with a sight socket but a launcher's.
-const isPart = (p) => !!partSocket(p);
+const isPart = (p) => { const s = partSocket(p); return !!s && s !== 'ammo' && !ammoKind(p); };
+// Any gun part (a suppressor, a sight, a mag, an ammo type, a core, a grip, a light): no item of its own to hold, give
+// or spawn (the owner, 2026-12-24: "the suppressors, mags, etc all attachments shouldnt be listed as weapons or things
+// to spawn"); those with a socket are put on in each gun's menu.
+const isAttachment = (p) => p?.item?.kind === 'attachment' || isPart(p);
 const partKey = (name) => `fit-${[...String(name)].reduce((h, c) => (Math.imul(h, 33) + c.charCodeAt(0)) >>> 0, 5381).toString(36)}`;
 function partFits(part, gun) {
   const sock = partSocket(part), g = gun.item || {};
   if (!sock || !g.weapon || !g.sockets?.[sock]) return false;
+  // A sight only where the store gives an optic mount (#3910 10444: no mount, no sight; a gun whose own sight is built
+  // in, or that has no rail, takes none).
+  if (sock === 'sight' && !g.mounts?.optic) return false;
+  // The store's own: components.attachment.fits [{class, socket}], class the gun's weapon.family (#3910 10434).
+  const byClass = Array.isArray(part.item?.attachment?.fits) ? part.item.attachment.fits.filter((f) => f?.class) : [];
+  if (byClass.length) { const fam = String(g.weapon.family || '').toLowerCase(); return byClass.some((f) => String(f.class).toLowerCase() === fam && (!f.socket || f.socket === sock)); }
   const fits = Array.isArray(part.item?.fits) ? part.item.fits.filter((f) => f && (f.families || f.defs || f.family || f.def)) : [];
   if (fits.length) {
     const fam = String(g.weapon.family || '').toLowerCase(), def = String(g.def || gun.name);
@@ -6350,8 +6558,10 @@ async function fitOwnerGun(gun, obj) {
   const tok = (obj.userData.fitTok = (obj.userData.fitTok || 0) + 1);   // a newer fitting wins over one still loading
   const old = []; obj.traverse((o) => { if (o.userData.ownerPart) old.push(o); });
   for (const o of old) o.parent?.remove(o);
+  coverFor(obj, gun.item, 'sight', false);
   for (const q of ownerParts(gun)) {
-    const node = obj.getObjectByName(THREE.PropertyBinding.sanitizeNodeName(String(gun.item.sockets[partSocket(q)]))) || obj.getObjectByName(String(gun.item.sockets[partSocket(q)]));
+    const node = partNode(obj, gun.item, partSocket(q));
+    coverFor(obj, gun.item, partSocket(q), true);
     if (!node) { report('part', `${gun.name}: no ${partSocket(q)} node for ${q.name}`); continue; }
     try {
       const m = await loadModel(q.name, q.rev), model = m.root.clone(true), holder = new THREE.Group();
@@ -6405,11 +6615,16 @@ function weaponMenu(p) {
         fn: () => { const back = shownAgain(() => weaponMenu(p), propLabel(p)); return patch({ part: { prop: p.name, part: k, on: !is } }).then(back).catch((e) => report('part', e.message)); } };
     }),
     // Its installed light and laser (#3910 9566): on by the part's default until switched here.
-    ...modsOf(p.item).flatMap((a) => ['light', 'laser'].filter((k) => a.effects[k]).map((k) => {
+    ...modsOf(p.item).flatMap((a) => ['light', 'laser'].filter((k) => a.effects[k]).flatMap((k) => {
       const is = modOn(state?.parts, p.name, a, k);
-      return { label: modLabel(a, k), caption: is ? 'on' : 'off', on: is,
-        fn: () => { const back = shownAgain(() => weaponMenu(p), propLabel(p)); return patch({ part: { prop: p.name, part: modKey(a, k), on: !is } }).then(back).catch((e) => report('part', e.message)); } };
+      const col = k !== 'laser' ? [] : [{ label: `Laser colour: ${laserColorName(p.name, a)}`, caption: 'tap: red, green, orange, pink, blue', fn: () => { nextLaserColor(p.name, a); return shownAgain(() => weaponMenu(p), propLabel(p))(); } }];
+      return [{ label: modLabel(a, k), caption: is ? 'on' : 'off', on: is,
+        fn: () => { const back = shownAgain(() => weaponMenu(p), propLabel(p)); return patch({ part: { prop: p.name, part: modKey(a, k), on: !is } }).then(back).catch((e) => report('part', e.message)); } }, ...col];
     })),
+    // Its rounds (a core for an energy gun): standard, or a special kind he has.
+    ...(ammoFor(p).length ? [{ label: `Rounds: ${loadedAmmo(p.name) ? propLabel(loadedAmmo(p.name)) : 'Standard'}`, caption: 'tap to load the next kind',
+      fn: () => { const list = [null, ...ammoFor(p).map((q) => q.name)], i = list.indexOf(loadedAmmo(p.name)?.name || null); loadAmmo(p.name, list[(i + 1) % list.length]); return shownAgain(() => weaponMenu(p), propLabel(p))(); } }] : []),
+    ...(isShield(p) ? [{ label: 'Reset shield', caption: (shieldMarks.get(p.name) || []).length ? `${shieldMarks.get(p.name).length} hits on it: clear them` : 'no hits on it', fn: () => { resetShield(p.name); vrNote('shield', 'shield reset'); return shownAgain(() => weaponMenu(p), propLabel(p))(); } }] : []),
     { label: on ? 'Agent puts it away' : 'Agent holds it', fn: () => (on ? api('POST', '/api/wear', { prop: p.name, off: true }) : agentTakesGun(p)).then(() => { if (onWrist()) showWrist(); }).catch((e) => report('wear', e.message)) },
     { label: 'Back', fn: () => openMenu(loadoutPage, 'Loadout') },
   ];
@@ -6693,6 +6908,7 @@ window.__poseOf = (who) => {
   if (!hip || !knee || !sh || !el) return null;
   return { thigh: +(knee.y - hip.y).toFixed(2), arm: +(el.y - sh.y).toFixed(2), clip: who === 'owner' ? (ownerBody.seat ? `${ownerBody.seat.clip} mixer ${!!ownerBody.mixer}` : 'not seated') : motion?.idleName || null };
 };
+window.__RayC = THREE.Raycaster;   // tests: a ray of their own
 window.__dropOwnerBody = () => ownerBody?.drop();
 // Tests: a small loose thing let go at a world point (falling from rest), and where it is now.
 window.__dropTest = (at) => {
@@ -6760,7 +6976,7 @@ window.__heldNode = (i = 1) => hands.held.get(vr.gripOf(i))?.node || null;
 // Lists by name, A to Z (the owner, 2026-12-21: "alphabetize the things and rooms, weapon menus").
 const byName = (f) => (a, b) => String(f(a) || '').localeCompare(String(f(b) || ''), undefined, { sensitivity: 'base', numeric: true });
 function thingsMenu(page = 0) {
-  const props = (state?.props || []).filter((p) => p.name !== 'chair' && p.name !== 'desk' && !isPart(p) && p.item?.kind !== 'vehicle').sort(byName(propLabel));
+  const props = (state?.props || []).filter((p) => p.name !== 'chair' && p.name !== 'desk' && !isAttachment(p) && p.item?.kind !== 'vehicle' && !isTurret(p)).sort(byName(propLabel));
   const per = onWatchList() ? 999 : 8, pages = Math.max(1, Math.ceil(props.length / per));
   const into = (fn) => () => fn(vr.lastHand ?? 1, vr.gripOf(vr.lastHand ?? 1));
   const items = [
@@ -6774,6 +6990,27 @@ function thingsMenu(page = 0) {
   ];
   return items;
 }
+// His turrets in a menu of their own (the owner, 2026-12-24: "the turrets need their own menu in the watch and ui,
+// i think they're just stuffed in Things now"): each put down before him (again: moved there), each one down packed up
+// on its own, all packed at once.
+const turretProps = () => (state?.props || []).filter((p) => isTurret(p)).sort(byName(propLabel));
+function turretsMenu() {
+  const down = turrets.list.filter((u) => !u.mounted);
+  return [
+    ...turretProps().map((p) => { const n = down.filter((u) => u.p.name === p.name).length;
+      return { label: propLabel(p), image: propThumb(p), on: n > 0, caption: n ? 'down: put it here' : 'put it down here', fn: () => Promise.resolve(turretPlace(p)).then(() => { if (vr) vr.lastDrawn = ''; }) }; }),
+    ...down.map((u) => ({ label: `Pack up ${propLabel(u.p)}`, icon: 'trash', fn: () => { turrets.pack(u); if (vr) vr.lastDrawn = ''; } })),
+    ...(down.length > 1 ? [{ label: 'Pack up all', icon: 'trash', fn: () => { for (const u of down) turrets.pack(u); if (vr) vr.lastDrawn = ''; } }] : []),
+  ];
+}
+window.__mainMenuLabels = () => homeItems('panel').map((x) => x.label);
+// Tests: the first face of obj (not its fitted parts) down from a point in its own frame: how far.
+window.__castDownIn = (obj, at) => { obj.updateMatrixWorld(true); const o = obj.localToWorld(new THREE.Vector3(...at)), d = new THREE.Vector3(0, -1, 0).transformDirection(obj.matrixWorld);
+  const keep = []; obj.traverse((m) => { if (!m.isMesh || !m.visible) return; for (let q = m; q; q = q.parent) if (q.userData.ownerPart || q.userData.part) return; keep.push(m); });
+  const h = new THREE.Raycaster(o, d, 0, 1).intersectObjects(keep, false)[0]; return h ? h.distance / obj.getWorldScale(new THREE.Vector3()).y : null; };
+window.__turretsMenu = () => turretsMenu().map((x) => ({ label: x.label, caption: x.caption, on: x.on }));
+window.__thingsMenu = () => thingsMenu(0).map((x) => x.label);
+window.__openTurrets = () => openMenu(turretsMenu, 'Turrets');
 // An item by its own name and edition ("Wayfarer Longsword #7 of ∞"); any other prop by its name.
 // Just the thing's name (#4784 537: "AKM Rifle", not "AKM Rifle #4 of ∞").
 function propLabel(p) { return p.item?.name || p.name.replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()); }
@@ -8621,6 +8858,9 @@ vr = new VR({
     if (!vr.ar) loadOwnerBody();
   },
   onExit: () => {
+    // Out of the headset the attack is over (the owner: "the fact that exit vr didnt end the attack is a bug"): the
+    // waves kept walking at the page's camera. Only the fight show goes on without him.
+    if (npcs.attack && !fightShow) npcAttack(false, false, 'owner');
     $('vr').textContent = vrReady ? 'Enter VR' : 'VR'; $('ar').textContent = 'AR';
     if (window.__avatar) { window.__avatar.vr = false; window.__avatar.ar = false; }
     if (stageSet.group) stageSet.group.visible = true;
@@ -8686,6 +8926,20 @@ window.__handsVsHips = () => {
   const shoulder = vrm.humanoid.getNormalizedBoneNode('rightUpperArm').getWorldPosition(new THREE.Vector3());
   return { ...out, halfWidth: motion.halfWidth, waist: motion.waist, height: motion.ik.height, elbowBelowShoulder: shoulder.y - elbow.y, upperArm: shoulder.distanceTo(elbow) };
 };
+// Tests: one bone's turn (in the body's frame) each frame for ms, with the clip playing: [{t, q, clip, w}].
+window.__boneTrace = (bone, ms = 1200) => new Promise((res) => {
+  const out = [], t0 = performance.now(), h = vrm?.humanoid;
+  window.__onFrame = (dt) => {
+    const n = h?.getRawBoneNode(bone);
+    const hp = h?.getRawBoneNode(bone.startsWith('right') ? 'rightHand' : 'leftHand'); const hand = hp ? vrm.scene.worldToLocal(hp.getWorldPosition(new THREE.Vector3())).toArray().map((v) => +v.toFixed(3)) : null;
+    const hands = ['leftHand', 'rightHand', 'head', 'leftFoot', 'rightFoot'].map((b) => { const x = h?.getRawBoneNode(b); return x ? vrm.scene.worldToLocal(x.getWorldPosition(new THREE.Vector3())).toArray().map((v) => +v.toFixed(3)) : null; });
+    if (n) { const sq = vrm.scene.getWorldQuaternion(new THREE.Quaternion()), q = sq.clone().invert().multiply(n.getWorldQuaternion(new THREE.Quaternion())); const yaw = new THREE.Euler().setFromQuaternion(sq, 'YXZ').y; out.push({ t: Math.round(performance.now() - t0), dt: +dt.toFixed(3), q: q.toArray(), yaw: +(yaw * 180 / Math.PI).toFixed(1), clip: (walking && walking.clip) || motion?.idleName || '', talk: motion?.talkW > 0.5 ? motion.talkName : '', hand, hands, idle: motion?.idleName || '', fade: motion?.idleFade ? +motion.idleFade.w.toFixed(2) : null, mclip: motion?.clip?.name || null, talkW: +(motion?.talkW || 0).toFixed(2) }); }
+    if (performance.now() - t0 >= ms) { window.__onFrame = null; res(out); }
+  };
+});
+window.__clipNow = () => (walking && walking.clip) || motion?.idleName || motion?.clip?.name || '';
+// Tests: the main bones' world turns (a flip between two frames shows as a big jump in one).
+window.__boneSnap = () => { const h = vrm?.humanoid; if (!h) return null; const out = {}; for (const b of ['hips', 'spine', 'chest', 'neck', 'head', 'leftUpperArm', 'leftLowerArm', 'leftHand', 'rightUpperArm', 'rightLowerArm', 'rightHand', 'leftUpperLeg', 'leftLowerLeg', 'rightUpperLeg', 'rightLowerLeg']) { const n = h.getRawBoneNode(b); if (n) out[b] = vrm.scene.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(n.getWorldQuaternion(new THREE.Quaternion())).toArray(); } out.yaw = [Math.round(new THREE.Euler().setFromQuaternion(vrm.scene.getWorldQuaternion(new THREE.Quaternion()), 'YXZ').y * 180 / Math.PI)]; return out; };
 window.__hips = () => { const n = vrm?.humanoid?.getNormalizedBoneNode('hips'); return n ? n.getWorldPosition(new THREE.Vector3()).toArray() : null; };
 window.__vrState = () => ({ presenting: renderer.xr.isPresenting, frames: vr.frames, rig: vr.rig.position.toArray(), rot: vr.rig.rotation.y, turned: vr.pivot.rotation.y, talk: !!call, hover: vr.hover?.label || null, buttons: vr.buttons.map((b) => b.label), lastGesture: window.__lastGesture || null });
 // The VR button is always there: hidden, a headset the browser cannot see looked like a page with no VR at all.
@@ -8967,6 +9221,7 @@ window.__fpsScopeCheck = (look) => {
   return { deg: +THREE.MathUtils.radToDeg(d.angleTo(new THREE.Vector3(...look))).toFixed(3), shown: optics.shown.name };
 };
 window.__fpsLook = () => { const c = headCam(); return new THREE.Vector3(0, 0, -1).transformDirection(c.matrixWorld).toArray(); };
+window.__fpsTurn = (a) => { fps.yaw += a; return fps.yaw; };   // tests: turn him about
 window.__fpsHolding = () => fpsHolding();
 window.__ownerHealth = (v) => { if (v != null) npcs.health = v; return npcs.health; };
 // The first-person button: on, the page reloads as a flat headset played by keyboard and mouse; off, back to the page.
@@ -9056,7 +9311,7 @@ if (fpsDevice) {
       horn: () => vehAudio.horn(),
       // Parked (held where it is, hands free: his own gun fires) or driving again (B).
       park: () => { if (!vehicle.driving) return null; vehicle.setHold(!vehicle.hold); if (vehicle.hold) for (const u of liveGuns()) if (u.man?.kind === 'fps') turrets.leave(u); return vehicle.hold; },
-      parked: () => vehicle.driving && vehicle.hold,
+      parked: () => vehicle.driving && vehicle.hold && !onGunnerSeat(),
       // The saucer's mode (drive, fly, water), how many it has, and the next one (M).
       mode: () => (vehicle.driving ? vehicle.mode : null),
       rider: () => !!(vehicle.driving && vehicle.sim?.s?.ride),
@@ -9072,11 +9327,14 @@ if (fpsDevice) {
       pilot: () => (vehicle.pilot === 'agent' ? agentDrive(false) : agentDrive(true)),
       gunner: () => agentGun(!agentOnGun()),
       // The windshield folded or raised (the owner, 2026-12-23), else its doors and hatches all opened or shut.
-      hasHatch: () => vehicle.hatches().some((x) => x.id === 'windshield') ? 'windshield' : vehicle.hatches().length ? 'doors' : '',
+      // The saucer's force field (off when it comes out).
+      hasField: () => !!vehicle.parts?.field,
+      field: () => vehicle.setField(),
+      hasHatch: () => vehicle.hatches().some((x) => x.id === 'windshield') ? 'windshield' : vehicle.hatches().some((x) => x.id === 'top') ? 'top' : vehicle.hatches().length ? 'doors' : '',
       hatch: () => {
         const hs = vehicle.hatches();
         if (!hs.length) return { ok: false, why: 'it has no windshield, doors or hatches' };
-        const ws = hs.find((x) => x.id === 'windshield');
+        const ws = hs.find((x) => x.id === 'windshield' || x.id === 'top');
         if (ws) { vehicle.hatch(ws.id); return { ok: true, label: hatchLabel(ws) }; }
         const open = !hs.some((x) => x.open);
         for (const x of hs) vehicle.hatch(x.id, open);

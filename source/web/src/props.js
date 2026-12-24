@@ -129,18 +129,21 @@ const ROLES = {
 // A socket with no node (store weapon mods, #3910 9566: the Glock v11's optic, rail_under, mag_base) is a place in the
 // gun's glTF frame: a node made there, once, under the gun's scene root; one that `follows` a moving part (the optic on
 // the slide) is put under that part, where it was.
-function mountAt(root, item, socket, given = null) {
+export function mountAt(root, item, socket, given = null) {
   const m = (given && typeof given === 'object' ? given : null) || (socket && item.mounts?.[socket]);
   if (!m || !Array.isArray(m.position)) return null;
   const tag = `mount_${socket}`;
   const have = root.getObjectByName(tag);
+  // In the gun's frame: where its own socket nodes are (a body's fitted model has them under a scale_root of its own).
+  const sk = Object.values(item.sockets || {}).map((v) => root.getObjectByName(THREE.PropertyBinding.sanitizeNodeName(String(v))) || root.getObjectByName(String(v))).find(Boolean);
+  const frame = sk?.parent || root;
   if (have) return have;
   const n = new THREE.Object3D();
   n.name = tag;
   n.position.fromArray(m.position);
   if (Array.isArray(m.rotation) && m.rotation.length === 4) n.quaternion.fromArray(m.rotation).normalize();
   else if (Array.isArray(m.rotation) && m.rotation.length === 3) n.rotation.set(...m.rotation.map((d) => THREE.MathUtils.degToRad(+d || 0)));
-  root.add(n);
+  frame.add(n);
   const f = m.follows && (root.getObjectByName(THREE.PropertyBinding.sanitizeNodeName(m.follows)) || root.getObjectByName(m.follows));
   if (f) { root.updateMatrixWorld(true); f.attach(n); }
   return n;
@@ -149,12 +152,33 @@ function mountAt(root, item, socket, given = null) {
 export function partSocket(p) {
   const it = p?.item;
   if (it?.kind !== 'attachment') return null;
-  const f = Array.isArray(it.fits) ? it.fits.find((x) => x?.socket) : null;
+  // The store's own (components.attachment.fits [{class, socket}], #3910 10434), else an older fits list.
+  const own = Array.isArray(it.attachment?.fits) ? it.attachment.fits : Array.isArray(it.fits) ? it.fits : [];
+  const f = own.find((x) => x?.socket);
   if (f) return String(f.socket);
   const id = `${it.def || p.name} ${it.name || ''}`.toLowerCase();
   if (/suppress|silenc|muzzle|compensat|brake|flash.?hider/.test(id)) return 'muzzle';
   if (/scope|sight|optic|reflex|holo|red.?dot/.test(id)) return 'sight';
+  // A laser or a weapon light: under the barrel, on the gun's rail (its socket `rail`, else `underbarrel`).
+  if (/laser|light|torch|flashlight/.test(id)) return 'rail';
   return null;
+}
+// The node a worn part goes on: a sight on the store's optic mount (the rail, its place in the gun's glTF frame, the
+// owner 2026-12-24: "red dot sights arent sitting on the guns centered/square, they seem to be left aligned on the
+// rail": the gun's `sight` node is its iron sight's, off the rail's middle on some), else the gun's socket node.
+export function partNode(root, item, sock) {
+  if (sock === 'sight' && item?.mounts?.optic?.position) { const n = mountAt(root, item, 'optic'); if (n) return n; }
+  const node = item?.sockets?.[sock];
+  return node ? root.getObjectByName(THREE.PropertyBinding.sanitizeNodeName(String(node))) || root.getObjectByName(String(node)) : null;
+}
+// What a sight on the optic mount covers (the gun's own iron sight pieces under it): hidden while it is on, shown again
+// when it comes off.
+export function coverFor(root, item, sock, on) {
+  if (sock !== 'sight') return;
+  for (const c of Array.isArray(item?.mounts?.optic?.covers) ? item.mounts.optic.covers : []) {
+    const x = root.getObjectByName(THREE.PropertyBinding.sanitizeNodeName(String(c))) || root.getObjectByName(String(c));
+    if (x) x.visible = !on;
+  }
 }
 // A part's model on a gun's socket node: the part's own `mount` node on it (the store re-axes a part to the gun frame and
 // sets its mount origin). holder: the group the part's model sits in, made child of the socket node here.
@@ -181,6 +205,12 @@ export function partEffects(p, sock) {
     if (/red.?dot|reflex|holo/.test(id)) return { optic: { type: 'reflex', zoom: 1, eye_node: 'eye', lens_node: 'lens' } };
     if (/scope/.test(id)) return { optic: { type: 'magnified', zoom: zx ? +zx[1] : 4, eye_node: 'eye', lens_node: 'lens' } };
     return {};
+  }
+  if (/^rail|underbarrel/.test(sock)) {
+    const own = p.item?.attachment?.effects || p.item?.effects || {}, id = `${p.item?.def || p.name || ''} ${p.item?.name || ''}`.toLowerCase(), out = {};
+    if (own.laser || /laser/.test(id)) out.laser = own.laser || { node: 'emitter', color: [1, 0.05, 0.03], beam_visible: true, default_on: true };
+    if (own.light || /light|torch/.test(id)) out.light = own.light || { node: 'emitter', candela: 12000, cone_deg: 22, default_on: true };
+    return out;
   }
   if (sock !== 'muzzle') return {};
   const sw = {};
@@ -852,17 +882,17 @@ export class Props {
   mountParts() {
     const guns = this.list.filter((g) => g.item?.weapon && g.item.sockets && this.worn.includes(g.name));
     // The owner's own fitted parts (app.js ownerParts) stay; the agent's worn ones are found again each frame.
-    for (const g of guns) g.item.worn_parts = (g.item.worn_parts || []).filter((x) => x.owner);
+    for (const g of guns) { g.item.worn_parts = (g.item.worn_parts || []).filter((x) => x.owner); const gh = this.held.get(g.name), r = gh && (gh.fit?.root || gh.obj); if (r) coverFor(r, g.item, 'sight', false); }
     for (const p of this.list) {
       const sock = partSocket(p), h = this.held.get(p.name);
       if (!sock || !h?.frame) continue;
       if (!this.worn.includes(p.name)) continue;
       let on = null;
       for (const g of guns) {
-        const gh = this.held.get(g.name), node = g.item.sockets[sock];
-        if (!gh?.frame?.visible || !node) continue;
-        const root = gh.fit?.root || gh.obj, n = root && (root.getObjectByName(THREE.PropertyBinding.sanitizeNodeName(String(node))) || root.getObjectByName(String(node)));
-        if (n) { on = { g, n }; break; }
+        const gh = this.held.get(g.name);
+        if (!gh?.frame?.visible || !g.item.sockets[sock]) continue;
+        const root = gh.fit?.root || gh.obj, n = root && partNode(root, g.item, sock);
+        if (n) { on = { g, n }; coverFor(root, g.item, sock, true); break; }
       }
       if (!on) { h.frame.visible = false; continue; }
       if (h.frame.parent !== on.n) { on.n.add(h.frame); h.frame.rotation.set(0, 0, 0); h.frame.position.set(0, 0, 0); h.frame.scale.set(1, 1, 1); }

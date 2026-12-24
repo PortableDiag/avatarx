@@ -21,6 +21,8 @@ export function habitatOf(d) {
   return h === 'water' || h === 'air' || h === 'land' ? h : d?.flies ? 'air' : 'land';
 }
 
+const PRACTICE_PACKS = ['ultimate-monsters'];
+export const practiceNpc = (d) => !!d && (d.practice === true || d.waves === false || d.role === 'practice' || PRACTICE_PACKS.includes(d.pack?.id));
 export class Npcs {
   // h: { world() -> the room's Object3D, owner() -> his head (world), walk(at, step, feet) -> step, report(kind, text),
   //      hurt(damage, from), kill({npc, weapon, headshot}), down() }
@@ -216,6 +218,12 @@ export class Npcs {
   }
 
   damage(n, weapon, mult, dir, head = mult > 1.5) {
+    // Blood where it was hit, its own colour (oil for a robot, green for an alien...): at the part the round met, else
+    // its chest (a blast).
+    try {
+      const at = this.hitInfo?.target_pos ? new THREE.Vector3(...this.hitInfo.target_pos) : n?.holder.localToWorld(new THREE.Vector3(0, num(n.def.height_m, 1.8) * 0.55, 0));
+      if (n && !n.dead) this.h.bleed?.(n, at, dir, mult * (head ? 1.6 : 1));
+    } catch { /* no blood then */ }
     // One the host's page runs: the hit goes to the host, which says what it did; here only the flash.
     if (n?.remote) { n.flash = 0.18; this.h.remoteHit?.(n, { weapon: String(weapon || ''), mult, dir: dir.toArray(), head: !!head }); return; }
     if (n) n.hurtBy = weapon || 'hit';
@@ -329,9 +337,14 @@ export class Npcs {
 
   // Attack from NPCs: these ids (or every enemy here), max at once, waves of `per`; 0 waves = until turned off.
   // The enemies named: by id, tag or pack (an attack_mode may name a whole pack, BnB #3910 9038); none named, all.
+  // Practice enemies (the Ultimate Monsters pack, or one the store marks practice / waves: false) are for spawning by
+  // hand at target practice, never in an attack's waves (the owner: "those are for manually spawning for target
+  // practice, not real enemies"), unless named by their own id or pack.
   pickDefs(ids) {
     const all = [...this.defs.values()].filter((d) => d.kind !== 'target');
-    return ids?.length ? all.filter((d) => ids.includes(d.id) || (d.tags || []).some((t) => ids.includes(t)) || (d.pack?.id && ids.includes(d.pack.id))) : all;
+    const named = (d) => !!ids?.length && (ids.includes(d.id) || (d.pack?.id && ids.includes(d.pack.id)));
+    const fit = all.filter((d) => !practiceNpc(d) || named(d));
+    return ids?.length ? fit.filter((d) => named(d) || (d.tags || []).some((t) => ids.includes(t))) : fit;
   }
   // forWave(k): the ids he chose for wave k (#4784 882: "control what's in each wave ... some maps it doesn't make
   // sense to have a cartoon attack"); none chosen, ids. Read as each one comes, so a change counts at once.
@@ -362,6 +375,24 @@ export class Npcs {
   }
   attackOff() { this.attack = null; this.clear(); }
 
+  // A point (local) on the room's own surface there: the floor just under it (under a bridge, the street, not the
+  // deck), else the ground above it when it is inside the ground (the Inner City Block's point 3.3 m under the street:
+  // "spawning ... underground, can't see them"), else as it is.
+  grounded(p) {
+    const w = this.h.world(); if (!w || !this.h.cast) return p;
+    const down = new THREE.Vector3(0, -1, 0);
+    // Inside something solid: from high over it the first surface is above the point, and straight up from it nothing
+    // faces down at it (a deck or a ceiling over open air would): stood on that top.
+    const top = this.h.cast(w.localToWorld(p.clone().setY(p.y + 60)), down, 400), topY = top ? w.worldToLocal(top.point.clone()).y : null;
+    if (topY != null && topY > p.y + 0.2) {
+      const over = this.h.cast(w.localToWorld(p.clone().setY(p.y + 0.05)), new THREE.Vector3(0, 1, 0), 60);
+      const faceDown = over?.face && over.face.normal.clone().transformDirection(over.object.matrixWorld).y < -0.2;
+      if (!faceDown) return p.clone().setY(topY);
+    }
+    const near = this.h.cast(w.localToWorld(p.clone().setY(p.y + 1.5)), down, 6);
+    const g = near || top;
+    return g ? p.clone().setY(w.worldToLocal(g.point.clone()).y) : p;
+  }
   // Where a new one comes in: a spawn point at least 8 m off and behind him, else a spot 10 m behind him.
   spawnPoint(head) {
     const w = this.h.world(); if (!w) return null;
@@ -370,9 +401,12 @@ export class Npcs {
     // instead while he has points (#4784 722: "they don't show coming from the right direction": points he set within
     // 8 m were all dropped and every enemy came from behind him).
     const all = (this.attack?.spawns || []).map((s) => new THREE.Vector3(num(s.position?.[0], 0), num(s.position?.[1], 0), num(s.position?.[2], 0)));
-    const far = all.filter((p) => p.distanceTo(me) >= 8);
-    if (far.length) return far[Math.floor(Math.random() * far.length)];
-    if (all.length) return all.reduce((a, b) => (b.distanceTo(me) > a.distanceTo(me) ? b : a));
+    // Within sight (45 m): any of those; else the nearest past 8 m (#4784, the owner in the Inner City Block: "enemies
+    // are spawning invisible": one came in 125 m off across the map).
+    const far = all.filter((p) => p.distanceTo(me) >= 8), near = far.filter((p) => p.distanceTo(me) <= 45);
+    if (near.length) return this.grounded(near[Math.floor(Math.random() * near.length)]);
+    if (far.length) return this.grounded(far.reduce((a, b) => (b.distanceTo(me) < a.distanceTo(me) ? b : a)));
+    if (all.length) return this.grounded(all.reduce((a, b) => (b.distanceTo(me) > a.distanceTo(me) ? b : a)));
     const look = this.h.ownerLook?.() || new THREE.Vector3(0, 0, -1);
     const lk = look.clone().transformDirection(new THREE.Matrix4().copy(w.matrixWorld).invert()).setY(0).normalize();
     // Behind him, where the room is open for at least 4 m (a wall in the way: as far as 0.6 m short of it); else
@@ -381,7 +415,7 @@ export class Npcs {
       const a = Math.atan2(-lk.x, -lk.z) + (i < 6 ? (Math.random() - 0.5) * 1.6 : Math.random() * Math.PI * 2);
       const dl = new THREE.Vector3(Math.sin(a), 0, Math.cos(a)), dw = dl.clone().transformDirection(w.matrixWorld);
       const free = this.h.free ? this.h.free(head, dw, 10.6) - 0.6 : 10;
-      if (free >= 4) return me.clone().addScaledVector(dl, Math.min(10, free));
+      if (free >= 4) return this.grounded(me.clone().setY(w.worldToLocal(head.clone()).y - 1.5).addScaledVector(dl, Math.min(10, free)));
     }
     return null;
   }
@@ -512,6 +546,7 @@ export class Npcs {
       }
       if (n.dead) {
         n.dead += dt;
+        if (n.jp) { n.fl = { v: new THREE.Vector3(), t: 0 }; n.jp = null; }   // shot in a leap: it drops from there
         if (n.fl) this.fallTick(n, dt, w, inv, head, w.getWorldScale(new THREE.Vector3()).x || 1);   // shot off a wall: it comes down
         if (n.fall) { n.fall.t = Math.min(1, n.fall.t + dt / 0.6); const e = n.fall.t * n.fall.t; n.body.quaternion.setFromAxisAngle(n.fall.axis, e * Math.PI / 2).multiply(n.fall.q0); }
         if (n.dead > LIE_S) {
@@ -524,6 +559,7 @@ export class Npcs {
       if (n.hitT > 0) { n.hitT -= dt; continue; }   // its hit clip plays out
       n.cool = Math.max(0, n.cool - dt);
       // On a surface, or in the air off one (#4784 773).
+      if (n.jp) { this.leapTick(n, dt, w, inv, head); continue; }
       if (n.cl || n.fl) { const sc = w.getWorldScale(new THREE.Vector3()).x || 1; if (n.cl) this.climbTick(n, dt, w, inv, head, sc); else this.fallTick(n, dt, w, inv, head, sc); continue; }
       const att = n.def.attack || {}, range = num(att.range_m, 1.2), ranged = att.kind === 'ranged';
       const to = new THREE.Vector3(me.x - H.position.x, 0, me.z - H.position.z), dist = to.length();
@@ -536,9 +572,11 @@ export class Npcs {
         if (near || n.hurtBy || woke) { n.guard = 0; n.wokeAt = this.clock; this.h.report('npc', `${n.def.id} wakes (${near ? 'he came near' : n.hurtBy ? 'hit' : 'one near it woke'})`); }
         else { n.state = 'idle'; this.play(n, 'idle'); continue; }
       }
-      // Its own size in the room: half its width (0.2 to 0.45 m) and two heights on its body, not a person's chest.
-      const tall = num(n.def.height_m, 1.8), low = Math.max(0.45, Math.min(0.9, tall * 0.5));
-      const size = n.size ||= { half: Math.min(0.45, Math.max(0.2, num(n.def.footprint_m, 0.6) * 0.35)), heights: [Math.max(low + 0.15, Math.min(1.35, tall * 0.85)), low] };
+      // Its own size in the room: near half its footprint (0.2 to 1.3 m) and heights up its body to its shoulders. Held
+      // to 0.45 m and 1.35 m, a big one walked half through the walls (the owner: "big enemies clip through the wall
+      // still": the Calibur's 4.8 m and the Orc Warrior's 5.3 m bodies, the Destroyer's 3.6 m).
+      const tall = num(n.def.height_m, 1.8), low = Math.max(0.45, Math.min(0.9, tall * 0.5)), up = Math.max(low + 0.15, Math.min(3.2, tall * 0.85));
+      const size = n.size ||= { half: Math.min(1.3, Math.max(0.2, num(n.def.footprint_m, 0.6) * 0.4)), heights: up - low > 0.9 ? [up, low, (up + low) / 2] : [up, low] };
       // A way round what stands between (#4784 767, 768: one behind a log stood there for good, and he could not find
       // it): its points are walked to in turn; a new way when he has gone 4 m from where it led.
       if (n.via && (!n.via.length || n.viaFor.distanceTo(me) > 4)) n.via = null;
@@ -568,6 +606,12 @@ export class Npcs {
         }
         if (clipT >= dur - 0.02 || (!pose && !n.act?.isRunning())) { n.state = 'idle'; n.cool = num(att.cooldown_s, 1.2); this.play(n, 'idle'); }
         continue;
+      }
+      // He is above it (on a balcony, up the stairs): one that leaps goes up to him rather than swinging at his feet.
+      if (me.y - H.position.y > 1.0 && dist < this.moves(n).gap + 3 && this.leaps(n) && this.clock > (n.noLeap || 0)) {
+        const sc = w.getWorldScale(new THREE.Vector3()).x || 1, atW = H.getWorldPosition(new THREE.Vector3());
+        if (this.leap(n, atW, to.clone().normalize().transformDirection(w.matrixWorld), head, size, sc, tall)) continue;
+        n.noLeap = this.clock + 0.8;
       }
       // A shooter comes to 12 m; held up on the way, it fires from where it is when he is in its range (#4784 647: the
       // Night Ops Soldier stood still, its way blocked, and never fired).
@@ -634,6 +678,7 @@ export class Npcs {
         out = this.h.walk(atW, stepW, atW.y, size);
         n.stuck = Math.hypot(out.x, out.z) < stepW.length() * 0.3 ? n.stuck + dt : 0;
         // One that crawls goes up what bars it, and down off a ledge, before it looks for a way round (#4784 773).
+        if (n.stuck > 0.3 && this.leaps(n) && this.clock > (n.noLeap || 0)) { if (this.leap(n, atW, stepW.clone().normalize(), head, size, sc, tall)) continue; n.noLeap = this.clock + 0.8; }
         if (n.stuck > 0.35 && this.climbs(n) && this.clock > (n.noClimb || 0) && this.grab(n, atW, stepW, size, sc)) continue;
         // Off a wall it goes along: its body's half width kept clear at its side, a little each frame, where there
         // is floor to step to.
@@ -685,6 +730,69 @@ export class Npcs {
   // and +Z the way it crawls, the surface its y = 0 (the store's rule, #3910 9348), moved at speed_mps.climb so its
   // feet do not slide. Up a wall or a bank to the top of it and on; round a trunk to his side, then off it; under
   // something, it drops on him. `hang` while it clings still, `drop` as it lets go.
+  // ---- leaping (#3910 10449; the owner, 2026-12-24: "werewolf gets stuck behind obstacles like 2nd story balconies
+  // and 3rd story stairs and cant jump over them"). Its body's own figures (movement.vault_m, leap_up_m, leap_gap_m)
+  // and clips (vault, jump_up, drop_down; their takeoff and landing times in the clip's extras, root motion off): it
+  // holds on the floor until takeoff, flies one arc, and holds on what it landed on after.
+  moves(n) { const m = n.def.movement || n.def.behavior?.movement || {}; return { vault: num(m.vault_m, 0), up: num(m.leap_up_m, 0), gap: num(m.leap_gap_m, 0) }; }
+  leaps(n) { if (n.def.flies || !this.h.cast) return false; const m = this.moves(n); return (m.up > 0.3 || m.vault > 0.3) && !!(this.clipFor(n, 'jump_up') || this.clipFor(n, 'vault')); }
+  // Where it would land along dir (world, level): the nearest top it can reach that brings it nearer him, or null.
+  landing(n, atW, dir, head, size, sc, tall) {
+    const m = this.moves(n), reachUp = Math.max(m.up, m.vault), far = Math.max(m.gap, 1.5), down = new THREE.Vector3(0, -1, 0), up = new THREE.Vector3(0, 1, 0);
+    const nowD = atW.distanceTo(head) / sc;
+    let best = null;
+    for (let d = size.half + 0.4; d <= far + 0.01; d += 0.4) {
+      const top = atW.clone().addScaledVector(dir, d * sc).setY(atW.y + (reachUp + 0.4) * sc);
+      // Nothing over its takeoff and along the arc's top (a ceiling, a wall higher than it reaches).
+      if (this.h.cast(atW.clone().setY(atW.y + tall * 0.5 * sc), up, (reachUp + 0.4 - tall * 0.5 + tall) * sc)) break;
+      if (this.h.cast(atW.clone().setY(atW.y + (reachUp + 0.4) * sc), dir, d * sc)) break;
+      const g = this.h.cast(top, down, (reachUp + 0.4 + 8) * sc);
+      if (!g || g.normal.y < 0.7) continue;
+      const rise = (g.point.y - atW.y) / sc;
+      if (rise > reachUp || rise < -6) continue;
+      // Room to stand there (its height clear over the spot).
+      if (this.h.cast(g.point.clone().setY(g.point.y + 0.05 * sc), up, tall * 0.9 * sc)) continue;
+      const kind = rise > 0.3 ? (rise <= m.vault && d < 2.2 ? 'vault' : 'jump_up') : rise < -1 ? 'drop_down' : d > 2.2 ? 'jump_up' : null;
+      if (!kind || (kind === 'jump_up' && rise > m.up) || !this.clipFor(n, kind) && !this.clipFor(n, 'jump_up')) continue;
+      const after = g.point.distanceTo(head) / sc;
+      if (after > nowD - 0.8) continue;   // no nearer him: not worth it
+      if (!best || after < best.after) best = { at: g.point.clone(), rise, d, kind, after };
+    }
+    return best;
+  }
+  leap(n, atW, dir, head, size, sc, tall) {
+    dir = dir.clone().setY(0); if (dir.lengthSq() < 1e-8) return false; dir.normalize();
+    const L = this.landing(n, atW, dir, head, size, sc, tall);
+    if (!L) return false;
+    const clip = this.clipFor(n, L.kind) || this.clipFor(n, 'jump_up');
+    const ex = clip.userData?.extras || clip.userData || {}, dflt = { jump_up: [0.22, 0.66], vault: [0.08, 0.49], drop_down: [0.13, 0.63] }[L.kind] || [0.22, 0.66];
+    const off = num(ex.takeoff_at_s, dflt[0]), land = Math.max(off + 0.1, num(ex.landing_at_s, dflt[1]));
+    // One arc, 0.5 m over the higher end; its time is what the fall from that top takes (the clip's flight played to it).
+    const apex = Math.max(atW.y, L.at.y) + 0.5 * sc, g = 9.8 * sc;
+    const T = Math.sqrt(2 * (apex - atW.y) / g) + Math.sqrt(2 * (apex - L.at.y) / g);
+    const k = THREE.MathUtils.clamp((land - off) / T, 0.35, 1.6);
+    this.play(n, clip === this.clipFor(n, L.kind) ? L.kind : 'jump_up', true); if (n.act) n.act.timeScale = k;
+    n.jp = { p0: atW.clone(), p1: L.at.clone(), apex, T, hold0: off / k, hold1: Math.max(0, (clip.duration - land) / k), t: 0, kind: L.kind };
+    n.state = 'leap'; n.via = null; n.plan = null; n.stuck = 0; n.leapt = (n.leapt || 0) + 1;
+    this.h.report('npc_leap', `${n.def.id}: ${L.kind} ${L.rise.toFixed(1)} m ${L.rise >= 0 ? 'up' : 'down'}, ${L.d.toFixed(1)} m on`);
+    return true;
+  }
+  leapTick(n, dt, w, inv, head) {
+    const j = n.jp, H = n.holder; j.t += dt;
+    const f = j.t - j.hold0, u = THREE.MathUtils.clamp(f / j.T, 0, 1);
+    if (f > 0) {
+      // A parabola through both ends, its top at apex: y = p0 + (p1 - p0) u + b u (1 - u), b from the top's height.
+      const a0 = j.p0.y, a1 = j.p1.y, mid = j.apex - (a0 + a1) / 2, b = 4 * Math.max(0, mid);
+      const p = j.p0.clone().lerp(j.p1, u); p.y = a0 + (a1 - a0) * u + b * u * (1 - u);
+      H.position.copy(p.applyMatrix4(inv));
+    }
+    if (u >= 1 && f >= j.T + j.hold1) {
+      if (n.act) n.act.timeScale = 1;
+      n.jp = null; n.jumps = (n.jumps || 0) + 1;
+      return this.stand(n, w, inv, j.p1, head);
+    }
+  }
+
   climbs(n) { return !n.def.flies && !!this.h.cast && !!this.clipFor(n, 'climb'); }
 
   grab(n, atW, stepW, size, sc) {
@@ -816,6 +924,6 @@ export class Npcs {
   }
 
   view() {
-    return { live: this.live.map((n) => ({ id: n.def.id, state: n.state, clip: n.actName, climbed: n.climbed || 0, drops: n.drops || 0, tops: n.tops || 0, on: n.cl?.on ?? null, up: new THREE.Vector3(0, 1, 0).applyQuaternion(n.holder.quaternion).toArray().map((v) => +v.toFixed(2)), swings: n.swings || 0, attacks: n.attacks || 0, clipT: +(n.act?.time || 0).toFixed(2), dur: +(n.act?.getClip().duration || 0).toFixed(2), stuck: +(n.stuck || 0).toFixed(2), cool: +(n.cool || 0).toFixed(2), hp: +n.hp.toFixed(2), dead: !!n.dead, at: n.holder.position.toArray().map((x) => +x.toFixed(2)), from: n.from.toArray().map((x) => +x.toFixed(2)), lift: +n.body.position.y.toFixed(2), boxes: n.hit.map((b) => { const v = b.o.getWorldPosition(new THREE.Vector3()); if (b.up) v.y += b.up; return v.toArray(); }) })), health: this.health, kills: this.kills, attack: this.attack ? { wave: this.attack.wave, made: this.attack.made } : null };
+    return { live: this.live.map((n) => ({ id: n.def.id, state: n.state, clip: n.actName, climbed: n.climbed || 0, leapt: n.leapt || 0, jumps: n.jumps || 0, drops: n.drops || 0, tops: n.tops || 0, on: n.cl?.on ?? null, up: new THREE.Vector3(0, 1, 0).applyQuaternion(n.holder.quaternion).toArray().map((v) => +v.toFixed(2)), swings: n.swings || 0, attacks: n.attacks || 0, clipT: +(n.act?.time || 0).toFixed(2), dur: +(n.act?.getClip().duration || 0).toFixed(2), stuck: +(n.stuck || 0).toFixed(2), cool: +(n.cool || 0).toFixed(2), hp: +n.hp.toFixed(2), dead: !!n.dead, at: n.holder.position.toArray().map((x) => +x.toFixed(2)), from: n.from.toArray().map((x) => +x.toFixed(2)), lift: +n.body.position.y.toFixed(2), boxes: n.hit.map((b) => { const v = b.o.getWorldPosition(new THREE.Vector3()); if (b.up) v.y += b.up; return v.toArray(); }) })), health: this.health, kills: this.kills, attack: this.attack ? { wave: this.attack.wave, made: this.attack.made } : null };
   }
 }

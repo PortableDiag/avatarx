@@ -539,7 +539,7 @@ export class WeaponFx {
     this.explosions++;
     // An energy round (the saucer's plasma gun): a burst of its own colour, no fire and no smoke pall (the owner,
     // 2026-12-21: its explosions were "kind of meh").
-    if (wd.w.damage?.type === 'energy' && !fx.glb) { this.plasmaBurst(wd, at, 1.5 * Math.max(0.6, num(e.blast_radius_m, 1.2))); this.h.items.play(wd.prop, [e.sound_action || 'explosion', 'impact_stone']); if (!quiet) this.h.onExplode?.(at, num(e.blast_radius_m, 1.2), tok, e, wd); return; }
+    if (wd.w.damage?.type === 'energy' && !fx.glb) { this.plasmaBurst(wd, at, 1.5 * Math.max(0.6, num(e.blast_radius_m, 1.2))); this.h.items.play(wd.prop, [e.sound_action || 'explosion', 'impact_stone'], 0, null, { at: at.clone(), ref_m: 6 }); if (!quiet) this.h.onExplode?.(at, num(e.blast_radius_m, 1.2), tok, e, wd); return; }
     const rad = num(fx.radius_m, num(e.blast_radius_m, 2)), R = Math.max(0.4, rad);
     // The fireball: puffs of fire round the blast, swelling and rising as they burn down to soot; a white-hot
     // core for its first instant.
@@ -584,7 +584,7 @@ export class WeaponFx {
       this.live.push({ obj: sm, t: -0.12 - Math.random() * 0.3, wait: true, life: 2.8 + Math.random() * 2, grow: 2.6 + Math.random(), fire: fl, cool: 1, fadeIn: 0.12, fade: !fl,
         v: new THREE.Vector3((Math.random() - 0.5) * 0.6, 0.7 + Math.random() * 0.9, (Math.random() - 0.5) * 0.6).multiplyScalar(Math.sqrt(R)), drag: 0.35 });
     }
-    this.h.items.play(wd.prop, [e.sound_action || 'explosion', 'impact_stone']);
+    this.h.items.play(wd.prop, [e.sound_action || 'explosion', 'impact_stone'], 0, null, { at: at.clone(), ref_m: 6 });   // heard from the blast
     if (!quiet) this.h.onExplode?.(at, rad, tok, e, wd);
   }
 
@@ -746,7 +746,7 @@ export class WeaponFx {
       if (fc.spin) {
         s.spin = Math.min(1, s.spin + dt / Math.max(0.05, num(fc.spin.up_s, 0.6)));
         // At speed: its rapid fire, one sound looping, not a report a round (#4784 690, the store's sound_cycle.loop).
-        if (s.spin >= 1 && !s.loopH && s.rounds > 0) s.loopH = this.h.items.loop?.(wd.prop, [fc.sound_cycle?.loop || 'fire_loop', 'fire_loop', 'spin_loop'], wd.item) || null;
+        if (s.spin >= 1 && !s.loopH && s.rounds > 0) s.loopH = this.h.items.loop?.(wd.prop, [fc.sound_cycle?.loop || 'fire_loop', 'fire_loop', 'spin_loop'], wd.item, { at: obj }) || null;
         if (fc.spin.fire_only_at_full_speed && s.spin < 1) continue;
       }
       const rps = num(fc.modes?.[s.mode]?.rounds_per_second, num(wd.w.rate, 8));

@@ -70,6 +70,17 @@ export class Statuses {
     if (e.status === 'burn' && st.freeze) this.end(n, 'freeze');
     if (e.status === 'freeze' && st.burn) this.end(n, 'burn');
     if (e.status === 'freeze' && n.frozen > 0) return;   // freeze hits on a frozen one add nothing
+    // Fire rounds heat it up first (the owner, 2026-12-24: "shot with the fire ammo enough times should ignite which
+    // ignite causes per second damage"): ignite_hits landed within heat_s of each other set it alight; one already
+    // burning takes the stack at once. Its heat cools off between.
+    if (e.status === 'burn' && !chained && num(e.ignite_hits, 1) > 1 && !st.burn) {
+      const cool = clamp(num(e.heat_s, 4), 0.5, 15);
+      n.heat = (n.heatAt != null && now - n.heatAt <= cool ? n.heat || 0 : 0) + 1; n.heatAt = now;
+      this.log.push({ npc: n.id, status: 'heat', stacks: n.heat, chained: false });
+      if (this.log.length > 40) this.log.shift();
+      if (n.heat < Math.round(num(e.ignite_hits, 1))) return;
+      n.heat = 0; this.ignited = (this.ignited || 0) + 1;
+    }
     const s = st[e.status] ||= { stacks: 0, left: 0, e, src };
     s.stacks = Math.min(e.stacks_max, s.stacks + 1); s.left = e.duration_s; s.e = e; s.src = src;
     this.applied++;

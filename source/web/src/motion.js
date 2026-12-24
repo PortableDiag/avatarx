@@ -343,6 +343,7 @@ function makePole() {
 
 const LOWER_BODY = new Set(['hips', 'leftUpperLeg', 'leftLowerLeg', 'leftFoot', 'leftToes', 'rightUpperLeg', 'rightLowerLeg', 'rightFoot', 'rightToes']);
 
+const IDLE_FADE = 0.25;   // s: one standing or walking loop into the next
 export class Motion {
   // opts.load: where this body's clips come from (a meeting guest's own sidecar), else this page's.
   // opts.guest: another agent's body in a meeting; it leaves the page's test hooks to the page's own body.
@@ -493,16 +494,28 @@ export class Motion {
   }
 
   async useIdle(name) {
-    this.idleSample = null;
-    this.idleOn = false;
+    // The pose last on show (the end of the last frame: called mid-frame, the bones may be half reset), before the new
+    // clip is read (reading it samples it onto the bones): the blend's start.
+    let from = null;
+    if (this.idleWas !== undefined && this.shown?.size) {
+      from = new Map([...this.shown].map(([n, q]) => [n, q.clone()]));
+      const hips = this.node('hips');
+      from.hips = hips && this.shownHips ? [hips, this.shownHips.clone()] : null;
+    }
     this.idleName = name || '';
-    if (!name) return;
+    if (!name) { this.idleSample = null; this.idleOn = false; return; }
+    // The loop before goes on while this one loads (dropped first, the body stood a moment in its rest pose).
     const clip = await this.boneClip(name);
     if (this.idleName !== name) return;
     const tracks = this.groundedTracks(clip, POLE_CLIP.test(name));
     this.idleSample = sampler(new THREE.AnimationClip(clip.name, clip.duration, tracks), this.vrm.scene);
     this.idleT = 0;
     this.idleDur = clip.duration;
+    // From the pose on show into the new one over IDLE_FADE (the owner, 2026-12-24: "it really makes it seem real when
+    // the agent walks over versus glitches around"): the AKM's carry to its walk cut over in one frame, the left
+    // forearm 106 degrees. Both are the store's clips; only the change between them is blended.
+    if (from) this.idleFade = { from, hips: from.hips, w: 0 };
+    this.idleWas = name;
     this.idleOn = true;
   }
 
@@ -560,7 +573,19 @@ export class Motion {
   }
 
   // level: how loud the voice is now, 0..1. look: {x, y} in head-turn terms, -1..1.
+  // The pose each frame ends with (what was on show): a new standing or walking loop blends from it.
   update(dt, level, look) {
+    const r = this.updatePose(dt, level, look);
+    if (this.hum) {
+      const shown = (this.shown ||= new Map());
+      for (const b of Object.keys(this.hum.humanBones || {})) { const n = this.node(b); if (n) { const q = shown.get(n); if (q) q.copy(n.quaternion); else shown.set(n, n.quaternion.clone()); } }
+      const hips = this.node('hips');
+      if (hips) (this.shownHips ||= new THREE.Vector3()).copy(hips.position);
+    }
+    return r;
+  }
+
+  updatePose(dt, level, look) {
     dt = Math.min(dt, 0.1);  // a stalled frame (a clip being prepared) must not jump the motion ahead
     this.t += dt;
     const t = this.t;
@@ -586,6 +611,15 @@ export class Motion {
       if (!this.clip) this.idleT = this.idleDur > 0 ? (this.idleT + dt * inTime.rate) % this.idleDur : 0;
       this.idleSample?.(this.idleT);
       for (const b of Object.keys(this.hum?.humanBones || {})) this.touched.add(b);
+      const f = this.idleFade;
+      if (f) {
+        f.w = Math.min(1, f.w + dt / IDLE_FADE);
+        const k = f.w * f.w * (3 - 2 * f.w);   // eased in and out
+        for (const [n, q] of f.from) { const to = n.quaternion.clone(); n.quaternion.copy(q).slerp(to, k); }
+        if (f.hips) { const to = f.hips[0].position.clone(); f.hips[0].position.copy(f.hips[1]).lerp(to, k); }
+        if (f.w >= 1) this.idleFade = null;
+      }
+
     }
 
     // 1b. Talking: the talk loop fades in over the standing pose while the agent speaks, and out after.

@@ -433,7 +433,17 @@ export class StageSet {
       }
     }
     const floor = doc.kind === 'equirect' ? 0 : doc.floor_y;
-    const lights = (doc.lights || []).map((l) => {
+    // Lamps (type point, BnB #3910 10433): each at its node (or `from`), lit until the destructible on that node (or
+    // the one it names) breaks. Only the nearest few are real lights (8, 4 in VR: his headset runs 20-25 fps); the
+    // rest are left to the room's baked pools. A light pool, its lights moved to the lamps nearest him.
+    const lamps = (doc.lights || []).filter((l) => l.type === 'point').slice(0, 256).map((l) => {
+      let node = null;
+      if (l.node) room.traverse((o) => { if (!node && ((o.userData?.name ?? o.name) === l.node || o.name === String(l.node).replace(/[.\s]/g, '_'))) node = o; });
+      const at = Array.isArray(l.from) && l.from.length === 3 ? new THREE.Vector3(...l.from.map(Number)) : null;
+      return (node || at) ? { l, node, at, color: new THREE.Color(l.color || '#ffd9a0'), intensity: Math.max(0, Math.min(50, +l.intensity || 4)), range: Math.max(1, Math.min(60, +l.range_m || 12)) } : null;
+    }).filter(Boolean);
+    const lampPool = lamps.length ? Array.from({ length: Math.min(8, lamps.length) }, () => { const p = new THREE.PointLight(0xffffff, 0, 10, 2); world.add(p); return p; }) : [];
+    const lights = (doc.lights || []).filter((l) => l.type !== 'point').map((l) => {
       const o = l.type === 'ambient' ? new THREE.AmbientLight(l.color, l.intensity) : new THREE.DirectionalLight(l.color, l.intensity);
       if (l.type === 'directional') {
         o.target.position.set(mark.position[0], floor + 1, mark.position[2]);
@@ -456,7 +466,7 @@ export class StageSet {
     const old = this.group;
     if (!wanted()) { this.drop(group); dropShaders(shaders); return false; }
     if (old) this.clear();
-    Object.assign(this, { doc, group, hide, loops, shaders, shaderNotes, turnNodes, t: 0, mark, shadow, limits: camLimits(doc, mark), solid: null, world, turn, floor, raise });
+    Object.assign(this, { lamps, lampPool, lampT: 0, doc, group, hide, loops, shaders, shaderNotes, turnNodes, t: 0, mark, shadow, limits: camLimits(doc, mark), solid: null, world, turn, floor, raise });
     // The ray index, once the room is up and drawn (a big room's takes a moment: not in the frame it appears in).
     this.phase = 'shown, its ray index next';
     setTimeout(() => { if (this.doc === doc) try { this.index(); this.phase = 'up'; } catch { /* left to the first step */ } }, 400);
@@ -627,6 +637,26 @@ export class StageSet {
     });
   }
 
+  // The pool's lights on the nearest lamps still standing, each 0.4 s (a lamp's destructible broken: it is out).
+  placeLamps(camera, dt) {
+    if (!this.lamps?.length || !this.world) return;
+    this.lampT -= dt;
+    if (this.lampT > 0) return;
+    this.lampT = 0.4;
+    const eye = this.world.worldToLocal(camera.getWorldPosition(new THREE.Vector3()));
+    const n = this.renderer?.xr?.isPresenting ? 4 : this.lampPool.length;
+    const pos = (x) => (x.node ? this.world.worldToLocal(x.node.getWorldPosition(new THREE.Vector3())) : x.at.clone());
+    const out = (x) => !!(this.lampDown?.(x.l.destructible ? String(x.l.destructible) : null, x.l.node ? String(x.l.node) : null));
+    const near = this.lamps.filter((x) => !out(x)).map((x) => ({ x, p: pos(x) })).map((o) => ({ ...o, d: o.p.distanceToSquared(eye) })).sort((a, b) => a.d - b.d).slice(0, n);
+    this.lampPool.forEach((L, i) => {
+      const o = near[i];
+      // Off by its strength, never hidden: a light shown or hidden recompiles every material (a hitch).
+      if (!o) { L.intensity = 0; return; }
+      L.position.copy(o.p); L.color.copy(o.x.color); L.intensity = o.x.intensity; L.distance = o.x.range;
+    });
+    this.lampsLit = near.length;
+  }
+
   clear() {
     if (!this.group) return;
     this.scene.remove(this.group);
@@ -697,6 +727,7 @@ export class StageSet {
     this.skyFollow(camera);
     this.t += dt;
     const r = this.renderer;
+    this.placeLamps(camera, dt);
     for (const x of this.shaders || []) {
       const { sh, mat, rt, quad } = x;
       if (r && this.t >= x.nextSize) { x.nextSize = this.t + 0.5; this.sizeShader(x, camera, r, inside); }
@@ -902,6 +933,29 @@ export class StageSet {
         ray.ray.origin.copy(at).addScaledVector(across, side).setY(feet + lift + y);
         const h = this.castAll(ray, shown, movers).find((q) => !this.leafy(q));
         if (h) { hit = h; this.barred = h; return false; }
+      }
+      // A wide body's sides (a big enemy, half over 0.3 m): a step that takes it nearer a wall beside it than its own
+      // half. Its rays all looked ahead, along a wall it walked beside, and the Calibur walked half into it (the owner:
+      // "big enemies clip through the wall still").
+      if (half > 0.3) {
+        const sideRay = new THREE.Raycaster(at.clone(), across.clone(), 0, half);
+        // Refused when a wall comes nearer there than it was (round a thin wall's end, the shoulders' rays went past
+        // it on either side); along one at the same distance, walked.
+        const gap = (from, sd, y) => { sideRay.ray.origin.copy(from).setY(feet + lift + y); sideRay.ray.direction.copy(sd); const q = this.castAll(sideRay, shown, movers).find((x) => !this.leafy(x)); return q || null; };
+        const to = at.clone().add(v);
+        // All round it: each side, ahead, and each corner fore and aft (a wall's end met slantwise, or passed at its
+        // end as it turns round it, is between them; the Calibur had its middle 8 cm inside a wall's end).
+        const back = dir.clone().negate();
+        const sides = [across.clone(), across.clone().negate(), dir.clone(), across.clone().add(dir).normalize(), across.clone().negate().add(dir).normalize(),
+          across.clone().add(back).normalize(), across.clone().negate().add(back).normalize()];
+        for (const sd of sides) {
+          for (const y of heights) {
+            const h = gap(to, sd, y);
+            if (!h) continue;
+            const was = gap(at, sd, y);
+            if (!was || was.distance > h.distance + 1e-3) { hit = h; this.barred = h; return false; }
+          }
+        }
       }
       // Head room there: a rock that leans out over the way (a boulder's underside between the rays, 0.9-1.1 m up)
       // passed under the waist ray and was inside the chest ray's start, and he walked in under it, the rock through

@@ -656,14 +656,17 @@ export class Hands {
         this.h.note?.(`${f.g.label || 'a thing'} fell under the ground: put back on top`);
       }
       if (landed || f.t > (k.gravity < 0 ? 30 : 10)) { f.rest = 0.001; f.v.set(0, 0, 0); }
-      f.node.position.copy(f.node.parent.worldToLocal(p));
+      // (worldToLocal turns its argument itself: a copy, so p stays the world point the floor's fix below works on. It
+      // went through twice there and a dropped gun landed the room's offset away, twice over: 94 m off on Inner City
+      // Block, #4784 983: "if you drop your gun it falls into the ground and you can't get it back".)
+      f.node.position.copy(f.node.parent.worldToLocal(p.clone()));
       // The floor holds the thing's own bottom, not its origin: a store prop's model hangs below its origin, and in a
       // 360 room (a painted dome, no floor mesh) the boombox sank through the ground (#4784 336).
       f.node.updateMatrixWorld(true);
       const low = new THREE.Box3().setFromObject(f.node).min.y - base;
       if (low < 0 && k.gravity >= 0) {
         p.y -= low;
-        f.node.position.copy(f.node.parent.worldToLocal(p));
+        f.node.position.copy(f.node.parent.worldToLocal(p.clone()));
         if (f.v.y < 0) { f.v.y = -f.v.y * k.bounce; f.v.x *= 0.7; f.v.z *= 0.7; }
         if (f.v.length() < 0.5) { f.rest = Math.max(f.rest, 0.001); f.v.set(0, 0, 0); }
       }

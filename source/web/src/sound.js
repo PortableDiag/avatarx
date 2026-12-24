@@ -42,6 +42,43 @@ export class Sound {
     return this.ctx.state !== 'closed';
   }
 
+  /** Sounds heard from where they are (the owner, 2026-12-24: "make sure the audio makes sense, as in I can track the
+   *  location of a sound and it doesn't just lead me in circles"): a 3D source (HRTF: which side, in front or behind,
+   *  above, and fainter with distance) at `where` (a world point, or a thing it follows while it sounds), into sfx().
+   *  The ear is his head (setEar: () => { p, fwd, up } in the world), set every frame (hearAt). opts: ref_m (full
+   *  loudness inside it), max_m, rolloff. Returns the node to connect a source to, or sfx() with no place. */
+  spot(where, opts = {}) {
+    const bus = this.sfx();
+    if (!where || !bus) return bus;
+    const pan = this.ctx.createPanner();
+    pan.panningModel = 'HRTF'; pan.distanceModel = 'inverse';
+    pan.refDistance = opts.ref_m ?? 2; pan.maxDistance = opts.max_m ?? 400; pan.rolloffFactor = opts.rolloff ?? 1;
+    const at = (q) => { pan.positionX.value = q.x; pan.positionY.value = q.y; pan.positionZ.value = q.z; };
+    if (where.isObject3D) { (this.follow ||= new Set()).add({ pan, obj: where, at, until: this.ctx.currentTime + (opts.for_s ?? 8) }); where.updateWorldMatrix?.(true, false); at(where.getWorldPosition(where.position.clone())); }
+    else at(where);
+    pan.connect(bus);
+    this.hearAt();
+    return pan;
+  }
+
+  setEar(fn) { this.ear = fn; }
+
+  /** His ears where his head is; the sources that follow a thing moved with it. Each frame (and at once for a new one). */
+  hearAt() {
+    const L = this.ctx?.listener, e = this.ear?.();
+    if (L?.positionX && e) {
+      L.positionX.value = e.p.x; L.positionY.value = e.p.y; L.positionZ.value = e.p.z;
+      L.forwardX.value = e.fwd.x; L.forwardY.value = e.fwd.y; L.forwardZ.value = e.fwd.z;
+      L.upX.value = e.up.x; L.upY.value = e.up.y; L.upZ.value = e.up.z;
+    }
+    if (!this.follow?.size) return;
+    const now = this.ctx.currentTime;
+    for (const f of this.follow) {
+      if (now > f.until || !f.obj.parent) { this.follow.delete(f); continue; }
+      f.at(f.obj.getWorldPosition(this.tmpV ||= f.obj.position.clone()));
+    }
+  }
+
   /** Where short sounds (an item's shot, a blade's swing) play: one node to the speakers, which a video's mix hears too. */
   sfx() {
     if (!this.sfxNode && this.start()) { this.sfxNode = this.ctx.createGain(); this.sfxNode.connect(this.ctx.destination); }
@@ -83,6 +120,7 @@ export class Sound {
 
   /** Every frame: the bands, smoothed. */
   step(dt) {
+    if (this.ctx?.state === 'running') this.hearAt();   // his ears and the moving sources, each frame
     const b = this.bands;
     if (!this.an || !this.listen || this.listen.paused) {
       for (const k in b) b[k] = Math.max(0, b[k] - b[k] * Math.min(1, dt / 0.3));

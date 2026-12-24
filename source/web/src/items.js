@@ -19,8 +19,13 @@ export class ItemSounds {
     this.swings = new Map();  // object -> {last position, last swing time}
   }
 
+  // A new state brings each item afresh, without the parts on its gun (worn_parts: his fitted, the agent's worn): kept
+  // from the one before, so its shots never go out open until the gun is fitted again (the owner, 2026-12-24: "make
+  // sure that suppressors actually make for quieter shots, a lot of weapons it didnt make a diff").
   setProps(list) {
+    const was = this.items;
     this.items = new Map((list || []).filter((p) => p?.item).map((p) => [p.name, p.item]));
+    for (const [n, it] of this.items) { const old = was?.get(n); if (old !== it && old?.worn_parts?.length && !it.worn_parts) it.worn_parts = old.worn_parts; }
   }
 
   itemOf(name) { return name ? this.items.get(name) || null : null; }
@@ -86,6 +91,9 @@ export class ItemSounds {
     return Math.max(-40, db);
   }
 
+  // A gun made suppressed (its name says so, the M9 with Suppressor): its own shot is the suppressed one.
+  madeSuppressed(gun) { return /suppress|silenc/i.test(`${gun?.def || ''} ${gun?.name || ''}`) && !(gun?.worn_parts || []).length; }
+
   play(prop, actions, delay = 0, held = null, opts = {}) {
     let item = held || this.itemOf(prop);
     const gun = item, gunProp = prop;
@@ -105,11 +113,14 @@ export class ItemSounds {
     this.played.push({ prop, action, at: Date.now() });
     if (this.played.length > 50) this.played.shift();
     // A suppressor (store 0.99 stats.sound_db, the weapon with its parts) quietens its own shots.
-    const db = /^(fire|shot|shoot)/.test(action) ? this.suppressDb(gun, gunProp) : 0;
+    // A suppressed take of its own plays as it is mastered (the store's are 13 dB under the plain shot, 2026-12-24; the
+    // owner: "too quiet and its not realistic, too loud and its not realistic"); only an open take is brought down.
+    const sup = /suppress|silenc/i.test(action) || (this.madeSuppressed(gun) && /^(fire|shot|shoot)/.test(action));
+    const db = /^(fire|shot|shoot)/.test(action) && !sup ? this.suppressDb(gun, gunProp) : 0;
     // A flamethrower's roar at under half (the owner, 2026-12-12: "its audio is too loud").
     const roar = item.weapon?.projectile?.kind === 'flame_stream' && /^(fire|ignite|flame)/.test(action) ? 0.4 : 1;
     // (Its own suppressed take is already that: only the open one is muffled here.)
-    const muffle = db < 0 && !/suppress|silenc/i.test(action);
+    const muffle = db < 0;
     const gain = roar * (take.gain ?? 1) * 10 ** (Math.max(-60, Math.min(30, db)) / 20) * (opts.gain ?? 1);
     // A video records every sound at its frame and mixes them into its soundtrack (the render page is muted).
     this.onPlay?.({ prop, action, ogg: take.ogg, gain, delay, muffle });
@@ -131,7 +142,8 @@ export class ItemSounds {
         g.gain.setValueAtTime(gain, at); g.gain.setValueAtTime(gain, at + 0.09); g.gain.exponentialRampToValueAtTime(Math.max(1e-4, gain * 0.02), at + 0.38);
         src.connect(hp).connect(lp).connect(g);
       } else src.connect(g);
-      g.connect(opts.out || this.sound.sfx());
+      // From where it is (opts.at: a world point or the thing that sounds; a turret, a gun, a blast).
+      g.connect(opts.out || (opts.at ? this.sound.spot(opts.at, { for_s: buf.duration + delay + 0.5, ref_m: opts.ref_m }) : this.sound.sfx()));
       src.start(at);
       // Kept while it sounds, so putting things away can stop it (#4784 672).
       (this.live ||= new Set()).add(src); src.onended = () => this.live.delete(src);
@@ -157,7 +169,7 @@ export class ItemSounds {
   // A shot out of a held thing (fx.fire): its fire sound, then its casing hitting the floor.
   // A sound held on, looping, until stopped (a minigun's rapid fire while its trigger is down, #4784 690): { stop() },
   // or null when the thing has no such sound.
-  loop(prop, actions, held = null) {
+  loop(prop, actions, held = null, opts = {}) {
     const item = held || this.itemOf(prop);
     const action = this.worn(prop, item, actions).find((a) => item?.sounds?.[a]?.length);
     if (!action || !this.sound.start()) return null;
@@ -167,13 +179,13 @@ export class ItemSounds {
     this.buffer(prop, take.ogg).then((buf) => {
       if (h.stopped) return;
       const src = ctx.createBufferSource(); src.buffer = buf; src.loop = true;
-      const db = /^fire/.test(action) ? this.suppressDb(item, prop) : 0;
+      const db = /^fire/.test(action) && !/suppress|silenc/i.test(action) ? this.suppressDb(item, prop) : 0;
       const g = ctx.createGain(); g.gain.value = (take.gain ?? 1) * 10 ** (db / 20);   // a suppressed minigun's stream too
       if (db < 0 && !/suppress|silenc/i.test(action)) {   // muffled as a single shot is (play)
         const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 1500; lp.Q.value = 0.6;
         src.connect(lp).connect(g);
       } else src.connect(g);
-      g.connect(this.sound.sfx()); src.start();
+      g.connect(opts.at ? this.sound.spot(opts.at, { for_s: 3600 }) : this.sound.sfx()); src.start();
       h.src = src; (this.live ||= new Set()).add(src); src.onended = () => this.live.delete(src);
     }).catch((e) => this.report('item_sound', `${prop} ${action}: ${e.message}`));
     return h;
@@ -183,8 +195,9 @@ export class ItemSounds {
   fired(obj, quiet = false) {
     const prop = this.propOf(obj);
     if (!prop) return false;
-    if (!quiet) this.play(prop, ['fire', 'shot'], 0, this.heldItem(obj, this.itemOf(prop)));
-    if (this.itemOf(prop)?.class === 'ranged') this.play(prop, ['casing_drop'], 0.35);
+    // From the gun (his in his hand, the agent's, a turret's): its shot heard where it is.
+    if (!quiet) this.play(prop, ['fire', 'shot'], 0, this.heldItem(obj, this.itemOf(prop)), { at: obj });
+    if (this.itemOf(prop)?.class === 'ranged') this.play(prop, ['casing_drop'], 0.35, null, { at: obj.getWorldPosition(obj.position.clone()).setY(obj.getWorldPosition(obj.position.clone()).y - 1) });
     return true;
   }
 

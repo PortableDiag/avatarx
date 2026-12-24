@@ -96,7 +96,12 @@ export class Mods {
           if (!r) { r = kind === 'light' ? this.light(a.effects.light) : this.laser(a.effects.laser); r.node = node; this.rigs.set(key, r); }
           if (r.node !== node) { r.node = node; if (r.spot) node.add(r.spot, r.spot.target); }
           if (kind === 'light') this.aimLight(r, node, dir, on);
-          else this.aimLaser(r, node, dir, on, wd.root);
+          else {
+            // His colour for this gun's laser (the owner, 2026-12-24: "red green orange pink blue").
+            const c = this.h.laserColor?.(wd.prop, a);
+            if (c != null && r.color !== c) { r.color = c; r.beam.material.color.set(c); r.dot.material.color.set(c); }
+            this.aimLaser(r, node, dir, on, wd.root);
+          }
         }
       }
     }
@@ -162,7 +167,7 @@ export class Mods {
   clear() { for (const r of this.rigs.values()) this.drop(r); this.rigs.clear(); }
 
   snapshot() {
-    return [...this.rigs.entries()].map(([k, r]) => ({ key: k.split(':')[1], light: r.spot ? +r.spot.intensity.toFixed(1) : undefined, laser: r.beam ? (r.dot.visible || r.beam.visible) : undefined, hit: r.hit || null }));
+    return [...this.rigs.entries()].map(([k, r]) => ({ key: k.split(':')[1], color: r.beam ? '#' + r.beam.material.color.getHexString() : undefined, light: r.spot ? +r.spot.intensity.toFixed(1) : undefined, laser: r.beam ? (r.dot.visible || r.beam.visible) : undefined, hit: r.hit || null }));
   }
 }
 

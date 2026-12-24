@@ -6,7 +6,7 @@
 //  - bark: every interval_s while alive and not attacking; alert: when it first comes at him (again after it stood a
 //    while); hit: when it is hurt;
 //  - ambient: a loop while it lives; move: a loop while one of its `clips` plays; loops fade 0.2 s and stop at death.
-// All in the room's own metres: the listener is his head (or the chase view's camera) in that frame each frame.
+// All in the world, as every placed sound is (sound.spot): the listener is his head (or the chase view's camera), each frame.
 
 const EV_ROLES = { attack: ['attack'], strike: ['attack'], fire: ['attack'], death: ['death', 'death_front'], death_impact: ['death', 'death_front'], footstep: ['walk', 'run'] };
 const rnd = (a, b) => a + Math.random() * (b - a);
@@ -39,10 +39,8 @@ export class NpcAudio {
   rows(n, event) { return (n.def.sounds?.rows || []).filter((r) => r?.event === event && Array.isArray(r.files) && r.files.length); }
 
   // Where it is, in the room's metres.
-  at(n) {
-    const w = this.h.world(), p = n.holder.getWorldPosition(n.holder.position.clone());
-    return w ? w.worldToLocal(p) : p;
-  }
+  // In the world, as every placed sound is (sound.spot): one ear for all of them.
+  at(n) { return n.holder.getWorldPosition(n.holder.position.clone()); }
 
   // A positional source on it: a panner fed by a gain.
   voice(n, row) {
@@ -216,16 +214,7 @@ export class NpcAudio {
   }
 
   // His ears: where his head is (the chase view's camera in third person), in the room's metres.
-  listen() {
-    const e = this.h.ear?.(), w = this.h.world(), L = this.sound.ctx.listener;
-    if (!e || !L.positionX) return;
-    const p = w ? w.worldToLocal(e.p.clone()) : e.p;
-    const inv = w ? w.matrixWorld.clone().invert() : null;
-    const f = inv ? e.fwd.clone().transformDirection(inv) : e.fwd, u = inv ? e.up.clone().transformDirection(inv) : e.up;
-    L.positionX.value = p.x; L.positionY.value = p.y; L.positionZ.value = p.z;
-    L.forwardX.value = f.x; L.forwardY.value = f.y; L.forwardZ.value = f.z;
-    L.upX.value = u.x; L.upY.value = u.y; L.upZ.value = u.z;
-  }
+  listen() { if (!this.sound.ear && this.h.ear) this.sound.setEar(this.h.ear); this.sound.hearAt(); }
 
   clear(live) { for (const n of live || []) this.stopAll(n); }
 

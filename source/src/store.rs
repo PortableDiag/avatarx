@@ -776,7 +776,8 @@ pub fn background_path(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
 // --- 3D sets (bnb-set/1): a room or a 360 scene the avatar stands in, chosen like a background -------------
 // The store takes uploads to 64 MB (BnB 0.110.1, #3910 9045: Growhouse v2 is 52 MB).
 pub const MAX_SET: u64 = 64 * 1024 * 1024;
-const MAX_SET_JSON: usize = 64 * 1024;
+// 256 KB: a city's every lamp and pane as its own destructible (BnB #3910 10433: 72 streetlights at ~330 bytes each).
+const MAX_SET_JSON: usize = 256 * 1024;
 
 fn set_id(id: &str) -> Option<&str> {
     (!id.is_empty() && id.len() <= 48 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')).then_some(id)
@@ -907,9 +908,12 @@ fn check_set(v: &serde_json::Value) -> Result<(), String> {
     for l in v["lights"].as_array().unwrap_or(&vec![]).iter() {
         let color = l["color"].as_str().is_some_and(|c| c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit()));
         let (place, n) = if equirect { (&l["at_deg"], 2) } else { (&l["from"], 3) };
-        let placed = l["type"] == "ambient" || (l["type"] == "directional" && place.as_array().is_some_and(|p| p.len() == n && p.iter().all(|x| num(x, -360.0, 360.0))));
-        if !color || !num(&l["intensity"], 0.0, 20.0) || !placed {
-            return Err("set.json: a light is ambient or directional, with color, intensity and its place".into());
+        // A lamp (BnB #3910 10433): at its node, or its place `from` [x, y, z], a reach range_m of up to 60.
+        let lamp = l["type"] == "point" && (l["node"].as_str().is_some_and(|s| !s.is_empty() && s.len() <= 128) || l["from"].as_array().is_some_and(|p| p.len() == 3 && p.iter().all(|x| num(x, -10000.0, 10000.0))))
+            && (l["range_m"].is_null() || num(&l["range_m"], 0.5, 60.0));
+        let placed = l["type"] == "ambient" || lamp || (l["type"] == "directional" && place.as_array().is_some_and(|p| p.len() == n && p.iter().all(|x| num(x, -360.0, 360.0))));
+        if !color || !num(&l["intensity"], 0.0, if lamp { 50.0 } else { 20.0 }) || !placed {
+            return Err("set.json: a light is ambient, directional (color, intensity, its place) or point (node or from, color, intensity, range_m)".into());
         }
     }
     for h in v["hide"].as_array().unwrap_or(&vec![]).iter() {
@@ -1084,6 +1088,7 @@ pub fn receive_set(dir: &std::path::Path, body: &mut dyn Read) -> Result<serde_j
     let files = stored_zip(&data)?;
     let text = files.iter().find(|(n, b)| n == "set.json" && b.len() <= MAX_SET_JSON).ok_or("no set.json in the zip")?.1;
     let v: serde_json::Value = serde_json::from_slice(text).map_err(|e| format!("set.json: {e}"))?;
+    let v = destructible_defaults(v);
     check_set(&v)?;
     let id = v["id"].as_str().unwrap_or_default().to_string();
     if background_path(dir, &id).is_some() {
@@ -1258,6 +1263,20 @@ fn sounds_in(v: &serde_json::Value, files: &[(String, &[u8])]) -> Result<Vec<(St
         out.push((k.clone(), format!("sound-{k}.{ext}"), bytes.to_vec()));
     }
     Ok(out)
+}
+
+/// A set's shared destructible fields (BnB #3910 10433: `destructible_defaults` {sound, armor, pieces...} once, each
+/// entry only its node and place): put under each entry's own, a field it names itself kept.
+fn destructible_defaults(mut v: serde_json::Value) -> serde_json::Value {
+    let Some(def) = v.get("destructible_defaults").and_then(|d| d.as_object()).cloned() else { return v };
+    if let Some(list) = v.get_mut("destructibles").and_then(|l| l.as_array_mut()) {
+        for d in list.iter_mut().filter_map(|d| d.as_object_mut()) {
+            for (k, x) in &def {
+                d.entry(k.clone()).or_insert_with(|| x.clone());
+            }
+        }
+    }
+    v
 }
 
 /// The sounds of a room's destructibles (BnB #3910 9403: `destructibles: [{on_destroy: {sound: {file}}, stages:
@@ -1747,6 +1766,15 @@ fn parse_item(v: &serde_json::Value) -> Result<serde_json::Value, String> {
     }
     if let Some(n) = o.get("version").and_then(|x| x.as_u64()) {
         out["version"] = serde_json::json!(n.min(1_000_000));
+    }
+    // A gun part's own data (store 0.130.7, #3910 10434: components.attachment): fits [{class, socket}] by the host's
+    // weapon.family, effects {laser, light} on its emitter node, ammo {on_hit} for rounds and cores.
+    if let Some(a) = o.get("attachment").or_else(|| o.get("components").and_then(|c| c.get("attachment"))).filter(|a| a.is_object()) {
+        let a = clean_json(a, 0, 8)?;
+        if serde_json::to_vec(&a).map(|b| b.len()).unwrap_or(usize::MAX) > 16 * 1024 {
+            return Err("item attachment is too big".into());
+        }
+        out["attachment"] = a;
     }
     if let Some(m) = o.get("sockets").and_then(|x| x.as_object()) {
         let sk: serde_json::Map<String, serde_json::Value> = m.iter().take(24)

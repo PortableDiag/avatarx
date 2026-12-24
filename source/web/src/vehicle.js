@@ -230,6 +230,14 @@ export function buildCraft(c) {
   const dashStand = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.7, 0.12), flat(0x2c3950)); dashStand.position.set(0, deck + 0.35, -1.0);
   body.add(hull, rim, deckM, dome, domeRing, dashStand, dash);
   for (const [x, z] of c.seats) body.add(seatMesh(flat, c, x, z));
+  // Its force field (the owner, 2026-12-24: "add a force field to it that can be toggled on/off (off by default)"): a
+  // faint bubble round all of it that stops what is shot or struck at it from outside, a ripple where it lands. No ray
+  // meets it (his own aim and rounds go out through it).
+  const fieldMat = new THREE.MeshBasicMaterial({ color: 0x66ccff, transparent: true, opacity: 0, side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending });
+  const field = new THREE.Mesh(new THREE.SphereGeometry(1, 48, 24), fieldMat);
+  field.scale.set(R + 0.45, deck + 1.9, R + 0.45); field.position.y = 0.55; field.visible = false; field.renderOrder = 6;
+  field.userData.dry = true; field.raycast = () => {};
+  body.add(field);
   // Drive: four wheels, each on a strut that folds up under the hull (t 0) and down (t 1), and two headlights.
   const wheels = [];
   for (const [x, z] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
@@ -291,7 +299,9 @@ export function buildCraft(c) {
   const muzzle = new THREE.Object3D(); muzzle.name = 'plasma_muzzle'; muzzle.position.z = 0.48;
   barrel.add(tube, coil, tip, muzzle); gunPitch.add(ball, barrel); gunYaw.add(gunPitch); gun.add(gunYaw); body.add(gun);
   g.traverse((o) => { o.frustumCulled = false; });
-  return { g, body, wheels, headL, beam, flyL, strobe, under, underLight, pods, podLight, rim, domeRing, dash: { cv, tex: dashTex } };
+  // The dome lowers into the rim (the owner: "a lower top button for the saucer"): its top, a hatch shut when up.
+  const top = { id: 'top', kind: 'canopy', dome, ring: domeRing, k: 0, want: 0, s: 1.4 };
+  return { g, body, wheels, headL, beam, flyL, strobe, under, underLight, pods, podLight, rim, domeRing, field: { mesh: field, mat: fieldMat, on: false, k: 0, flash: 0, t: 0 }, hatches: [top], dash: { cv, tex: dashTex } };
 }
 
 const num = (x, d) => (Number.isFinite(+x) && x !== null && x !== '' ? +x : d);
@@ -832,6 +842,21 @@ export class Vehicle {
     const P = this.parts, sim = this.sim;
     if (!P || !sim) return;
     if (this.c.store) { this.animateStore(dt); return; }
+    // The force field: fades up and down, shimmers, and flares where a hit lands.
+    if (P.field && (P.field.on || P.field.k > 0)) {
+      const F = P.field; F.t += dt;
+      F.k = F.on ? Math.min(1, F.k + dt / 0.6) : Math.max(0, F.k - dt / 0.4);
+      F.flash = Math.max(0, F.flash - dt * 2.5);
+      F.mat.opacity = F.k * (0.07 + 0.025 * Math.sin(F.t * 3.1) + 0.35 * F.flash);
+      F.mesh.visible = F.k > 0.001;
+    }
+    // Its top (the dome) lowered into the rim, flattened to its ring, then out of sight; raised again.
+    for (const x of P.hatches || []) {
+      if (!x.dome || x.k === x.want) continue;
+      x.k = x.want > x.k ? Math.min(x.want, x.k + dt / x.s) : Math.max(x.want, x.k - dt / x.s);
+      const e = x.k * x.k * (3 - 2 * x.k);
+      x.dome.scale.y = 1.05 * (1 - 0.97 * e); x.dome.visible = x.k < 0.999;
+    }
     const k = Math.min(1, dt / 0.9);
     const wheelsOut = this.mode === 'drive' || sim.landing;
     this.t.wheels += ((wheelsOut ? 1 : 0) - this.t.wheels) * Math.min(1, k * 3);
@@ -1073,6 +1098,29 @@ export class Vehicle {
   }
 
   // Its hatches: [{ id, kind, open }]; hatch(id, open) opens or shuts one (open omitted: the other way), its sound with it.
+  // Its force field (the saucer's): on or off, off when it comes out.
+  get fieldOn() { return !!(this.shown && !this.wrecked && this.parts?.field?.on); }
+  setField(on) {
+    const F = this.shown && this.parts?.field; if (!F) return null;
+    F.on = on ?? !F.on; this.h.note?.(`${this.c.title}: force field ${F.on ? 'on' : 'off'}`); this.h.fieldSound?.(F.on);
+    return F.on;
+  }
+  // A point (world) inside the bubble; a hit on it: it flares.
+  inField(p) {
+    const F = this.parts?.field; if (!F || !this.g) return false;
+    const l = F.mesh.worldToLocal(p.clone()); return l.length() < 1;
+  }
+  fieldHit() { const F = this.parts?.field; if (F) { F.flash = 1; this.fieldHits = (this.fieldHits || 0) + 1; } }
+  // Where a ray (world) meets the bubble from outside, its distance; else null.
+  fieldRay(from, dir, far = 400) {
+    const F = this.parts?.field; if (!this.fieldOn || this.inField(from)) return null;
+    F.mesh.updateMatrixWorld(true);
+    const inv = F.mesh.matrixWorld.clone().invert(), o = from.clone().applyMatrix4(inv), e = from.clone().add(dir.clone().normalize()).applyMatrix4(inv).sub(o);
+    const b = o.dot(e), cc = o.dot(o) - 1, aa = e.dot(e), disc = b * b - aa * cc;
+    if (disc < 0) return null;
+    const t = (-b - Math.sqrt(disc)) / aa;
+    return t > 0 && t <= far ? t : null;
+  }
   hatches() { return (this.shown && this.parts?.hatches || []).map((x) => ({ id: x.id, kind: x.kind, open: x.want > 0.5, ...(x.lift ? { lift_m: x.lift } : {}) })); }
   hatch(id, open) {
     const x = (this.shown && this.parts?.hatches || []).find((h) => h.id === id);

@@ -43,9 +43,18 @@ export class PlacedSounds {
       e.d = d; e.want = d >= e.radius ? 0 : e.volume * (1 - d / e.radius) ** 2 * level;
       if (e.want > 0 && !e.src) this.start(e);
       if (!e.g) continue;
-      const to = p.sub(head).setY(0);
+      const pw = p.clone(), to = p.sub(head).setY(0);
       e.side = to.lengthSq() > 1e-6 ? THREE.MathUtils.clamp(to.normalize().dot(right), -1, 1) * 0.85 * Math.min(1, d / 1.5) : 0;
-      e.g.gain.setTargetAtTime(e.want, now, 0.08); e.pan.pan.setTargetAtTime(e.side, now, 0.08);
+      e.g.gain.setTargetAtTime(e.want, now, 0.08);
+      // Heard from its place (HRTF: in front or behind as well as which side; the owner, 2026-12-24: "make sure I can
+      // track the location of a sound and it doesn't just lead me in circles"). Its fall-off is its radius's (the gain).
+      e.pan.positionX.setTargetAtTime(pw.x, now, 0.05); e.pan.positionY.setTargetAtTime(pw.y, now, 0.05); e.pan.positionZ.setTargetAtTime(pw.z, now, 0.05);
+    }
+    const L = this.ctx?.listener;
+    if (L?.positionX) {
+      const f = new THREE.Vector3(0, 1, 0).cross(right).normalize();   // his look along the floor, from his right
+      L.positionX.value = head.x; L.positionY.value = head.y; L.positionZ.value = head.z;
+      L.forwardX.value = f.x; L.forwardY.value = f.y; L.forwardZ.value = f.z; L.upX.value = 0; L.upY.value = 1; L.upZ.value = 0;
     }
   }
 
@@ -59,7 +68,8 @@ export class PlacedSounds {
     this.buffers.get(e.url).then((buf) => {
       e.loading = false;
       if (!this.list.includes(e) || e.src) return;
-      const src = ctx.createBufferSource(), g = ctx.createGain(), pan = ctx.createStereoPanner();
+      const src = ctx.createBufferSource(), g = ctx.createGain(), pan = ctx.createPanner();
+      pan.panningModel = 'HRTF'; pan.distanceModel = 'linear'; pan.rolloffFactor = 0;   // the gain fades it, by its radius
       src.buffer = buf; src.loop = true; g.gain.value = 0;
       src.connect(g).connect(pan).connect(ctx.destination);
       src.start(0, Math.random() * buf.duration);

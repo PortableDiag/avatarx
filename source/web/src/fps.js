@@ -42,7 +42,7 @@ export const ACTIONS = [
   ['use', 'Use / pick up / eat', 'KeyE'], ['drop', 'Drop', 'KeyQ'], ['throw', 'Throw', 'KeyT'], ['flashlight', 'Flashlight', 'KeyF'],
   ['reload', 'Reload', 'KeyR'], ['grenade', 'Grenade (again: next kind)', 'KeyG'], ['fireMode', 'Fire mode', 'KeyX'], ['park', 'Park in the air', 'KeyB'], ['turret', 'Turret: put down / take up', 'KeyY'],
   ['attack', 'Attack: start / stop', 'KeyP'], ['vmode', 'Vehicle: next mode (drive, fly, water)', 'KeyM'], ['stay', 'Agent: stay by my side on / off', 'KeyJ'], ['pilot', 'Vehicle: the agent drives / you drive', 'KeyL'], ['recover', 'Vehicle: reset upright (stuck, flipped)', 'KeyO'],
-  ['photo', 'Photo of your view', 'F8'], ['record', 'Record your view (again: stop)', 'F9'], ['gunner', 'Vehicle: the agent on its gun / off it', 'KeyU'], ['passenger', 'Agent into / out of the vehicle', 'KeyN'], ['seat', 'Vehicle: next seat (not the driver\'s)', 'KeyZ'], ['hatch', 'Vehicle: windshield down / up (else doors and hatches)', 'KeyI'], ['watch', 'Menu', 'Tab'], ['view', 'First / third person', 'KeyV'], ['help', 'Show the keys', 'KeyH'], ['keys', 'Key settings', 'KeyK'],
+  ['photo', 'Photo of your view', 'F8'], ['record', 'Record your view (again: stop)', 'F9'], ['gunner', 'Vehicle: the agent on its gun / off it', 'KeyU'], ['passenger', 'Agent into / out of the vehicle', 'KeyN'], ['seat', 'Vehicle: next seat (not the driver\'s)', 'KeyZ'], ['hatch', 'Vehicle: windshield or saucer top down / up (else doors and hatches)', 'KeyI'], ['field', 'Saucer: force field on / off', 'Backquote'], ['watch', 'Menu', 'Tab'], ['view', 'First / third person', 'KeyV'], ['help', 'Show the keys', 'KeyH'], ['keys', 'Key settings', 'KeyK'],
   ...Array.from({ length: 9 }, (_, i) => [`slot${i + 1}`, `Weapons ${i + 1}`, `Digit${i + 1}`]),
   ['slot0', '0: Tools', 'Digit0'],
 ];
@@ -53,7 +53,7 @@ export function keyMap() {
   try { mine = JSON.parse(localStorage.getItem(MAP_KEY) || '{}') || {}; } catch { /* defaults */ }
   return Object.fromEntries(ACTIONS.map(([id, , k]) => [id, typeof mine[id] === 'string' ? mine[id] : k]));
 }
-const keyName = (c) => (c || '-').replace(/^Key/, '').replace(/^Digit/, '').replace(/Left$/, '').replace(/^Arrow/, '↑ ').replace('Space', 'Space');
+const keyName = (c) => (c || '-').replace(/^Key/, '').replace(/^Digit/, '').replace(/Left$/, '').replace(/^Arrow/, '↑ ').replace('Space', 'Space').replace(/^Backquote$/, '`');
 // Stamina (the owner: "a stamina bar that rebuilds, should be generous to start"): a sprint of about 14 s, back in
 // about 4 s once he stops; run dry, it waits for a fifth before he can run again.
 const STAMINA = { max: 100, drain: 7, back: 25, wait: 0.5, again: 20 };
@@ -267,6 +267,7 @@ wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('ke
     else if (a === 'turret') { const r2 = this.h.turret?.key?.(); if (r2 === 'none') this.toast('No turret: the store sells them', 2000); else if (r2) this.toast(r2 === 'packed' ? 'Turret taken up' : 'Turret down', 1500); }
     else if (a === 'park' && this.h.ride?.state?.()?.in) { const on = this.h.ride.park?.(); this.toast(on ? 'Parked: hands free, your own weapon fires' : 'Driving again', 1800); }
     else if (a === 'pilot' && this.h.ride?.state?.()?.in) { const r = this.h.ride.pilot?.(); this.toast(!r?.ok ? `The agent can't drive: ${r?.why}` : r.pilot === 'agent' ? 'The agent drives: G sends it where you look, L takes the wheel back' : 'You have the wheel', 2400); }
+    else if (a === 'field' && this.h.ride?.state?.()?.in) { const r = this.h.ride.field?.(); this.toast(r == null ? 'No force field on this vehicle' : r ? 'Force field on' : 'Force field off', 1800); }
     else if (a === 'hatch' && this.h.ride?.state?.()?.in) { const r = this.h.ride.hatch?.(); this.toast(!r?.ok ? `No: ${r?.why}` : r.label); }
     else if (a === 'gunner' && this.h.ride?.state?.()?.in) { const r = this.h.ride.gunner?.(); this.toast(!r?.ok ? `No: ${r?.why}` : r.gun === 'agent' ? 'The agent mans the gun' : 'The agent is off the gun', 2000); }
     else if (a === 'grenade' && this.h.ride?.state?.()?.in && this.h.ride.crew?.().pilot === 'agent') { const r = this.h.ride.there?.(); this.toast(r?.ok ? 'The agent drives there' : r?.why, 1800); }
@@ -497,7 +498,7 @@ wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('ke
     const imp = this.h.ride?.implement?.();
     if (imp) return `${k('forward')} go · ${k('back')} brake, then reverse · ${k('left')} ${k('right')} steer · ${k('jump')} ${imp.kind} up · ${k('crouch')} ${imp.kind} down (held) · ${k('park')} park · ${k('use')} gets out`;
     if (this.h.ride?.rider?.()) return `${k('forward')} gas · ${k('back')} brakes · ${k('left')} ${k('right')} lean and turn · ${k('sprint')} rear brake (slide) · ${k('jump')} weight back (wheelie; in the air, nose up) · ${k('crouch')} weight forward (in the air, nose down) · ${k('recover')} pick it up · ${k('use')} gets off`;
-    return `${gun ? `click fires its ${gun.name} gun (look aims) · ` : ''}${k('forward')} go · ${k('back')} brake, then reverse · ${k('left')} ${k('right')} steer · ${k('sprint')} handbrake · ${this.rideUpDown() ? `${k('jump')} up · ${k('crouch')} down` : `${k('jump')} horn`}${this.h.ride?.modes?.() > 1 ? ` · ${k('vmode')} mode` : ''}${this.h.ride?.hasHatch?.() ? ` · ${k('hatch')} ${this.h.ride.hasHatch()}` : ''} · ${k('park')} park · ${k('pilot')} the agent drives${this.h.ride?.crew?.().gun ? ` · ${k('gunner')} agent on the gun` : ''} · ${k('passenger')} agent in / out · ${k('view')} chase view · ${k('use')} gets out`;
+    return `${gun ? `click fires its ${gun.name} gun (look aims) · ` : ''}${k('forward')} go · ${k('back')} brake, then reverse · ${k('left')} ${k('right')} steer · ${k('sprint')} handbrake · ${this.rideUpDown() ? `${k('jump')} up · ${k('crouch')} down` : `${k('jump')} horn`}${this.h.ride?.modes?.() > 1 ? ` · ${k('vmode')} mode` : ''}${this.h.ride?.hasField?.() ? ` · ${k('field')} force field` : ''}${this.h.ride.hasField?.() ? ` · ${k('field')} force field` : ''}${this.h.ride.hasHatch?.() ? ` · ${k('hatch')} ${this.h.ride.hasHatch()}` : ''} · ${k('park')} park · ${k('pilot')} the agent drives${this.h.ride?.crew?.().gun ? ` · ${k('gunner')} agent on the gun` : ''} · ${k('passenger')} agent in / out · ${k('view')} chase view · ${k('use')} gets out`;
   }
 
   // The prompt by the cross: beside a vehicle, how to get in; in one, how to drive and get out.
