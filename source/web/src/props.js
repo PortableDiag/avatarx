@@ -117,6 +117,18 @@ export function mountOn(node, holder, model) {
 // What a worn part does on the gun: a muzzle part hides the flash, fires from its own muzzle node, and swaps each
 // sound it has a suppressed take of (fire -> fire_suppressed).
 export function partEffects(p, sock) {
+  // A sight: a red dot (reflex, holographic) is looked through as it is, a scope at its zoom (its "4x" in its name, else
+  // 4). Their copies here carry no effects, and with none the AKM's own long-gun scope took the aim, so a red dot read as
+  // a scope (the owner, 2026-12-23, #4784 971: "the red dot sight should not look like a scope ... it should look like a
+  // red dot sight").
+  if (sock === 'sight' || sock === 'optic') {
+    const own = p.item?.effects?.optic;
+    if (own) return { optic: own };
+    const id = `${p.item?.def || p.name || ''} ${p.item?.name || ''}`.toLowerCase(), zx = /(\d+(?:\.\d+)?)\s*x\b/.exec(id);
+    if (/red.?dot|reflex|holo/.test(id)) return { optic: { type: 'reflex', zoom: 1, eye_node: 'eye', lens_node: 'lens' } };
+    if (/scope/.test(id)) return { optic: { type: 'magnified', zoom: zx ? +zx[1] : 4, eye_node: 'eye', lens_node: 'lens' } };
+    return {};
+  }
   if (sock !== 'muzzle') return {};
   const sw = {};
   for (const k of Object.keys(p.item?.sounds || {})) { const m = /^(.*)_suppressed$/.exec(k); if (m) sw[m[1]] = k; }
@@ -187,7 +199,9 @@ export function isTalk(name) { return clipKeys(name).some((k) => TALK_LOOP.test(
 // Its aim-, fire- and auto-talk loops (weapon-<id>-<stance>-aim-talk-loop, -fire-, -auto-) are placed as its aim, fire, auto
 // (#4784 823, the owner: "speak while shooting action for the AKM makes the gun disappear"): their names fell outside
 // this, so no placement was found and the gun left the hands for as long as the line lasted.
-const WEAPON_TALK = /^(?:bnb-)?weapon-(.+?)-(standing|crouching|prone|walking-aim|walking)(?:-(aim|fire|auto))?-talk[-_]loop(?:[-_]\d+)?$/;
+// Seated too (#4784 966, the owner in the jeep: "as soon as you start talking, the AKM disappears"): the seated talk
+// loop fell outside it the same way.
+const WEAPON_TALK = /^(?:bnb-)?weapon-(.+?)-(standing|seated|crouching|prone|walking-aim|walking)(?:-(aim|fire|auto))?-talk[-_]loop(?:[-_]\d+)?$/;
 export function weaponTalk(name, prop) {
   const m = WEAPON_TALK.exec(name || '');
   // A pair's talk loop (weapon-<gun>-with-<shield>-...) keeps both: the gun and the shield (#4784 661).

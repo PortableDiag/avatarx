@@ -5,7 +5,7 @@
 // so a video hears them too.
 
 import { partOn } from './parts.js';
-import { modSounds } from './mods.js';
+import { modSounds, modsOf } from './mods.js';
 
 const SWING = { owner: 4.0, agent: 5.0, gap: 0.45 };   // tip speed (m/s) that makes a swing, and the least gap (s)
 
@@ -65,8 +65,30 @@ export class ItemSounds {
   }
 
   // opts: { gain (times its own), out (the node it plays into: a friend's shot through its place in the room) }.
+  // How much a suppressor on the gun quietens its shots, dB (0 with none). The gun's own figure (stats.sound_db) when it
+  // has one; else each suppressor on it: the part's own mods.sound_db, else 20 dB down (the store's rifle part says -20,
+  // its pistol part -25); a gun made suppressed (its name says so) the same. The page's copies of the store's parts
+  // carry no figures and the M9 with Suppressor's own is 0, and the suppressed takes are mastered as loud as a plain
+  // shot, so every suppressed gun was as loud as an open one (the owner, 2026-12-23, #4784 969/970: "none of the
+  // suppressors work, the whole point is to suppress the sound").
+  suppressDb(gun, prop) {
+    const own = Number(gun?.stats?.sound_db);
+    if (own) return own;
+    const SUP = /suppress|silenc/i, figure = (x) => { const v = Number(x?.mods?.sound_db ?? x?.stats?.sound_db); return v < 0 ? v : null; };
+    let db = 0;
+    for (const a of modsOf(gun)) {
+      const part = this.itemOf?.(a.prop || a.def);
+      if (!(a.effects?.muzzle && (SUP.test(`${a.def || ''} ${a.prop || ''} ${part?.name || ''}`) || part?.sounds?.fire_suppressed))) continue;
+      db += figure(a) ?? figure(part) ?? -20;
+    }
+    for (const [k, x] of Object.entries(gun?.weapon?.attachments || {})) if (x?.sounds_when_on?.fire && partOn(prop, gun, k)) db += figure(x) ?? -20;
+    if (!db && SUP.test(`${gun?.def || ''} ${gun?.name || ''}`)) db = -20;
+    return Math.max(-40, db);
+  }
+
   play(prop, actions, delay = 0, held = null, opts = {}) {
     let item = held || this.itemOf(prop);
+    const gun = item, gunProp = prop;
     // A part worn on the gun (props.js mountParts: a suppressor bought and worn, not installed) has its own sound for
     // the swapped action (fire_suppressed): that take, from the part's own files.
     const own = (a) => item?.sounds?.[a]?.length;
@@ -83,7 +105,7 @@ export class ItemSounds {
     this.played.push({ prop, action, at: Date.now() });
     if (this.played.length > 50) this.played.shift();
     // A suppressor (store 0.99 stats.sound_db, the weapon with its parts) quietens its own shots.
-    const db = /^(fire|shot|shoot)/.test(action) ? Number(item.stats?.sound_db) || 0 : 0;
+    const db = /^(fire|shot|shoot)/.test(action) ? this.suppressDb(gun, gunProp) : 0;
     // A flamethrower's roar at under half (the owner, 2026-12-12: "its audio is too loud").
     const roar = item.weapon?.projectile?.kind === 'flame_stream' && /^(fire|ignite|flame)/.test(action) ? 0.4 : 1;
     const gain = roar * (take.gain ?? 1) * 10 ** (Math.max(-60, Math.min(30, db)) / 20) * (opts.gain ?? 1);
@@ -132,7 +154,7 @@ export class ItemSounds {
     this.buffer(prop, take.ogg).then((buf) => {
       if (h.stopped) return;
       const src = ctx.createBufferSource(); src.buffer = buf; src.loop = true;
-      const g = ctx.createGain(); g.gain.value = take.gain ?? 1;
+      const g = ctx.createGain(); g.gain.value = (take.gain ?? 1) * (/^fire/.test(action) ? 10 ** (this.suppressDb(item, prop) / 20) : 1);   // a suppressed minigun's stream too
       src.connect(g).connect(this.sound.sfx()); src.start();
       h.src = src; (this.live ||= new Set()).add(src); src.onended = () => this.live.delete(src);
     }).catch((e) => this.report('item_sound', `${prop} ${action}: ${e.message}`));

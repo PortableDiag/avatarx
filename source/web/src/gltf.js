@@ -13,6 +13,9 @@ import { KTX2Loader } from 'three/examples/jsm/loaders/KTX2Loader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 
 let ktx2 = null, gpu = null;
+// How its textures' transcoding goes (a phone's log: the owner's sat 50 s past its room's download and died there,
+// 2026-12-23): the GPU's formats it found, how many started, done, failed, and its workers' errors.
+export const ktx2Stats = { formats: '', started: 0, done: 0, failed: 0, workerErrors: 0, last: '' };
 /** The page's renderer, once: KTX2 picks the texture format its GPU takes. */
 export function useRenderer(r) { gpu = r; }
 const LOD_M = [0, 15, 40, 90, 200];
@@ -27,10 +30,15 @@ export function roomLoader(renderer = gpu) {
       // Its workers from the page's own worker file (its own CSP lets the transcoder's bindings run; the page's does
       // not), not from the blob it would make (a blob worker has the page's CSP).
       if (ktx2) {
+        const c = ktx2.workerConfig || {};
+        ktx2Stats.formats = Object.keys(c).filter((k) => c[k] === true).map((k) => k.replace('Supported', '')).join(' ') || 'none';
+        const mk = ktx2._createTexture?.bind(ktx2);
+        if (mk) ktx2._createTexture = (...a) => { ktx2Stats.started++; return mk(...a).then((t) => { ktx2Stats.done++; return t; }, (e) => { ktx2Stats.failed++; ktx2Stats.last = String(e?.message || e).slice(0, 80); throw e; }); };
         const init = ktx2.init.bind(ktx2);
         ktx2.init = () => init().then(() => {
           ktx2.workerPool.setWorkerCreator(() => {
             const w = new Worker('/assets/basis/ktx2-worker.js'), bin = ktx2.transcoderBinary.slice(0);
+            w.addEventListener('error', (e) => { ktx2Stats.workerErrors++; ktx2Stats.last = String(e.message || 'worker error').slice(0, 80); });
             w.postMessage({ type: 'init', config: ktx2.workerConfig, transcoderBinary: bin }, [bin]);
             return w;
           });

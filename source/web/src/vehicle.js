@@ -324,7 +324,10 @@ export class Vehicle {
     return {
       ray: (from, dir, far) => {
         const s = sp(); if (!s || !this.h.cast) return null;
-        s.updateMatrixWorld(true);
+        // Its own matrix and its parents', never the tree under it: in VR the space is the pivot that holds the whole
+        // room, and updateMatrixWorld(true) on it for each of a frame's rays was most of a 6 fps frame on rock-hill
+        // while driving (the owner, 2026-12-23: "that was really laggy on rock hill").
+        s.updateWorldMatrix(true, false);
         let o = s.localToWorld(from.clone()), left = far;
         const d = dir.clone().transformDirection(s.matrixWorld);
         for (let k = 0; k < 3; k++) {
@@ -357,7 +360,7 @@ export class Vehicle {
       this.g = this.parts.g;
     }
     this.g.traverse((o) => { o.raycast = () => {}; o.userData.vehicle = true; });
-    sp.updateMatrixWorld(true);
+    sp.updateWorldMatrix(true, false);
     const e = cam.matrixWorld.elements, hp = new THREE.Vector3(e[12], e[13], e[14]), look = new THREE.Vector3(-e[8], 0, -e[10]);
     if (look.lengthSq() < 1e-6) look.set(0, 0, -1);
     look.normalize();
@@ -441,7 +444,7 @@ export class Vehicle {
   // Tests: put it at a world point (its hull's bottom there), facing yaw.
   putAt(at, yaw) {
     if (!this.g || !this.sim) return false;
-    const sp = this.g.parent; sp.updateMatrixWorld(true);
+    const sp = this.g.parent; sp.updateWorldMatrix(true, false);
     const l = sp.worldToLocal(at.clone()); l.y -= this.sim.s.lift;
     this.sim.place(l, yaw ?? this.yawNow);
     this.sync();
@@ -534,7 +537,7 @@ export class Vehicle {
     this.h.body?.(null);
     if (rig && this.g) {
       if (where === 'side') {
-        const [w, , d] = this.c.size, sp = this.g.parent; sp.updateMatrixWorld(true);
+        const [w, , d] = this.c.size, sp = this.g.parent; sp.updateWorldMatrix(true, false);
         const sides = [[-(w / 2 + 0.6), 0], [w / 2 + 0.6, 0], [0, d / 2 + 0.6], [0, -(d / 2 + 0.6)]].map(([x, z]) => new THREE.Vector3(x, 0, z).applyAxisAngle(new THREE.Vector3(0, 1, 0), this.yawNow));
         const a = sp.localToWorld(this.g.position.clone());
         const clear = (v) => { if (!this.h.walk) return true; const sw = sp.localToWorld(this.g.position.clone().add(v)).sub(a); return this.h.walk(a.clone().setY(a.y + 1.5), sw.clone(), a.y).setY(0).length() > sw.length() * 0.9; };
@@ -555,7 +558,7 @@ export class Vehicle {
   inRig(rig, cam) {
     const own = this.h.headLocal?.();
     if (own) return own.clone();
-    rig.updateMatrixWorld(true);
+    rig.updateWorldMatrix(true, false);
     return rig.worldToLocal(new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld));
   }
 
@@ -621,7 +624,7 @@ export class Vehicle {
   // Water's top under it now (world), else null.
   waterHere() {
     if (!this.g) return null;
-    const sp = this.g.parent; sp.updateMatrixWorld(true);
+    const sp = this.g.parent; sp.updateWorldMatrix(true, false);
     const w = sp.localToWorld(this.g.position.clone());
     return this.h.water?.(w, w.y + 2) ?? null;
   }
@@ -634,7 +637,7 @@ export class Vehicle {
   carry(m) {
     if (!this.g?.parent || !this.sim) return;
     const sp = this.g.parent;
-    sp.updateMatrixWorld(true);
+    sp.updateWorldMatrix(true, false);
     const L = sp.matrixWorld.clone().invert().multiply(m).multiply(sp.matrixWorld), turn = new THREE.Quaternion();
     L.decompose(new THREE.Vector3(), turn, new THREE.Vector3());
     const sim = this.sim;
@@ -688,7 +691,13 @@ export class Vehicle {
     // 1.2 m): seen ahead by its stopping distance, its motor lets go and it brakes to stop short (the owner's ride is in
     // VR: a fall off a cliff is not a thing to give him by accident). Water mode floats it; fly mode takes it over.
     // (The agent at the wheel always: free on the screen is his to drive off an edge, not its.)
-    if (this.mode === 'drive' && input.go && !this.sim.landing && (auto || !this.h.free?.())) {
+    // Looked for ten times a second, its answer kept between: every frame its 20-odd casts down into the room were most
+    // of the vehicle's frame on rock-hill (138 of 192 ms a second, 2026-12-23: "really laggy on rock hill").
+    const edgeDue = (this.edgeT = (this.edgeT || 0) - dt) <= 0 || Math.sign(input.go || 0) !== this.edgeSgn;
+    if (this.mode === 'drive' && input.go && !this.sim.landing && (auto || !this.h.free?.()) && !edgeDue) {
+      if (this.edge) input.go = this.speed * Math.sign(input.go) > 0.4 ? -Math.sign(input.go) : 0;
+    } else if (this.mode === 'drive' && input.go && !this.sim.landing && (auto || !this.h.free?.())) {
+      this.edgeT = 0.1; this.edgeSgn = Math.sign(input.go);
       const sp = this.g.parent, sgn = Math.sign(input.go), v = this.speed * sgn;
       const dir = new THREE.Vector3(-Math.sin(this.yawNow), 0, -Math.cos(this.yawNow)).multiplyScalar(sgn);
       const mid = sp.localToWorld(this.g.position.clone()), here = this.h.ground?.(mid.clone().setY(mid.y + 0.8), mid.y + 0.3) ?? null;
@@ -763,8 +772,17 @@ export class Vehicle {
       // Turning, a change of speed, a climb that is kept up: a bump, a jolt or a slow frame is none of them (the owner,
       // 2026-12-21, on the Proving Ground's rough ground: "a keyhole view when driving the vehicle ... your viewpoint
       // gets smaller": every bump closed it). Each past a dead zone, the climb smoothed over half a second.
-      this.climbF = (this.climbF || 0) + (climb - (this.climbF || 0)) * Math.min(1, d * 2);
-      const want = Math.min(1, Math.max(0, yawRate - 0.3) / 0.9 + Math.max(0, accel - 2) / 8 + Math.max(0, this.climbF - 1.2) / 5);
+      // Each one smoothed over about a second, the climb by its sign (up and down a bump cancel): read a frame at a
+      // time, a jeep at 58 km/h over rough ground (its speed and heading jittering a little each bump, its body bouncing)
+      // read as hard turns, jolts and climbs and the ring stayed shut to a keyhole (the owner, 2026-12-23, #4784 967:
+      // "still a keyhole effect when driving fast").
+      const k = Math.min(1, d * 1.2), dy = (this.g.position.y - this.lastY) / d;
+      const yawS = Math.atan2(Math.sin(this.yawNow - this.lastYaw), Math.cos(this.yawNow - this.lastYaw)) / d;   // signed: a weave cancels
+      this.yawF = (this.yawF || 0) + (yawS - (this.yawF || 0)) * k; void yawRate;
+      this.accelF = (this.accelF || 0) + ((this.speed - this.lastSpeed) / d - (this.accelF || 0)) * k;
+      this.climbF = (this.climbF || 0) + (dy - (this.climbF || 0)) * k;
+      void accel; void climb;
+      const want = Math.min(1, Math.max(0, Math.abs(this.yawF) - 0.15) / 0.6 + Math.max(0, Math.abs(this.accelF) - 2.5) / 8 + Math.max(0, Math.abs(this.climbF) - 2) / 6);
       this.motion += (want - this.motion) * Math.min(1, d * (want > this.motion ? 3 : 3));
       this.place();
       this.seatWorld();

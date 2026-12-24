@@ -1,6 +1,6 @@
 // The page: login, the avatar on stage, chat, talk, settings. The agent's changes arrive on
 // /api/events; a model's own expressions are read at load, since they differ from one to the next.
-import { useRenderer } from './gltf.js';
+import { useRenderer, ktx2Stats } from './gltf.js';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
@@ -10,7 +10,7 @@ import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 import { unzipSync } from 'three/examples/jsm/libs/fflate.module.js';
 import { Motion, forgetClip, GESTURES, setClipBody, music as music_, POLE_CLIP } from './motion.js';
 import { fitState, fitUse } from './fit.js';
-import { StageSet, fitDistance, staleMatrices, steadyFrame } from './set.js';
+import { StageSet, fitDistance, staleMatrices, steadyFrame, worldMoved } from './set.js';
 import { Sound, Music } from './sound.js';
 import { ItemSounds } from './items.js';
 import { Game } from './game.js';
@@ -239,6 +239,7 @@ stageSet.renderer = renderer;  // a set's live surfaces draw into their pictures
 // Someone who asked their device for less motion sees a set's screens still.
 if (!RENDER) { const less = matchMedia('(prefers-reduced-motion: reduce)'); stageSet.still = less.matches; less.addEventListener?.('change', () => { stageSet.still = less.matches; }); }
 window.__stageSet = stageSet;  // for the tests
+window.__worldMoved = worldMoved;
 stageSet.kitOf = (id) => (state?.kits || []).find((k) => k.id === id) || null;
 // Drag to walk the camera round the avatar, pinch or wheel to come closer, double-tap for the front
 // again. The avatar stays where it stands; the view is the owner's.
@@ -1887,8 +1888,9 @@ window.__walkMovers = () => walkMovers().length;
 window.__vehicleMesh = () => vehicle?.g || null;
 window.__meshCast = (o, ray, out) => THREE.Mesh.prototype.raycast.call(o, ray, out);
 window.__mantled = () => stageSet.mantled || null;
-function groundHit(head, feet, solid = false) {
-  groundRay.set(new THREE.Vector3(head.x, Math.max(head.y, feet + 1.2), head.z), new THREE.Vector3(0, -1, 0)); groundRay.far = 1200;
+function groundHit(head, feet, solid = false, below = 1200) {
+  const from = Math.max(head.y, feet + 1.2);
+  groundRay.set(new THREE.Vector3(head.x, from, head.z), new THREE.Vector3(0, -1, 0)); groundRay.far = Math.min(1200, from - feet + below);
   // The first solid thing under him (not leaves, grass or a mask cut-out: stageSet.leafy), and only if it faces up
   // enough to stand on. A steep face first (the side of a boulder he stands on or against) is no floor, and nothing
   // under it is either: looking past it found the hill's ground under the boulder and put him down there, inside the
@@ -2835,7 +2837,7 @@ window.__ownerPhoto = async () => { const r = await shooter.photo(camera, { by: 
 window.__twinAt = () => { if (!twin || !vrm) return null; const w = (v, b) => v.humanoid.getNormalizedBoneNode(b).getWorldPosition(new THREE.Vector3()).toArray().map((x) => +x.toFixed(2)); return { twin: [...w(twin, "rightHand"), ...w(twin, "hips")], body: [...w(vrm, "rightHand"), ...w(vrm, "hips")] }; };
 function poseTwin() {
   if (!vrmDetail || !vrm) return;
-  if (!twin) return;  // not loaded yet: the photo shows no body rather than the private one
+  if (!twin) { if (vrmDetail && !twinFor) loadTwin(vrmDetail); return; }  // not loaded yet: the photo shows no body rather than the private one (a phone's first: it loads now)
   // Where the body is in the world (it can sit inside a turned or moved group), not its own local place.
   vrm.scene.updateMatrixWorld(true);
   vrm.scene.matrixWorld.decompose(twin.scene.position, twin.scene.quaternion, twin.scene.scale);
@@ -2896,7 +2898,9 @@ async function loadAvatar(id) {
     v.scene.traverse((o) => { o.frustumCulled = false; });
     window.__openShells = closeOpenShells(v);  // an open garment drawn on both sides (#4784 20)
     // The detail body is for the owner's eyes only: no photo or video camera sees it (they see the twin).
-    if (vrmDetail) { v.scene.traverse((o) => o.layers.set(OWNER_ONLY)); if (!RENDER) loadTwin(id); }
+    // (On a phone the twin waits for its first photo or video: two whole bodies at once, the second parsed as the first
+    // went to the graphics chip, was where the owner's phone died, 55 s in, each time, 2026-12-23.)
+    if (vrmDetail) { v.scene.traverse((o) => o.layers.set(OWNER_ONLY)); if (!RENDER && !onPhone()) loadTwin(id); }
     scene.add(v.scene);
     vrm = v;
     // A lent body may carry the owner's saved look (colours, shape keys) from his locker.
@@ -3121,16 +3125,18 @@ function animate() {
   pm('fx-game');
   try { play.step(dt); } catch (e) { if (!play.fault) { play.fault = true; report('play', `the shared game's step failed: ${e.message}`); } }
   try { dryWater(); } catch (e) { if (!dryWater.fault) { dryWater.fault = true; report('vehicle', `dry volumes: ${e.message}`); } }
-  try { destruct.step(dt); vehicleCrush(); driveHands(); liveGuns(); vehicle.step(dt); if (vehicle.sim && vehicle.c?.store) vehAudio.update(dt, vehicle.sim); } catch (e) {
+  // (Each its own mark: together they were 40-60 ms of a 6 fps frame on rock-hill, 2026-12-23, and named as one.)
+  try { destruct.step(dt); pm('destruct'); vehicleCrush(); pm('vehicle-crush'); driveHands(); liveGuns(); pm('vehicle-guns'); vehicle.step(dt); pm('vehicle-sim'); if (vehicle.sim && vehicle.c?.store) vehAudio.update(dt, vehicle.sim); } catch (e) {
     const m = String(e?.message || e);
     if (vehicleFault !== m) { vehicleFault = m; report('vehicle', `vehicle step failed: ${m}`); }
   }
   carryAgent();
   comfortRing(dt);
+  vrGauge();
   groundOwner(dt);
   fallOwner(dt);
   // Driving, his body's hands are on the wheel (the screen's hands are wherever the view keeps them).
-  pm('vehicle-destruct');
+  pm('vehicle-rest');
   ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, ownerHands());
   pm('owner-body');
   vehicleFx(dt); vehicleWaterFx(dt);
@@ -4429,7 +4435,9 @@ const vehicle = new Vehicle({
   headLocal: () => (camera.parent === vr?.rig ? camera.position : null),
   walk: (at, step, feet) => (stageSet.world ? stageSet.walk(at, step, feet, false, { half: 0.2, heights: [1.35, 0.9, 0.5], noMovers: true }) : step),
   // Solid ground only: a lake's sheet is not ground for its wheels (Water mode floats it).
-  ground: (at, feet) => (stageSet.world ? groundHit(at, feet, true)?.point.y ?? null : null),
+  // To 40 m under its feet: deeper is a drop all the same (none found reads as an edge), and a cast 1.2 km down through
+  // the whole room was most of a frame's cost on rock-hill.
+  ground: (at, feet) => (stageSet.world ? groundHit(at, feet, true, 40)?.point.y ?? null : null),
   water: (at, y) => waterTop(at, y),
   // A lake's sheet is marked (its wheels and hull pass it: Water mode floats it on its top).
   cast: (from, dir, far) => { const c = stageSet.world ? stageSet.cast(from, dir, far) : null; if (c) c.water = watery(c.object); return c; },
@@ -4672,6 +4680,40 @@ function comfortRing(dt) {
   ring.scale.setScalar(open * d * 2.2);
   ring.material.opacity = Math.min(1, ringAt * 2.5); ring.userData.edge.opacity = ring.material.opacity;
 }
+// In VR, low in his view: frames a second, and driving, the speed and gear (the owner, 2026-12-23: "the vr ui prob needs
+// an fps meter/counter and spedometer"). The screen's are in its HUD (fps.js); this one is drawn twice a second only.
+let gauge = null;
+function vrGauge() {
+  const on = renderer.xr.isPresenting;
+  if (!on) { if (gauge) gauge.m.visible = false; return; }
+  if (!gauge) {
+    const c = document.createElement('canvas'); c.width = 512; c.height = 96;
+    const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(0.16, 0.03), new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthTest: false, depthWrite: false, fog: false }));
+    m.renderOrder = 10000; m.frustumCulled = false; m.userData.ui = true; m.raycast = () => {};
+    scene.add(m); gauge = { m, c, g: c.getContext('2d'), tex, n: 0, t0: performance.now(), text: '' };
+  }
+  gauge.n++;
+  const now = performance.now();
+  if (now - gauge.t0 >= 500) {
+    const fpsN = Math.round(gauge.n * 1000 / (now - gauge.t0)); gauge.n = 0; gauge.t0 = now;
+    const g = vehicle.driving ? vehicle.sim?.gear : null;
+    const text = `${fpsN} fps${vehicle.driving ? `   ${Math.round(vehSpeed() * 3.6)} km/h${g == null ? '' : `  ${g < 0 ? 'R' : g === 0 ? 'N' : g}`}` : ''}`;
+    if (text !== gauge.text) {
+      gauge.text = text; const x = gauge.g; x.clearRect(0, 0, 512, 96);
+      x.fillStyle = 'rgba(0,0,0,0.45)'; x.beginPath(); x.roundRect(0, 8, 512, 80, 20); x.fill();
+      x.font = 'bold 52px system-ui, sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
+      x.fillStyle = fpsN < 30 ? '#ff6b5b' : fpsN < 60 ? '#ffd27f' : '#9cf59c'; x.fillText(text, 256, 50);
+      gauge.tex.needsUpdate = true;
+    }
+  }
+  // 0.6 m ahead and a little under his line of sight: read with a glance down, never over what he aims at.
+  const cam = renderer.xr.getCamera(), e = cam.matrixWorld.elements;
+  const eye = new THREE.Vector3(e[12], e[13], e[14]), fwd = new THREE.Vector3(-e[8], -e[9], -e[10]), up = new THREE.Vector3(e[4], e[5], e[6]);
+  gauge.m.position.copy(eye).addScaledVector(fwd, 0.6).addScaledVector(up, -0.2);
+  gauge.m.quaternion.setFromRotationMatrix(cam.matrixWorld); gauge.m.visible = true;
+}
+window.__vrGauge = () => (gauge ? { shown: gauge.m.visible, text: gauge.text } : null);
 window.__comfortRing = () => ({ on: ringOn, at: +ringAt.toFixed(2), shown: !!ring?.visible });
 function setComfortRing(on) { ringOn = !!on; try { localStorage.setItem('avatarx.vehicle.comfort', ringOn ? '1' : '0'); } catch { /* private window */ } vrNote('vehicle', `comfort ring ${ringOn ? 'on' : 'off'}`); return ringOn; }
 // The room moved by -off (world) round the agent's body, as its walking moves it: by the room's own frame
@@ -6904,7 +6946,7 @@ function pointFor(at) {
 }
 // The agent's throw (#4784 847/848/849): a throw move with a grenade in her hand lets it go partway through the clip,
 // to his point (at=), else to the nearest enemy, else 10 m ahead of her. It flies, lands and goes off (grenade.js).
-const THROW_CLIP = /^weapon-(.+?)-(standing|crouching|prone|walking)(-.+)?-throw$/;
+const THROW_CLIP = /^weapon-(.+?)-(standing|seated|crouching|prone|walking)(-.+)?-throw$/;
 function agentThrows(name, at) {
   const m = THROW_CLIP.exec(name);
   if (!m || !vrm) return false;
@@ -7913,7 +7955,7 @@ function lensCam() {
 }
 window.__lens = () => ({ wanted: lensWanted, found: !!lensCam() });
 
-const WEAPON_CLIP = /^(weapon-.+-(?:standing|crouching|prone|walking-aim))-[\w-]+$/;
+const WEAPON_CLIP = /^(weapon-.+-(?:standing|seated|crouching|prone|walking-aim))-[\w-]+$/;
 // Blunt and shield moves too (#4784 703: light_swing, heavy_swing, jab, attack, block-in/out/attack).
 const WEAPON_ONCE = /^weapon-.*-(fire|auto|reload|reload_start|reload_end|reload_empty|draw|holster|fire_start|fire_end|strike[\w-]*|slash[\w-]*|block|(?:light|heavy)_(?:swing|slash|strike)|jab|thrust|attack|block-attack|block-in|block-out)$/;
 
@@ -8969,10 +9011,12 @@ function phoneWatch(stage) {
   const beat = () => {
     const t = (performance.now() - t0) / 1000, m = performance.memory, r = renderer.info, vs = window.__vrState?.() || {};
     const fpsNow = vs.frames != null ? Math.round((vs.frames - frames0) / Math.max(1, t - last)) : null; frames0 = vs.frames ?? 0; last = t;
-    vrNote('phone', `${Math.round(t)} s: heap ${m ? Math.round(m.usedJSHeapSize / 1e6) : '?'} of ${m ? Math.round(m.jsHeapSizeLimit / 1e6) : '?'} MB, ${fpsNow ?? '?'} fps, ${r.render.calls} draws, ${Math.round(r.render.triangles / 1e3)}k tris, ${r.memory.textures} textures, ${r.memory.geometries} geometries, room ${stageSet?.doc?.id || '-'}${stageSet?.loading ? ' (loading)' : ''}`);
+    // (Short: the log keeps 200 characters. ktx2 the room's textures done/started; agent and twin: up, loading, none.)
+    const K = ktx2Stats, L = window.__lite;
+    vrNote('phone', `${Math.round(t)}s ${fpsNow ?? '?'}fps ${r.render.calls}d ${r.memory.textures}tx | ktx2 ${K.done}/${K.started}${K.failed ? ` f${K.failed}` : ''}${K.workerErrors ? ` we${K.workerErrors} ${K.last}` : ''} | room ${stageSet?.doc?.id ? 'up' : (stageSet?.phase || '-').replace('fetching ', 'got ')} | agent ${window.__avatar?.ready ? 'up' : 'loading'}${L ? ` ${L.loadedMB}MB` : ''} twin ${twin ? 'up' : twinFor ? 'loading' : '-'}`);
     if (t > 180) { clearInterval(phoneBeat); phoneBeat = true; }
   };
-  phoneBeat = setInterval(beat, 10000);
+  phoneBeat = setInterval(beat, 3000);
   renderer.domElement.addEventListener('webglcontextlost', () => vrNote('phone', `WebGL context lost at ${Math.round((performance.now() - t0) / 1000)} s`));
   addEventListener('pagehide', () => vrNote('phone', `page going away at ${Math.round((performance.now() - t0) / 1000)} s`));
   document.addEventListener('visibilitychange', () => { if (document.hidden) vrNote('phone', `page hidden at ${Math.round((performance.now() - t0) / 1000)} s`); });

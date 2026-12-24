@@ -264,7 +264,9 @@ export function staleMatrices(world) {
   let n = 0; for (const [o, m] of was) { const a = m.elements, b = o.matrixWorld.elements; for (let i = 0; i < 16; i++) if (Math.abs(a[i] - b[i]) > 1e-4) { n++; break; } }
   return n;
 }
-let steadyNo = 0;
+let steadyNo = 0, worldMoves = 0;
+/** Tests: how many times a room's world matrix changed (each one a walk of all its parts). */
+export const worldMoved = () => worldMoves;
 /** Called once at the start of each frame (app.js). */
 export function steadyFrame() { steadyNo++; }
 function steadyWorld(world) {
@@ -278,7 +280,7 @@ function steadyWorld(world) {
     const e = this.matrixWorld.elements;
     let moved = !key;
     if (key) for (let i = 0; i < 16; i++) if (e[i] !== key[i]) { moved = true; break; }
-    if (moved) key = e.slice();
+    if (moved) { key = e.slice(); worldMoves++; }
     // Moved: every part, as a forced update did. Else a forced call walks it once a frame (what changed under it, as
     // three does unforced): walking its 6000 parts was itself the cost, some fifteen times a frame. The renderer's
     // own (unforced) pass before it draws still walks it, so what it draws is current.
@@ -330,9 +332,15 @@ export class StageSet {
       sky.userData.sky = true;
       world.add(sky);
     } else {
-      const gltf = await roomLoader().loadAsync(url), room = gltf.scene;
+      // (Where its loading is, for a phone's log: the owner's phone died loading the Proving Ground, 2026-12-23.)
+      const t0 = performance.now(), sec = () => `${((performance.now() - t0) / 1000).toFixed(1)} s`;
+      this.phase = 'fetching';
+      const gltf = await roomLoader().loadAsync(url, (e) => { this.phase = e.total && e.loaded >= e.total ? `parsing since ${sec()}` : `fetching ${Math.round(e.loaded / 1e6)}${e.total ? ` of ${Math.round(e.total / 1e6)}` : ''} MB, ${sec()}`; }), room = gltf.scene;
+      this.phase = `parsed at ${sec()}, preparing`;
       this.prep = await prepRoom(gltf);
+      this.phase = `prepared at ${sec()}, textures`;
       this.prep.textures = lightTextures(room, this.maxTexture || 0);
+      this.phase = `textures at ${sec()}, the rest`;
       world.userData.colliders = room.userData.colliders;
       // Its pieces never move in it (a set has no animation; the room moves as a whole): each one's matrix made once,
       // not again every frame for every node (the Proving Ground: 17% of a frame went on that, the owner 2026-12-21).
@@ -450,7 +458,8 @@ export class StageSet {
     if (old) this.clear();
     Object.assign(this, { doc, group, hide, loops, shaders, shaderNotes, turnNodes, t: 0, mark, shadow, limits: camLimits(doc, mark), solid: null, world, turn, floor, raise });
     // The ray index, once the room is up and drawn (a big room's takes a moment: not in the frame it appears in).
-    setTimeout(() => { if (this.doc === doc) try { this.index(); } catch { /* left to the first step */ } }, 400);
+    this.phase = 'shown, its ray index next';
+    setTimeout(() => { if (this.doc === doc) try { this.index(); this.phase = 'up'; } catch { /* left to the first step */ } }, 400);
     this.pageLights.forEach((l, i) => { l.intensity = lights.length ? 0 : this.usual[i]; });
     this.scene.add(group);
     this.setFog(doc, world);
