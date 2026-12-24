@@ -100,7 +100,7 @@ export function normalize(s) {
     // car on a dry road; the store's jeep, 600 Nm, gave half a g and could not stop rolling back down a steep hill).
     brakes: { torque: Math.max(s.brakes?.torque_nm ?? 0, (mass * G * (s.tyres?.mu ?? 1.0) * 1.15 * (wheels[0]?.r || 0.3)) / Math.max(1, wheels.length)), bias: s.brakes?.front_bias ?? 0.6 },
     limit: s.max_speed_mps ?? null,
-    fly: s.fly || null, water: s.water || null, heli: s.heli || null, plane: s.plane || null, clr: s.ground_clearance_m ?? 0.25,
+    fly: s.fly || null, water: s.water || null, heli: s.heli || null, plane: s.plane || null, walk: s.walk || null, clr: s.ground_clearance_m ?? 0.25,
     modes: s.modes || ['drive'], lift: s.origin_above_ground_m ?? 0.02,
     ride, rider: ride ? { kg: riderKg, shift: s.rider_shift_m ?? 0.28 } : null,
     // A motorcycle (the store's two_wheel): how far it leans and how fast, its countersteer, the speed under which it
@@ -188,6 +188,57 @@ export class VehSim {
     this.crashed = null; this.leanCmd = 0; this.air = 0;
   }
 
+  // A walker (a store mech, movement.class mech_bipedal, #3910 10361): no wheels and no forces. It goes at the pace its
+  // walk clip was made for (the page plays the clip at speed over that pace, so its planted feet never slide), turns on
+  // the spot at its turn rate, and stands on the ground under its feet: its body at their mean height, upright. A
+  // grade over its climb limit or a wall ahead stops it going that way; with nothing under it, it falls.
+  walkGather() {
+    const s = this.s, W = s.walk, Y = new THREE.Vector3(0, 1, 0), down = new THREE.Vector3(0, -1, 0);
+    const base = this.p.clone().sub(s.com.clone().applyQuaternion(this.q));   // its root: the ground point under it
+    const fwd = this.forward.setY(0).normalize(), dir = Math.sign(this.wv || this.in.go || 0) || 1;
+    const groundAt = (pt) => { const h = this.w.ray(pt.clone().addScaledVector(Y, W.reach), down, W.reach + 3 + Math.max(0, -(this.vy || 0)) * 0.1); return h; };
+    this.feet = W.feet.map(([x, z]) => groundAt(base.clone().add(new THREE.Vector3(x, 0, z).applyQuaternion(this.q))));
+    // Ahead of it by a stride, the way it goes: the grade there, and anything at its hips in the way.
+    const ah = groundAt(base.clone().addScaledVector(fwd, dir * W.stride));
+    const here = this.feet.filter(Boolean), y0 = here.length ? here.reduce((a, f) => a + f.point.y, 0) / here.length : null;
+    this.walkBlock = 0;
+    if (ah && y0 != null && (ah.normal.dot(Y) < Math.cos(W.climb) || (ah.point.y - y0) / W.stride > Math.tan(W.climb))) this.walkBlock = dir;
+    const wall = this.w.ray(base.clone().addScaledVector(Y, W.hip), fwd.clone().multiplyScalar(dir), W.half + 0.4);
+    if (wall && Math.abs(wall.normal.y) < 0.6) this.walkBlock = dir;
+    this.walkY = y0;
+  }
+
+  walkStep() {
+    const s = this.s, W = s.walk, Y = new THREE.Vector3(0, 1, 0);
+    const go = clamp(this.in.go || 0, -1, 1), steer = clamp(this.in.steer || 0, -1, 1);
+    let want = go >= 0 ? go * W.mps : go * W.back;
+    if (this.walkBlock && Math.sign(want) === this.walkBlock) want = 0;
+    if (this.walkY == null) want = 0;   // in the air: its legs do nothing
+    const a = W.accel * H;
+    this.wv = (this.wv || 0) + clamp(want - (this.wv || 0), -a, a);
+    // Turned on the spot (the right stick right: clockwise from above), upright always, about its root between its feet
+    // (not its centre of mass, 0.3 m behind on the mech: the feet slid round as it turned).
+    const yaw = new THREE.Euler().setFromQuaternion(this.q, 'YXZ').y - steer * W.turn * H;
+    const root = this.p.clone().sub(s.com.clone().applyQuaternion(this.q));
+    this.q.setFromAxisAngle(Y, yaw);
+    this.p.copy(root).add(s.com.clone().applyQuaternion(this.q));
+    const fwd = this.forward.setY(0).normalize();
+    this.p.addScaledVector(fwd, this.wv * H);
+    const comY = s.com.y + s.lift;
+    if (this.walkY == null || this.p.y - comY > this.walkY + 0.05) {
+      this.vy = (this.vy || 0) - G * H; this.p.y += this.vy * H;
+      if (this.walkY != null && this.p.y - comY < this.walkY) { this.p.y = this.walkY + comY; this.impact = Math.abs(this.vy); this.vy = 0; }
+    } else {
+      // A foot down on a step up or down: the body follows over a fifth of a second, its weight on the planted leg.
+      this.p.y += (this.walkY + comY - this.p.y) * Math.min(1, H * 6); this.vy = 0;
+    }
+    this.v.copy(fwd).multiplyScalar(this.wv).addScaledVector(Y, this.vy || 0);
+    this.av.set(0, -steer * W.turn, 0);
+    this.contacts = (this.feet || []).filter(Boolean).length;
+    this.throttle = Math.abs(go); this.brake = 0; this.gear = this.wv < -0.01 ? -1 : 1; this.reverse = this.wv < -0.01;
+    this.sleeping = false; this.asleep = 0;
+  }
+
   // Its body origin and orientation for drawing: between the last two steps, by how far into the next one we are.
   pose(outP, outQ) {
     const a = this.acc / H;
@@ -222,6 +273,7 @@ export class VehSim {
   // a point and its normal), the water's top over its hull points.
   gather(ahead) {
     const s = this.s, up = this.up;
+    if (s.walk) { this.walkGather(); return; }
     for (let i = 0; i < s.wheels.length; i++) {
       const wh = this.wheels[i], top = this.toWorld(s.wheels[i].at).addScaledVector(up, 0.3);
       const hit = this.w.ray(top, up.clone().negate(), 0.3 + s.susp.travel + s.wheels[i].r + 0.5 + Math.max(0, -this.v.dot(up)) * ahead);
@@ -266,6 +318,7 @@ export class VehSim {
   step() {
     const s = this.s;
     this.time += H; this.steps++;
+    if (s.walk) { this.walkStep(); return; }
     const anyIn = Math.abs(this.in.go) > 0.02 || Math.abs(this.in.steer) > 0.02 || Math.abs(this.in.rise) > 0.02 || (!!s.bike && Math.abs(this.leanCmd - this.frame().lean) > 0.02) || (!!s.ride && this.in.rider === false && !this.parkedOnce);
     // (A helicopter's rotor winding up or down keeps it awake.)
     const spinning = !!s.heli && (this.in.pilot !== false ? (this.rotor ?? 0) < 1 : (this.rotor ?? 0) > 0);

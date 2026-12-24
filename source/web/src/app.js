@@ -4978,7 +4978,7 @@ async function spawnStoreVehicle(name, ahead = 4.5) {
       vehicle.storeFig = r.vehicle || null;
     }
     const m = await loadModel(p.name, p.rev), model = m.root.clone(true);
-    const built = buildStore(item, model, propLabel(p));
+    const built = buildStore(item, model, propLabel(p), m.animations);
     if (!built) { report('vehicle', `${name}: no vehicle figures from the store`); return false; }
     // Its own guns (the store's mounts: the Opel Blitz's Flak 38), on their nodes of its model: put on as it comes out.
     const fig = item.vehicle || item.components?.vehicle || vehicle.storeFig;

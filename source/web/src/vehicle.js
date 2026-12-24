@@ -43,7 +43,7 @@ export const CRAFT_GUN = {
     projectile: { speed_mps: 140 }, explosive: { blast_radius_m: 1.2 } },
 };
 
-export function buildStore(item, model, label) {
+export function buildStore(item, model, label, clips = []) {
   const v = item?.vehicle || item?.components?.vehicle;
   if (!v || !model) return null;
   const g = new THREE.Group(), inner = new THREE.Group();
@@ -73,6 +73,9 @@ export function buildStore(item, model, label) {
     title: label, store: true, size: [d[0], d[1], d[2]], modes: phys.modes || ['drive'], boat: !!phys.boat, phys,
     // [x, z, y] of each seat's cushion; his eyes over it by the model's own eye node.
     seats: order.map((x) => [x.p.x, x.p.z, x.p.y]),
+    // An enclosed seat (exposed false: a mech's cockpit in its torso, #3910 10361): his eyes at its eye node itself,
+    // ahead of the cushion as the model has it (over the cushion they were 0.4 m back, inside the mech's armour).
+    eyeOff: order.map((x) => (x.x.exposed === false && x.eye ? [x.eye.x - x.p.x, x.eye.z - x.p.z] : null)),
     // Each seat's role (driver, passenger, gunner, commander...), from the store's seats.
     roles: order.map((x) => String(x.x.role || x.x.id || 'passenger')),
     seat: 0, deck: 0, eyes: drv?.eye ? Math.max(0.5, drv.eye.y - drv.p.y) : EYES,
@@ -161,6 +164,14 @@ export function buildStore(item, model, label) {
   const propsL = (An.props || []).map((x) => { const o = node(x.node); return o && { o, baseQ: o.quaternion.clone(), ax: new V3(...axis(x.axis || '+Z')), idle: +x.rpm_idle || 0, max: +x.rpm_max || 300, up: Math.max(0.3, +x.spin_up_s || 3), f: 0, ang: 0 }; }).filter(Boolean);
   const planesL = (v.submarine?.dive_plane_nodes || []).map((n) => { const o = node(n); return o && { o, baseQ: o.quaternion.clone() }; }).filter(Boolean);
   const parts = { g, wheels, grips, hatches, implements: implementsL, links, stand, rotors, props: propsL, planes: planesL, gear: gearL, surfaces, rudder, helm, dry, rim: sw ? { o: sw, baseQ: sw.quaternion.clone(), axis: new THREE.Vector3(...axis(v.steering?.wheel_axis || '+Y')), ratio: v.steering?.ratio || 15 } : null, rest: phys.rest_m };
+  // A walker's legs (a store mech): its own walk and idle clips, the walk at the speed it goes over the pace it was made
+  // for (forward or back), so its planted feet stay where they are on the ground; idle standing.
+  if (phys.walk && clips.length) {
+    const by = (n) => clips.find((c) => c.name === n) || clips.find((c) => c.name.toLowerCase().includes(n));
+    const mixer = new THREE.AnimationMixer(model), wk = by(phys.walk.clip.walk), id = by(phys.walk.clip.idle);
+    parts.walker = { mixer, walk: wk && mixer.clipAction(wk), idle: id && mixer.clipAction(id), mps: phys.walk.clip.walk_mps, w: 0 };
+    for (const x of [parts.walker.walk, parts.walker.idle]) if (x) { x.play(); x.setEffectiveWeight(0); }
+  }
   return { c, parts, g };
 }
 
@@ -607,7 +618,8 @@ export class Vehicle {
     const rig = this.h.rig(), a = this.anchor, g = this.g;
     rig.rotation.set(0, this.yawNow, 0);
     const off = new THREE.Vector3(a.x, 0, a.z).applyEuler(rig.rotation);
-    const cushion = this.seatLocal().add(new THREE.Vector3(0, this.c.seat, 0)).applyQuaternion(g.quaternion).add(g.position);
+    const eo = this.c.eyeOff?.[this.ownerSeat], local = this.seatLocal().add(new THREE.Vector3(eo?.[0] || 0, this.c.seat, eo?.[1] || 0));
+    const cushion = local.applyQuaternion(g.quaternion).add(g.position);
     rig.position.set(cushion.x - off.x, cushion.y + (this.c.eyes ?? EYES) - a.eye, cushion.z - off.z);
   }
   seatWorld() {
@@ -694,9 +706,9 @@ export class Vehicle {
     // Looked for ten times a second, its answer kept between: every frame its 20-odd casts down into the room were most
     // of the vehicle's frame on rock-hill (138 of 192 ms a second, 2026-12-23: "really laggy on rock hill").
     const edgeDue = (this.edgeT = (this.edgeT || 0) - dt) <= 0 || Math.sign(input.go || 0) !== this.edgeSgn;
-    if (this.mode === 'drive' && input.go && !this.sim.landing && (auto || !this.h.free?.()) && !edgeDue) {
+    if (this.mode === 'drive' && input.go && !this.sim.landing && !this.sim.s.walk && (auto || !this.h.free?.()) && !edgeDue) {
       if (this.edge) input.go = this.speed * Math.sign(input.go) > 0.4 ? -Math.sign(input.go) : 0;
-    } else if (this.mode === 'drive' && input.go && !this.sim.landing && (auto || !this.h.free?.())) {
+    } else if (this.mode === 'drive' && input.go && !this.sim.landing && !this.sim.s.walk && (auto || !this.h.free?.())) {
       this.edgeT = 0.1; this.edgeSgn = Math.sign(input.go);
       const sp = this.g.parent, sgn = Math.sign(input.go), v = this.speed * sgn;
       const dir = new THREE.Vector3(-Math.sin(this.yawNow), 0, -Math.cos(this.yawNow)).multiplyScalar(sgn);
@@ -830,6 +842,13 @@ export class Vehicle {
   // angle times the ratio (+ left).
   animateStore(dt) {
     const P = this.parts, sim = this.sim, Q = new THREE.Quaternion(), Y = new THREE.Vector3(0, 1, 0);
+    if (P.walker) {
+      const W = P.walker, v = sim.wv || 0, k = Math.min(1, dt * 5);
+      W.w += ((Math.abs(v) > 0.03 ? 1 : 0) - W.w) * k;
+      if (W.walk) { W.walk.setEffectiveWeight(W.w); W.walk.timeScale = Math.abs(v) > 0.01 ? v / W.mps : 0; }
+      if (W.idle) W.idle.setEffectiveWeight(W.walk ? 1 - W.w : 1);
+      W.mixer.update(dt);
+    }
     P.wheels.forEach((x, i) => {
       const w = sim.wheels[i];
       if (!w || !x.o) return;

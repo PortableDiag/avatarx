@@ -46,6 +46,7 @@ export function storeSpec(v, at) {
     return p && { at: [p.x, p.y + travel - rest, p.z], radius_m: w.radius_m || 0.35, steer: !!w.steer, driven: w.driven !== false, brake: w.brake !== false, handbrake: w.handbrake ?? null, node: w.node };
   }).filter(Boolean);
   const electric = /electric/.test(String(en.kind || ''));
+  if (/^mech/.test(String(mv.class || ''))) return mechSpec(v, ph, mv, at);
   if (String(mv.class || '') === 'boat' && v.boat) return boatSpec(v, ph, mv);
   if (String(mv.class || '') === 'air_rotor' && v.rotor) return heliSpec(v, ph, mv, at);
   if (String(mv.class || '') === 'submarine' && v.submarine) return subSpec(v, ph, mv);
@@ -69,6 +70,28 @@ export function storeSpec(v, at) {
     modes: ['drive'], rest_m: rest,
     // A motorcycle (two_wheel) or a quad (straddle seats on four wheels): ridden, its rider's balance and weight.
     ...(v.two_wheel ? { two_wheel: v.two_wheel, ride: 'bike' } : (v.seats || []).some((x) => /straddle/.test(String(x.pose || ''))) ? { ride: 'quad' } : {}),
+  };
+}
+
+// A store mech (movement.class mech_bipedal, #3910 10361: the Military Mech): walked, not driven (vehsim walkStep). Its
+// pace is its walk clip's (gait.walk_mps, else movement.max_speed_mps), back at reverse_speed_mps, turned on the spot at
+// gait.turn_dps; its feet where the model has them (legs[].foot), each on the ground. In this page's frame.
+export function mechSpec(v, ph, mv, at) {
+  const ga = v.gait || {}, size = ph.size_m || [4, 5, 4], mass = ph.mass_kg || 9000;
+  const [cx, cy, cz] = ph.center_of_mass || [0, size[1] * 0.45, 0];
+  const mps = +ga.walk_mps || +mv.max_speed_mps || 1;
+  const feet = (v.legs || []).map((l) => at(l.foot)).filter(Boolean).map((p) => [p.x, p.z]);
+  return {
+    title: v.title, mass_kg: mass, size_m: size, forward: -1, origin_above_ground_m: 0,
+    center_of_mass: [-cx, cy, -cz], wheels: [], modes: ['walk'], max_speed_mps: Math.max(mps, +mv.max_speed_mps || 0),
+    ground_clearance_m: mv.ground_clearance_m ?? 1,
+    hull_points: [[0, size[1] * 0.5, 0]],
+    walk: {
+      mps, back: +mv.reverse_speed_mps || mps * 0.6, turn: rad(+ga.turn_dps || 20), climb: rad(+mv.climb_slope_deg || 25),
+      accel: Math.max(0.4, mps * 1.5), stride: +ga.stride_m || 1.2, hip: Math.min(size[1] * 0.5, 2.5), half: size[2] / 2, reach: Math.max(1.5, ga.step_height_m * 4 || 1),
+      feet: feet.length >= 2 ? feet : [[-size[0] * 0.2, 0], [size[0] * 0.2, 0]],
+      clip: { walk: 'walk', idle: 'idle', walk_mps: mps },
+    },
   };
 }
 
