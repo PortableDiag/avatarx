@@ -235,7 +235,10 @@ function viewFar() {
 // Mobile, 2026-12-23: its textures went uncapped and it went on crashing).
 const onPhone = () => /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) || isTouchOnly();
 const stageSet = new StageSet(scene, [fill0, key], onPhone() ? 1024 : 0);
-Props.lazyDefault = onPhone() && !RENDER;   // a phone loads a prop when it is used, not the whole library (props.js)
+// Every page loads a prop when it is used, not the whole library (props.js): a phone since 0.4.358, and a PC and a
+// headset too since the library reached 1.5 GB (62 vehicles, 923 MB of them): his PC's tab died going to the Open
+// Water Test Range on top of it (the owner, 2026-12-24).
+Props.lazyDefault = !RENDER;
 stageSet.renderer = renderer;  // a set's live surfaces draw into their pictures with it
 // Someone who asked their device for less motion sees a set's screens still.
 if (!RENDER) { const less = matchMedia('(prefers-reduced-motion: reduce)'); stageSet.still = less.matches; less.addEventListener?.('change', () => { stageSet.still = less.matches; }); }
@@ -3826,6 +3829,14 @@ function holoEyes() {
   camera.position.copy(home); camera.updateMatrixWorld(true);
   renderer.setScissorTest(false); renderer.setViewport(0, 0, w, h);
 }
+// Each frame sent is a copy of its 2 MB the browser frees only at a late collection: the watch page on his VR PC
+// went from 1.3 to 4 GB and back every two minutes with the hologram on, beside his game (2026-12-24). The watch
+// app starts Edge with gc exposed, and the page collects after every 60 MB sent (flat at 1.3 GB, measured).
+let holoBytes = 0;
+function holoSent(n) {
+  holoBytes += n;
+  if (holoBytes > 60e6) { holoBytes = 0; try { window.gc?.(); } catch { /* not exposed: the browser's own pace */ } }
+}
 function holoFrame() {
   const now = performance.now();
   if (!holoShown || holo.gone || holo.busy || now - holo.last < 33) return;
@@ -3839,6 +3850,7 @@ function holoFrame() {
   const depth = camera.position.distanceTo(at);
   const mpp = 2 * depth * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / h;
   const floor = (at.clone().project(camera).y + 1) / 2 * h;
+  holoSent(holo.px.length);
   fetch(`http://127.0.0.1:${HOLO}/frame?w=${w}&h=${h}&mpp=${mpp.toFixed(6)}&floor=${floor.toFixed(1)}${HOLO_3D ? '&eyes=2' : ''}`, { method: 'POST', body: holo.px, targetAddressSpace: 'loopback' })
     .then((r) => { holo.sent++; if (r.status === 410) holo.gone = true; })
     .catch(() => { holo.dropped++; })
@@ -3888,7 +3900,7 @@ function holoSides() {
     if (cur) { g.save(); g.shadowColor = watch.settings.color || '#7fe3ff'; g.shadowBlur = 12; g.fillStyle = '#ffffff'; g.beginPath(); g.arc(cur.u * cv.width, cur.v * cv.height, 10, 0, Math.PI * 2); g.fill(); g.restore(); }
     const ent = { stamp, at: performance.now(), busy: true, cv };
     holoW.sides.set(id, ent);
-    fetch(`http://127.0.0.1:${HOLO}/panel?id=${id}&w=${cv.width}&h=${cv.height}&wm=${(HOLO_SIDE_W * uiScale()).toFixed(4)}`, { method: 'POST', body: g.getImageData(0, 0, cv.width, cv.height).data, targetAddressSpace: 'loopback' })
+    holoSent(4e6); fetch(`http://127.0.0.1:${HOLO}/panel?id=${id}&w=${cv.width}&h=${cv.height}&wm=${(HOLO_SIDE_W * uiScale()).toFixed(4)}`, { method: 'POST', body: g.getImageData(0, 0, cv.width, cv.height).data, targetAddressSpace: 'loopback' })
       .then(() => { holoW.sSent = (holoW.sSent || 0) + 1; }).catch(() => {}).finally(() => { ent.busy = false; });
   }
   for (const id of [...holoW.sides.keys()]) {
@@ -3914,7 +3926,7 @@ function holoPanel() {
   const c = holoW.pCursor;
   if (c) { g.save(); g.shadowColor = color; g.shadowBlur = 12; g.fillStyle = '#ffffff'; g.beginPath(); g.arc(c.u * cv.width, c.v * cv.height, 12, 0, Math.PI * 2); g.fill(); g.restore(); }
   holoW.pBusy = true;
-  fetch(`http://127.0.0.1:${HOLO}/panel?w=${cv.width}&h=${cv.height}&wm=${(0.3 * uiScale()).toFixed(4)}`, { method: 'POST', body: g.getImageData(0, 0, cv.width, cv.height).data, targetAddressSpace: 'loopback' })
+  holoSent(4e6); fetch(`http://127.0.0.1:${HOLO}/panel?w=${cv.width}&h=${cv.height}&wm=${(0.3 * uiScale()).toFixed(4)}`, { method: 'POST', body: g.getImageData(0, 0, cv.width, cv.height).data, targetAddressSpace: 'loopback' })
     .then(() => { holoW.pSent = (holoW.pSent || 0) + 1; }).catch(() => {}).finally(() => { holoW.pBusy = false; });
 }
 // The armband for the SteamVR watch: the page's own watch model in a little scene of its own, drawn straight down
@@ -4027,7 +4039,7 @@ function holoWatch() {
   const px = send.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, send.width, send.height).data;
   holoW.busy = true;
   // Its width on the wrist: the face 6 cm, the open menu as wide as the page's watch menu (its height follows).
-  fetch(`http://127.0.0.1:${HOLO}/watch?w=${send.width}&h=${send.height}&wm=${menu ? (HOLO_MENU_W * uiScale()).toFixed(4) : holoBand.ok ? holoBandSize()[0].toFixed(4) : 0.06}${extra}`, { method: 'POST', body: px, targetAddressSpace: 'loopback' })
+  holoSent(4e6); fetch(`http://127.0.0.1:${HOLO}/watch?w=${send.width}&h=${send.height}&wm=${menu ? (HOLO_MENU_W * uiScale()).toFixed(4) : holoBand.ok ? holoBandSize()[0].toFixed(4) : 0.06}${extra}`, { method: 'POST', body: px, targetAddressSpace: 'loopback' })
     .then(() => { holoW.sent++; }).catch(() => {}).finally(() => { holoW.busy = false; });
 }
 // A finger on the SteamVR watch: u, v across and down its picture. Closed, a tap opens the menu.
@@ -5628,7 +5640,7 @@ function holoViewPhoto(c) {
     g.strokeRect(close.x, close.y, close.w, close.h); g.textAlign = 'center'; g.font = '700 44px system-ui, sans-serif'; g.fillStyle = color; g.fillText('✕', close.x + close.w / 2, close.y + close.h / 2 + 2);
     g.drawImage(img, 0, 100, W, ih);
     holoW.viewer = { buttons: [close], W, H };
-    fetch(`http://127.0.0.1:${HOLO}/panel?id=5&w=${W}&h=${H}&wm=${(0.4 * uiScale()).toFixed(4)}`, { method: 'POST', body: g.getImageData(0, 0, W, H).data, targetAddressSpace: 'loopback' }).catch(() => {});
+    holoSent(4e6); fetch(`http://127.0.0.1:${HOLO}/panel?id=5&w=${W}&h=${H}&wm=${(0.4 * uiScale()).toFixed(4)}`, { method: 'POST', body: g.getImageData(0, 0, W, H).data, targetAddressSpace: 'loopback' }).catch(() => {});
     report('watch_hud', 'photo viewed (SteamVR watch)');
   };
   img.onerror = () => report('capture_failed', 'the photo did not load');
