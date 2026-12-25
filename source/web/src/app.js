@@ -1053,6 +1053,7 @@ function agentSees(n) {
   return n.los;
 }
 window.__BoxGeometry = THREE.BoxGeometry;
+window.__agentSeesWhy = (i = -1) => { const n = npcs.live.at(i); if (!n) return null; const w = stageSet.world || npcHome, k = w.getWorldScale(new THREE.Vector3()).y || 1; const eye = vrm ? vrm.scene.getWorldPosition(new THREE.Vector3()) : npcHead(); eye.y += 1.45 * k; const mid = n.holder.getWorldPosition(new THREE.Vector3()); mid.y += num0(n.def.height_m, 1.8) * 0.5 * k; const to = mid.clone().sub(eye), d = to.length(), hit = stageSet.cast?.(eye, to.normalize(), d); return { d: +d.toFixed(2), eye: eye.toArray().map((v) => +v.toFixed(2)), mid: mid.toArray().map((v) => +v.toFixed(2)), hit: hit && { at: +hit.distance.toFixed(2), name: hit.object?.name, parent: hit.object?.parent?.name, npc: !!hit.object?.userData?.npc } }; };
 window.__agentSees = (i) => { const n = npcs.live.filter((x) => !x.dead)[i]; if (!n) return null; n.losAt = 0; return agentSees(n); };
 // Sent after a target (#4784 994, the owner: "to be able to, when ordered, walk your way towards targets and engage,
 // such as this one which is off in the building there somewhere"): the agent walks its own way (walkTo, planned round
@@ -10232,8 +10233,8 @@ window.__fpsSightCheck = () => {
   const hits = rc.intersectObject(x.node, true).filter((h) => h.object.isMesh);
   const il = ironLine(x.node);
   const bore = new THREE.Vector3(0, 0, 1).transformDirection(x.node.matrixWorld);
-  return { off: +Math.hypot(l.x, l.y).toFixed(4), ahead: +(-l.z).toFixed(3), deg: +THREE.MathUtils.radToDeg(gunDir.angleTo(look)).toFixed(2), iron: !!s.iron,
-    line: !!il, blocked: hits.length ? +hits[0].distance.toFixed(3) : null, bore_deg: +THREE.MathUtils.radToDeg(bore.angleTo(look)).toFixed(2) };
+  return { off: +Math.hypot(l.x, l.y).toFixed(4), ahead: +(-l.z).toFixed(3), deg: +THREE.MathUtils.radToDeg(gunDir.angleTo(look)).toFixed(2), iron: !!s.iron, reflex: !!s.reflex,
+    line: !!il, blocked: hits.length ? +hits[0].distance.toFixed(3) : null, by: hits.length ? `${hits[0].object.name}<${hits[0].object.parent?.name || ''}` : null,  bore_deg: +THREE.MathUtils.radToDeg(bore.angleTo(look)).toFixed(2) };
 };
 // What the aim did, in the log (the owner, 2026-12-20: "right click still doesnt work to aim, it makes the gun like
 // rotate in mid air", not seen in the tests): each second of an aim, up to six, the gun, how far its sight is off his

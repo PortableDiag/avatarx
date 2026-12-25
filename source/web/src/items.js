@@ -110,6 +110,9 @@ export class ItemSounds {
     if (!action) return false;
     const takes = item.sounds[action];
     const take = takes[Math.floor(Math.random() * takes.length)];
+    // Its other takes loaded now too: each one first heard was fetched and decoded then, and came late (a shot whose
+    // sound followed it by most of a second on a busy machine).
+    if (this.sound.ctx) for (const t of takes) if (t !== take) this.buffer(prop, t.ogg).catch(() => {});
     this.played.push({ prop, action, at: Date.now() });
     if (this.played.length > 50) this.played.shift();
     // A suppressor (store 0.99 stats.sound_db, the weapon with its parts) quietens its own shots.

@@ -223,7 +223,7 @@ wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('ke
     // On a turret: the click is its trigger, the hand's own gun left alone.
     if (this.h.turret?.manned?.()) { if (b === 0) this.h.turret.fire(down); return; }
     // A melee weapon in hand: a click swings it (the owner: "no melee swing animation for the user").
-    if (b === 0 && this.grip && this.h.holding?.()?.melee) { if (down && this.swingT < 0) { this.swingT = 0; this.count.swings = (this.count.swings || 0) + 1; } return; }
+    if (b === 0 && this.grip && this.h.holding?.()?.melee) { if (down && this.swingT < 0) { this.swingT = 0; this.count.swings = (this.count.swings || 0) + 1; } else if (down) this.swingNext = true; return; }
     if (b === 0) {
       r.updateButtonValue('trigger', down ? 1 : 0); if (down) this.count.shots++;
       // A grenade: the trigger pulls its pin; then it goes, the hand swung out, and what was held before comes back.
@@ -630,6 +630,8 @@ wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('ke
       if (t < 0.14) { const k = ease(t / 0.14); off.lerp(UP, k); swingDir = dRest.lerp(D_UP, k); }
       else if (t < 0.32) { const k = ease((t - 0.14) / 0.18); off.copy(UP).lerp(DOWN, k); swingDir = D_UP.clone().lerp(D_DOWN, k); }
       else if (t < 0.6) { const k = ease((t - 0.32) / 0.28); off.copy(DOWN).lerp(rest, k); swingDir = D_DOWN.clone().lerp(dRest, k); }
+      // (A click during it is kept: the next swing follows at once, not lost.)
+      else if (this.swingNext) { this.swingNext = false; this.swingT = 0; this.count.swings = (this.count.swings || 0) + 1; }
       else this.swingT = -1;
       swingDir?.normalize().applyQuaternion(q);
     }
