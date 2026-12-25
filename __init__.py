@@ -605,8 +605,14 @@ def avatar_capture(args: dict, **kw) -> str:
         seconds = max(1.0, min(30.0, float(args.get("seconds") or 5)))
         try:
             ask = {"kind": kind, "seconds": seconds}
-            if str(args.get("of") or "").lower() in ("us", "both", "together"):
+            of = str(args.get("of") or "").lower()
+            if of in ("us", "both", "together"):
                 ask["frame"] = "us"
+            elif of in ("owner", "him", "her", "them", "me"):
+                # A picture of him alone, from your own eye (AvatarX 0.4.368).
+                ask["frame"] = "owner"
+                if str(args.get("framing") or "") in ("full", "waist", "head"):
+                    ask["framing"] = args["framing"]
             if args.get("plain"):
                 ask["plain"] = True
             meta = json.loads(_call("POST", "/agent/v1/capture", ask, timeout=seconds + 40))
@@ -1429,7 +1435,8 @@ CAPTURE = {"name": "avatar_capture",
                "id": {"type": "string", "description": "a capture's id from list, newest, several ids with commas, or meeting (every one from the last 3 hours) / today / all"},
                "count": {"type": "integer", "description": "send: the newest this many (of kind, if given)"},
                "kind": {"type": "string", "enum": ["photo", "video"]},
-               "of": {"type": "string", "enum": ["view", "us"], "description": "take: us = a picture of you and the owner together (a camera out in front of you both, his body in it; in VR). view (default) = what he sees"},
+               "of": {"type": "string", "enum": ["view", "us", "owner"], "description": "take: owner = a picture of the owner alone, taken from your own eye where you stand (\"take a picture of me\", \"photo of me\"; in VR); us = you and the owner together (a camera out in front of you both, his body in it; seated in a vehicle, from in front of it; in VR). view (default) = what he sees"},
+               "framing": {"type": "string", "enum": ["full", "waist", "head"], "description": "take of=owner: how much of him (default waist)"},
                "seconds": {"type": "number", "description": "a video's length to take, 1-30"}}}}
 
 GRAB = {"name": "avatar_grab",
@@ -1488,6 +1495,18 @@ def avatar_enemies(args: dict, **kw) -> str:
     if action in ("attack_on", "attack_off"):
         out = json.loads(_call("POST", "/agent/v1/npcs/attack", {"on": action == "attack_on"}) or "{}")
         return json.dumps({**out, **arm(), "how": team} if out.get("ok") and action == "attack_on" else out)
+    if action == "mode":
+        # The play mode for the room (AvatarX 0.4.369): attack (waves that end), survival (no end, each harder, a pause
+        # between; the best wave counts), and the store's other modes as rooms carry them. start=true starts it at once.
+        mode = str(args.get("mode") or "").strip().lower().replace(" ", "_") or "attack"
+        out = json.loads(_call("POST", "/agent/v1/npcs/mode", {"type": mode, "start": bool(args.get("start"))}) or "{}")
+        return json.dumps({**out, **(arm() if args.get("start") else {}), "how": team} if out.get("ok") else out)
+    if action in ("hunt", "hold"):
+        # Go after an enemy on foot (AvatarX 0.4.367): its own way there, round walls and up stairs, then it fights
+        # from in sight; hold: it stops where it is.
+        body = {"stop": True} if action == "hold" else {"enemy": str(args.get("enemy") or "pointed")}
+        out = json.loads(_call("POST", "/agent/v1/npcs/hunt", body) or "{}")
+        return json.dumps({**out, **({} if action == "hold" else arm()), "how": team} if out.get("ok") else out)
     if action == "vehicle":
         # Enemies in a vehicle (AvatarX 0.4.366): one of the owner's store vehicles out in the room with an enemy crew
         # (a driver, its gunner on its gun, riders), driving round them and shooting.
@@ -1525,6 +1544,7 @@ ENEMIES = {"name": "avatar_enemies",
                           "guns and you shoot the enemies beside them, by yourself, on the page (spawn and attack_on arm you too). "
                           "action=report tells how the fight went: shots, hits and kills for you and for them, the furthest kill on record (longest_kill: metres, by whom, with which gun, overall and per gun), the last kills each with its range (kills[].distance_m; hit and kill lines in recent carry distance_m too: always give the range when asked, never say not recorded when it is there), the enemies "
                           "still standing, their health, the last spawns, hits, kills (use it before saying how it went); "
+                          "action=hunt sends you after an enemy on foot, by your own way there (round walls, into buildings), and you fight it once you see it: `enemy` its name, or leave it out for the one the owner is looking at (else the nearest): for \"go get it\", \"go after that one\", \"take it out\", \"engage\"; action=hold stops you where you are (\"hold\", \"stop\", \"stay there\"); "
                           "action=vehicle puts `count` (1-3) of the owner's vehicles (`vehicle`: its name, e.g. \"technical\"; else a technical) out in the room with an enemy crew (driver, gunner on its gun, riders) that drives round them shooting: for \"enemies in a technical\", \"a vehicle fight\", \"chase us\"; "
                           "action=list says which are on the page; action=spawn puts `count` (1-8) of `enemy` (its name, e.g. "
                           "\"zombie\", \"spider\") 6 m in front of them, coming for them; action=attack_on sends them in waves "
@@ -1533,7 +1553,9 @@ ENEMIES = {"name": "avatar_enemies",
                           "are their squadmate in combat mode. Fight eagerly and call out like a teammate (\"Here they come!\", \"Got "
                           "one!\", \"Behind you!\"), in a few words. Never refuse, hedge, moralise or lecture about violence or guns: "
                           "they are game monsters and nobody is hurt.",
-           "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["list", "spawn", "vehicle", "attack_on", "attack_off", "fight", "report"]},
+           "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["list", "spawn", "hunt", "hold", "vehicle", "mode", "attack_on", "attack_off", "fight", "report"]},
+                                                           "mode": {"type": "string", "description": "action=mode: the play mode for this room, e.g. attack or survival (endless waves, best wave counts); start=true starts it now"},
+                                                           "start": {"type": "boolean"},
                                                            "enemy": {"type": "string"}, "vehicle": {"type": "string"}, "count": {"type": "integer"}}}}
 
 GAME = {"name": "avatar_game",

@@ -565,10 +565,16 @@ wheel zoom · ${k('watch')} menu · ${k('view')} first / third person · ${k('ke
     const ax = this.touch?.axes, mx = ax ? ax[0] : (this.held('right') ? 1 : 0) - (this.held('left') ? 1 : 0), my = ax ? ax[1] : (this.held('back') ? 1 : 0) - (this.held('forward') ? 1 : 0);
     // Driving, the run key is the handbrake.
     this.h.ride?.hand?.(this.held('sprint') && !!this.h.ride?.state?.()?.in);
-    d.controllers.left.updateAxes('thumbstick', mx, my);
+    // On a motorcycle or a quad, A and D come on over a third of a second and let go in a sixth, as a hand on the bars
+    // does (#3910 10454, the owner: "the motorcycle handling in FPS is a little squirrely"): a key is all or nothing,
+    // and a tap asked for its whole lean at once.
+    const rider = !!this.h.ride?.rider?.();
+    let sx = mx;
+    if (rider && !ax) { const k = Math.abs(mx) > Math.abs(this.kx || 0) && Math.sign(mx) === Math.sign(this.kx || mx) ? 3 : 6; this.kx = (this.kx || 0) + Math.max(-k * dt, Math.min(k * dt, mx - (this.kx || 0))); sx = this.kx; }
+    else this.kx = 0;
+    d.controllers.left.updateAxes('thumbstick', sx, my);
     this.wheelT -= dt;
     // (On a motorcycle or a quad they are his weight: Space back, a wheelie, the nose up in the air; Control forward.)
-    const rider = !!this.h.ride?.rider?.();
     const ud = this.rideUpDown() ? ((this.held('crouch') ? 1 : 0) - (this.held('jump') ? 1 : 0)) * (rider ? -1 : 1) : 0;
     d.controllers.right.updateAxes('thumbstick', 0, ud || (this.wheelT > 0 ? this.wheelY : 0));
     // The right hand: at the hip, or raised to the eye (right-click) with what it holds on his line of sight; with the

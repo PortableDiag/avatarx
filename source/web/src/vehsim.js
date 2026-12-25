@@ -805,8 +805,10 @@ export class VehSim {
           // and at a crawl his foot on the ground (stiffer). Never more than he could: hit hard, it goes over.
           const hc = Math.max(0.3, s.com.y), aLat = new THREE.Vector3(0, this.av.y, 0).cross(this.v).dot(f.side);
           const ff = s.mass * hc * (G * Math.sin(lean) - aLat * Math.cos(lean));
-          const wn = fast > 0.5 ? 9 : 14;
-          T.addScaledVector(f.fw, clamp(-ff + Ir * (wn * wn * (this.leanCmd - lean) - 2 * 0.9 * wn * rollRate), -s.mass * G * 1.2, s.mass * G * 1.2));
+          // (Damped past critical, and past its most lean a firm stop, as a rider's knee and bars are (#3910 10454, the
+          // owner: "the motorcycle handling in FPS is a little squirrely"): A then D flung it 17 degrees past its 45.)
+          const wn = fast > 0.5 ? 9 : 14, over = Math.max(0, Math.abs(lean) - b.maxLean) * Math.sign(lean);
+          T.addScaledVector(f.fw, clamp(-ff + Ir * (wn * wn * (this.leanCmd - lean - 3 * over) - 2 * 1.25 * wn * rollRate), -s.mass * G * 1.6, s.mass * G * 1.6));
         }
       } else if (riding) {
         // A quad: he hangs off into the turn (his body out over the inside wheels), keeping them down.

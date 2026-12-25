@@ -739,7 +739,8 @@ export class Vehicle {
     // back; someone on it rides it (balance, weight), no one on it, it rests on its stand or falls over.
     if (this.sim.s.ride) { input.lean = input.rise || 0; input.rise = 0; input.rider = !!(this.driving || auto); }
     // A helicopter: someone at its controls keeps its engine running (no one: its rotor winds down).
-    if (this.sim.s.heli || this.sim.s.plane || this.sim.s.fly?.space) input.pilot = !!(this.driving || auto);
+    // (Wrecked, nothing is: its engine is gone, and a helicopter comes down.)
+    if (this.sim.s.heli || this.sim.s.plane || this.sim.s.fly?.space) input.pilot = !this.wrecked && !!(this.driving || auto);
     // Head steering, when he has turned it on: his look off its front turns it, his look up or down climbs or dives.
     if (his && this.headSteer && cam) {
       const e = cam.matrixWorld.elements, look = new THREE.Vector3(-e[8], -e[9], -e[10]), f = this.seatAt(0).fwd;

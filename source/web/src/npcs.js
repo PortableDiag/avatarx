@@ -84,6 +84,18 @@ export class Npcs {
     const gltf = await this.model(def), world = this.h.world();
     if (!world) throw new Error('no room up');
     const body = cloneSkinned(gltf.scene);
+    // Its loadout (bnb-npc/1 loadout {nodes, pick: random|first}, #3910 10572): one glb carries a few hand weapons as
+    // nodes; one of them is shown (at its own scale), the others hidden.
+    // (A node kept at scale 0, not ready yet, is never the one picked.)
+    const lo = def.loadout; let loadout = null;
+    if (Array.isArray(lo?.nodes) && lo.nodes.length) {
+      const have = lo.nodes.map((nm) => body.getObjectByName(String(nm))).filter(Boolean), ready = have.filter((o) => o.scale.lengthSq() > 1e-8);
+      if (ready.length) {
+        const pick = lo.pick === 'first' ? ready[0] : ready[Math.floor(Math.random() * ready.length)];
+        for (const o of have) o.visible = o === pick;
+        loadout = pick.name;
+      }
+    }
     // Scale 1: the store sizes each to its real height (#4784 572). One that flies is kept off the floor: its model's
     // own height when it has one, else 2.7 m.
     const box = new THREE.Box3().setFromObject(body), holder = new THREE.Group();
@@ -113,13 +125,43 @@ export class Npcs {
     const clips = new Map(gltf.animations.map((c) => [c.name, c]));
     const bone = (n) => n && (body.getObjectByName(n) || body.getObjectByName(sane(n)));
     const hit = (def.hitboxes || []).map((b) => ({ o: bone(b.bone), r: num(b.radius_m, 0.2), mult: num(b.mult, 1) })).filter((b) => b.o);
-    const n = { def, holder, body, mixer, clips, hit, reach: bone(def.attack?.melee_reach_bone), hp: 1, state: 'idle', act: null, actName: '', t: 0,
+    const n = { def, loadout, holder, body, mixer, clips, hit, reach: bone(def.attack?.melee_reach_bone), hp: 1, state: 'idle', act: null, actName: '', t: 0,
       from: p.clone(), cool: 0, swung: false, knock: null, flash: 0, stuck: 0, dead: 0, fall: null, id: ++this.spawned, flyY: body.position.y, baseY: p.y };
     if (!hit.length) n.hit = [{ o: holder, r: Math.max(0.3, num(def.footprint_m, 0.6) / 2), mult: 1, up: num(def.height_m, 1.8) * 0.55 }];
+    // An ambusher (the store's behavior.ambush, BnB #3910, hide still or dark): it lies in wait, its own clip (the ankle
+    // crawler plays dead), until he comes within its trigger distance in its sight, it is hit, or one near it wakes;
+    // at most 30 s, so a wave is never held up by one that never saw him.
+    const amb = def.behavior?.ambush;
+    if (amb && ['still', 'dark'].includes(amb.hide) && num(amb.trigger_m, 0) > 0) {
+      n.guard = num(amb.trigger_m, 5); n.lurk = amb.clip && n.clips.get(def.clips?.[amb.clip]) ? amb.clip : 'idle'; n.guardEnd = this.clock + 30;
+    }
     this.live.push(n);
     this.h.spawned?.(n);
-    this.play(n, 'idle');
+    this.play(n, n.lurk || 'idle');
+    // A swarm (BnB #3910 10558, the razor eels: swarm {count: [min, max], spread_m, share_slot}): one spawn is a school,
+    // the rest about it within spread_m, each its own body to hit; with share_slot the school is one toward max_alive.
+    const sw = def.swarm;
+    if (sw && !this.inSwarm && Array.isArray(sw.count)) {
+      const lo = Math.max(1, Math.round(num(sw.count[0], 1))), hi = Math.min(40, Math.max(lo, Math.round(num(sw.count[1], lo))));
+      const k = lo + Math.floor(Math.random() * (hi - lo + 1)), r = Math.max(0.5, num(sw.spread_m, 3));
+      n.school = (this.schools = (this.schools || 0) + 1); n.shareSlot = sw.share_slot !== false;
+      this.inSwarm = true;
+      try {
+        for (let i = 1; i < k; i++) {
+          const a = Math.random() * Math.PI * 2, d = r * Math.sqrt(Math.random());
+          const q = p.clone().add(new THREE.Vector3(Math.cos(a) * d, (Math.random() - 0.5) * Math.min(r, 2) * 0.5, Math.sin(a) * d));
+          const m = await this.spawn(id, q, rad + (Math.random() - 0.5) * 0.6).catch(() => null);
+          if (m) { m.school = n.school; m.shareSlot = n.shareSlot; }
+        }
+      } finally { this.inSwarm = false; }
+    }
     return n;
+  }
+  // How many count toward max_alive: each one up, a school sharing its slot once (BnB #3910 10558).
+  slotsUp() {
+    let k = 0; const seen = new Set();
+    for (const n of this.live) { if (n.dead) continue; if (n.school && n.shareSlot) { if (seen.has(n.school)) continue; seen.add(n.school); } k++; }
+    return k;
   }
 
   // The clip a role names, falling back down the line (run -> walk -> idle); null when there is none at all.
@@ -148,6 +190,8 @@ export class Npcs {
     const cs = [], onRay = new THREE.Vector3();
     for (const n of this.live) {
       if (n.dead) continue;
+      // A rider behind armour (a gunship's cockpit, ride.armour: the round's scale it stops): only heavier gets in.
+      if (n.ride?.armour && scale < n.ride.armour) continue;
       const sc = n.holder.getWorldScale(out).x;
       cs.length = 0;
       for (const b of n.hit) {
@@ -188,6 +232,22 @@ export class Npcs {
     this.hitInfo = { distance_m: +best.d.toFixed(1), shooter_pos: r2(from), target_pos: r2(c), ...this.heights(from, c) };
     try { this.damage(best.n, weapon, best.b.mult * k, ray.direction, best.b.mult > 1.5); } finally { this.hitInfo = null; }
     return true;
+  }
+
+  // One that goes off on its attack (BnB #3910 10543, the drift mine: top-level self_destruct): its blast as the attack
+  // lands (him within its reach takes the attack's damage, every enemy near takes the blast), then it is gone, no body
+  // and no death clip, counted down for the wave, and not sent again for its cooldown (respawn_cooldown_s, else 60 s).
+  selfDestruct(n, att, dist, head) {
+    const at = n.holder.getWorldPosition(new THREE.Vector3()), rad = Math.max(1, num(att.blast_radius_m ?? att.radius_m, Math.max(2, num(att.range_m, 2) * 1.5)));
+    this.h.selfDestruct?.(at, rad, n);
+    if (dist <= rad) this.hurt(num(att.damage, 10), n);
+    n.hp = 0; n.dead = 1;
+    this.blast(at, rad, `${n.def.id} blast`);
+    n.mixer?.stopAllAction(); n.holder.removeFromParent();
+    const i = this.live.indexOf(n); if (i >= 0) this.live.splice(i, 1);
+    (this.selfCool ??= new Map()).set(n.def.id, this.clock + Math.max(0, num(n.def.respawn_cooldown_s, 60)));
+    this.selfDestructs = (this.selfDestructs || 0) + 1;
+    this.h.report('npc', `${n.def.id}: went off (self_destruct, ${rad.toFixed(1)} m)`);
   }
 
   // An explosion: every NPC within rad takes a hit, more the nearer.
@@ -348,13 +408,13 @@ export class Npcs {
   }
   // forWave(k): the ids he chose for wave k (#4784 882: "control what's in each wave ... some maps it doesn't make
   // sense to have a cartoon attack"); none chosen, ids. Read as each one comes, so a change counts at once.
-  attackOn(ids, { max = 4, per = 6, waves = 0, spawns = [], forWave = null } = {}) {
+  attackOn(ids, { max = 4, per = 6, waves = 0, spawns = [], forWave = null, gap = 6 } = {}) {
     const pick = this.pickDefs(ids);
     if (!pick.length) return false;
     // Each wave harder than the last (the owner, 2026-12-24: "the waves need to be more challenging too ... you can
     // also do more than 6 waves"): two more enemies a wave, one more about at once every other wave, to 30 a wave and
     // 12 at once; a room's own count of waves is at least 12 (0: no end).
-    this.attack = { npcs: pick, forWave, max0: Math.max(1, Math.min(12, max)), per0: Math.max(1, per), max: Math.max(1, Math.min(12, max)), per: Math.max(1, per), waves: waves ? Math.max(12, waves) : 0, wave: 1, made: 0, dead: 0, next: 0, spawns };
+    this.attack = { gap: Math.max(2, +gap || 6), npcs: pick, forWave, max0: Math.max(1, Math.min(12, max)), per0: Math.max(1, per), max: Math.max(1, Math.min(12, max)), per: Math.max(1, per), waves: waves ? Math.max(12, waves) : 0, wave: 1, made: 0, dead: 0, next: 0, spawns };
     this.health = OWNER_HEALTH;
     return true;
   }
@@ -471,7 +531,20 @@ export class Npcs {
 
   // It sees him: nothing of the room between its eyes and his head (a wall between, in the next corridor, it does
   // not). Looked again at most twice a second.
-  sees(n, head) {
+  // A shot at `at` (world), k of its loudness (a suppressed one 0.35): one lying in wait that listens for noise (the
+  // store's ambush trigger_on "noise") and is within its gunshot hearing (senses.gunshot_hearing_m) wakes.
+  noise(at, k = 1) {
+    for (const n of this.live) {
+      if (n.dead || !n.guard || n.heard) continue;
+      const b = n.def.behavior || {};
+      if (!(b.ambush?.trigger_on || []).includes('noise')) continue;
+      const far = num(b.senses?.gunshot_hearing_m, num(b.senses?.hearing_m, 40) * 3) * k;
+      if (n.holder.getWorldPosition(new THREE.Vector3()).distanceTo(at) < far) n.heard = true;
+    }
+  }
+
+  // (Its own name: a second sees() below, the riders', took its place and a guard's wake check threw every frame.)
+  seesHead(n, head) {
     if (n.seeAt != null && this.clock - n.seeAt < 0.5) return n.seeing;
     n.seeAt = this.clock;
     const eye = n.holder.localToWorld(new THREE.Vector3(0, num(n.def.height_m, 1.8) * 0.8, 0)), to = head.clone().sub(eye), d = to.length();
@@ -501,11 +574,11 @@ export class Npcs {
     { const head = head0, me = head0.clone().applyMatrix4(inv);
     if (a && (a.waves === 0 || a.wave <= a.waves)) {
       a.next -= dt;
-      const alive = this.live.filter((n) => !n.dead).length;
+      const alive = this.slotsUp(), anyUp = this.live.some((n) => !n.dead);
       // The wave all made and all down: the next one, in 6 s, told on his wrist (#4784 878: "the attack only has one
       // wave": the test was made - dead >= per, never true once all were down, so it sat at wave 1 all night).
-      if (a.made >= a.per && alive === 0) {
-        a.wave++; a.made = a.dead = 0; a.next = 6;
+      if (a.made >= a.per && !anyUp) {
+        a.wave++; a.made = a.dead = 0; a.next = a.gap || 6;
         a.per = Math.min(30, a.per0 + 2 * (a.wave - 1)); a.max = Math.min(12, a.max0 + Math.floor((a.wave - 1) / 2));
         this.h.report('npc', `wave ${a.wave}`);
         if (a.waves === 0 || a.wave <= a.waves) this.h.wave?.(a.wave, a.next, a.waves); else this.h.wave?.(0, 0, a.waves);
@@ -515,7 +588,8 @@ export class Npcs {
         const chosen = a.forWave?.(a.wave), pool = chosen?.length ? this.pickDefs(chosen) : [];
         // By where each lives (BnB #2119 888, the owner's rule): a swimmer only in water and only on a map with water,
         // one on land never in water, one in the air under open sky.
-        const can = (list) => list.filter((d) => habitatOf(d) !== 'water' || this.hasWater(head));
+        // One that blew itself up (self_destruct) comes back only after its cooldown.
+        const can = (list) => list.filter((d) => (habitatOf(d) !== 'water' || this.hasWater(head)) && !(this.selfCool?.get(d.id) > this.clock));
         const from = can(pool).length ? can(pool) : can(a.npcs);
         if (from.length) {
           const def = from[Math.floor(Math.random() * from.length)], at = this.habitatPoint(habitatOf(def), head);
@@ -580,11 +654,12 @@ export class Npcs {
       // Standing guard (a dungeon's, waiting in its room): idle until he comes within its distance, it is hit, or one
       // near it wakes; then it comes like any other.
       if (n.guard) {
-        const near = dist < n.guard && Math.abs(me.y - H.position.y) < 3 && this.sees(n, head);
+        const near = dist < n.guard && Math.abs(me.y - H.position.y) < 3 && this.seesHead(n, head);
         // One near it woke just now (in the last 3 s, he within 25 m): not a chain through the whole dungeon.
         const woke = dist < n.guard + 6 && this.live.some((o) => o !== n && !o.dead && !o.guard && o.wokeAt != null && this.clock - o.wokeAt < 3 && o.holder.position.distanceTo(H.position) < 8);
-        if (near || n.hurtBy || woke) { n.guard = 0; n.wokeAt = this.clock; this.h.report('npc', `${n.def.id} wakes (${near ? 'he came near' : n.hurtBy ? 'hit' : 'one near it woke'})`); }
-        else { n.state = 'idle'; this.play(n, 'idle'); continue; }
+        const late = n.guardEnd != null && this.clock > n.guardEnd;
+        if (near || n.hurtBy || woke || late || n.heard) { n.guard = 0; n.wokeAt = this.clock; n.lurk = null; this.h.report('npc', `${n.def.id} wakes (${near ? 'he came near' : n.hurtBy ? 'hit' : n.heard ? 'it heard a shot' : woke ? 'one near it woke' : 'it waited long enough'})`); }
+        else { n.state = 'idle'; this.play(n, n.lurk || 'idle'); continue; }
       }
       // Its own size in the room: near half its footprint (0.2 to 1.3 m) and heights up its body to its shoulders. Held
       // to 0.45 m and 1.35 m, a big one walked half through the walls (the owner: "big enemies clip through the wall
@@ -598,9 +673,18 @@ export class Npcs {
       // A shooter that sees him in its range fires from there (#4784 987, a Field Sniper behind a car, 40 m range:
       // "it could see us, but it wasn't even shooting at us"); one that does not comes on to 12 m, or fires from
       // where it is held up.
+      // Seen, it holds at the far end of the store's preferred range (behavior.preferred_range_m, BnB #3910: the Field
+      // Sniper's 25-40 m) and fires from there, not walking on into its own reach's end.
+      const bh = n.def.behavior || {}, pref = Array.isArray(bh.preferred_range_m) ? bh.preferred_range_m.map(Number) : null;
       const sees = ranged && dist <= range && dist > 12 && this.sees(n, w, head, tall);
-      const stop = ranged ? (sees || n.stuck > 0.3 || n.stuckT > 0 ? range : Math.min(range, 12)) : range;
-      const aim = n.via?.length && dist > stop && n.state !== 'attack' ? new THREE.Vector3(n.via[0].x - H.position.x, 0, n.via[0].z - H.position.z) : to;
+      const far = ranged && pref && pref[1] > 0 ? Math.min(range, Math.max(12, pref[1])) : range;
+      const stop = ranged ? (sees ? far : n.stuck > 0.3 || n.stuckT > 0 ? range : Math.min(range, 12)) : range;
+      // Hurt below the store's flee_below_hp (a share of its health), it runs from him for 6 s, then comes on again; one
+      // with no courage (the shrimp drone, 1.0) keeps away for good.
+      const flee = num(bh.flee_below_hp, 0);
+      if (flee > 0 && n.hp < flee && n.fleeEnd == null) { n.fleeEnd = num(bh.courage, 1) <= 0 ? Infinity : this.clock + 6; n.flees = (n.flees || 0) + 1; }
+      const fleeing = n.fleeEnd != null && this.clock < n.fleeEnd && n.state !== 'attack';
+      const aim = fleeing ? to.clone().negate() : n.via?.length && dist > stop && n.state !== 'attack' ? new THREE.Vector3(n.via[0].x - H.position.x, 0, n.via[0].z - H.position.z) : to;
       // Turn to him, or to the way.
       const want = Math.atan2(aim.x, aim.z), dr = Math.atan2(Math.sin(want - H.rotation.y), Math.cos(want - H.rotation.y));
       H.rotation.y += Math.sign(dr) * Math.min(Math.abs(dr), 4 * dt);
@@ -617,6 +701,7 @@ export class Npcs {
           if (!lands && clipT >= dur * 0.5) lands = dist <= range + 0.3;
           if (lands) {
             n.swung = true; n.swings = (n.swings || 0) + 1;
+            if (n.def.self_destruct) { this.selfDestruct(n, att, dist, head); continue; }
             // A shot from afar misses more the further off he is: 70% near, 25% at its range.
             if (!ranged || Math.random() < 0.7 - 0.45 * Math.min(1, dist / Math.max(1, range))) this.hurt(num(att.damage, 10), n);
             if (ranged) this.h.tracer?.(n.holder.localToWorld(new THREE.Vector3(0, num(n.def.height_m, 1.8) * 0.6 + n.body.position.y, 0.3)), head);
@@ -626,14 +711,14 @@ export class Npcs {
         continue;
       }
       // He is above it (on a balcony, up the stairs): one that leaps goes up to him rather than swinging at his feet.
-      if (me.y - H.position.y > 1.0 && dist < this.moves(n).gap + 3 && this.leaps(n) && this.clock > (n.noLeap || 0)) {
+      if (!fleeing && me.y - H.position.y > 1.0 && dist < this.moves(n).gap + 3 && this.leaps(n) && this.clock > (n.noLeap || 0)) {
         const sc = w.getWorldScale(new THREE.Vector3()).x || 1, atW = H.getWorldPosition(new THREE.Vector3());
         if (this.leap(n, atW, to.clone().normalize().transformDirection(w.matrixWorld), head, size, sc, tall)) continue;
         n.noLeap = this.clock + 0.8;
       }
       // A shooter comes to 12 m; held up on the way, it fires from where it is when he is in its range (#4784 647: the
       // Night Ops Soldier stood still, its way blocked, and never fired).
-      if (dist <= stop && Math.abs(dr) < 0.5) {
+      if (!fleeing && dist <= stop && Math.abs(dr) < 0.5) {
         if (n.cool <= 0 && this.play(n, 'attack', true)) { n.state = 'attack'; n.swung = false; n.attT = 0; n.attacks = (n.attacks || 0) + 1; }
         else { n.state = 'idle'; this.play(n, 'idle'); }
         continue;
@@ -664,7 +749,7 @@ export class Npcs {
       // waits rather than walking on the spot into the wall (#4784 986, the owner: "a lot of the enemies will try to
       // walk through the wall, like see this Calibur").
       if (n.plan && n.stalled) { n.state = 'idle'; this.play(n, 'idle'); continue; }
-      const run = dist < 10, speed = run ? num(n.def.speed_mps?.run, 2.4) : num(n.def.speed_mps?.walk, 0.9);
+      const run = dist < 10 || fleeing, speed = run ? num(n.def.speed_mps?.run, 2.4) : num(n.def.speed_mps?.walk, 0.9);
       n.state = run ? 'run' : 'walk'; this.play(n, n.state);
       if (Math.abs(dr) > 0.8) continue;
       const len = Math.min(speed * dt, aim === to ? Math.max(0, dist - (ranged ? Math.min(range, 12) * 0.9 : range * 0.8)) : aim.length());
@@ -999,6 +1084,6 @@ export class Npcs {
   }
 
   view() {
-    return { live: this.live.map((n) => ({ id: n.def.id, state: n.state, clip: n.actName, climbed: n.climbed || 0, leapt: n.leapt || 0, jumps: n.jumps || 0, sees: !!n.seen, ride: n.ride?.role || null, rideShots: n.rideShots || 0, rideHits: n.rideHits || 0, via: n.via?.length ?? null, planning: !!n.plan, noWay: !!n.noWay, stalled: !!n.stalled, drops: n.drops || 0, tops: n.tops || 0, on: n.cl?.on ?? null, up: new THREE.Vector3(0, 1, 0).applyQuaternion(n.holder.quaternion).toArray().map((v) => +v.toFixed(2)), swings: n.swings || 0, attacks: n.attacks || 0, clipT: +(n.act?.time || 0).toFixed(2), dur: +(n.act?.getClip().duration || 0).toFixed(2), stuck: +(n.stuck || 0).toFixed(2), cool: +(n.cool || 0).toFixed(2), hp: +n.hp.toFixed(2), dead: !!n.dead, at: n.holder.position.toArray().map((x) => +x.toFixed(2)), from: n.from.toArray().map((x) => +x.toFixed(2)), lift: +n.body.position.y.toFixed(2), boxes: n.hit.map((b) => { const v = b.o.getWorldPosition(new THREE.Vector3()); if (b.up) v.y += b.up; return v.toArray(); }) })), health: this.health, kills: this.kills, attack: this.attack ? { wave: this.attack.wave, made: this.attack.made } : null };
+    return { live: this.live.map((n) => ({ id: n.def.id, loadout: n.loadout || undefined, state: n.state, clip: n.actName, climbed: n.climbed || 0, leapt: n.leapt || 0, jumps: n.jumps || 0, sees: !!n.seen, flees: n.flees || 0, ride: n.ride?.role || null, rideShots: n.rideShots || 0, rideHits: n.rideHits || 0, via: n.via?.length ?? null, planning: !!n.plan, noWay: !!n.noWay, stalled: !!n.stalled, drops: n.drops || 0, tops: n.tops || 0, on: n.cl?.on ?? null, up: new THREE.Vector3(0, 1, 0).applyQuaternion(n.holder.quaternion).toArray().map((v) => +v.toFixed(2)), swings: n.swings || 0, attacks: n.attacks || 0, clipT: +(n.act?.time || 0).toFixed(2), dur: +(n.act?.getClip().duration || 0).toFixed(2), stuck: +(n.stuck || 0).toFixed(2), cool: +(n.cool || 0).toFixed(2), hp: +n.hp.toFixed(2), dead: !!n.dead, at: n.holder.position.toArray().map((x) => +x.toFixed(2)), from: n.from.toArray().map((x) => +x.toFixed(2)), lift: +n.body.position.y.toFixed(2), boxes: n.hit.map((b) => { const v = b.o.getWorldPosition(new THREE.Vector3()); if (b.up) v.y += b.up; return v.toArray(); }) })), health: this.health, kills: this.kills, attack: this.attack ? { wave: this.attack.wave, made: this.attack.made } : null };
   }
 }

@@ -171,9 +171,13 @@ export class Fx {
   // What a ray from here meets first, leaving out the thing it came from, the fx and anything hidden or headset-only.
   // A skinned body is met on spheres round its bones, never triangle by triangle: that cost 45 ms a frame for one
   // agent, and the beam trailed the hand at a few frames a second (#4784 326). Rooms and things stay exact.
-  cast(from, dir, far, skip) {
-    this.ray.set(from, dir); this.ray.far = far;
-    this.ray.layers.enableAll();
+  // What can be met, gathered once and kept a tenth of a second (#4784 993, the owner: "It's just lag in general":
+  // every tracer in flight cast each frame, and each cast walked the whole room, 2,300 meshes in Inner City Block;
+  // two turrets firing made that 20 and more walks a frame, fx-game up to 54 ms). A thing added or hidden in that
+  // tenth is met from the next; hidden ones are still left out below, one by one.
+  targetsNow() {
+    const now = performance.now();
+    if (this.tc && now - this.tc.t < 100) return this.tc;
     const meshes = [], bodies = [], seen = new Set();
     for (const t of this.h.targets()) {
       if (!t || seen.has(t)) continue;
@@ -183,14 +187,51 @@ export class Fx {
         if (o.isMesh || o.isPoints || o.isLine) meshes.push(o);
       });
     }
+    // Each one's own sphere (its geometry's), so a cast tries only those its segment passes near (a tracer's step is
+    // a few metres; most of a room is nowhere near it). Put in the world at each cast, by its matrix then: a car going
+    // 30 m/s moves 3 m in the tenth of a second the list is kept (the destruct test's dropped truck went unhit).
+    const sph = new Float32Array(meshes.length * 4);
+    meshes.forEach((o, i) => {
+      const g = o.geometry; if (!g) { sph[i * 4 + 3] = Infinity; return; }
+      if (!g.boundingSphere) g.computeBoundingSphere();
+      if (!g.boundingSphere || o.isInstancedMesh || o.isPoints || o.isLine || !Number.isFinite(g.boundingSphere.radius)) { sph[i * 4 + 3] = Infinity; return; }
+      const c = g.boundingSphere.center; sph[i * 4] = c.x; sph[i * 4 + 1] = c.y; sph[i * 4 + 2] = c.z; sph[i * 4 + 3] = g.boundingSphere.radius;
+    });
+    return (this.tc = { t: now, meshes, bodies, sph });
+  }
+
+  near(meshes, sph, from, dir, far) {
+    const out = [], fx = from.x, fy = from.y, fz = from.z, dx = dir.x, dy = dir.y, dz = dir.z;
+    for (let i = 0; i < meshes.length; i++) {
+      const r0 = sph[i * 4 + 3];
+      if (r0 === Infinity) { out.push(meshes[i]); continue; }
+      const e = meshes[i].matrixWorld.elements, lx = sph[i * 4], ly = sph[i * 4 + 1], lz = sph[i * 4 + 2];
+      const sc = Math.sqrt(Math.max(e[0] * e[0] + e[1] * e[1] + e[2] * e[2], e[4] * e[4] + e[5] * e[5] + e[6] * e[6], e[8] * e[8] + e[9] * e[9] + e[10] * e[10]));
+      const r = r0 * sc;
+      const cx = e[0] * lx + e[4] * ly + e[8] * lz + e[12] - fx, cy = e[1] * lx + e[5] * ly + e[9] * lz + e[13] - fy, cz = e[2] * lx + e[6] * ly + e[10] * lz + e[14] - fz;
+      let t = cx * dx + cy * dy + cz * dz; t = t < 0 ? 0 : t > far ? far : t;
+      const ex = cx - dx * t, ey = cy - dy * t, ez = cz - dz * t;
+      if (ex * ex + ey * ey + ez * ez <= r * r) out.push(meshes[i]);
+    }
+    return out;
+  }
+
+  cast(from, dir, far, skip) {
+    this.ray.set(from, dir); this.ray.far = far;
+    this.ray.layers.enableAll();
+    const tc = this.targetsNow(), bodies = tc.bodies, meshes = this.near(tc.meshes, tc.sph, from, this.ray.ray.direction, far);
     let best = null;
     for (const h of this.ray.intersectObjects(meshes, false)) {
       let o = h.object, ok = true;
       for (let p = o; p; p = p.parent) { if (p === skip || p.userData?.fx || p.userData?.ui) { ok = false; break; } }
       if (ok && shown(o, this.h.scene)) { best = h; break; }
     }
+    // The body that holds the gun is never its own target (the owner, 2026-12-24, the agent firing from his jeep: "some
+    // of its bullets were frozen in the air ... they stayed with the vehicle at various ranges from its gun": its rounds
+    // met the spheres round its own arms, and the marks went with it).
+    let holder = null; for (let p = skip; p; p = p.parent) if (bodies.includes(p)) { holder = p; break; }
     for (const b of bodies) {
-      if (b === skip || !shown(b, this.h.scene)) continue;
+      if (b === skip || b === holder || !shown(b, this.h.scene)) continue;
       const h = boneHit(this.ray.ray, b, best ? best.distance : far);
       if (h) best = h;
     }
@@ -222,7 +263,7 @@ export class Fx {
         s.mesh.lookAt(s.mesh.position.clone().add(s.v));
       }
     }
-    for (const s of this.shots) if (s.life <= 0) this.layer.remove(s.mesh);
+    for (const s of this.shots) if (s.life <= 0) { this.layer.remove(s.mesh); s.mesh.traverse((m) => m.material?.dispose?.()); }
     this.shots = this.shots.filter((s) => s.life > 0);
     for (const f of this.flashes) {
       f.t += dt;

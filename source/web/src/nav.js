@@ -29,6 +29,11 @@ export class Planner {
   }
 
   // A few milliseconds of the search: 'busy', or the way as [{x, y, z}, ...] (empty: straight there), or null (none found).
+  // Out of time: the search ends here, and with partial the way to the nearest square it reached is the answer
+  // (the hunt, 2026-12-24: on a slow frame rate the search ran out of its 14 s and gave nothing, and the agent stood
+  // 35 m off for good).
+  stop() { this.stopped = true; return this.run(50); }
+
   run(ms = 5, now = () => performance.now()) {
     if (this.result !== undefined) return this.result;
     const t0 = now(), over = () => now() - t0 > ms;
@@ -45,7 +50,7 @@ export class Planner {
     }
     if (this.phase === 'search') {
       const c = this.cell, key = (i, j) => i * 65536 + j;
-      while (this.open.length) {
+      while (this.open.length && !this.stopped) {
         if (over()) return 'busy';
         const n = this.pop();
         if (n.closed) continue;

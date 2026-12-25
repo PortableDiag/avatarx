@@ -1506,8 +1506,10 @@ pub fn custom_backgrounds(dir: &std::path::Path) -> Vec<String> {
 // rig) or on the floor. The page shows it only while one of those clips plays; with no props, or a
 // broken one, every clip plays exactly as before.
 
-// 48 MB: the store's shields are 24.5 MB each (the owner's riot shield was refused at 24, 2026-12-13).
-pub const MAX_PROP: u64 = 48 * 1024 * 1024;
+// 128 MB: the store's shields are 24.5 MB each (the owner's riot shield was refused at 24, 2026-12-13); its vehicles
+// reach 65 MB (the Mars dropship 53.5, the XR-88 mecha 51.5, the FPV strike drone 65.2 were refused at 48, BnB #3910
+// 10536), with room for the next.
+pub const MAX_PROP: u64 = 128 * 1024 * 1024;
 pub const MAX_ATTACH: u64 = 1024 * 1024;
 
 /// The VRM humanoid bones a prop may hold on to, plus the floor.
@@ -3711,7 +3713,8 @@ mod fitted_weapon_tests {
 
 // NPCs (BnB #4784 566): a store pack, one stored zip of npc.json (bnb-npc/1) and the glb it names. Kept as
 // npcs/<id>.glb and npcs/<id>.json; the same id replaces it. The page runs them (web/src/npcs.js).
-pub const MAX_NPC: u64 = 64 * 1024 * 1024;
+// 128 MB: a uniformed squad pack (greywatch-gunner) is over 64 (BnB #3910 10536).
+pub const MAX_NPC: u64 = 128 * 1024 * 1024;
 
 pub fn receive_npc(dir: &std::path::Path, body: &mut dyn Read) -> Result<serde_json::Value, String> {
     let mut data = Vec::new();

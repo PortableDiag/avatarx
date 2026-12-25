@@ -11,7 +11,7 @@ import { muzzleOf, aimOf, findNode } from './fx.js';
 import { muzzleName, flashScale, showParts } from './parts.js';
 import { modMuzzle, flashHidden } from './mods.js';
 
-const MAX_DECALS = 80, MAX_CASINGS = 60, GRAVITY = 9.8;
+const MAX_DECALS = 160, MAX_CASINGS = 60, GRAVITY = 9.8;
 const AXIS = { '+x': [1, 0, 0], '-x': [-1, 0, 0], '+y': [0, 1, 0], '-y': [0, -1, 0], '+z': [0, 0, 1], '-z': [0, 0, -1] };
 const axisOf = (s, d = '+z') => new THREE.Vector3(...(AXIS[String(s || d).toLowerCase()] || AXIS[d]));
 const num = (x, d) => (typeof x === 'number' && Number.isFinite(x) ? x : d);
@@ -104,6 +104,7 @@ export class WeaponFx {
     this.layer.name = 'avatarx-weapon-fx';
     this.layer.userData.fx = true;
     h.scene.add(this.layer);
+    this.lights = Array.from({ length: 4 }, () => { const L = new THREE.PointLight(0xffffff, 0, 10, 2); L.userData.fx = true; this.layer.add(L); return { L, until: 0 }; });
     this.models = new Map();   // "prop/sha" -> Promise<Object3D|null>
     this.state = new WeakMap();  // held object -> its weapon state
     this.live = []; this.fireFx = new Flames();            // short-lived things: { obj, t, life, v?, spin?, grow?, fade?, onEnd? }
@@ -171,6 +172,19 @@ export class WeaponFx {
     this.layer.add(g);
     if (sha) this.model(wd.prop, sha, wd.item).then((m) => { if (m && g.parent) { if (s) g.remove(s); const c = m.clone(true); c.scale.multiplyScalar(modelScale); g.add(c); } });
     return g;
+  }
+
+  // A blast's light, from a pool of four kept in the scene at all times and dark when idle (the owner, 2026-12-24: "when
+  // a truck exploded it really lagged": a light added for a blast and taken away after it changed the scene's light
+  // count twice, and every material in the room was rebuilt each time, a 21 s freeze on his VR PC).
+  blastLight(color, intensity, distance, at) {
+    if (!this.lights) {
+      this.lights = Array.from({ length: 4 }, () => { const L = new THREE.PointLight(0xffffff, 0, 10, 2); L.userData.fx = true; this.layer.add(L); return { L, until: 0 }; });
+    }
+    const now = performance.now(), slot = this.lights.reduce((a, b) => (b.until < a.until ? b : a));
+    slot.L.color.set(color); slot.L.distance = distance; slot.L.intensity = intensity; slot.L.position.copy(at); slot.until = now + 600;
+    this.blastLights = (this.blastLights || 0) + 1;
+    return slot.L;
   }
 
   // A stand-in ball of light, r metres.
@@ -351,6 +365,7 @@ export class WeaponFx {
     const dir = aim && aim.distanceTo(at) > 0.3 ? aim.clone().sub(at).normalize() : aimOf(muzzle, wd.root);
     s.rounds = Math.max(0, s.rounds - 1); s.n++;
     this.shots++;
+    this.h.noise?.(at, flashHidden(wd.item) ? 0.35 : 1);   // heard by what listens for shots (a suppressed one nearer)
     const barrel = aimOf(muzzle, wd.root);
     this.lastShot = { at: at.toArray().map((v) => +v.toFixed(3)), dir: dir.toArray().map((v) => +v.toFixed(3)), aimed: !!aim, off_deg: +(barrel.angleTo(dir) * 180 / Math.PI).toFixed(1), yaw_off_deg: +((Math.atan2(dir.x, dir.z) - Math.atan2(barrel.x, barrel.z) + 9 * Math.PI) % (2 * Math.PI) * 180 / Math.PI - 180).toFixed(1), pitch_off_deg: +((Math.asin(dir.y) - Math.asin(Math.max(-1, Math.min(1, barrel.y)))) * 180 / Math.PI).toFixed(1) };
     // A game listening (game.js): the round in its terms; what it hands back rides with a rocket to its blast.
@@ -492,12 +507,19 @@ export class WeaponFx {
     const d = decalOf(surfaces, kind);
     if (d && !(hit.object?.isBone && d.follow_hit_bone === false && kind === 'flesh' && false)) {
       const size = num(d.size_m, 0.02);
-      const g = this.spawn(wd, d.glb, () => { const m = new THREE.Mesh(new THREE.CircleGeometry(0.5, 12), new THREE.MeshBasicMaterial({ color: d.tint ?? 0x1a1612, transparent: true, opacity: d.opacity ?? 0.85, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4 })); m.scale.setScalar(size); return m; });
+      let g = this.spawn(wd, d.glb, () => { const m = new THREE.Mesh(new THREE.CircleGeometry(0.5, 12), new THREE.MeshBasicMaterial({ color: d.tint ?? 0x1a1612, transparent: true, opacity: d.opacity ?? 0.85, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4 })); m.scale.setScalar(size); return m; });
       g.position.copy(hit.point).addScaledVector(normal, num(d.depth_bias_m, 0.0005) + 0.0005);
       g.quaternion.setFromUnitVectors(axisOf(d.normal_axis), normal);
       g.rotateOnAxis(axisOf(d.normal_axis), Math.random() * Math.PI * 2);
-      if (d.follow_hit_bone && hit.object?.isBone) hit.object.attach(g);
-      this.decals.push({ obj: g, t: 0, life: num(d.lifetime_s, 30) });
+      // On what it struck (#4784 981, the owner: "bullet marks on the map should stay in place for a while after I
+      // shoot"): left in the scene, a mark stayed where the wall was when the room next moved round him (the agent's
+      // walk, his drive), so it slid off the wall; on the wall it goes with it, and with a car or a pane that breaks.
+      // A body is met on spheres round its bones, so that point is in the air by it, not on its skin: no mark there,
+      // even one the store has follow the bone (it hung in the air by the body and went where it went); the blood
+      // is its own.
+      if (hit.object?.isBone) { this.layer.remove(g); g = null; }
+      else if (hit.object && !hit.object.isSkinnedMesh && hit.object.parent) hit.object.attach(g);
+      if (g) this.decals.push({ obj: g, t: 0, life: num(d.lifetime_s, 30) });
       while (this.decals.length > MAX_DECALS) { const o = this.decals.shift(); o.obj.parent?.remove(o.obj); }
     }
     const f = typeof sf.fx === 'object' ? sf.fx : null;
@@ -560,9 +582,7 @@ export class WeaponFx {
       this.live.push({ obj: f, t: -Math.random() * 0.06, wait: true, life: 0.7 + Math.random() * 0.5, grow: 1.8 + Math.random() * 0.8, fire: f.children[0], cool: 1.05, fadeIn: 0.05,
         v: off.clone().normalize().multiplyScalar(R * 1.1).add(new THREE.Vector3(0, R * 0.5, 0)), drag: 2.6 });
     }
-    const light = new THREE.PointLight(0xffa040, 40 * R, R * 12, 2);
-    light.userData.fx = true; light.position.copy(at); this.layer.add(light); this.blastLights = (this.blastLights || 0) + 1;
-    this.live.push({ obj: light, t: 0, life: 0.35, light: 40 * R });
+    this.live.push({ obj: this.blastLight(0xffa040, 40 * R, R * 12, at), t: 0, life: 0.35, light: 40 * R, keep: true });
     const ring = new THREE.Mesh(new THREE.RingGeometry(0.8, 1, 48), this.glow(0xffd9a0, 0.6));
     ring.material.side = THREE.DoubleSide; ring.material.blending = THREE.AdditiveBlending; ring.rotation.x = -Math.PI / 2; ring.userData.fx = true;
     const rg = new THREE.Group(); rg.add(ring); rg.position.copy(at).add(new THREE.Vector3(0, 0.1, 0)); rg.scale.setScalar(R * 0.3); rg.userData.fx = true; this.layer.add(rg);
@@ -623,8 +643,7 @@ export class WeaponFx {
       if (g) { const x = this.live[this.live.length - 1]; x.grow = 2.2; x.cool = 1.05; }
     }
     for (let i = 0; i < 8; i++) this.emitFire(at.clone().add(new THREE.Vector3(Math.random() - 0.5, 0.3 + Math.random(), Math.random() - 0.5).multiplyScalar(R)), { r: R * 0.25, heat: 0.06, life: 3.5, rise: 1.2, smoke: 0x3a3632, alpha: 0.8 });
-    const light = new THREE.PointLight(0xff8a30, 60 * R, R * 14, 2); light.position.copy(at).y += 0.5; this.layer.add(light);
-    this.live.push({ obj: light, t: 0, life: 0.5, light: 60 * R });
+    this.live.push({ obj: this.blastLight(0xff8a30, 60 * R, R * 14, at.clone().setY(at.y + 0.5)), t: 0, life: 0.5, light: 60 * R, keep: true });
   }
 
   plasmaBurst(wd, at, R) {
@@ -635,9 +654,7 @@ export class WeaponFx {
     this.live.push({ obj: flash, t: 0, life: 0.14, grow: 2.6, fade: true });
     const shell = this.spawn(wd, null, () => this.ball(hex, R * 0.45, 0.7, true)); shell.position.copy(at); shell.scale.setScalar(0.3);
     this.live.push({ obj: shell, t: 0, life: 0.45, grow: 2.4, fade: true });
-    const light = new THREE.PointLight(hex, 50 * R, R * 10, 2);
-    light.userData.fx = true; light.position.copy(at); this.layer.add(light); this.blastLights = (this.blastLights || 0) + 1;
-    this.live.push({ obj: light, t: 0, life: 0.3, light: 50 * R });
+    this.live.push({ obj: this.blastLight(hex, 50 * R, R * 10, at), t: 0, life: 0.3, light: 50 * R, keep: true });
     for (const tilt of [-Math.PI / 2, Math.random() * Math.PI]) {
       const ring = new THREE.Mesh(new THREE.RingGeometry(0.85, 1, 48), this.glow(hex, 0.75));
       ring.material.side = THREE.DoubleSide; ring.material.blending = THREE.AdditiveBlending; ring.rotation.x = tilt; ring.userData.fx = true;
@@ -835,7 +852,7 @@ export class WeaponFx {
       }
       if (x.fade) x.obj.traverse((o) => { for (const m of [].concat(o.material || [])) if (m) { m.transparent = true; m.opacity = (m.userData.o0 ??= m.opacity) * (1 - k); } });
     }
-    for (const x of this.live) if (x.t >= x.life) { x.onEnd?.(x.at); this.layer.remove(x.obj); if (x.puff) this.puffs--; }
+    for (const x of this.live) if (x.t >= x.life) { x.onEnd?.(x.at); if (x.keep) x.obj.intensity = 0; else this.layer.remove(x.obj); if (x.puff) this.puffs--; }
     this.live = this.live.filter((x) => x.t < x.life);
     for (const c of this.casings) {
       c.t += dt;

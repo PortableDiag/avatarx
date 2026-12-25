@@ -980,6 +980,52 @@ fn handle(app: &App, req: tiny_http::Request) {
             broadcast(app, if spawn { json!({ "type": "npc", "do": "spawn", "id": v["id"], "n": n }) } else { json!({ "type": "npc", "do": "attack", "on": v["on"].as_bool().unwrap_or(true) }) });
             send(req, 200, json!({ "ok": true }))
         }
+        // The store's experiences catalogue (BnB #3910 10501, bnb-exp-catalog/1: the play modes every map may carry),
+        // as the store plugin syncs it: kept whole in experiences.json; the page reads it and lists what a room supports.
+        ("POST", "/agent/v1/experiences") => {
+            let mut req = req;
+            let v = match read_json(&mut req) { Ok(v) => v, Err(e) => return err(req, 400, &e) };
+            if !v["types"].is_array() {
+                return err(req, 400, "a catalogue needs types: [...] (bnb-exp-catalog/1)");
+            }
+            let n = v["types"].as_array().map(|t| t.len()).unwrap_or(0);
+            if let Err(e) = std::fs::write(app.data.join("experiences.json"), v.to_string()) {
+                return err(req, 500, &e.to_string());
+            }
+            log("experiences", &format!("{n} types"));
+            broadcast(app, json!({ "type": "experiences" }));
+            send(req, 200, json!({ "ok": true, "types": n }))
+        }
+        ("GET", "/agent/v1/experiences") | ("GET", "/api/experiences") => {
+            let v = std::fs::read_to_string(app.data.join("experiences.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or_else(|| json!({ "types": [] }));
+            send(req, 200, v)
+        }
+        // The play mode the owner or the agent picks for the room (attack, survival ...): the page sets it.
+        ("POST", "/agent/v1/npcs/mode") => {
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            let t = v["type"].as_str().unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').take(40).collect::<String>();
+            if t.is_empty() {
+                return err(req, 400, "name a mode: type (attack, survival, ...)");
+            }
+            if app.subs.lock().unwrap().is_empty() {
+                return err(req, 409, "no page is open: the owner opens the AvatarX page or puts the headset on, then asks again");
+            }
+            broadcast(app, json!({ "type": "npc", "do": "mode", "mode": t, "start": v["start"].as_bool().unwrap_or(false) }));
+            send(req, 200, json!({ "ok": true }))
+        }
+        // The agent goes after an enemy on foot (its own way there), or holds where it is: the page does it.
+        ("POST", "/agent/v1/npcs/hunt") => {
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            let target = v["enemy"].as_str().unwrap_or("pointed").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ' ').take(60).collect::<String>();
+            if app.subs.lock().unwrap().is_empty() {
+                return err(req, 409, "no page is open: the owner opens the AvatarX page or puts the headset on, then asks again");
+            }
+            let stop = v["stop"].as_bool().unwrap_or(false);
+            broadcast(app, json!({ "type": "npc", "do": if stop { "hold" } else { "hunt" }, "enemy": target }));
+            send(req, 200, json!({ "ok": true }))
+        }
         // The agent puts enemies in one of his vehicles (a crew that drives round him, shooting): the page does it.
         ("POST", "/agent/v1/npcs/vehicle") => {
             let mut req = req;
@@ -2670,8 +2716,11 @@ fn capture_ask(app: &App, mut req: tiny_http::Request) {
     };
     log("capture asked", &format!("{kind} {seconds}s {request}"));
     // frame "us": a camera in front of the owner and the agent together, the owner's body seen (in VR).
-    let frame = if v["frame"].as_str() == Some("us") { "us" } else { "view" };
-    broadcast(app, json!({ "type": "capture", "kind": kind, "seconds": seconds, "request": request, "frame": frame, "spot": spot, "plain": v["plain"].as_bool() == Some(true) }));
+    // frame "owner": the owner alone, from the agent's own eye (or beside him when the agent is far or a wall is
+    // between), his body seen (in VR); framing full / waist / head.
+    let frame = match v["frame"].as_str() { Some("us") => "us", Some("owner") => "owner", _ => "view" };
+    let framing = v["framing"].as_str().filter(|f| matches!(*f, "full" | "waist" | "head")).unwrap_or("waist");
+    broadcast(app, json!({ "type": "capture", "kind": kind, "seconds": seconds, "request": request, "frame": frame, "framing": framing, "spot": spot, "plain": v["plain"].as_bool() == Some(true) }));
     let until = std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds + 25.0);
     while std::time::Instant::now() < until {
         if let Some(meta) = crate::captures::list(&app.data).into_iter().find(|m| m["request"] == request.as_str()) {

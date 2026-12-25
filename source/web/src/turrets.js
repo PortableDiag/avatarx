@@ -245,12 +245,19 @@ export class Turrets {
   }
 
   // Its line of sight to an enemy: the first thing a ray from its sight node meets is that enemy (or nothing).
+  // Its line to that one, looked again at most every quarter second (#4784 993: every turret cast to its target
+  // every frame, and to every enemy in range while it had none: turrets 11.6 ms a frame with two up in Inner City).
   sees(u, n) {
+    u.losSeen ||= new Map();
+    const now = performance.now(), was = u.losSeen.get(n);
+    if (was && now - was.t < 250) return was.v;
     const from = u.los.getWorldPosition(new THREE.Vector3()), to = this.chest(n), dir = to.clone().sub(from), far = dir.length();
     const hit = this.h.fx.cast(from, dir.normalize(), far, u.root);
-    if (!hit) return true;
-    for (let o = hit.object; o; o = o.parent) if (o === n.holder) return true;
-    return hit.distance > far - 0.6;
+    let v = !hit || hit.distance > far - 0.6;
+    if (!v) for (let o = hit.object; o; o = o.parent) if (o === n.holder) { v = true; break; }
+    if (u.losSeen.size > 64) u.losSeen.clear();
+    u.losSeen.set(n, { t: now, v });
+    return v;
   }
 
   pick(u, a) {
@@ -306,7 +313,9 @@ export class Turrets {
     // A rocket (the missile turret): the store's rocket, its motor and trail, its blast (weaponfx, as a launcher's).
     if (w.projectile?.kind === 'rocket' && this.h.rocket) { this.h.rocket(u, at, dir, key); return; }
     if (rad > 0) {
-      this.h.fx.launch(u.root, at, dir, { speed: Math.min(num(w.projectile?.speed_mps, 120), 200), life: range / 120, gravity: 0, look: { color: col.getHex(), kind: w.damage?.type === 'energy' ? 'plasma' : 'tracer', size: THREE.MathUtils.clamp(Math.sqrt(scale), 0.8, 2) }, onHit: (hit) => { if (this.h.boom) this.h.boom(u, hit.point, rad); else this.h.fx.flash(hit.point, rad * 0.3, 0xff7a2a); this.h.npcs.blast(hit.point, rad, key, w.explosive?.falloff); } });
+      this.h.fx.launch(u.root, at, dir, { speed: Math.min(num(w.projectile?.speed_mps, 120), 200), life: range / 120, gravity: 0, look: { color: col.getHex(), kind: w.damage?.type === 'energy' ? 'plasma' : 'tracer', size: THREE.MathUtils.clamp(Math.sqrt(scale), 0.8, 2) }, onHit: (hit) => { if (this.h.boom) this.h.boom(u, hit.point, rad); else this.h.fx.flash(hit.point, rad * 0.3, 0xff7a2a); if (u.man?.kind === 'foe') this.h.foeBlast?.(u, hit.point, rad, w); else this.h.npcs.blast(hit.point, rad, key, w.explosive?.falloff); } });
+      // An enemy gunner's shell (the Hind's cannon): its blast is on him, not on its own side (it went at no one).
+      if (u.man?.kind === 'foe' && u.foe) u.foe.shots = (u.foe.shots || 0) + 1;
       return;
     }
     const hit = this.h.fx.cast(at, dir, range, u.root);

@@ -637,14 +637,14 @@ function planWalk(k) {
   w.updateMatrixWorld(true);
   // Worked out in the room's own frame, so the room may turn under it meanwhile (the agent turns to the way as it thinks).
   const from = w.worldToLocal(vrm.scene.getWorldPosition(new THREE.Vector3()));
-  k.plan = { t: 0, p: new Planner({ from: { x: from.x, y: from.y, z: from.z }, to: { x: k.to.x, y: from.y, z: k.to.y }, step: stageSet.stepper() }) };
+  k.plan = { t: 0, p: new Planner({ from: { x: from.x, y: from.y, z: from.z }, to: { x: k.to.x, y: from.y, z: k.to.y }, step: stageSet.stepper(), partial: !!k.partial, ...(k.partial ? { cell: 0.75, maxNodes: 16000 } : {}) }) };
   k.plans = (k.plans || 0) + 1;
 }
 // One frame of it: true while it is still being worked out (the agent stands).
 function planTick(k, dt, w) {
   const pl = k.plan;
   pl.t += dt;
-  const r = pl.t > 8 ? null : pl.p.run(renderer.xr.isPresenting ? 4 : 8);
+  const r = pl.t > (k.partial ? 14 : 8) ? (k.partial ? pl.p.stop() : null) : pl.p.run(renderer.xr.isPresenting ? 4 : 8);
   if (r === 'busy') return true;
   k.plan = null;
   if (!r) { walking = null; vrNote('walk', `${k.label}: no way there on foot (${pl.p.calls} steps tried), went across`); k.arrive(false); return true; }
@@ -667,7 +667,7 @@ function walkTo(x, z, faceRad, arrive, label) {
   const route = d >= 3 ? routeOn(stageSet.doc?.paths, [-w.position.x, -w.position.z], [x, z]) : null;
   const by = route && route.length <= d * 3 + 20 ? route : null;
   const far = by ? by.length : d;
-  if (far > (by ? 120 : 80)) return false;   // further than a walk: stood there at once (#4784 597: across the street it never came)
+  if (far > (by ? 120 : huntWalkLong ? 200 : 80)) return false;   // further than a walk: stood there at once (#4784 597: across the street it never came)
   const via = by ? by.points.map((q) => new THREE.Vector2(q[0], q[1])) : [];
   // The step onto the way and the step off it are not places to stop at when they are where it stands or is going.
   while (via.length && Math.hypot(via[0].x + w.position.x, via[0].y + w.position.z) < 0.35) via.shift();
@@ -676,7 +676,7 @@ function walkTo(x, z, faceRad, arrive, label) {
   // at a stroll, turning on the spot first and again at the seat): paced to take about a second and a half, at
   // most twice a stroll, turning faster and setting off while still turning.
   const pace = far < 10 ? Math.min(2.5, Math.max(1.6, far / 1.2)) : WALK_SPEED;
-  walking = { to: new THREE.Vector2(x, z), face: faceRad, arrive, clip, stuck: 0, label, doc: stageSet.doc, via, passed: 0, pace, t0: performance.now() };
+  walking = { to: new THREE.Vector2(x, z), face: faceRad, arrive, clip, stuck: 0, label, doc: stageSet.doc, via, passed: 0, pace, t0: performance.now(), partial: huntWalkLong };
   if (!by) planWalk(walking);   // no path of the room's serves: its own way, the straight line first
   vrNote('walk', by ? `to ${label}, ${far.toFixed(1)} m by the path (${via.length} points; ${d.toFixed(1)} m straight)` : `to ${label}, ${d.toFixed(1)} m`);
   pickIdle();
@@ -740,6 +740,8 @@ window.__blood = () => blood.info();
 window.__bloodColor = (id) => { const d = npcs.defs.get(id); return d ? bloodColor(d) : undefined; };
 const npcs = new Npcs({
   bleed: (n, at, dir, k) => blood.spray(at, dir, bloodColor(n.def), k),
+  // One that goes off on its attack (self_destruct, the drift mine): the blast seen and heard; its damage is npcs' own.
+  selfDestruct: (at, rad) => { try { wfx.explode({ w: { explosive: { blast_radius_m: rad } }, prop: '', item: {}, root: null }, at, null, true); } catch { /* the damage stands */ } madeSound('boom'); },
   world: () => stageSet.world || npcHome,
   seaLevel: () => seaLevel(),
   // On-hit statuses (store 0.117.0): the weapon's on_hit and base damage, its sounds, and water that puts out a fire.
@@ -763,6 +765,8 @@ const npcs = new Npcs({
   spawned: (n) => fightNote('spawn', { by: 'npc', npc: n.def.id }),
   // Between waves: the next one's number and when, on his wrist; the last one done, said so.
   wave: (k, inS, of) => {
+    // Survival: the waves he came through, his best kept for this room (BnB #3910 10501, survival v1: no win, best wave).
+    if (k && gameMode() === 'survival') { const won = k - 1, best = survivalBest(); if (won > best) { try { localStorage.setItem(survivalKey(), String(won)); } catch { /* */ } if (best) watchNotice('alert', `New best: ${won} waves`); } }
     if (k) watchNotice('alert', `Wave ${k}${of ? ` of ${of}` : ''} in ${Math.round(inS)} s`); else watchNotice('info', `All ${of} waves cleared`);
     if (k) setTimeout(() => waveVehicles(k), (inS + 2) * 1000);
   },
@@ -1015,7 +1019,89 @@ function agentSees(n) {
 }
 window.__BoxGeometry = THREE.BoxGeometry;
 window.__agentSees = (i) => { const n = npcs.live.filter((x) => !x.dead)[i]; if (!n) return null; n.losAt = 0; return agentSees(n); };
+// Sent after a target (#4784 994, the owner: "to be able to, when ordered, walk your way towards targets and engage,
+// such as this one which is off in the building there somewhere"): the agent walks its own way (walkTo, planned round
+// what stands between) toward that enemy, the way worked out again as it moves; once it sees it within its gun's
+// reach (at most 35 m) it stops there and fights (npcAgentFight takes it first). Down, gone or out of reach on foot:
+// it says so and stands. Hold: it stops where it is. Which: the one he points at (his hand's ray in VR, else where he
+// looks, within 12 degrees), else one by name, else the nearest to the agent.
+let hunt = null;
+function huntPick(want) {
+  const live = npcs.live.filter((n) => !n.dead && !n.ride);
+  if (!live.length) return null;
+  if (want && want !== 'nearest' && want !== 'pointed') {
+    const k = String(want).toLowerCase().replace(/[^a-z0-9]/g, '');
+    const by = live.filter((n) => `${n.def.id}${n.def.title || ''}`.toLowerCase().replace(/[^a-z0-9]/g, '').includes(k));
+    if (by.length) return by.sort((a, b) => agentDist(a) - agentDist(b))[0];
+  }
+  if (want !== 'nearest') {
+    const ray = renderer.xr.isPresenting && vr?.aimRay ? vr.aimRay() : null;
+    const from = ray?.from || npcHead(), dir = ray?.dir || (renderer.xr.isPresenting ? new THREE.Vector3(0, 0, -1).transformDirection(renderer.xr.getCamera().matrixWorld) : camera.getWorldDirection(new THREE.Vector3()));
+    let best = null;
+    for (const n of live) { const c = n.holder.getWorldPosition(new THREE.Vector3()).add(new THREE.Vector3(0, 1, 0)), a = c.clone().sub(from).normalize().angleTo(dir); if (a < 0.21 && (!best || a < best.a)) best = { n, a }; }
+    if (best) return best.n;
+  }
+  return live.sort((a, b) => agentDist(a) - agentDist(b))[0];
+}
+const agentDist = (n) => (vrm ? n.holder.getWorldPosition(new THREE.Vector3()).distanceTo(vrm.scene.getWorldPosition(new THREE.Vector3())) : 0);
+function huntStart(want, by = 'owner') {
+  if (!vrm || !stageSet.world) return { ok: false, why: 'no room' };
+  const n = huntPick(want);
+  if (!n) return { ok: false, why: 'no enemy up to go after' };
+  if (riding) unride('sent after an enemy');
+  hunt = { n, t: 0, goalAt: null, by, plans: 0 };
+  agentGun(true);
+  const name = n.def.title || n.def.id;
+  vrNote('hunt', `the agent goes after the ${name}, ${agentDist(n).toFixed(0)} m off`);
+  fightNote('hunt', { npc: n.def.id, by });
+  huntTick(0, true);
+  return { ok: true, npc: n.def.id, title: name, distance_m: +agentDist(n).toFixed(1) };
+}
+function huntStop(why = 'hold') {
+  if (!hunt) return { ok: true, was: null };
+  const was = hunt.n?.def?.id; hunt = null;
+  if (walking?.label?.startsWith('after ')) { walking = null; pickIdle(); }
+  vrNote('hunt', `the agent stops (${why})`);
+  return { ok: true, was };
+}
+function huntTick(dt, now = false) {
+  if (!hunt) return;
+  const n = hunt.n, w = stageSet.world;
+  if (!w || !vrm || n.dead || !npcs.live.includes(n)) { huntStop(n.dead ? `the ${n.def.title || n.def.id} is down` : 'it is gone'); return; }
+  hunt.t += dt;
+  const at = n.holder.getWorldPosition(new THREE.Vector3()), d = agentDist(n);
+  const wd = (() => { const g = game.h.agentGun?.(); return g?.obj ? wfx.of?.(g.obj) : null; })(), reach = Math.min(35, gunReach(wd, 35));
+  if (d < reach && agentSees(n)) { hunt.seenAt = hunt.t; if (walking?.label?.startsWith('after ')) { walking = null; pickIdle(); vrNote('hunt', `in sight of the ${n.def.title || n.def.id} at ${d.toFixed(0)} m: engaging`); } return; }
+  // Engaged, it holds its ground through a moment out of sight (its line flickers past a post or a car): it walks on
+  // only when it has not seen it for 2.5 s (it stood walking beside it, never firing, 16 s in the test).
+  if (hunt.seenAt != null && hunt.t - hunt.seenAt < 2.5 && d < reach) return;
+  // Again where it is now: every 3 s while it walks, and at once when it has stopped.
+  const local = w.worldToLocal(at.clone());
+  if (!now && walking && hunt.t - (hunt.at || 0) < 3) return;
+  if (!now && walking && hunt.goalAt && hunt.goalAt.distanceTo(local) < 2) return;
+  hunt.at = hunt.t; hunt.goalAt = local.clone(); hunt.plans++;
+  // To it, by its own way (a spot short of it on the straight line was the far side of a wall, where it stood 3 s
+  // and never saw it): it stops the moment it has it in sight within reach (above), so it fights from range.
+  const me = w.worldToLocal(vrm.scene.getWorldPosition(new THREE.Vector3())), goal = new THREE.Vector2(local.x, local.z).addScaledVector(new THREE.Vector2(me.x - local.x, me.z - local.z).normalize(), 1.2);
+  huntWalkLong = true;
+  if (hunt.lastStop && hunt.lastStop.distanceTo(new THREE.Vector2(me.x, me.z)) < 1.5 && (hunt.stalls = (hunt.stalls || 0) + 1) >= 2) {
+    // Twice to the same spot and still no sight of it: as near as it gets on foot; it waits there, gun up, and goes
+    // on once it comes into sight (the engage test above) or is ordered elsewhere.
+    if (!hunt.near) { hunt.near = true; vrNote('hunt', `as near the ${n.def.title || n.def.id} as it gets on foot (${d.toFixed(0)} m): waiting for it in sight`); }
+    hunt.at = hunt.t + 5; return;
+  }
+  hunt.lastStop = new THREE.Vector2(me.x, me.z);
+  const ok = walkTo(goal.x, goal.y, Math.atan2(local.x - goal.x, local.z - goal.y), (reached) => { if (hunt && reached === false) { vrNote('hunt', `no way to the ${n.def.title || n.def.id} on foot from here`); hunt.failed = (hunt.failed || 0) + 1; if (hunt.failed >= 3) huntStop('no way there'); } }, `after ${n.def.id}`);
+  huntWalkLong = false;
+  if (!ok && !walking) { vrNote('hunt', `the ${n.def.title || n.def.id} is too far to walk to (${d.toFixed(0)} m)`); huntStop('too far'); }
+}
+let huntWalkLong = false;
+window.__hunt = (want) => huntStart(want);
+window.__agentSees = (i = -1) => { const n = npcs.live.at(i); if (!n) return null; n.losAt = 0; return agentSees(n); };
+window.__huntStop = () => huntStop();
+window.__huntState = () => hunt && { sees: agentSees(hunt.n), tgt: npcFight?.target?.def?.id || null, gun: (() => { const g = game.h.agentGun?.(); return g ? (g.obj ? 'obj' : 'noobj') : null; })(), next: npcFight ? +npcFight.next.toFixed(2) : null, npc: hunt.n.def.id, dead: !!hunt.n.dead, d: +agentDist(hunt.n).toFixed(1), plans: hunt.plans, walking: !!walking, label: walking?.label || null, failed: hunt.failed || 0 };
 function npcAgentFight(dt) {
+  huntTick(dt);
   agentGunTopUp();
   const live = npcs.live.filter((n) => !n.dead);
   const gun = !game.on && live.length ? game.h.agentGun() : null;
@@ -1033,6 +1119,8 @@ function npcAgentFight(dt) {
   // Only one it can see (#4784 892, the owner: "you're apparently targeting things that don't have a line of sight"):
   // nothing of the room between its eyes and the enemy's middle. Looked again at most every 0.4 s an enemy.
   for (const n of live) { n.holder.getWorldPosition(c); const d = c.distanceTo(head); if ((d < 40 || c.distanceTo(mine) < reach) && (!best || d < best.d) && agentSees(n)) best = { n, d, at: c.clone() }; }
+  // The one it was sent after comes first once it sees it (#4784 994).
+  if (hunt?.n && !hunt.n.dead && live.includes(hunt.n)) { hunt.n.holder.getWorldPosition(c); if (c.distanceTo(mine) < reach && agentSees(hunt.n)) best = { n: hunt.n, d: 0, at: c.clone() }; }
   if (!best && npcFight.target) { npcFight.target = null; if (npcFight.holding) { wfx.trigger(npcFight.holding, false); npcFight.holding = null; } if (npcFight.flaming) { wfx.trigger(npcFight.flaming, false); npcFight.flaming = null; } }
   if (!best) return;
   npcFight.target = best.n;
@@ -1456,13 +1544,54 @@ function setFightShow(on) {
 window.__controlsObj = controls;
 window.__fightShow = (on) => (on === undefined ? fightShow : setFightShow(on));
 $('show')?.addEventListener('click', () => setFightShow(!fightShow));
+// Play modes ("experiences", BnB #3910 10501: every mode on every map). The page's own: attack (waves that end) and
+// survival (no end, each wave harder, an intermission between, the best wave kept). The store's catalogue (synced by
+// its plugin to /api/experiences) adds names, rules and the modes a room's experiences block supports; a type the page
+// cannot run yet shows as coming, never as a broken button.
+const PAGE_MODES = ['attack', 'survival'];
+const MODE_NAMES = { attack: 'Attack', survival: 'Survival', tower_defense: 'Tower defense', escape: 'Escape', capture: 'Capture', race: 'Race', explore: 'Explore', media: 'Media' };
+let expCatalog = { types: [] };
+function loadExperiences() { fetch('/api/experiences').then((r) => (r.ok ? r.json() : null)).then((v) => { if (v && Array.isArray(v.types)) expCatalog = v; }).catch(() => {}); }
+loadExperiences();
+const modeKey = () => `avatarx.mode.${stageSet.doc?.id || 'room'}`;
+function gameMode() { let m = null; try { m = localStorage.getItem(modeKey()); } catch { /* */ } return PAGE_MODES.includes(m) ? m : 'attack'; }
+const modeRules = (t) => ({ ...(expCatalog.types.find((x) => x.type === t)?.rules || {}), ...((stageSet.doc?.experiences?.supports || []).find((x) => x.type === t)?.overrides || {}) });
+const survivalKey = () => `avatarx.survival.best.${stageSet.doc?.id || 'room'}`;
+function survivalBest() { try { return +localStorage.getItem(survivalKey()) || 0; } catch { return 0; } }
+// The modes this room offers: the page's own wherever enemies can come (attack mode's spawns), and the ones the room's
+// experiences block names that the page cannot run yet, marked so.
+function modesHere() {
+  const can = npcSpawnPoints().length > 0 || !!stageSet.doc?.attack_mode || npcs.defs.size > 0;
+  const named = (stageSet.doc?.experiences?.supports || []).map((x) => x.type).filter((t) => !PAGE_MODES.includes(t));
+  return [...(can ? PAGE_MODES : []).map((t) => ({ type: t, ready: true })), ...[...new Set(named)].map((t) => ({ type: t, ready: false }))];
+}
+function setPlayMode(t, start = false, by = 'owner') {
+  if (!PAGE_MODES.includes(t)) return { ok: false, why: `${MODE_NAMES[t] || t} is not on this page yet` };
+  const was = gameMode(), running = !!npcs.attack;
+  try { localStorage.setItem(modeKey(), t); } catch { /* */ }
+  vrNote('npc', `mode ${t}${by === 'agent' ? ' (the agent)' : ''}`);
+  if ((running && was !== t) || start) { if (running) npcAttack(false, true, by); npcAttack(true, false, by); }
+  watchNotice('alert', `Mode: ${MODE_NAMES[t]}${t === 'survival' && survivalBest() ? ` (best ${survivalBest()} waves)` : ''}`);
+  return { ok: true };
+}
+function modeMenu() {
+  const again = () => { if (onWrist()) showWrist(); }, cur = gameMode();
+  const about = { attack: 'waves come for you, then it ends', survival: `no end: each wave harder, a pause between${survivalBest() ? ` · best ${survivalBest()} waves` : ''}` };
+  return modesHere().map((m) => ({ label: MODE_NAMES[m.type] || m.type, icon: 'sword', on: m.ready && m.type === cur, caption: m.ready ? (m.type === cur ? `on: ${about[m.type]}` : about[m.type]) : 'this map has it; coming to the page',
+    fn: () => { if (!m.ready) { watchNotice('alert', `${MODE_NAMES[m.type] || m.type} is coming`); return; } setPlayMode(m.type); again(); } }));
+}
+window.__modes = () => modesHere();
+window.__gameMode = () => gameMode();
+window.__setPlayMode = (t, start) => setPlayMode(t, start);
+window.__survivalBest = () => survivalBest();
 function npcAttack(on, quiet, by = 'owner') {
   try { localStorage.setItem(npcKey(), on ? '1' : '0'); } catch { /* private mode */ }
   if (!on && fightShow && !showStopping) { showStopping = true; try { setFightShow(false); } finally { showStopping = false; } return false; }
   if (!on) { npcs.attackOff(); if (!quiet) { vrNote('npc', 'attack stopped: enemies cleared'); fightNote('attack_off', { by }); } return false; }
   const am = stageSet.doc?.attack_mode || {};
   npcs.warmUp(fightIds()).then((w) => w.length && vrNote('npc', `ready: ${w.join(', ')}`));
-  const ok = npcs.attackOn(waveMap() || am.npcs || [], { max: +am.max_alive || 4, waves: +am.waves || 0, spawns: npcSpawnPoints(), forWave: (k) => wavePlan().waves?.[k] });
+  const surv = gameMode() === 'survival', rules = modeRules('survival');
+  const ok = npcs.attackOn(waveMap() || am.npcs || [], { max: +am.max_alive || 4, waves: surv ? 0 : +am.waves || 0, gap: surv ? +rules.intermission_s || 10 : 6, spawns: npcSpawnPoints(), forWave: (k) => wavePlan().waves?.[k] });
   if (!ok) { if (!quiet) vrNote('npc', 'no enemies on this page yet'); return false; }
   if (!quiet) { vrNote('npc', 'attack mode on'); fightNote('attack_on', { by }); }
   return true;
@@ -1476,7 +1605,8 @@ function npcMenu() {
     // Actions named for what they do (#4784 601: "Attack: on" read as a state, not a stop).
     npcs.attack
       ? { label: 'Stop attack', icon: 'close', on: true, caption: `no more come, all cleared · wave ${npcs.attack.wave}`, fn: () => { npcAttack(false); if (onWrist()) showWrist(); } }
-      : { label: 'Start attack', icon: 'sword', caption: 'waves come for you', fn: () => { npcAttack(true); if (onWrist()) showWrist(); } },
+      : { label: gameMode() === 'survival' ? 'Start survival' : 'Start attack', icon: 'sword', caption: gameMode() === 'survival' ? `waves with no end${survivalBest() ? ` · best ${survivalBest()}` : ''}` : 'waves come for you', fn: () => { npcAttack(true); if (onWrist()) showWrist(); } },
+    { label: 'Mode', icon: 'list', caption: `${MODE_NAMES[gameMode()]}: tap to choose`, fn: () => openMenu(modeMenu, 'Mode') },
     { label: fightShow ? 'Stop fight show' : 'Fight show', icon: 'sword', on: fightShow, caption: fightShow ? 'the agent holds off the waves: tap to stop' : 'waves for the agent alone, no end: watch it from the page', fn: () => { setFightShow(!fightShow); if (onWrist()) showWrist(); } },
     ...(!npcs.attack && npcs.live.some((n) => !n.dead) ? [{ label: 'Clear enemies', icon: 'trash', caption: `${npcs.live.filter((n) => !n.dead).length} about`, fn: () => { npcs.clear(); vrNote('npc', 'enemies cleared'); fightNote('clear', { by: 'owner' }); if (onWrist()) showWrist(); } }] : []),
     // A pack (BnB #3910 9038: 49 monsters) is one key that opens its own page, not 49 on this one.
@@ -1487,7 +1617,8 @@ function npcMenu() {
     { label: radarOn() ? 'Radar: on' : 'Radar', icon: 'holo', on: radarOn(), caption: radarOn() ? 'enemies show as pips over your watch; tap to hide' : 'enemies as pips over your watch',
       fn: () => { try { localStorage.setItem('avatarx.radar', radarOn() ? '0' : '1'); } catch { /* private mode: on */ } vrNote('watch_hud', `radar ${radarOn() ? 'on' : 'off'}`); if (onWrist()) showWrist(); } },
     { label: 'Which enemies', icon: 'list', caption: wavePlan().map || Object.keys(wavePlan().waves || {}).length ? `chosen: ${[wavePlan().map ? 'map' : '', ...Object.keys(wavePlan().waves || {}).map((k) => `w${k}`)].filter(Boolean).join(', ')}` : 'per map and per wave', fn: () => openMenu(wavesPage, 'Which enemies') },
-    ...(foeRides().length ? [{ label: 'Enemy vehicles', icon: 'sword', caption: foes.length ? `${foes.filter((f) => !f.out).length} out` : 'a crew in one of yours', fn: () => openMenu(foeMenu, 'Enemy vehicles') }] : []),
+    ...(npcs.live.some((n) => !n.dead) ? [hunt ? { label: 'Agent: hold', icon: 'stop', caption: `after the ${hunt.n.def.title || hunt.n.def.id}`, fn: () => { huntStop('told to hold'); if (onWrist()) showWrist(); } } : { label: 'Agent: go after it', icon: 'sword', caption: 'the one you look at, else the nearest', fn: () => { const r = huntStart('pointed'); watchNotice(r.ok ? 'alert' : 'info', r.ok ? `Agent after the ${r.title}, ${Math.round(r.distance_m)} m` : r.why); if (onWrist()) showWrist(); } }] : []),
+    ...((foeRides().length || foeAirRides().length) ? [{ label: 'Enemy vehicles', icon: 'sword', caption: foes.length ? `${foes.filter((f) => !f.out).length} out` : 'a crew in one of yours', fn: () => openMenu(foeMenu, 'Enemy vehicles') }] : []),
     { label: 'Spawn points', icon: 'move', caption: `${npcOwnSpawns().length} yours · ${npcMapSpawnsOn() ? npcMapSpawns().length : 0} the map's`, fn: () => openMenu(spawnPage, 'Spawn points') },
   ];
 }
@@ -1716,7 +1847,7 @@ function ownerTick() {
   // teleport, a new room), or it stands on him, it comes to his side again. Not in a round of a game, where it fights.
   // Not while he drives: it would run after the vehicle, and each of its steps slides the room under him (it rides
   // along with Bring agent, or comes to him when he gets out).
-  if (staying() && at.in_vr && stageSet.world && !walking && !game.on && !vehicle.driving && now - followAt > 900 && (at.from_you_m > 1.5 || at.from_you_m < 0.35)) {
+  if (staying() && !hunt && at.in_vr && stageSet.world && !walking && !game.on && !vehicle.driving && now - followAt > 900 && (at.from_you_m > 1.5 || at.from_you_m < 0.35)) {
     followAt = now;
     // A walk that got it no nearer (a wall between, a floor it cannot cross): it is stood at his side at once.
     const stuck = followFrom != null && at.from_you_m > followFrom - 0.5;
@@ -3311,9 +3442,9 @@ function animate() {
   stepWatch(dt);
   stepOwnerWear(dt);
   pm('hands-guns');
-  fx.update(dt);
-  wfx.update(dt);
-  turrets.update(dt);
+  fx.update(dt); pm('fx');
+  wfx.update(dt); pm('wfx');
+  turrets.update(dt); pm('turrets');
   gamePunches(dt);
   game.update(dt);
   itemSounds.step(dt, heldBlades());
@@ -3873,7 +4004,7 @@ const vehAudio = new VehAudio(sound, itemSounds, report);
 window.__vehAudio = () => vehAudio.state();
 // Weapons v2: a store weapon whose definition has its fire control and effects fires as that says (weaponfx.js): the
 // owner's trigger in VR, and the agent's clip's fire events, both come here.
-const wfx = new WeaponFx({ scene, fx, items: itemSounds, report, groundBelow: casingGround, buzz: (o) => { const i = [0, 1].find((k) => hands.held.get(vr?.gripOf(k))?.node === o); if (i !== undefined) vr?.buzz?.(i, 0.5, 25); } });
+const wfx = new WeaponFx({ noise: (at, k) => npcs.noise(at, k), scene, fx, items: itemSounds, report, groundBelow: casingGround, buzz: (o) => { const i = [0, 1].find((k) => hands.held.get(vr?.gripOf(k))?.node === o); if (i !== undefined) vr?.buzz?.(i, 0.5, 25); } });
 window.__wfx = () => wfx.snapshot();
 window.__wfxSplashes = () => wfx.splashes || 0;
 // His turrets (turrets.js): put down from Things (or Y on the screen), auto ones on the enemies, a manned one by its
@@ -3890,6 +4021,7 @@ const turrets = new Turrets({
   // and the blast; a rocket's damage is the turret's own (blastKey).
   rocket: (u, at, dir, key) => wfx.rocket({ w: u.w, prop: u.p.name, item: u.p.item || {}, root: u.root, blastKey: key }, null, at, dir),
   foeRound: (u, from, dir, far, w) => foeRound(u, from, dir, far, w),
+  foeBlast: (u, at, rad, w) => foeBlast(u, at, rad, w),
   // A gun's round (his, the agent's, an auto turret's) at the enemies' vehicles: where it struck, or null.
   strike: (u, from, dir, far, w) => foeShot({ w, prop: u.p.name }, from, dir, far, 1),
   boom: (u, at, rad) => wfx.explode({ w: { ...u.w, explosive: { ...(u.w.explosive || {}), blast_radius_m: rad } }, prop: u.p.name, item: u.p.item || {}, root: u.root }, at, null, true),
@@ -4658,6 +4790,16 @@ const optics = new Optics({
     // A sniper's rifle (its slot, 7) has a sniper's scope whatever range the store gives it (the owner, 2026-12-21: "the
     // spr-4 scope should go further than 4x": its .338 Lapua is listed at 350 m, so it had the carbine's 2x and 4x).
     const pp = (state?.props || []).find((q) => q.name === x.prop), sniper = !!pp && fpsKindOf(pp) === 7;
+    // Iron sights look through as they are (the owner, 2026-12-24: "some iron sight weapons were acting like they had
+    // scopes, ie scoped aim"; the 7.62 machine gun came to his eyes at 2x): magnified only with a scope, the sniper's
+    // or one in its own model (a node named for it: the Barrett's, the plasma carbine's), as an installed one above.
+    // The store's own word first (weapon.sight.type, asked on BnB #3910): only "scope" is magnified, at its zoom.
+    const st = wd.w?.sight?.type;
+    if (st && st !== 'scope') return null;
+    if (st === 'scope' && sight && muzzle) { const zs = (wd.w.sight.zoom || []).map(Number).filter((z) => z >= 1 && z <= 64); const eye = (wd.w.sight.eye_node && wd.root.getObjectByName(wd.w.sight.eye_node)) || sight;
+      return { eye, from: () => muzzle.getWorldPosition(new THREE.Vector3()), dir: () => aimOf(muzzle, wd.root).normalize(), zoom: zs.length ? zs : [4, 8], range_m: Math.max(reach, 300) }; }
+    wd.root.userData.scoped ??= (() => { let f = false; wd.root.traverse((o) => { if (/scope/i.test(o.name || '')) f = true; }); return f; })();
+    if (!sniper && !wd.root.userData.scoped) return null;
     if (!sight || !muzzle || (reach < 300 && !sniper)) return null;
     return { eye: sight, from: () => muzzle.getWorldPosition(new THREE.Vector3()), dir: () => aimOf(muzzle, wd.root).normalize(), zoom: reach >= 1000 || sniper ? [4, 8, 16] : [2, 4], range_m: Math.max(reach, sniper ? 1200 : 0) };
   },
@@ -4925,6 +5067,8 @@ window.__waterTop = (at, y) => waterTop(new THREE.Vector3(...at), y);
 window.__vehicleObj = () => vehicle;
 window.__vehicleField = () => ({ has: !!vehicle.parts?.field, on: vehicle.fieldOn, k: +(vehicle.parts?.field?.k || 0).toFixed(2), hits: vehicle.fieldHits || 0, shown: !!vehicle.parts?.field?.mesh.visible });
 window.__vehicleMenu = () => vehiclePage().map((x) => ({ label: x.label, caption: x.caption, on: x.on }));
+window.__vehicleRole = (i) => vehicle.role(i);
+window.__vehicleTap = (label) => { const x = vehiclePage().find((q) => q.label === label); if (!x) return false; x.fn(); return true; };
 window.__vehicleTo = (at, yaw) => vehicle.putAt(new THREE.Vector3(...at), yaw);
 window.__groundAt = (at, y) => (stageSet.world ? groundHit(new THREE.Vector3(...at), y, true)?.point.y ?? null : null);
 // Its mode, said on the wrist (a refusal says why).
@@ -5035,7 +5179,12 @@ function rideAlong(on) {
   if (roomUse) { roomUse = null; window.__roomUse = null; }
   // A seat not his: the driver's when he sits elsewhere (it drives only when asked), else the first passenger's.
   const mine = vehicle.driving ? vehicle.ownerSeat : -1, n = vehicle.c.seats.length;
-  const seat = mine !== 0 ? 0 : [...Array(n).keys()].find((i) => i !== mine && vehicle.role(i) !== 'gunner') ?? [...Array(n).keys()].find((i) => i !== mine);
+  // He outside (the owner, 2026-12-24: "a button to make the agent get in the vehicle in the event i want to stand
+  // outside while it sits in the gunner or passenger seat(s)"): the gunner's seat where there is a gun, else the first
+  // passenger's; never the driver's (it drives only when asked, and only with him aboard).
+  const gunSeat = liveGuns().length ? [...Array(n).keys()].find((i) => vehicle.role(i) === 'gunner') : undefined;
+  const seat = mine < 0 ? (gunSeat ?? [...Array(n).keys()].find((i) => i !== 0 && vehicle.role(i) !== 'driver') ?? null)
+    : mine !== 0 ? 0 : [...Array(n).keys()].find((i) => i !== mine && vehicle.role(i) !== 'gunner') ?? [...Array(n).keys()].find((i) => i !== mine);
   if (seat == null) return { ok: false, why: 'no free seat' };
   riding = { seat, sat: false };
   vrNote('vehicle', `${vehicle.c.title}: the agent rides in the ${vehicle.role(seat)}'s seat`);
@@ -5191,7 +5340,7 @@ function agentGun(on) {
   const u = liveGuns()[0];
   if (!u) return { ok: false, why: 'this vehicle has no gun' };
   if (!on) { if (u.man?.kind === 'agent') turrets.leave(u); return { ok: true, gun: u.man?.kind || null }; }
-  if (!riding) { const r = vehicle.driving ? rideAlong(true) : { ok: false, why: 'he is not in it' }; if (!r.ok) return r; }
+  if (!riding) { const r = rideAlong(true); if (!r.ok) return r; }
   if (u.man && u.man.kind !== 'agent') turrets.leave(u);
   u.man = { kind: 'agent', fire: new Set(), hands: new Set() };
   vrNote('vehicle', `the agent mans the ${u.label} gun`);
@@ -5317,6 +5466,48 @@ function foeStation(n, role) {
   const seated = hasClip(n, 'seated_aim');
   return { clip: seated ? 'seated_aim' : 'idle', fire: role === 'driver' ? null : ['seated_fire', 'fire', 'attack'].find((c) => hasClip(n, c)) || null, up_m: seated ? 0 : 0.45 };
 }
+// An enemy helicopter's pilot (the owner, 2026-12-25: "all vehicles including choppers should run/fight/versus"): up
+// off the ground to about 25 m over it (and 18 m over him), runs round him at 40-75 m and comes round to face him
+// near each point so its chin gun bears, by the same controls he has (stick, pedals, collective). The autopilot's
+// shape (state, goTo, h.at, update), so the enemy vehicle's tick sends it on as it does a truck.
+function heliPilot(v) {
+  const w0 = () => stageSet.world;
+  const pi = {
+    state: 'idle', goal: null, t: 0,
+    h: { at: () => {
+      const w = w0(); if (!v.shown || !w) return null;
+      const p = w.worldToLocal(v.g.getWorldPosition(new THREE.Vector3())), sp = v.seatAt(0);
+      return { p, fwd: sp.fwd.clone().transformDirection(new THREE.Matrix4().copy(w.matrixWorld).invert()).setY(0).normalize() };
+    }, ground: (q) => { const w = w0(); if (!w) return null; const h = stageSet.cast(w.localToWorld(q.clone().setY(q.y + 200)), DOWN, 600); return h ? w.worldToLocal(h.point.clone()).y : null; } },
+    goTo(goal) { pi.goal = goal.clone(); pi.state = 'going'; pi.t = 0; },
+    update(dt) {
+      const out = { go: 0, steer: 0, rise: 0 }, at = pi.h.at(), w = w0();
+      if (!at || !w) return out;
+      pi.t += dt;
+      const me = w.worldToLocal(npcHead()), gy = pi.h.ground(at.p) ?? me.y - 1.6;
+      const wantY = Math.max(gy + 25, me.y + 18), above = at.p.y - gy;
+      out.rise = THREE.MathUtils.clamp((wantY - at.p.y) / 6, -1, 1);
+      if (above < 6) { out.rise = 1; return out; }   // off the ground first, straight up
+      // Gone too far from him (over 150 m): back toward him first.
+      const fromMe = at.p.clone().sub(me).setY(0).length();
+      const tgt = fromMe > 150 ? me : pi.goal || me, d = tgt.clone().sub(at.p).setY(0), dist = d.length();
+      const near = (dist < 18 || !pi.goal) && fromMe <= 150;
+      // Near its point: nose round to him (its gun), slow; else to the point, faster the further.
+      const aim = near ? me.clone().sub(at.p).setY(0) : d;
+      const right = new THREE.Vector3(-at.fwd.z, 0, at.fwd.x), ang = Math.atan2(aim.dot(right), aim.dot(at.fwd));
+      out.steer = THREE.MathUtils.clamp(ang / 0.6, -1, 1);
+      // Its speed held to what it can turn in (a gunship's run, 8-28 m/s, slower in a turn): at full stick it went to
+      // 53 m/s, its turns a quarter of a kilometre wide, and it ended a kilometre off, out of its gun's reach.
+      const v0 = v.sim?.v ? Math.hypot(v.sim.v.x, v.sim.v.z) : 0;
+      const want = near ? 0 : THREE.MathUtils.clamp(dist * 0.35, 8, 28) * (Math.abs(ang) > 0.8 ? 0.4 : 1);
+      out.go = THREE.MathUtils.clamp((want - v0) / 8, -0.6, 0.85);
+      if (near && pi.goal && (pi.state === 'going')) { pi.state = 'arrived'; }
+      if (pi.t > 25) pi.state = 'arrived';   // never stuck on one point
+      return out;
+    },
+  };
+  return pi;
+}
 function foePilot(v) {
   let step = null, stepFor = null;
   const ap = new Autopilot({
@@ -5404,8 +5595,12 @@ async function spawnFoeRide(name, opts = {}) {
   const m = await loadModel(p.name, p.rev), model = m.root.clone(true);
   const built = buildStore(item, model, propLabel(p), m.animations);
   if (!built) return { ok: false, why: `${name}: no vehicle figures` };
-  if (built.c.phys?.modes?.[0] !== 'drive' && !built.c.phys?.modes?.includes('drive')) return { ok: false, why: `${name}: an enemy crew drives only what drives on the ground` };
-  const me = npcHead(), spot = opts.at ? { at: opts.at.clone(), look: me.clone().sub(opts.at).setY(0).normalize() } : foeSpot(me, opts.dist || 45, built.c.size);
+  const air = built.c.phys?.modes?.[0] === 'heli';
+  if (!air && built.c.phys?.modes?.[0] !== 'drive' && !built.c.phys?.modes?.includes('drive')) return { ok: false, why: `${name}: an enemy crew drives what drives on the ground or flies as a helicopter` };
+  // Him up in the air (his helicopter): the ground under him is where it looks for room, not his height.
+  const me = npcHead();
+  if (vehicle.driving && (vehicle.sim?.heliH ?? 0) > 4) { const g = stageSet.cast(me.clone(), DOWN, 800); if (g) me.copy(g.point).y += 1.6; }
+  const spot = opts.at ? { at: opts.at.clone(), look: me.clone().sub(opts.at).setY(0).normalize() } : foeSpot(me, opts.dist || 45, built.c.size);
   if (!spot) return { ok: false, why: 'no open ground for it near you' };
   const v = new Vehicle({
     space: () => foeSpace(), rig: () => vr?.rig || camera, head: () => null, free: () => false,
@@ -5418,9 +5613,13 @@ async function spawnFoeRide(name, opts = {}) {
     damageOn: (kind) => (kind === 'crash' ? state?.vehicle_crash_damage !== false : true),
     damaged: (ev) => foeDamaged(f, ev),
   });
+  // Its textures sent and its shaders built before it is in the room (his VR PC froze for seconds on the first frame
+  // a new truck was drawn).
+  await warmUp(built.g);
   v.placeBuilt(name, built, foeSpace(), spot.at, spot.look);
   const f = { id: `foe-${++spawnFoeRide.n}`, name, title: propLabel(p), v, crew: [], guns: [], pilot: null, t: 0, goalT: 0, side: Math.random() < 0.5 ? 1 : -1, burst: 0, out: false, wreckT: 0, kills: 0 };
-  f.pilot = foePilot(v);
+  f.air = air;
+  f.pilot = air ? heliPilot(v) : foePilot(v);
   v.pilot = 'agent'; // No one at its wheel: its brake on (left rolling, it went on 150 m after its driver was shot).
   v.auto = (dt) => (f.out || !foeDriver(f) ? { go: 0, steer: 0, rise: 0, hand: true } : f.pilot.update(dt));
   // Its own guns, on their nodes (the store's mounts), each worked by its gunner.
@@ -5433,18 +5632,21 @@ async function spawnFoeRide(name, opts = {}) {
   // The crew: one in each seat it has (opts.crew of them, the driver first, its gunners next), each from his
   // enemies that fit the seat.
   const seats = (fig?.seats || []).map((sd) => ({ sd, node: model.getObjectByName(sd.node || '') })).filter((x) => x.node);
-  const order = [...seats.filter((x) => x.sd.role === 'driver'), ...seats.filter((x) => x.sd.role === 'gunner'), ...seats.filter((x) => !['driver', 'gunner'].includes(x.sd.role))];
+  const drv = (r) => r === 'driver' || r === 'pilot';
+  const order = [...seats.filter((x) => drv(x.sd.role)), ...seats.filter((x) => x.sd.role === 'gunner'), ...seats.filter((x) => !drv(x.sd.role) && x.sd.role !== 'gunner')];
   const want = Math.max(1, Math.min(order.length, opts.crew || order.length));
   const w = stageSet.world || npcHome; w.updateMatrixWorld(true);
   for (const { sd, node } of order.slice(0, want)) {
-    const role = sd.role === 'driver' ? 'driver' : sd.role === 'gunner' ? 'gunner' : 'passenger', id = foeCrewDef(role);
+    const role = drv(sd.role) ? 'driver' : sd.role === 'gunner' ? 'gunner' : 'passenger', id = foeCrewDef(role);
     if (!id) continue;
     const at = w.worldToLocal(node.getWorldPosition(new THREE.Vector3()));
     const n = await npcs.spawn(id, at, 0).catch(() => null);
     if (!n) continue;
     const st = foeStation(n, role), gun = role === 'gunner' ? f.guns.find((u) => !sd.mount || u.mountId === sd.mount) || f.guns[0] : null;
     n.ride = { seat: node, g: v.g, half: (v.c.size?.[0] || 2) / 2, sit: role !== 'gunner' && !/stand/.test(sd.pose || ''), role, clip: st.clip, fire: st.fire, up_m: st.up_m, vel: () => v.sim?.v?.clone() || new THREE.Vector3(), face: gun ? () => new THREE.Vector3(0, 0, 1).transformDirection((gun.pitchN || gun.root).matrixWorld).setY(0).normalize() : null };
-    n.foe = f;
+    // A helicopter's crew sit behind its armoured glass: rifle rounds (scale under 2.5) do not reach them; its wreck does.
+    if (air) n.ride.armour = 2.5;
+    n.foe = f; n.seatNode = node; n.rideRole = role;
     f.crew.push(n);
     if (gun) foeMan(f, gun, n);
   }
@@ -5473,11 +5675,26 @@ function foeTarget() {
   return npcHead().add(new THREE.Vector3(0, -0.4, 0));
 }
 // An enemy gunner's round: on his vehicle (its armour, then him by its crew exposure), on him, else on the room.
+// An enemy gunner's shell going off: him (or his vehicle while he drives) within its blast is hurt, more the nearer.
+function foeBlast(u, at, rad, w) {
+  const n = u.man?.npc; if (!n || n.dead) return;
+  const me = vehicle.driving && vehicle.g && !vehicle.wrecked ? foeTarget() : npcHead().add(new THREE.Vector3(0, -0.4, 0));
+  const d = me.distanceTo(at), reach = Math.max(rad, 1.5) + (vehicle.driving ? (vehicle.c.size?.[2] || 4) / 2 : 0);
+  if (d > reach) return;
+  // (A cannon's shells land many a second: he takes one blast's worth each 0.4 s at most, or a pass of its gun ended
+  // him in ten seconds, no fight at all.)
+  const now = performance.now(); if (now - (u.blastAt || 0) < 400) return; u.blastAt = now;
+  const dmg = THREE.MathUtils.clamp((+w.damage?.base || 30) / 30, 0.6, 2.5) * (1 - (d / reach) * 0.7);
+  u.foe.hits = (u.foe.hits || 0) + 1; npcs.hurt(dmg, n);
+}
 function foeRound(u, from, dir, far, w) {
   // A heavy gun's round is far less than its whole damage to him: a fight he can drive through for a minute or so.
   const n = u.man?.npc, dmg = THREE.MathUtils.clamp((+w.damage?.base || 30) / 30, 0.6, 2.5);
   u.foe && (u.foe.shots = (u.foe.shots || 0) + 1);
   if (!n || n.dead) return;
+  // A helicopter's cannon from above: one strike on him each half second at most (its every round struck: a
+  // technical under a Hind lasted twenty seconds, no fight at all).
+  if (u.foe?.air) { const now = performance.now(); if (now - (u.hitAt || 0) < 500) return; u.hitAt = now; }
   const d = dir.clone().normalize();
   if (vehicle.driving && vehicle.g && !vehicle.wrecked) {
     vehRay.set(from, d); vehRay.far = far; const out = [];
@@ -5522,6 +5739,14 @@ function foeBail(f, why) {
   if (f.out) return;
   f.out = true;
   for (const u of f.guns) u.man = null;
+  // A helicopter downed in the air: no one steps out of it there; its crew go down with it.
+  if (f.air && (f.v.sim?.heliH ?? 0) > 3) {
+    for (const n of f.crew) if (!n.dead) npcs.damage(n, 'crash', 1e9, new THREE.Vector3(0, -1, 0));
+    // (Their bodies go with it: dropped from its seats in the air they fell through the room.)
+    for (const n of f.crew) { n.ride = null; const i = npcs.live.indexOf(n); if (i >= 0) { n.mixer?.stopAllAction(); n.holder.removeFromParent(); npcs.live.splice(i, 1); } }
+    vrNote('foe', `${f.title}: down in the air (${why}), its crew with it`);
+    return;
+  }
   const w = stageSet.world || npcHome; w.updateMatrixWorld(true);
   f.v.g?.updateMatrixWorld(true);
   // Each to a side (out of its door), on ground it can stand on, with nothing over it: the nearest such place of a
@@ -5570,11 +5795,12 @@ function foeTick(f, dt) {
       f.goalT = 6 + Math.random() * 3;
       const me = w.worldToLocal(npcHead()), at = ap.h.at()?.p;
       if (at) {
-        const from = at.clone().sub(me).setY(0), dist = from.length(), r = dist > 60 ? 30 : 14 + Math.random() * 14;
+        const from = at.clone().sub(me).setY(0), dist = from.length(), r = f.air ? 40 + Math.random() * 35 : dist > 60 ? 30 : 14 + Math.random() * 14;
         const a = Math.atan2(from.z, from.x) + f.side * (0.6 + Math.random() * 0.6);
         let goal = null;
         for (let k = 0; k < 6 && !goal; k++) {
           const aa = a + (k ? (Math.random() - 0.5) * 2 : 0), q = me.clone().add(new THREE.Vector3(Math.cos(aa) * r, 0, Math.sin(aa) * r));
+          if (f.air) { goal = q; break; }   // the air is open: any point round him
           const gy = ap.h.ground(q.clone().setY(me.y + 8)); if (gy != null && Math.abs(gy - (me.y - 1.6)) < 5) goal = q.setY(gy);
         }
         if (Math.random() < 0.25) f.side = -f.side;
@@ -5616,7 +5842,11 @@ window.__foes = () => foes.map((f) => ({ id: f.id, name: f.name, at: f.v.g ? f.v
 // Enemy vehicles in the waves (the owner, 2026-12-24: "spawn enemies in various vehicles in the waves"): from the
 // third, every other wave brings one of his ground vehicles with a crew (from the eighth, two, each a different one
 // where he has more), a gunned one first; never while one is still out fighting, never with vehicles off for the room.
+// Enemy helicopters: one with a gun and a seat for its gunner or more (the Hind, the Havoc, the gunship).
+const foeAirRides = () => storeVehicles().filter((p) => { const v = p.item?.vehicle || p.item?.components?.vehicle; return v && (v.seats || []).length >= 2 && (v.mounts || []).some((m) => m?.turret && m?.weapon) && /heli|hind|havoc|gunship|chopper|mi24|mi28|\bah-?\d/i.test(`${p.name} ${v.class || ''}`); });
 const foeRides = () => storeVehicles().filter((p) => { const v = p.item?.vehicle || p.item?.components?.vehicle; return v && (v.seats || []).length >= 2 && !/boat|plane|heli|sub|ship|aircraft|jet|drone/i.test(`${p.name} ${v.class || ''}`); });
+// Open sky over him (nothing within 120 m straight up): where a helicopter can come.
+function skyOver() { const h = npcHead(); return !!stageSet.world && !stageSet.cast(h.clone().setY(h.y + 0.5), new THREE.Vector3(0, 1, 0), 120); }
 function waveVehicles(k) {
   if (!npcs.attack || npcs.attack.wave !== k || k < 3 || k % 2 === 0 || fightShow) return;
   if (state?.wave_vehicles === false) return;
@@ -5624,13 +5854,20 @@ function waveVehicles(k) {
   const gunned = list.filter((p) => ((p.item.vehicle || p.item.components?.vehicle).mounts || []).some((m) => m?.turret && m?.weapon));
   const pool = (gunned.length ? gunned : list).slice().sort(() => Math.random() - 0.5);
   const n = Math.min(k >= 8 ? 2 : 1, 3 - foes.filter((f) => !f.out).length);
-  for (let i = 0; i < n; i++) spawnFoeRide(pool[i % pool.length].name, { dist: 50 + i * 15 }).then((r) => vrNote('foe', `wave ${k}: ${r.ok ? `${pool[i % pool.length].name} with ${r.crew}` : r.why}`));
+  // From the fifth, every other vehicle wave one of them is a helicopter (his gunships with an enemy crew), under open
+  // sky only (the owner, 2026-12-25: "all vehicles including choppers should run/fight/versus").
+  const air = k >= 5 && k % 4 === 1 && skyOver() ? foeAirRides().sort(() => Math.random() - 0.5)[0] : null;
+  for (let i = 0; i < n; i++) {
+    const name = i === 0 && air ? air.name : pool[i % pool.length].name;
+    spawnFoeRide(name, { dist: (i === 0 && air ? 90 : 50) + i * 15 }).then((r) => vrNote('foe', `wave ${k}: ${r.ok ? `${name} with ${r.crew}` : r.why}`));
+  }
 }
 // The watch's Enemy vehicles page: each of his ground vehicles, a crew in it out there (45 m off, where it can drive);
 // and all of them taken away.
 function foeMenu() {
   const again = () => { if (onWrist()) showWrist(); };
   return [
+    ...foeAirRides().map((p) => ({ label: propLabel(p), caption: 'an enemy helicopter, crewed', fn: () => spawnFoeRide(p.name, { dist: 90 }).then((r) => { if (!r.ok) watchNotice('alert', `No enemy helicopter: ${r.why}`); again(); }) })),
     ...foeRides().map((p) => ({ label: propLabel(p), caption: 'with an enemy crew', fn: () => spawnFoeRide(p.name).then((r) => { if (!r.ok) watchNotice('alert', `No enemy vehicle: ${r.why}`); else watchNotice('alert', `${propLabel(p)} coming, ${r.crew} aboard`); again(); }) })),
     ...(foes.length ? [{ label: 'Clear enemy vehicles', icon: 'trash', caption: `${foes.length} out`, fn: () => { foesClear(); again(); } }] : []),
     { label: 'Back', fn: () => openMenu(npcMenu, 'Enemies') },
@@ -5639,8 +5876,29 @@ function foeMenu() {
 window.__foeMenu = () => foeMenu().map((x) => x.label);
 window.__waveVehicles = (k) => waveVehicles(k);
 window.__foeRides = () => foeRides().map((p) => p.name);
+window.__foeAirRides = () => foeAirRides().map((p) => p.name);
+window.__foeSeatDbg = (i = 0) => { const f = foes[i]; if (!f) return null; return f.crew.map((n) => { const s = n.seatNode || n.ride?.seat; const ch = []; for (let o = s; o && ch.length < 8; o = o.parent) ch.push(o.name || o.type); return { role: n.rideRole || n.ride?.role || null, ride: !!n.ride, dead: !!n.dead, hp: n.hp, chain: ch.slice(0, 2) }; }); };
+window.__foeGunDbg = (i = 0) => { const f = foes[i], u = f?.guns[0]; if (!u) return null; const muz = (u.muzzles[0] || u.root).getWorldPosition(new THREE.Vector3()), t = foeTarget(), far = muz.distanceTo(t); const a = u.man ? turrets.anglesTo(u, t) : null;
+  return { man: u.man?.kind || null, npcDead: !!u.man?.npc?.dead, ride: !!u.man?.npc?.ride, fire: u.man ? u.man.fire.size : null, far: +far.toFixed(1), reach: Math.min(+u.w.range_m || 150, 160), blocked: !!stageSet.cast(muz, t.clone().sub(muz).normalize(), Math.max(0, far - 2.5)), want: a && [+THREE.MathUtils.radToDeg(a.yaw).toFixed(1), +THREE.MathUtils.radToDeg(a.elev).toFixed(1)], now: [+THREE.MathUtils.radToDeg(u.yaw).toFixed(1), +THREE.MathUtils.radToDeg(u.elev).toFixed(1)], spun: u.spun, shots: u.shots, burst: +f.burst.toFixed(2) }; };
+window.__skyOver = () => skyOver();
+window.__foeWreck = (i = 0) => { const f = foes[i]; return f ? !!f.v.damage(1e9, 'attack') || !!f.v.hpInfo?.()?.wrecked : false; };
 window.__foesClear = () => foesClear();
 // Tests: a picture of an enemy vehicle and its crew from beside it (side: +1 its right, -1 its left), as a PNG data URL.
+// Tests: a close look at one of the agent's bones (a wrist on its gun, #4784 996), from `from` (in the agent's own
+// frame, metres from the bone), 640x480 PNG.
+window.__boneView = (bone = 'leftHand', from = [0.35, 0.1, 0.35], fov = 35) => {
+  const b = vrm?.humanoid?.getRawBoneNode(bone); if (!b) return null;
+  vrm.scene.updateMatrixWorld(true);
+  const at = b.getWorldPosition(new THREE.Vector3()), q = vrm.scene.getWorldQuaternion(new THREE.Quaternion());
+  const c = new THREE.PerspectiveCamera(fov, 4 / 3, 0.01, 50);
+  c.position.copy(at).add(new THREE.Vector3(...from).applyQuaternion(q)); c.lookAt(at); c.layers.enableAll(); c.updateMatrixWorld(true);
+  const rt = new THREE.WebGLRenderTarget(640, 480), xr = renderer.xr.enabled;
+  renderer.xr.enabled = false; renderer.setRenderTarget(rt); renderer.render(scene, c); renderer.setRenderTarget(null); renderer.xr.enabled = xr;
+  const px = new Uint8Array(640 * 480 * 4); renderer.readRenderTargetPixels(rt, 0, 0, 640, 480, px); rt.dispose();
+  const cv = document.createElement('canvas'); cv.width = 640; cv.height = 480; const x = cv.getContext('2d'), im = x.createImageData(640, 480);
+  for (let y = 0; y < 480; y++) im.data.set(px.subarray((479 - y) * 640 * 4, (480 - y) * 640 * 4), y * 640 * 4);
+  x.putImageData(im, 0, 0); return cv.toDataURL('image/png');
+};
 window.__foeView = (i = 0, side = 1, back = 7) => {
   const f = foes[i]; if (!f?.v.g) return null;
   const g = f.v.g; g.updateMatrixWorld(true);
@@ -5691,11 +5949,25 @@ function vehicleDamageItems(again) {
     { label: 'Crash damage', icon: 'gear', on: state?.vehicle_crash_damage !== false, caption: state?.vehicle_crash_damage !== false ? 'on: crashes hurt vehicles' : 'off', fn: () => patch({ vehicle_crash_damage: state?.vehicle_crash_damage === false }).then(again).catch((e) => report('vehicle', e.message)) },
     { label: 'Attack damage', icon: 'gear', on: state?.vehicle_attack_damage !== false, caption: state?.vehicle_attack_damage !== false ? 'on: weapons and enemies hurt vehicles' : 'off', fn: () => patch({ vehicle_attack_damage: state?.vehicle_attack_damage === false }).then(again).catch((e) => report('vehicle', e.message)) }];
 }
+// Unmanned: a store vehicle with no seat (its drones, its remote mechs); manned: the rest, and the saucer.
+const vehicleUnmanned = (p) => { const v = p.item?.vehicle || p.item?.components?.vehicle; return !!v && !(v.seats || []).length; };
+function vehicleKinds(kind) {
+  const again = () => { if (onWrist()) showWrist(); };
+  const list = storeVehicles().filter((p) => vehicleUnmanned(p) === (kind === 'unmanned')).sort(byName(propLabel))
+    .map((p) => ({ label: propLabel(p), image: propThumb(p), caption: kind === 'unmanned' ? 'no seat: put it in front of me, then drive it from here' : 'put it in front of me', fn: () => { spawnStoreVehicle(p.name).then(again); } }));
+  return kind === 'manned' ? [{ label: VEHICLES.craft.title, image: craftThumb(), caption: 'drives, flies and swims; put it in front of me', fn: () => { vehicle.spawn('craft'); again(); } }, ...list] : list;
+}
+window.__vehicleKinds = (k) => vehicleKinds(k).map((x) => x.label);
 function vehiclePage() {
   const c = VEHICLES[vehicle.cls] || VEHICLES.craft, again = () => { if (onWrist()) showWrist(); };
   // (The saucer's picture too, the owner 2026-12-23: one drawn from a saucer made just for it, never the one out.)
-  if (!vehicle.shown) return [{ label: VEHICLES.craft.title, image: craftThumb(), caption: 'drives, flies and swims; put it in front of me', fn: () => { vehicle.spawn('craft'); again(); } },
-    ...storeVehicles().sort(byName(propLabel)).map((p) => ({ label: propLabel(p), image: propThumb(p), caption: 'put it in front of me', fn: () => { spawnStoreVehicle(p.name).then(again); } }))];
+  // Manned or unmanned first, then just those (the owner, 2026-12-25: "when i click either vehicles or turrets i see
+  // manned or unmanned, select that and see just that type").
+  if (!vehicle.shown) {
+    const man = vehicleKinds('manned').length, un = vehicleKinds('unmanned').length;
+    return [{ label: 'Manned', icon: 'move', caption: `${man} you ride or drive`, fn: () => openMenu(() => vehicleKinds('manned'), 'Manned vehicles') },
+      { label: 'Unmanned', icon: 'move', caption: un ? `${un} drones and remote machines, no seat` : 'none on this account yet', fn: () => openMenu(() => vehicleKinds('unmanned'), 'Unmanned vehicles') }];
+  }
   const how = { drive: 'left stick drives, either stick steers', fly: 'left stick flies, right stick up and down climbs and dives', water: 'left stick goes, right stick up and down dives and comes up' }[vehicle.mode] || 'left stick drives, either stick steers';
   if (vehicle.wrecked) return vehicleDamageItems(again).concat([{ label: 'Bring a new one', caption: 'in front of me', fn: () => { if (vehicle.storeName) spawnStoreVehicle(vehicle.storeName).then(again); else { vehicle.spawn(vehicle.cls); again(); } } }, { label: 'Put it away', fn: () => { vehicle.away(); again(); } }]);
   return [
@@ -5704,7 +5976,11 @@ function vehiclePage() {
     // Drive, Fly, Water (the saucer): the one it is in lit; B on a controller steps to the next while he drives.
     ...(vehicle.craft ? Object.entries(VEHICLE_MODES).map(([m, label]) => ({ label, icon: 'move', on: vehicle.mode === m, caption: vehicle.mode === m ? `on: ${how}` : { drive: 'wheels out, headlights', fly: 'flying lights, wheels away', water: 'four pods out, floats and dives' }[m], fn: () => { vehicleMode(m); again(); } })) : []),
     ...(vehicle.c.seats.length > 1 ? [riding ? { label: 'Agent out', icon: 'exit', caption: 'it gets out beside the vehicle', fn: () => { rideAlong(false); again(); } }
-      : { label: 'Bring agent', icon: 'move', caption: 'it rides in the seat beside you', fn: () => { const r = rideAlong(true); if (!r.ok) watchNotice('alert', r.why); again(); } }] : []),
+      : vehicle.driving ? { label: 'Bring agent', icon: 'move', caption: 'it rides in the seat beside you', fn: () => { const r = rideAlong(true); if (!r.ok) watchNotice('alert', r.why); again(); } }
+      : { label: 'Agent gets in', icon: 'move', caption: liveGuns().length ? 'it takes the gunner\'s seat and fires at enemies; you stay out' : 'it sits in a passenger seat; you stay out', fn: () => { const r = liveGuns().length ? agentGun(true) : rideAlong(true); if (!r.ok) watchNotice('alert', r.why); again(); } }] : []),
+    // On its gun or off it while he is outside too.
+    ...(!vehicle.driving && riding && liveGuns()[0] ? [agentOnGun() ? { label: 'Agent off gun', icon: 'exit', caption: 'it stays in its seat', fn: () => { agentGun(false); again(); } }
+      : { label: 'Agent on gun', icon: 'sword', caption: 'it fires at enemies itself', fn: () => { const r = agentGun(true); if (!r.ok) watchNotice('alert', r.why); again(); } }] : []),
     // The crew: the agent at the wheel (he rides; it drives about, or where he looks), the agent on its gun.
     ...(vehicle.driving && vehicle.c.seats.length > 1 ? [vehicle.pilot === 'agent'
       ? { label: 'You drive', icon: 'move', caption: `the agent drives (${autopilot.state}); take the wheel back`, fn: () => { agentDrive(false); again(); } }
@@ -6349,20 +6625,71 @@ async function headsetShot(meta) {
   report('capture', `headset view ${w}x${h} for ${meta.by || 'owner'}`);
   return v;
 }
+// A picture of him alone (#4784 979/980, the owner: "Take a picture of me ... allow me to take a picture of the owner
+// from outside their view"): from the agent's own eye where it stands when it is 1-12 m from him and sees him, else a
+// camera before him on the side he faces; framed full (head to feet), waist (default) or head.
+function ownerCamera(framing = 'waist') {
+  const o = ownerBody.vrm;
+  if (!renderer.xr.isPresenting || !o) return null;
+  o.scene.updateMatrixWorld(true);
+  const feet = o.scene.getWorldPosition(new THREE.Vector3()), head = (o.humanoid.getRawBoneNode('head') || o.scene).getWorldPosition(new THREE.Vector3());
+  const tall = Math.max(0.6, head.y - feet.y + 0.12);
+  const mid = head.clone(), span = framing === 'full' ? tall + 0.35 : framing === 'head' ? 0.5 : 1.05;
+  mid.y = framing === 'full' ? feet.y + tall / 2 : framing === 'head' ? head.y : head.y - 0.38;
+  const c = new THREE.PerspectiveCamera(50, 4 / 3, 0.05, 300);
+  let from = null;
+  if (vrm) {
+    const eye = (vrm.humanoid.getRawBoneNode('head') || vrm.scene).getWorldPosition(new THREE.Vector3());
+    const d = eye.distanceTo(mid), dir = mid.clone().sub(eye).normalize();
+    const wall = stageSet.cast?.(eye, dir, d);
+    if (d > 1 && d < 12 && (!wall || wall.distance > d - 0.6)) from = eye.addScaledVector(dir, 0.15);
+  }
+  if (!from) {
+    const f = new THREE.Vector3(0, 0, 1).applyQuaternion(o.scene.getWorldQuaternion(new THREE.Quaternion())).setY(0).normalize();
+    const want = (span / 2) / Math.tan(25 * Math.PI / 180), wall = stageSet.cast?.(mid, f, want + 0.3);
+    from = mid.clone().addScaledVector(f, wall ? Math.max(0.6, wall.distance - 0.3) : want);
+  }
+  c.position.copy(from); c.lookAt(mid);
+  c.fov = THREE.MathUtils.clamp(2 * Math.atan((span / 2) / from.distanceTo(mid)) * 180 / Math.PI * 1.1, 8, 75);
+  c.updateProjectionMatrix(); c.updateMatrixWorld(true);
+  return c;
+}
+// Both of you seated in a vehicle (#4784 985, the owner: "a third-person shot of both of us sitting ... from the front
+// of us"): a camera out in front of the vehicle at your heads' height, looking back at you both through the windscreen;
+// nobody is moved out of a seat for it.
+function seatedUsCamera() {
+  const o = ownerBody.vrm;
+  if (!renderer.xr.isPresenting || !vrm || !o || !riding || !vehicle?.g) return null;
+  const xc = renderer.xr.getCamera(), eye = xc.cameras?.[0] || xc;
+  const a = new THREE.Vector3().setFromMatrixPosition(eye.matrixWorld), b = (vrm.humanoid.getRawBoneNode('head') || vrm.scene).getWorldPosition(new THREE.Vector3());
+  const f = new THREE.Vector3(0, 0, 1).applyQuaternion(o.scene.getWorldQuaternion(new THREE.Quaternion())).setY(0).normalize();
+  const mid = a.clone().lerp(b, 0.5); mid.y -= 0.12;
+  const len = vehicle.c?.size?.[2] || 4.5, dist = Math.max(3, len * 0.75);
+  const c = new THREE.PerspectiveCamera(40, 4 / 3, 0.05, 300);
+  c.position.copy(mid).addScaledVector(f, dist); c.position.y = mid.y + 0.35;
+  c.lookAt(mid);
+  const across = a.distanceTo(b) + 0.9;
+  c.fov = THREE.MathUtils.clamp(2 * Math.atan((across / 2) / (4 / 3) / dist) * 180 / Math.PI * 1.25, 18, 60);
+  c.updateProjectionMatrix(); c.updateMatrixWorld(true);
+  return c;
+}
+window.__ownerCamera = (fr) => { const c = ownerCamera(fr); return c && { at: c.position.toArray().map((v) => +v.toFixed(2)), fov: +c.fov.toFixed(1) }; };
+window.__seatedUsCamera = () => { const c = seatedUsCamera(); return c && { at: c.position.toArray().map((v) => +v.toFixed(2)), fov: +c.fov.toFixed(1) }; };
 async function captureFor(e) {
   const meta = { by: 'agent', request: e.request, ...(e.plain ? { plain: true } : {}) };
-  if (HOLO && e.kind !== 'clip' && e.kind !== 'spot' && e.kind !== 'ink' && e.frame !== 'us') {
+  if (HOLO && e.kind !== 'clip' && e.kind !== 'spot' && e.kind !== 'ink' && e.frame !== 'us' && e.frame !== 'owner') {
     try { await headsetShot(meta); } catch (err) { report('capture_failed', err.message); }
     return;
   }
   if (e.kind === 'ink') { const ink = inkShot(); await shooter.photo(ink?.cam || viewCamera(), meta, ink?.scene); return; }
-  vrNote('capture', `${e.kind}${e.frame === 'us' ? ' of you both' : ''} for the agent`);
+  vrNote('capture', `${e.kind}${e.frame === 'us' ? ' of you both' : e.frame === 'owner' ? ' of you' : ''} for the agent`);
   if (e.kind === 'clip') {
-    const us = e.frame === 'us' ? usCamera() : null;
+    const us = e.frame === 'owner' ? ownerCamera(e.framing) : e.frame === 'us' ? (riding ? seatedUsCamera() : null) || usCamera() : null;
     if (!shooter.startClip(us ? () => us : viewCamera, meta, e.seconds || 5)) report('capture_failed', 'already recording');
     return;
   }
-  const pose = e.kind === 'spot' ? spotCamera(e.spot) : e.frame === 'us' ? usPose() : null;
+  const fixed = e.kind === 'spot' ? null : e.frame === 'owner' ? ownerCamera(e.framing) : e.frame === 'us' && riding ? seatedUsCamera() : null;
+  const pose = fixed ? { cam: fixed, restore() {} } : e.kind === 'spot' ? spotCamera(e.spot) : e.frame === 'us' ? usPose() : null;
   if (e.kind === 'spot' && !pose) { report('capture_failed', 'that spot is from before this page was opened'); return; }
   let shot;
   try { shot = shooter.photo(pose?.cam || viewCamera(), meta); } finally { pose?.restore(); }  // drawn at once: put back before the next frame
@@ -7413,9 +7740,26 @@ function thingsMenu(page = 0) {
 const turretProps = () => (state?.props || []).filter((p) => isTurret(p)).sort(byName(propLabel));
 function turretsMenu() {
   const down = turrets.list.filter((u) => !u.mounted);
+  // Their models fetched and read the moment the menu opens (#4784 992: 7-12 s between his tap and the turret, the
+  // model loaded then, at 6-13 fps; a second tap made a second one): a tap then answers at once.
+  for (const p of turretProps()) loadModel(p.name, p.rev).catch(() => {});
+  const manned = (p) => !!(p.item?.turret || p.item?.components?.turret)?.control?.manned;
+  const pick = (kind) => turretProps().filter((p) => manned(p) === (kind === 'manned'));
+  const nm = pick('manned').length, nu = pick('unmanned').length;
   return [
-    ...turretProps().map((p) => { const n = down.filter((u) => u.p.name === p.name).length;
-      return { label: propLabel(p), image: propThumb(p), on: n > 0, caption: n ? 'down: put it here' : 'put it down here', fn: () => Promise.resolve(turretPlace(p)).then(() => { if (vr) vr.lastDrawn = ''; }) }; }),
+    // Manned or unmanned first, then just those (the owner, 2026-12-25).
+    { label: 'Manned', icon: 'sword', caption: `${nm} you sit or stand at and fire`, fn: () => openMenu(() => turretsOf('manned'), 'Manned turrets') },
+    { label: 'Unmanned', icon: 'sword', caption: `${nu} that fire at enemies themselves`, fn: () => openMenu(() => turretsOf('unmanned'), 'Unmanned turrets') },
+    ...down.map((u) => ({ label: `Pack up ${propLabel(u.p)}`, icon: 'trash', fn: () => { turrets.pack(u); if (vr) vr.lastDrawn = ''; } })),
+    ...(down.length > 1 ? [{ label: 'Pack up all', icon: 'trash', fn: () => { for (const u of down) turrets.pack(u); if (vr) vr.lastDrawn = ''; } }] : []),
+  ];
+}
+function turretsOf(kind) {
+  const manned = (p) => !!(p.item?.turret || p.item?.components?.turret)?.control?.manned;
+  const down = turrets.list.filter((u) => !u.mounted && manned(u.p) === (kind === 'manned'));
+  return [
+    ...turretProps().filter((p) => manned(p) === (kind === 'manned')).map((p) => { const n = down.filter((u) => u.p.name === p.name).length;
+      return { label: propLabel(p), image: propThumb(p), on: n > 0, caption: turretArmed === p.name ? 'point where it goes' : n ? 'down: put another' : 'tap, then point where', fn: () => Promise.resolve(turretPoint(p)).then(() => { if (vr) vr.lastDrawn = ''; }) }; }),
     ...down.map((u) => ({ label: `Pack up ${propLabel(u.p)}`, icon: 'trash', fn: () => { turrets.pack(u); if (vr) vr.lastDrawn = ''; } })),
     ...(down.length > 1 ? [{ label: 'Pack up all', icon: 'trash', fn: () => { for (const u of down) turrets.pack(u); if (vr) vr.lastDrawn = ''; } }] : []),
   ];
@@ -7426,6 +7770,7 @@ window.__castDownIn = (obj, at) => { obj.updateMatrixWorld(true); const o = obj.
   const keep = []; obj.traverse((m) => { if (!m.isMesh || !m.visible) return; for (let q = m; q; q = q.parent) if (q.userData.ownerPart || q.userData.part) return; keep.push(m); });
   const h = new THREE.Raycaster(o, d, 0, 1).intersectObjects(keep, false)[0]; return h ? h.distance / obj.getWorldScale(new THREE.Vector3()).y : null; };
 window.__turretsMenu = () => turretsMenu().map((x) => ({ label: x.label, caption: x.caption, on: x.on }));
+window.__turretsOf = (k) => turretsOf(k).map((x) => ({ label: x.label, caption: x.caption, on: x.on }));
 window.__thingsMenu = () => thingsMenu(0).map((x) => x.label);
 window.__openTurrets = () => openMenu(turretsMenu, 'Turrets');
 // An item by its own name and edition ("Wayfarer Longsword #7 of ∞"); any other prop by its name.
@@ -7545,6 +7890,43 @@ function spawnProp(p, i, grip) {
     return ok;
   }).catch((e) => { report('prop_failed', `${p.name}: ${e.message}`); return false; });
 }
+// Tap, then point (#4784 992, the owner: "I should be able to click a turret and then point to where I want it to be
+// rather than just have it spawn in front of me"): in the headset his ray shows the ring on the floor and the trigger
+// puts it there, facing away from him; on a screen, where the cross is (within 30 m on a floor), else before him. One
+// tap, one turret: a tap while one waits to be pointed changes which, and a tap while one is going down does nothing.
+let turretArmed = null, turretGoing = false;
+function turretPoint(p) {
+  if (turretGoing) return false;
+  if (!vr || !renderer.xr.isPresenting) {
+    const cam = headCam() || camera, o = cam.getWorldPosition(new THREE.Vector3()), d = cam.getWorldDirection(new THREE.Vector3());
+    const h = fx.cast(o, d, 30, vrm?.scene);
+    if (h && h.face && new THREE.Vector3().copy(h.face.normal).transformDirection(h.object.matrixWorld).y > 0.7) return turretAt(p, h.point, o);
+    return turretPlace(p);
+  }
+  turretArmed = p.name;
+  vrNote('turret', `${p.name}: point where it goes`);
+  watchNotice('info', `${propLabel(p)}: point at the floor, pull the trigger`);
+  vr.pickFar = true;
+  vr.picking = (at) => {
+    vr.pickHint = null; vr.pickFar = false;
+    const name = turretArmed; turretArmed = null;
+    const q = (state?.props || []).find((x) => x.name === name) || p;
+    if (!at) { watchNotice('alert', 'No floor where you pointed: try again'); openMenu(turretsMenu, 'Turrets'); return; }
+    const head = (headCam() || camera).getWorldPosition(new THREE.Vector3());
+    if (at.distanceTo(head) > 40) { watchNotice('alert', 'Too far: within 40 m'); openMenu(turretsMenu, 'Turrets'); return; }
+    turretAt(q, at, head).then(() => openMenu(turretsMenu, 'Turrets'));
+  };
+  vr.pickHint = `${propLabel(p)}: point at the floor, pull the trigger`;
+  return true;
+}
+function turretAt(p, at, from) {
+  const fwd = at.clone().sub(from).setY(0);
+  if (fwd.lengthSq() < 1e-4) fwd.set(0, 0, -1);
+  turretGoing = true;
+  return turrets.place(p, at.clone(), Math.atan2(fwd.x, fwd.z)).then(() => true).catch((e) => { report('turret_failed', `${p.name}: ${e.message}`); return false; }).finally(() => { turretGoing = false; });
+}
+window.__turretPoint = (name) => { const p = (state?.props || []).find((x) => x.name === name); return p ? turretPoint(p) : false; };
+window.__turretArmed = () => turretArmed;
 // A turret on the floor 1.6 m before him, facing where he looks (his feet's level when the floor is not met).
 function turretPlace(p) {
   const cam = headCam() || camera, head = cam.getWorldPosition(new THREE.Vector3());
@@ -7569,6 +7951,23 @@ function turretKey() {
   turretPlace(next);
   return 'placed';
 }
+// The nearest enemy hit sphere his line passes through (within its radius, and a little more), before `far`.
+function enemyOnLine(from, dir, far) {
+  const ray = new THREE.Ray(from, dir.clone().normalize()), c = new THREE.Vector3();
+  let best = null;
+  for (const n of npcs.live) {
+    if (n.dead) continue;
+    const sc = n.holder.getWorldScale(new THREE.Vector3()).x || 1;
+    for (const b of n.hit || []) {
+      b.o.getWorldPosition(c); if (b.up) c.y += b.up;
+      const r = b.r * sc * 1.3;
+      if (ray.distanceSqToPoint(c) > r * r) continue;
+      const d = from.distanceTo(c);
+      if (d < far && (!best || d < best.d)) best = { n, d, at: c.clone() };
+    }
+  }
+  return best;
+}
 // The screen's E near a manned one: his look aims it (the point the cross is on), E again lets go.
 function turretUse() {
   const m = turrets.manned();
@@ -7581,6 +7980,10 @@ function turretUse() {
     // What the cross is on, past the agent's body and anything at arm's length (a point that near would swing the
     // gun to its limit): else far along the look.
     const h = fx.cast(o, d, 400, vrm?.scene || u.root);
+    // An enemy on his line is what the cross is on (the room's cast passes through them: the gun aimed at the floor
+    // behind the zombie, and from a low mount its rounds went under its hips, the test's 'aimed by his look' failing).
+    const e = enemyOnLine(o, d, h && h.distance > 3 ? h.distance : 400);
+    if (e && e.d > 2) return e.at;
     return h && h.distance > 3 ? h.point : o.addScaledVector(d, 150);
   });
 }
@@ -8076,7 +8479,9 @@ function connectEvents() {
     if (e.type === 'agent_point') agentPointAt(e.at, e.ask);
     if (e.type === 'agent_vehicle') agentVehicle(e);
     if (e.type === 'notice') onNotice(e);
-    if (e.type === 'npc' && document.visibilityState === 'visible') { if (e.do === 'vehicle') { for (let i = 0; i < Math.min(3, e.n || 1); i++) spawnFoeRide(e.vehicle, { dist: 45 + i * 15 }).then((r) => { vrNote('foe', `the agent's: ${r.ok ? `${e.vehicle} with ${r.crew}` : r.why}`); if (!r.ok) watchNotice('alert', `No enemy vehicle: ${r.why}`); }); } else if (e.do === 'spawn') for (let i = 0; i < (e.n || 1); i++) npcSpawnSomewhere(e.id, i); else if (e.do === 'attack') npcAttack(!!e.on, false, 'agent'); }
+    if (e.type === 'experiences') loadExperiences();
+    if (e.type === 'npc' && document.visibilityState === 'visible' && e.do === 'mode') { const r = setPlayMode(String(e.mode || ''), !!e.start, 'agent'); if (!r.ok) vrNote('npc', r.why); }
+    if (e.type === 'npc' && document.visibilityState === 'visible') { if (e.do === 'hunt') { const r = huntStart(e.enemy || 'pointed', 'agent'); if (!r.ok) vrNote('hunt', r.why); } else if (e.do === 'hold') huntStop('told to hold'); else if (e.do === 'vehicle') { for (let i = 0; i < Math.min(3, e.n || 1); i++) spawnFoeRide(e.vehicle, { dist: 45 + i * 15 }).then((r) => { vrNote('foe', `the agent's: ${r.ok ? `${e.vehicle} with ${r.crew}` : r.why}`); if (!r.ok) watchNotice('alert', `No enemy vehicle: ${r.why}`); }); } else if (e.do === 'spawn') for (let i = 0; i < (e.n || 1); i++) npcSpawnSomewhere(e.id, i); else if (e.do === 'attack') npcAttack(!!e.on, false, 'agent'); }
     if (e.type === 'watch' && e.settings) watch.configure(e.settings);
     if (e.type === 'game') game.onState(e.game);
     if (e.type === 'report') { const t = e.ok ? `Problem report sent to Bots & Borgs${e.store_id ? ` (${e.store_id})` : ''}. Thank you.` : `The store did not take the report: ${e.error || 'try again later'}`; addMsg('note', t); if (renderer.xr.isPresenting || HOLO) watchNotice('alert', t); }
@@ -9534,6 +9939,13 @@ function ownerAmmo() {
 // on the back of its receiver, and the eye put there saw the back plate). The line: over the top of what stands on
 // the gun's middle line by its sight node (the rear sight) and the top of what stands on it toward the muzzle (the
 // front sight). Kept on the gun; null without the two nodes or a model to read.
+// A red dot or holo built into the gun (the store's weapon.sight.type, BnB #3910 10540: the AKM's, the SS2's, the
+// M4A1's): looked through at its eye node, along the bore. Null for irons, scopes and guns without the mark.
+function builtInDot(wd) {
+  const sg = wd?.w?.sight;
+  if (!sg || (sg.type !== 'reflex' && sg.type !== 'holo')) return null;
+  return (sg.eye_node && wd.root.getObjectByName(sg.eye_node)) || wfx.socket(wd, 'sight') || null;
+}
 function ironLine(node) {
   if (node.userData.ironLine !== undefined) return node.userData.ironLine;
   let line = null;
@@ -9581,10 +9993,12 @@ function fpsBarrel() {
   // finders need to be tilted back 90 degrees in fps mode": a held pose made for a real controller's grip).
   if (o && !o.gun) { o.eye.updateWorldMatrix(true, false); return Object.assign(new THREE.Vector3(0, 0, 1).transformDirection(o.eye.matrixWorld), { always: true }); }
   // Iron sights: the sight line, rear to front, is what goes along his look (a red dot: the bore, zeroed to the cross).
-  const wd = wfx.of?.(x.node), il = !o && wd && !modReflex(wd.root, wd.item) && ironLine(x.node);
+  const wd = wfx.of?.(x.node), il = !o && wd && !modReflex(wd.root, wd.item) && !builtInDot(wd) && ironLine(x.node);
   if (il) return il.front.clone().applyMatrix4(x.node.matrixWorld).sub(il.rear.clone().applyMatrix4(x.node.matrixWorld)).normalize();
   const g = o?.gun;
-  const d = g?.dir?.() || (wfx.of?.(x.node) ? new THREE.Vector3(0, 0, 1).transformDirection(x.node.matrixWorld) : null);
+  // A built-in red dot or holo (the store's sight.type): the bore, as a fitted red dot is.
+  const mz = !g && wd && builtInDot(wd) ? wfx.socket(wd, 'muzzle') || muzzleOf(wd.root) : null;
+  const d = g?.dir?.() || (mz ? aimOf(mz, wd.root) : null) || (wd ? new THREE.Vector3(0, 0, 1).transformDirection(x.node.matrixWorld) : null);
   return d ? d.clone().normalize() : null;
 }
 function fpsSight() {
@@ -9596,6 +10010,8 @@ function fpsSight() {
   // What he aims by, by the gun's mods: a scope (above), a red dot, else its iron sights.
   const wd = wfx.of(x.node), rd = modReflex(wd.root, wd.item);
   if (rd) return { at: rd.eye.getWorldPosition(new THREE.Vector3()), gun: true, iron: true, reflex: rd.def || true };
+  const bd = builtInDot(wd);
+  if (bd) return { at: bd.getWorldPosition(new THREE.Vector3()), gun: true, iron: true, reflex: true };
   const il = ironLine(x.node);
   if (il) return { at: il.rear.clone().applyMatrix4(x.node.matrixWorld), gun: true, iron: true };
   const s = x.node.getObjectByName('rear_sight') || x.node.getObjectByName('sight');
