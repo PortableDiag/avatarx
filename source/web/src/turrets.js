@@ -22,7 +22,8 @@ export const isTurret = (p) => p?.item?.kind === 'turret';
 
 export class Turrets {
   // h: { scene, load(p) -> Promise<Object3D>, fx (launch, flash, cast), npcs, sound(prop, actions), buzz(i, s, ms),
-  //      handAt(i) -> Vector3 | null, ownerAt() -> Vector3 (his head), note(kind, text) }
+  //      handAt(i) -> Vector3 | null, ownerAt() -> Vector3 (his head), note(kind, text), foeRound(u, from, dir, far, w):
+  //      an enemy gunner's round (man.kind 'foe': man.aim() its aim point, man.fire a non-empty Set while it fires) }
   constructor(h) {
     this.h = h;
     this.list = [];
@@ -190,6 +191,13 @@ export class Turrets {
       if (u.target && (u.target.dead || this.dist(u, u.target) > num(a.lose_range_m, num(a.range_m, 50) * 1.2) || !this.sees(u, u.target))) u.target = null;
       if (!u.target) { u.target = this.pick(u, a); u.seenT = 0; }
       if (u.target) { u.seenT += dt; want = this.anglesTo(u, this.chest(u.target)); fire = u.seenT >= num(a.reaction_s, 0.3); cone = num(a.fire_cone_deg, 3); }
+      // The agent on a vehicle's gun: bursts of a second and a half, its aim wandering as a gun on a moving bed does
+      // (#4784, enemies in vehicles: from a dead-steady aim it wrecked theirs in ten seconds, no fight at all).
+      if (agentAuto && u.mounted && want) {
+        u.burstT = ((u.burstT || 0) + dt) % 2.6; if (u.burstT > 1.5) fire = false;
+        u.jit ||= { y: 0, e: 0 }; u.jit.y += ((Math.random() - 0.5) * 0.06 - u.jit.y) * 0.12; u.jit.e += ((Math.random() - 0.5) * 0.03 - u.jit.e) * 0.12;
+        want = { yaw: want.yaw + u.jit.y, elev: want.elev + u.jit.e }; cone = Math.max(cone, 6);
+      }
     }
     // Nothing to shoot: an auto one sweeps; a manned one stays where it was left.
     if (!want) { u.scan += dt; want = u.man || !t.control?.auto ? { yaw: u.yaw, elev: u.elev } : { yaw: Math.sin(u.scan * 0.5) * Math.min(D(40), D(Math.max(...(aim.yaw_limits_deg || [-40, 40]).map(Math.abs)))), elev: D(num(aim.rest_pitch_deg, 0)) }; }
@@ -305,6 +313,11 @@ export class Turrets {
     let far = range;
     if (hit) { let isNpc = false; for (let o = hit.object; o; o = o.parent) if (o.userData?.npc) { isNpc = true; break; } if (!isNpc) far = hit.distance; }
     this.h.fx.launch(u.root, at, dir, { speed: 300, life: Math.min(1.5, far / 300), gravity: 0, look: { color: col.getHex(), kind: w.damage?.type === 'energy' ? 'plasma' : 'tracer', size: THREE.MathUtils.clamp(Math.sqrt(scale), 0.8, 2) } });
+    // An enemy on it (an enemy vehicle's gunner): its rounds go at him, his vehicle and the agent (h.foeRound), never
+    // at the enemies.
+    if (u.man?.kind === 'foe') { this.h.foeRound?.(u, from, dir, far + back, w); return; }
+    // A vehicle in the way (an enemy crew's) takes the round where it strikes.
+    far = (this.h.strike?.(u, from, dir, far + back, w) ?? far + back) - back;
     if (this.h.npcs.live.some((n) => !n.dead)) this.h.npcs.shot(from, dir, far + back, key, scale, w.damage?.falloff || null);
   }
 

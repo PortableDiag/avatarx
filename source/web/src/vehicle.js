@@ -484,6 +484,23 @@ export class Vehicle {
     return true;
   }
 
+  // One with no one at the wheel yet (an enemy crew's, #4784, the owner: "have the agent spawn a few enemies in a
+  // technical so we can drive around shooting at each other"): built, put in `sp` at the world point `at` (on the
+  // ground there), its front along the world direction `look`.
+  placeBuilt(name, built, sp, at, look) {
+    this.stands = [];
+    this.cls = 'store'; this.storeC = built.c; this.storeName = name; this.parts = built.parts; this.g = built.g;
+    this.g.traverse((o) => { o.raycast = () => {}; o.userData.vehicle = true; });
+    sp.add(this.g); sp.updateWorldMatrix(true, false);
+    const p = sp.worldToLocal(at.clone()), to = sp.worldToLocal(at.clone().add(look));
+    const m0 = this.c.phys?.modes?.[0];
+    this.mode = m0 === 'heli' || m0 === 'plane' || (m0 === 'fly' && this.c.phys?.fly?.space) ? m0 : 'drive'; this.t = { wheels: 1, pods: 0 };
+    this.sim = new VehSim(this.c.phys, this.world());
+    this.sim.place(p, Math.atan2(-(to.x - p.x), -(to.z - p.z)));
+    this.hpReset(); this.sync(); this.show();
+    return true;
+  }
+
   // Tests: put it at a world point (its hull's bottom there), facing yaw.
   putAt(at, yaw) {
     if (!this.g || !this.sim) return false;
@@ -717,7 +734,7 @@ export class Vehicle {
     }
     const his = this.driving && this.pilot === 'owner' && !this.hold;
     const auto = this.pilot === 'agent' && this.auto && !this.hold ? this.auto(dt) : null;
-    const input = this.wrecked ? { go: 0, steer: 0, rise: 0, hand: true } : his ? { ...this.in, hand: !!this.hand } : auto ? { go: auto.go || 0, steer: auto.steer || 0, rise: auto.rise || 0, hand: false } : { go: 0, steer: 0, rise: 0, hand: false };
+    const input = this.wrecked ? { go: 0, steer: 0, rise: 0, hand: true } : his ? { ...this.in, hand: !!this.hand } : auto ? { go: auto.go || 0, steer: auto.steer || 0, rise: auto.rise || 0, hand: !!auto.hand } : { go: 0, steer: 0, rise: 0, hand: false };
     // A motorcycle or a quad: the up/down of the right stick (Space and Ctrl on the keys) is his weight, forward and
     // back; someone on it rides it (balance, weight), no one on it, it rests on its stand or falls over.
     if (this.sim.s.ride) { input.lean = input.rise || 0; input.rise = 0; input.rider = !!(this.driving || auto); }

@@ -351,7 +351,10 @@ export class Npcs {
   attackOn(ids, { max = 4, per = 6, waves = 0, spawns = [], forWave = null } = {}) {
     const pick = this.pickDefs(ids);
     if (!pick.length) return false;
-    this.attack = { npcs: pick, forWave, max: Math.max(1, Math.min(12, max)), per: Math.max(1, per), waves, wave: 1, made: 0, dead: 0, next: 0, spawns };
+    // Each wave harder than the last (the owner, 2026-12-24: "the waves need to be more challenging too ... you can
+    // also do more than 6 waves"): two more enemies a wave, one more about at once every other wave, to 30 a wave and
+    // 12 at once; a room's own count of waves is at least 12 (0: no end).
+    this.attack = { npcs: pick, forWave, max0: Math.max(1, Math.min(12, max)), per0: Math.max(1, per), max: Math.max(1, Math.min(12, max)), per: Math.max(1, per), waves: waves ? Math.max(12, waves) : 0, wave: 1, made: 0, dead: 0, next: 0, spawns };
     this.health = OWNER_HEALTH;
     return true;
   }
@@ -503,6 +506,7 @@ export class Npcs {
       // wave": the test was made - dead >= per, never true once all were down, so it sat at wave 1 all night).
       if (a.made >= a.per && alive === 0) {
         a.wave++; a.made = a.dead = 0; a.next = 6;
+        a.per = Math.min(30, a.per0 + 2 * (a.wave - 1)); a.max = Math.min(12, a.max0 + Math.floor((a.wave - 1) / 2));
         this.h.report('npc', `wave ${a.wave}`);
         if (a.waves === 0 || a.wave <= a.waves) this.h.wave?.(a.wave, a.next, a.waves); else this.h.wave?.(0, 0, a.waves);
       }
@@ -546,6 +550,14 @@ export class Npcs {
       }
       if (n.dead) {
         n.dead += dt;
+        // Shot in a seat: it drops out of it, beside the seat on its side of the vehicle, onto the ground there.
+        if (n.ride) {
+          const r = n.ride, atW = r.seat.getWorldPosition(new THREE.Vector3());
+          if (r.g) { const loc = r.g.worldToLocal(atW.clone()); loc.x += Math.sign(loc.x || 1) * (r.half || 1) * 0.9; r.g.localToWorld(atW.copy(loc)); }
+          const g = this.h.cast(atW.clone().setY(atW.y + 1), new THREE.Vector3(0, -1, 0), 8);
+          if (g) H.position.copy(g.point.clone().applyMatrix4(inv)); else n.fl = { v: new THREE.Vector3(), t: 0 };
+          n.ride = null;
+        }
         if (n.jp) { n.fl = { v: new THREE.Vector3(), t: 0 }; n.jp = null; }   // shot in a leap: it drops from there
         if (n.fl) this.fallTick(n, dt, w, inv, head, w.getWorldScale(new THREE.Vector3()).x || 1);   // shot off a wall: it comes down
         if (n.fall) { n.fall.t = Math.min(1, n.fall.t + dt / 0.6); const e = n.fall.t * n.fall.t; n.body.quaternion.setFromAxisAngle(n.fall.axis, e * Math.PI / 2).multiply(n.fall.q0); }
@@ -556,6 +568,8 @@ export class Npcs {
         }
         continue;
       }
+      // In a vehicle's seat (an enemy crew's): it goes with the seat, and a rider that shoots fires from there.
+      if (n.ride) { this.rideTick(n, dt, w, inv, head); continue; }
       if (n.hitT > 0) { n.hitT -= dt; continue; }   // its hit clip plays out
       n.cool = Math.max(0, n.cool - dt);
       // On a surface, or in the air off one (#4784 773).
@@ -743,6 +757,48 @@ export class Npcs {
   // and clips (vault, jump_up, drop_down; their takeoff and landing times in the clip's extras, root motion off): it
   // holds on the floor until takeoff, flies one arc, and holds on what it landed on after.
   moves(n) { const m = n.def.movement || n.def.behavior?.movement || {}; return { vault: num(m.vault_m, 0), up: num(m.leap_up_m, 0), gap: num(m.leap_gap_m, 0) }; }
+  // A rider (#4784, enemies in a technical): n.ride = { seat: the seat's node, clip: its clip there, fire: its
+  // shooting clip (none: it does not shoot), face(): the world way it faces (else the vehicle's front, seat: its -Z),
+  // up_m: its feet that far under the seat node, vel(): the vehicle's velocity (world), role }. Its shots: as a
+  // shooter's on foot, by its def's attack (damage, range, cooldown), the nearer the likelier, when it sees him.
+  rideTick(n, dt, w, inv, head) {
+    const r = n.ride, H = n.holder, s = r.seat;
+    let gone = true; for (let o = s; o; o = o.parent) if (o.isScene) { gone = false; break; }
+    if (gone) { n.ride = null; n.fl = { v: new THREE.Vector3(), t: 0 }; return; }
+    s.updateWorldMatrix(true, false);
+    const p = s.getWorldPosition(new THREE.Vector3());
+    const up = new THREE.Vector3(0, 1, 0).transformDirection(s.matrixWorld);
+    // Seated: lowered until its hips are on the cushion, measured off its own pose (a clip's hips stand where its
+    // maker had them: the store's seated ones left a driver's head through the cab's roof).
+    if (r.sit) {
+      if (r.hip === undefined) { r.hip = null; n.body.traverse((o) => { if (!r.hip && o.isBone && /hips|pelvis/i.test(o.name)) r.hip = o; }); }
+      if (r.hip) {
+        const hy = up.dot(r.hip.getWorldPosition(new THREE.Vector3()).sub(H.getWorldPosition(new THREE.Vector3())));
+        r.drop = r.drop == null ? hy : r.drop + (hy - r.drop) * Math.min(1, dt * 6);
+        p.addScaledVector(up, -(r.drop - 0.1));
+      }
+    } else p.addScaledVector(up, -(r.up_m || 0));
+    H.position.copy(p.clone().applyMatrix4(inv));
+    const fw = (r.face?.() || new THREE.Vector3(0, 0, -1).transformDirection(s.matrixWorld)).clone();
+    const f = fw.add(p).applyMatrix4(inv).sub(H.position);
+    H.rotation.set(0, Math.atan2(f.x, f.z), 0);
+    n.state = 'ride';
+    if (n.hitT > 0) { n.hitT -= dt; return; }
+    n.cool = Math.max(0, (n.cool || 0) - dt);
+    const att = n.def.attack || {}, range = num(att.range_m, 30), dist = head.distanceTo(p);
+    if (r.fire && n.cool <= 0 && dist <= range && this.sees(n, w, head, num(n.def.height_m, 1.8) * 0.6)) {
+      n.cool = num(att.cooldown_s, 1.2) * (0.8 + Math.random() * 0.6);
+      this.play(n, r.fire, true); r.fireT = Math.max(0.3, n.act?.getClip().duration || 0.5);
+      n.attacks = (n.attacks || 0) + 1; n.rideShots = (n.rideShots || 0) + 1;
+      this.h.tracer?.(p.clone().addScaledVector(up, 1), head);
+      // From a moving seat: half the chance of the same shot on foot.
+      if (Math.random() < 0.5 * (0.7 - 0.45 * Math.min(1, dist / Math.max(1, range)))) { n.rideHits = (n.rideHits || 0) + 1; this.hurt(num(att.damage, 10), n); }
+      return;
+    }
+    r.fireT = Math.max(0, (r.fireT || 0) - dt);
+    if (r.fireT <= 0) this.play(n, r.clip);
+  }
+
   // A clear line from its eyes to his head through the room (checked every 0.3 s, the last answer kept between).
   sees(n, w, head, tall) {
     if (this.clock - (n.seenAt ?? -9) < 0.3) return !!n.seen;
@@ -943,6 +999,6 @@ export class Npcs {
   }
 
   view() {
-    return { live: this.live.map((n) => ({ id: n.def.id, state: n.state, clip: n.actName, climbed: n.climbed || 0, leapt: n.leapt || 0, jumps: n.jumps || 0, sees: !!n.seen, via: n.via?.length ?? null, planning: !!n.plan, noWay: !!n.noWay, stalled: !!n.stalled, drops: n.drops || 0, tops: n.tops || 0, on: n.cl?.on ?? null, up: new THREE.Vector3(0, 1, 0).applyQuaternion(n.holder.quaternion).toArray().map((v) => +v.toFixed(2)), swings: n.swings || 0, attacks: n.attacks || 0, clipT: +(n.act?.time || 0).toFixed(2), dur: +(n.act?.getClip().duration || 0).toFixed(2), stuck: +(n.stuck || 0).toFixed(2), cool: +(n.cool || 0).toFixed(2), hp: +n.hp.toFixed(2), dead: !!n.dead, at: n.holder.position.toArray().map((x) => +x.toFixed(2)), from: n.from.toArray().map((x) => +x.toFixed(2)), lift: +n.body.position.y.toFixed(2), boxes: n.hit.map((b) => { const v = b.o.getWorldPosition(new THREE.Vector3()); if (b.up) v.y += b.up; return v.toArray(); }) })), health: this.health, kills: this.kills, attack: this.attack ? { wave: this.attack.wave, made: this.attack.made } : null };
+    return { live: this.live.map((n) => ({ id: n.def.id, state: n.state, clip: n.actName, climbed: n.climbed || 0, leapt: n.leapt || 0, jumps: n.jumps || 0, sees: !!n.seen, ride: n.ride?.role || null, rideShots: n.rideShots || 0, rideHits: n.rideHits || 0, via: n.via?.length ?? null, planning: !!n.plan, noWay: !!n.noWay, stalled: !!n.stalled, drops: n.drops || 0, tops: n.tops || 0, on: n.cl?.on ?? null, up: new THREE.Vector3(0, 1, 0).applyQuaternion(n.holder.quaternion).toArray().map((v) => +v.toFixed(2)), swings: n.swings || 0, attacks: n.attacks || 0, clipT: +(n.act?.time || 0).toFixed(2), dur: +(n.act?.getClip().duration || 0).toFixed(2), stuck: +(n.stuck || 0).toFixed(2), cool: +(n.cool || 0).toFixed(2), hp: +n.hp.toFixed(2), dead: !!n.dead, at: n.holder.position.toArray().map((x) => +x.toFixed(2)), from: n.from.toArray().map((x) => +x.toFixed(2)), lift: +n.body.position.y.toFixed(2), boxes: n.hit.map((b) => { const v = b.o.getWorldPosition(new THREE.Vector3()); if (b.up) v.y += b.up; return v.toArray(); }) })), health: this.health, kills: this.kills, attack: this.attack ? { wave: this.attack.wave, made: this.attack.made } : null };
   }
 }

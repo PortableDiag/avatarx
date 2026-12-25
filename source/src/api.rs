@@ -980,6 +980,21 @@ fn handle(app: &App, req: tiny_http::Request) {
             broadcast(app, if spawn { json!({ "type": "npc", "do": "spawn", "id": v["id"], "n": n }) } else { json!({ "type": "npc", "do": "attack", "on": v["on"].as_bool().unwrap_or(true) }) });
             send(req, 200, json!({ "ok": true }))
         }
+        // The agent puts enemies in one of his vehicles (a crew that drives round him, shooting): the page does it.
+        ("POST", "/agent/v1/npcs/vehicle") => {
+            let mut req = req;
+            let v = read_json(&mut req).unwrap_or_default();
+            let name = v["vehicle"].as_str().unwrap_or("").to_string();
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                return err(req, 400, "vehicle: the name of one of his vehicles");
+            }
+            if app.subs.lock().unwrap().is_empty() {
+                return err(req, 409, "no page is open: the owner opens the AvatarX page or puts the headset on, then asks again");
+            }
+            let n = v["n"].as_u64().unwrap_or(1).clamp(1, 3);
+            broadcast(app, json!({ "type": "npc", "do": "vehicle", "vehicle": name, "n": n }));
+            send(req, 200, json!({ "ok": true }))
+        }
         ("POST", "/api/npcs/kill") => {
             let mut req = req;
             let v = read_json(&mut req).unwrap_or_default();

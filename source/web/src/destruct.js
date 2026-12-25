@@ -21,9 +21,10 @@ export function armorThrough(armor, type, penMm) {
   return THREE.MathUtils.clamp(num(penMm, 8) / mm, 0.02, 1);
 }
 
+const Debris = {};
 export class Destructibles {
   // h: { set (the room), play(key, at), effect(kind, at, size), note(text) }
-  constructor(h) { this.h = h; this.list = []; this.flying = []; this.ray = new THREE.Raycaster(); }
+  constructor(h) { this.h = h; this.list = []; this.flying = []; this.bits = []; this.ray = new THREE.Raycaster(); }
 
   load(doc, root) {
     this.clear();
@@ -52,6 +53,8 @@ export class Destructibles {
   }
 
   clear() {
+    for (const b of this.bits) { b.m.removeFromParent(); if (b.puff) b.m.material.dispose(); }
+    this.bits = []; this.vis = null;
     for (const e of this.list) this.stand(e);
     this.list = []; this.flying = [];
   }
@@ -92,13 +95,35 @@ export class Destructibles {
     if (!h) return null;
     // Something of the room before it (a wall in front, the ground) stops the round first.
     const wall = this.h.set?.cast?.(from, dir, h.distance);
-    if (wall && wall.distance < h.distance - 0.3) {
+    if (wall && wall.distance < h.distance - 0.3 && !this.onlyCollider(wall, from, dir, h)) {
       let mine = false;
       for (let x = wall.object; x && !mine; x = x.parent) mine = x.userData?.destruct === h.object.userData.destruct || h.object.userData.destruct.offC.includes(x) || h.object.userData.destruct.hit.includes(x);
       if (!mine) return null;
     }
     const e = h.object.userData.destruct;
     return this.damage(e, dmg * armorThrough(e.def.armor, type, pen), h.point);
+  }
+
+  // The room's cast met only an unseen collider before it (#4784 990, "the windows seem to be bulletproof": a car's
+  // collision box stands 0.9 m out round its glass, so every round at a car window stopped there): a round stops at
+  // what is seen, so nothing seen between there and the pane lets it through.
+  onlyCollider(wall, from, dir, h) {
+    const o = wall.object;
+    if (!(o?.userData?.collider || /^collision/i.test(o?.name || '') || !o?.visible)) return false;
+    const W = this.h.set?.world; if (!W) return false;
+    if (this.vis?.w !== W) {
+      const list = [];
+      W.traverse((m) => {
+        if (!m.isMesh || m.isSkinnedMesh || m.userData?.collider || /^collision/i.test(m.name || '') || m.userData?.destruct) return;
+        for (let q = m; q; q = q.parent) if (!q.visible) return;
+        list.push(m);
+      });
+      this.vis = { w: W, list };
+    }
+    const mine = new Set(); for (const x of h.object.userData.destruct.hit) x.traverse((m) => mine.add(m));
+    this.ray.set(from, dir.clone().normalize()); this.ray.far = Math.max(0, h.distance - 0.05);
+    const seen = this.ray.intersectObjects(this.vis.list.filter((m) => m.visible && !mine.has(m)), false)[0];
+    return !seen;
   }
 
   // A blast at `at` reaching rad: each destructible within it takes dmg, less the farther its nearest side.
@@ -147,7 +172,7 @@ export class Destructibles {
       s.done = true;
       for (const o of s.hide) o.visible = false;
       for (const o of s.show) o.visible = true;
-      if (s.s.effect) this.h.effect?.(s.s.effect, at || this.centre(e), 1);
+      if (s.s.effect) this.burst(s.s.effect, at || this.centre(e), 1, e);
       if (s.s.sound) this.h.play?.(`d${e.i}_${s.j}`, at || this.centre(e), num(s.s.sound.volume, 1));
     }
     if (e.hp <= 0) this.destroy(e);
@@ -180,13 +205,74 @@ export class Destructibles {
       const axis = new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize();
       this.flying.push({ e, o, v, axis, w: num(x.p.spin_rps, 0.5) * Math.PI * 2, t: 0, rest: false });
     }
-    if (od.effect) this.h.effect?.(od.effect, c, 2);
+    if (od.effect) this.burst(od.effect, c, 2, e);
     if (od.sound) this.h.play?.(`d${e.i}`, c, num(od.sound.volume, 1));
     this.h.note?.(`${e.id} destroyed`);
   }
 
+  // What a break throws (#4784 991: "some cheesy white ball explosion ... two white balls ... It needs to be
+  // realistic"): glass, a spray of tumbling shards that fall, land and fade; anything else its chips and a soft
+  // dust cloud that spreads and thins. In the room, so they stay where it broke while he drives.
+  burst(kind, at, size, e) {
+    const W = this.h.set?.world || this.h.scene; if (!W || !at) return;
+    const glass = e?.def?.armor?.material === 'glass' || /glass/i.test(`${e?.def?.on_destroy?.sound?.file || ''} ${kind}`);
+    const wood = /splinter|wood/i.test(kind) || e?.def?.armor?.material === 'wood';
+    W.updateWorldMatrix(true, false);
+    const sc = W.getWorldScale(new THREE.Vector3()).x || 1, p0 = W.worldToLocal(at.clone());
+    const down = this.h.set?.cast?.(at.clone().add(new THREE.Vector3(0, 0.2, 0)), new THREE.Vector3(0, -1, 0), 8);
+    const floor = down ? W.worldToLocal(down.point.clone()).y + 0.01 : p0.y - 1.5 / sc;
+    Debris.mats ??= {
+      glass: new THREE.MeshStandardMaterial({ color: 0xcfe4ea, roughness: 0.05, metalness: 0.2, transparent: true, opacity: 0.6, side: THREE.DoubleSide, depthWrite: false }),
+      wood: new THREE.MeshStandardMaterial({ color: 0x7a5a3a, roughness: 0.9 }),
+      stone: new THREE.MeshStandardMaterial({ color: 0x8a857c, roughness: 0.95 }),
+    };
+    Debris.geo ??= { shard: (() => { const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0, 1, 0.15, 0, 0.35, 1, 0], 3)); g.computeVertexNormals(); return g; })(), chip: new THREE.BoxGeometry(1, 0.6, 0.8) };
+    const n = Math.round((glass ? 36 : 16) * Math.min(2, size)), mat = glass ? Debris.mats.glass : wood ? Debris.mats.wood : Debris.mats.stone;
+    for (let i = 0; i < n && this.bits.length < 400; i++) {
+      const m = new THREE.Mesh(glass ? Debris.geo.shard : Debris.geo.chip, mat), z = (glass ? 0.03 + Math.random() * 0.1 : 0.02 + Math.random() * 0.07) / sc;
+      m.scale.setScalar(z); m.raycast = () => {};
+      m.position.copy(p0).add(new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).multiplyScalar(0.6 * size / sc));
+      m.rotation.set(Math.random() * 6.3, Math.random() * 6.3, Math.random() * 6.3);
+      W.add(m);
+      const sp = (glass ? 1.5 + Math.random() * 3 : 1 + Math.random() * 2.5) / sc, a = Math.random() * Math.PI * 2;
+      this.bits.push({ m, v: new THREE.Vector3(Math.cos(a) * sp, (Math.random() * 2) / sc, Math.sin(a) * sp), w: new THREE.Vector3(Math.random() * 14, Math.random() * 14, Math.random() * 14), floor, t: 0, life: 4 + Math.random() * 2, sc });
+    }
+    if (glass) return;
+    // The dust: soft puffs (a round fading texture, never a solid ball) that rise a little, swell and thin out.
+    Debris.puff ??= (() => { const c = document.createElement('canvas'); c.width = c.height = 64; const x = c.getContext('2d'), g = x.createRadialGradient(32, 32, 2, 32, 32, 32); g.addColorStop(0, 'rgba(255,255,255,0.55)'); g.addColorStop(0.5, 'rgba(255,255,255,0.22)'); g.addColorStop(1, 'rgba(255,255,255,0)'); x.fillStyle = g; x.fillRect(0, 0, 64, 64); return new THREE.CanvasTexture(c); })();
+    for (let i = 0; i < 6 * Math.min(2, size); i++) {
+      const sm = new THREE.SpriteMaterial({ map: Debris.puff, color: wood ? 0x9a8468 : 0xa39d92, transparent: true, opacity: 0.5, depthWrite: false });
+      const sp = new THREE.Sprite(sm); sp.raycast = () => {};
+      sp.position.copy(p0).add(new THREE.Vector3(Math.random() - 0.5, Math.random() * 0.4, Math.random() - 0.5).multiplyScalar(size / sc));
+      sp.scale.setScalar(0.4 / sc); W.add(sp);
+      this.bits.push({ m: sp, puff: true, v: new THREE.Vector3((Math.random() - 0.5) * 0.6, 0.25 + Math.random() * 0.3, (Math.random() - 0.5) * 0.6).divideScalar(sc), t: 0, life: 2.2 + Math.random(), grow: (1.6 + Math.random() * 1.6) * size / sc, sc });
+    }
+  }
+
+  bitsStep(dt) {
+    for (const b of this.bits) {
+      b.t += dt;
+      if (b.puff) {
+        const k = b.t / b.life; b.m.position.addScaledVector(b.v, dt); b.v.multiplyScalar(1 - dt * 0.8);
+        b.m.scale.setScalar(0.4 / b.sc + b.grow * Math.sqrt(k)); b.m.material.opacity = 0.5 * (1 - k) ** 1.5;
+        continue;
+      }
+      if (!b.rest) {
+        b.v.y -= (G / b.sc) * dt; b.m.position.addScaledVector(b.v, dt);
+        b.m.rotation.x += b.w.x * dt; b.m.rotation.y += b.w.y * dt; b.m.rotation.z += b.w.z * dt;
+        if (b.m.position.y <= b.floor) { b.m.position.y = b.floor; if (Math.abs(b.v.y) < 1.2 / b.sc) { b.rest = true; b.m.rotation.x = Math.PI / 2 * Math.round(b.m.rotation.x / (Math.PI / 2)); } else { b.v.y *= -0.25; b.v.x *= 0.4; b.v.z *= 0.4; b.w.multiplyScalar(0.5); } }
+      }
+      // Lying shards shrink away at the end of their life (one material for all: no per-shard fade).
+      if (b.t > b.life - 0.8) b.m.scale.multiplyScalar(Math.max(0.0, 1 - dt * 4));
+    }
+    const done = this.bits.filter((b) => b.t >= b.life);
+    for (const b of done) { b.m.removeFromParent(); if (b.puff) b.m.material.dispose(); }
+    if (done.length) this.bits = this.bits.filter((b) => b.t < b.life);
+  }
+
   step(dtReal) {
     const dt = Math.min(dtReal, 0.1);
+    this.bitsStep(dt);
     for (const f of this.flying) {
       if (f.rest) continue;
       f.t += dt;
@@ -213,6 +299,6 @@ export class Destructibles {
   }
 
   snapshot() {
-    return { list: this.list.map((e) => ({ id: e.id, hp: +e.hp.toFixed(1), max: e.max, dead: e.dead, stage: e.stages.filter((s) => s.done).length, pieces: e.pieces.length })), flying: this.flying.filter((f) => !f.rest).length };
+    return { bits: this.bits.length, puffs: this.bits.filter((b) => b.puff).length, list: this.list.map((e) => ({ id: e.id, hp: +e.hp.toFixed(1), max: e.max, dead: e.dead, stage: e.stages.filter((s) => s.done).length, pieces: e.pieces.length })), flying: this.flying.filter((f) => !f.rest).length };
   }
 }

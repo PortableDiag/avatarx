@@ -590,6 +590,8 @@ function walkClip(gun = true) {
 // When the room last moved (the agent walking turns and slides it): the headset's head pose is a frame behind it
 // until the next render, so a check of where he stands against the room waits it out (#4784 610).
 let roomMovedAt = 0;
+// The enemies' vehicles out now (spawnFoeRide, below).
+const foes = [];
 function moveRoom(fn) {
   roomMovedAt = performance.now();
   const w = stageSet.world;
@@ -598,6 +600,23 @@ function moveRoom(fn) {
   const before = w.matrixWorld.clone();
   fn();
   w.updateWorldMatrix(true, true);
+  // The enemies' vehicles go with the room (they are not in it: their physics are in his space, the pivot): left
+  // where they were, the ground went out from under them each time the room was put right round the agent's seat,
+  // and one fell through the floor (#4784, enemies in vehicles).
+  if (foes.length) {
+    const move = w.matrixWorld.clone().multiply(before.clone().invert()), mq = new THREE.Quaternion().setFromRotationMatrix(move);
+    for (const f of foes) {
+      const sim = f.v.sim, g = f.v.g, sp = g?.parent; if (!sim || !sp) continue;
+      sp.updateWorldMatrix(true, false);
+      const gw = g.getWorldPosition(new THREE.Vector3()), dl = sp.worldToLocal(gw.clone().applyMatrix4(move)).sub(sp.worldToLocal(gw.clone()));
+      sim.p.add(dl); sim.prev.p.add(dl);
+      if (Math.abs(mq.w) < 0.999999) {
+        const spq = sp.getWorldQuaternion(new THREE.Quaternion()), lq = spq.clone().invert().multiply(mq).multiply(spq);
+        sim.q.premultiply(lq); sim.prev.q.premultiply(lq); sim.v.applyQuaternion(lq); sim.av.applyQuaternion(mq);
+      }
+      f.v.sync?.();
+    }
+  }
   const rig = vr?.rig;
   if (!renderer.xr.isPresenting || !rig?.parent) return;
   rig.updateMatrixWorld(true);
@@ -743,7 +762,10 @@ const npcs = new Npcs({
   hit: (k) => { if (fightTally[k.by]) fightTally[k.by].hits++; fightNote('hit', k); },
   spawned: (n) => fightNote('spawn', { by: 'npc', npc: n.def.id }),
   // Between waves: the next one's number and when, on his wrist; the last one done, said so.
-  wave: (k, inS, of) => { if (k) watchNotice('alert', `Wave ${k}${of ? ` of ${of}` : ''} in ${Math.round(inS)} s`); else watchNotice('info', `All ${of} waves cleared`); },
+  wave: (k, inS, of) => {
+    if (k) watchNotice('alert', `Wave ${k}${of ? ` of ${of}` : ''} in ${Math.round(inS)} s`); else watchNotice('info', `All ${of} waves cleared`);
+    if (k) setTimeout(() => waveVehicles(k), (inS + 2) * 1000);
+  },
   // Hit: a red flash round his eyes, stronger the harder.
   hurt: (d) => { npcHurt ??= (() => { const m = new THREE.Mesh(new THREE.SphereGeometry(0.25, 16, 12), new THREE.MeshBasicMaterial({ color: 0xff1020, transparent: true, opacity: 0, side: THREE.BackSide, depthTest: false, depthWrite: false })); m.renderOrder = 9999; m.userData.fx = true; scene.add(m); return m; })(); npcHurt.material.opacity = Math.min(0.6, 0.15 + d / 40); if (onWrist()) showWrist(); },
   // Down: the wave starts again in 5 s, and he is back where he came in.
@@ -1465,6 +1487,7 @@ function npcMenu() {
     { label: radarOn() ? 'Radar: on' : 'Radar', icon: 'holo', on: radarOn(), caption: radarOn() ? 'enemies show as pips over your watch; tap to hide' : 'enemies as pips over your watch',
       fn: () => { try { localStorage.setItem('avatarx.radar', radarOn() ? '0' : '1'); } catch { /* private mode: on */ } vrNote('watch_hud', `radar ${radarOn() ? 'on' : 'off'}`); if (onWrist()) showWrist(); } },
     { label: 'Which enemies', icon: 'list', caption: wavePlan().map || Object.keys(wavePlan().waves || {}).length ? `chosen: ${[wavePlan().map ? 'map' : '', ...Object.keys(wavePlan().waves || {}).map((k) => `w${k}`)].filter(Boolean).join(', ')}` : 'per map and per wave', fn: () => openMenu(wavesPage, 'Which enemies') },
+    ...(foeRides().length ? [{ label: 'Enemy vehicles', icon: 'sword', caption: foes.length ? `${foes.filter((f) => !f.out).length} out` : 'a crew in one of yours', fn: () => openMenu(foeMenu, 'Enemy vehicles') }] : []),
     { label: 'Spawn points', icon: 'move', caption: `${npcOwnSpawns().length} yours · ${npcMapSpawnsOn() ? npcMapSpawns().length : 0} the map's`, fn: () => openMenu(spawnPage, 'Spawn points') },
   ];
 }
@@ -3313,7 +3336,7 @@ function animate() {
   try { play.step(dt); } catch (e) { if (!play.fault) { play.fault = true; report('play', `the shared game's step failed: ${e.message}`); } }
   try { dryWater(); } catch (e) { if (!dryWater.fault) { dryWater.fault = true; report('vehicle', `dry volumes: ${e.message}`); } }
   // (Each its own mark: together they were 40-60 ms of a 6 fps frame on rock-hill, 2026-12-23, and named as one.)
-  try { destruct.step(dt); pm('destruct'); vehicleCrush(); pm('vehicle-crush'); driveHands(); liveGuns(); pm('vehicle-guns'); vehicle.step(dt); pm('vehicle-sim'); if (vehicle.sim && vehicle.c?.store) vehAudio.update(dt, vehicle.sim); } catch (e) {
+  try { destruct.step(dt); pm('destruct'); vehicleCrush(); pm('vehicle-crush'); driveHands(); liveGuns(); pm('vehicle-guns'); foesTick(dt); pm('foes'); vehicle.step(dt); pm('vehicle-sim'); if (vehicle.sim && vehicle.c?.store) vehAudio.update(dt, vehicle.sim); } catch (e) {
     const m = String(e?.message || e);
     if (vehicleFault !== m) { vehicleFault = m; report('vehicle', `vehicle step failed: ${m}`); }
   }
@@ -3866,6 +3889,9 @@ const turrets = new Turrets({
   // Its rockets and shells' blasts drawn as a hand launcher's (weaponfx): the store's rocket model, its motor, trail
   // and the blast; a rocket's damage is the turret's own (blastKey).
   rocket: (u, at, dir, key) => wfx.rocket({ w: u.w, prop: u.p.name, item: u.p.item || {}, root: u.root, blastKey: key }, null, at, dir),
+  foeRound: (u, from, dir, far, w) => foeRound(u, from, dir, far, w),
+  // A gun's round (his, the agent's, an auto turret's) at the enemies' vehicles: where it struck, or null.
+  strike: (u, from, dir, far, w) => foeShot({ w, prop: u.p.name }, from, dir, far, 1),
   boom: (u, at, rad) => wfx.explode({ w: { ...u.w, explosive: { ...(u.w.explosive || {}), blast_radius_m: rad } }, prop: u.p.name, item: u.p.item || {}, root: u.root }, at, null, true),
 });
 window.__turrets = () => turrets.snapshot();
@@ -4420,6 +4446,7 @@ function npcShot(o, wd, at, dir, { scale = 1, pellet = false } = {}) {
   if (npcFight?.holding && npcFight.holding === o) {
     let far = gunReach(wd, 60);
     far = vehicleShot(wd, at, dir, far, 1, riding && vehicle.driving) ?? far;
+    far = foeShot(wd, at, dir, far, 1) ?? far;
     propShot(at, dir, far);
     destructShot(wd, at, dir, far, 1);
     if (!npcs.live.some((n) => !n.dead)) return;
@@ -4430,6 +4457,7 @@ function npcShot(o, wd, at, dir, { scale = 1, pellet = false } = {}) {
   }
   let reach = gunReach(wd, 200);   // his own rounds too: 200 m at least, as far as the gun's definition says
   reach = vehicleShot(wd, at, dir, reach, scale, npcAgentShooting ? !!(riding && vehicle.driving) : vehicle.driving) ?? reach;
+  reach = foeShot(wd, at, dir, reach, scale) ?? reach;
   if (!npcAgentShooting) propShot(at, dir, reach);
   if (!npcAgentShooting) destructShot(wd, at, dir, reach, scale);
   if (!npcs.live.length || npcAgentShooting) return;   // the agent's own round hits along its aim (npcAgentFight)
@@ -4773,7 +4801,7 @@ function vehicleRam(dt) {
   const [w, hgt, l] = vehicle.c.size || [1.8, 1.5, 4], R = 0.35, mass = vehicle.sim.s?.mass || 1500;
   const fwdW = new THREE.Vector3(0, 0, -1).transformDirection(g.matrixWorld);
   for (const n of npcs.live) {
-    if (n.dead || n.def.flies) continue;
+    if (n.dead || n.def.flies || n.ride) continue;
     n.ramT = Math.max(0, (n.ramT || 0) - dt);
     const loc = g.worldToLocal(n.holder.getWorldPosition(ramTmp));
     if (loc.y > hgt + 0.3 || loc.y < -1) continue;
@@ -4838,12 +4866,14 @@ function splashSound(k) {
   const o = ctx.createOscillator(), og = ctx.createGain(); o.frequency.setValueAtTime(90, t); o.frequency.exponentialRampToValueAtTime(35, t + 0.4);
   og.gain.setValueAtTime(0.5 * k, t); og.gain.exponentialRampToValueAtTime(0.001, t + 0.45); o.connect(og).connect(out); o.start(t); o.stop(t + 0.5);
 }
-function vehicleFx(dt) {
-  if (!vehicle.shown || vehicle.stage === 'ok' || !vehicle.stage) return;
-  vehFxT -= dt; if (vehFxT > 0) return;
-  const st = vehicle.stage, wreck = st === 'wrecked'; vehFxT = wreck ? 0.06 : st === 'fire' ? 0.09 : 0.18;
-  const g = vehicle.g; g.updateMatrixWorld(true);
-  const [w, hgt, d] = vehicle.c.size || [1.8, 1.5, 4];
+function vehicleFx(dt, veh = vehicle) {
+  if (!veh.shown || veh.stage === 'ok' || !veh.stage) return;
+  const mine = veh === vehicle;
+  if (mine) { vehFxT -= dt; if (vehFxT > 0) return; } else { veh.fxT = (veh.fxT || 0) - dt; if (veh.fxT > 0) return; }
+  const st = veh.stage, wreck = st === 'wrecked', every = wreck ? 0.06 : st === 'fire' ? 0.09 : 0.18;
+  if (mine) vehFxT = every; else veh.fxT = every;
+  const g = veh.g; g.updateMatrixWorld(true);
+  const [w, hgt, d] = veh.c.size || [1.8, 1.5, 4];
   // The engine's end (its front), on top; a wreck burns all over.
   // (Over its hull's top, not inside it: inside, its own body hid the flames.)
   const local = wreck ? new THREE.Vector3((Math.random() - 0.5) * w * 0.8, hgt * (0.85 + Math.random() * 0.25), (Math.random() - 0.5) * d * 0.8)
@@ -4853,10 +4883,10 @@ function vehicleFx(dt) {
   wfx.emitFire(at.clone(), { r: wreck ? 0.8 : 0.35, heat: 0.06, life: wreck ? 4.5 : 2.6, rise: 1.4, smoke, alpha: 0.75 });
   if (st !== 'smoke') wfx.emitFire(at.clone(), { r: wreck ? 0.75 : 0.3, heat: 1.5, life: wreck ? 1.1 : 0.8, rise: 1.6 });
   // A wreck's fire hurts him within its spread (the store's burn: dps, spread_m), attack damage on.
-  const burn = vehicle.c.health?.burn;
-  if (wreck && burn && state?.vehicle_attack_damage !== false && renderer.xr.isPresenting && performance.now() - (vehicle.wreckAt || 0) > 3000) {
+  const burn = veh.c.health?.burn;
+  if (wreck && burn && state?.vehicle_attack_damage !== false && renderer.xr.isPresenting && performance.now() - (veh.wreckAt || 0) > 3000) {
     const me = npcHead(), c = g.getWorldPosition(new THREE.Vector3());
-    if (Math.hypot(me.x - c.x, me.z - c.z) < (+burn.spread_m || 2.5) + Math.max(w, d) / 2) npcs.hurt((+burn.dps || 25) * Math.max(vehFxT, dt) * 0.5);
+    if (Math.hypot(me.x - c.x, me.z - c.z) < (+burn.spread_m || 2.5) + Math.max(w, d) / 2) npcs.hurt((+burn.dps || 25) * Math.max(every, dt) * 0.5);
   }
 }
 window.__vehHit = (base, dir, pen, type) => vehicle.hit(base, { dir: dir ? new THREE.Vector3(...dir) : null, pen, type });
@@ -5168,6 +5198,7 @@ function agentGun(on) {
   return { ok: true, gun: 'agent' };
 }
 const agentOnGun = () => liveGuns().some((u) => u.man?.kind === 'agent');
+window.__agentGun = (on = true) => agentGun(on);
 // Where he is looking, on the room (a point to drive to): null when he looks at the sky.
 function lookPoint() {
   const c = headCam() || camera, o = c.getWorldPosition(new THREE.Vector3()), d = c.getWorldDirection(new THREE.Vector3());
@@ -5264,6 +5295,364 @@ function liveGuns() {
   return vehicleGuns;
 }
 const isUnder = (o, top) => { for (let x = o; x; x = x.parent) if (x === top) return true; return false; };
+
+// --- Enemy vehicles (the owner, 2026-12-24: "have the agent spawn a few enemies in a technical so we can drive around
+// shooting at each other ... same with any vehicle"): one of his store vehicles out in the room with an enemy crew.
+// Its driver keeps it moving at fighting range round him (the agent's own autopilot: its way, its stops, backing off
+// when stuck), its gunner works its own gun (the store mount: its rate, ammo, heat), and riders fire from their
+// seats. His rounds and the agent's strike it as they would strike his own (armour by face, hp, smoke, fire, wreck)
+// and strike its crew where they sit. Wrecked, or its driver down, it stops; the crew left alive get out and fight on.
+const FOE_CREW = { driver: ['greywatch-rifleman', 'greywatch-pointman', 'soldier'], passenger: ['greywatch-rifleman', 'greywatch-pointman', 'soldier'], gunner: ['soldier', 'greywatch-pointman', 'greywatch-rifleman'] };
+const foeSpace = () => (renderer.xr.isPresenting && vr?.pivot) || scene;
+function foeCrewDef(role) {
+  for (const id of FOE_CREW[role] || FOE_CREW.passenger) if (npcs.defs.has(id)) return id;
+  // Else any enemy of his that shoots, else any at all (never a pack's monster: those are for target practice).
+  const all = [...npcs.defs.values()].filter((d) => !d.pack?.id && !d.flies && d.kind !== 'friend');
+  return (all.find((d) => d.attack?.kind === 'ranged') || all[0])?.id || null;
+}
+// The clip a rider has in its seat, from its def's: seated ones first (the store's seated_aim, seated_fire).
+const hasClip = (n, c) => !!(n.def.clips?.[c] && n.clips.get(n.def.clips[c]));
+function foeStation(n, role) {
+  if (role === 'gunner') return { clip: ['aim', 'idle'].find((c) => hasClip(n, c)) || 'idle', fire: null, up_m: 0 };
+  const seated = hasClip(n, 'seated_aim');
+  return { clip: seated ? 'seated_aim' : 'idle', fire: role === 'driver' ? null : ['seated_fire', 'fire', 'attack'].find((c) => hasClip(n, c)) || null, up_m: seated ? 0 : 0.45 };
+}
+function foePilot(v) {
+  let step = null, stepFor = null;
+  const ap = new Autopilot({
+    at: () => {
+      if (!v.shown || !stageSet.world) return null;
+      const w = stageSet.world, sp = v.seatAt(0), p = w.worldToLocal(v.g.getWorldPosition(new THREE.Vector3()));
+      const gy = ap.h.ground(p.clone().setY(p.y + 1)); if (gy != null) p.y = gy;
+      return { p, fwd: sp.fwd.clone().transformDirection(new THREE.Matrix4().copy(w.matrixWorld).invert()).setY(0).normalize() };
+    },
+    speed: () => v.sim?.speed || 0,
+    mode: () => v.mode,
+    get step() {
+      if (stepFor !== v.g || !step) { const [wd, h] = v.c.size; step = stageSet.driveStepper({ half: wd / 2 + 0.35, clear: 0.4, top: h, slope: 0.47, water: (q, y) => waterTop(q, y), isWater: (o) => watery(o) }); stepFor = v.g; }
+      return step;
+    },
+    ground: (q) => { const w = stageSet.world; if (!w) return null; const h = stageSet.cast(w.localToWorld(q.clone().setY(q.y + 3)), DOWN, 40); return h && h.normal.y > 0.6 && !watery(h.object) ? w.worldToLocal(h.point.clone()).y : null; },
+    ahead: (q, dir, far) => {
+      const w = stageSet.world; if (!w || !v.g) return null;
+      const [wd, , len] = v.c.size, side = new THREE.Vector3(-dir.z, 0, dir.x); let best = null;
+      for (const lat of [-wd / 2, 0, wd / 2]) for (const y of [0.55, 1.1]) {
+        const o = w.localToWorld(q.clone().addScaledVector(dir, len / 2).addScaledVector(side, lat).setY(q.y + y)), d = dir.clone().transformDirection(w.matrixWorld).normalize();
+        const h = stageSet.cast(o, d, far);
+        if (h && h.normal.y < 0.6 && !(h.object && under(h.object, v.g)) && h.distance < (best ?? Infinity)) best = h.distance;
+      }
+      return best;
+    },
+    note: (t) => vrNote('foe', t),
+    aheadName: () => '',
+  });
+  return ap;
+}
+// Where it can go in, from `near` (world) out `dist` m: the ground there flat under its four corners.
+function foeSpot(near, dist, size) {
+  const [w, , d] = size || [2, 2, 5];
+  // Is c (ground near it) a place this vehicle stands and drives off from, facing look?
+  const fits = (c, look) => {
+    const gy = groundHit(c.clone().setY(c.y + 6), c.y + 2, true, 20)?.point.y;   // (feet: the highest ground it takes)
+    if (gy == null) return null;
+    const side = new THREE.Vector3(-look.z, 0, look.x);
+    for (const [x, z] of [[-1, -1], [1, -1], [-1, 1], [1, 1], [0, 1.4], [0, -1.4]]) {
+      const q = c.clone().addScaledVector(side, x * w * 0.5).addScaledVector(look, z * d * 0.5), qy = groundHit(q.clone().setY(gy + 3), gy + 0.6, true, 6)?.point.y;
+      if (qy == null || Math.abs(qy - gy) > 0.4) return null;
+    }
+    // Nothing standing there (a wall, a car) at its middle's height.
+    if (stageSet.cast(c.clone().setY(gy + 1.2), look, d * 0.5)) return null;
+    // And a way out of it: 15 m ahead its wheels can take (the room's vehicle step test: its width clear, no
+    // ledge, no slope past its climb, no deep water). Never put in a yard it cannot leave.
+    if (stageSet.world && stageSet.driveStepper) {
+      const W = stageSet.world, step = stageSet.driveStepper({ half: w / 2 + 0.35, clear: 0.4, top: size?.[1] || 2, slope: 0.47, water: (q, y) => waterTop(q, y), isWater: (o) => watery(o) });
+      const lp = W.worldToLocal(c.clone().setY(gy)), ld = look.clone().transformDirection(new THREE.Matrix4().copy(W.matrixWorld).invert()).setY(0).normalize();
+      let at = { x: lp.x, y: lp.y, z: lp.z };
+      for (let i = 0; i < 15; i++) { const y = step(at, ld.x, ld.z); if (y == null) return null; at = { x: at.x + ld.x, y, z: at.z + ld.z }; }
+    }
+    return { at: c.setY(gy), look };
+  };
+  // The map's own vehicle spawns first (BnB #3910 10484: attack_mode.vehicle_spawns, road-facing open ground), the
+  // ones 25-120 m from him, nearest his distance first, each still checked; then a ring round him.
+  const W = stageSet.world;
+  if (W) {
+    W.updateMatrixWorld(true);
+    const q = new THREE.Quaternion(); W.getWorldQuaternion(q);
+    const list = (stageSet.doc?.attack_mode?.vehicle_spawns || []).filter((v) => Array.isArray(v?.position) && (!v.max_size_m || (v.max_size_m[0] >= w && v.max_size_m[1] >= d)))
+      .map((v) => { const at = W.localToWorld(new THREE.Vector3(...v.position)), f = +v.facing_deg; const look = Number.isFinite(f) ? new THREE.Vector3(Math.sin(f * Math.PI / 180), 0, Math.cos(f * Math.PI / 180)).applyQuaternion(q).setY(0).normalize() : near.clone().sub(at).setY(0).normalize(); return { at, look, far: at.distanceTo(near) }; })
+      .filter((v) => v.far >= 25 && v.far <= 120 && !foes.some((f) => !f.out && f.v.g && f.v.g.getWorldPosition(new THREE.Vector3()).distanceTo(v.at) < 8))
+      .sort((a, b) => Math.abs(a.far - dist) - Math.abs(b.far - dist));
+    for (const v of list) { const r = fits(v.at, v.look); if (r) return r; }
+  }
+  for (const r of [dist, dist + 10, dist - 10, dist + 20]) for (let k = 0; k < 16; k++) {
+    const a = (k / 16) * Math.PI * 2 + Math.random() * 0.3, c = near.clone().add(new THREE.Vector3(Math.cos(a) * r, 0, Math.sin(a) * r)).setY(near.y - 1.6);
+    const out = fits(c, near.clone().sub(c).setY(0).normalize());
+    if (out && Math.abs(out.at.y - (near.y - 1.6)) <= 4) return out;
+  }
+  return null;
+}
+async function spawnFoeRide(name, opts = {}) {
+  const p = (state?.props || []).find((x) => x.name === name && x.item?.kind === 'vehicle');
+  if (!p) return { ok: false, why: `no vehicle ${name}` };
+  if (!stageSet.world) return { ok: false, why: 'no room' };
+  let item = p.item;
+  if (!item.vehicle && !item.components?.vehicle && item.def) {
+    const r = await fetch(`/api/item-vehicle/${encodeURIComponent(item.def)}`).then((x) => x.json()).catch(() => ({}));
+    if (r.vehicle) item = { ...item, vehicle: r.vehicle };
+  }
+  const fig = item.vehicle || item.components?.vehicle;
+  const m = await loadModel(p.name, p.rev), model = m.root.clone(true);
+  const built = buildStore(item, model, propLabel(p), m.animations);
+  if (!built) return { ok: false, why: `${name}: no vehicle figures` };
+  if (built.c.phys?.modes?.[0] !== 'drive' && !built.c.phys?.modes?.includes('drive')) return { ok: false, why: `${name}: an enemy crew drives only what drives on the ground` };
+  const me = npcHead(), spot = opts.at ? { at: opts.at.clone(), look: me.clone().sub(opts.at).setY(0).normalize() } : foeSpot(me, opts.dist || 45, built.c.size);
+  if (!spot) return { ok: false, why: 'no open ground for it near you' };
+  const v = new Vehicle({
+    space: () => foeSpace(), rig: () => vr?.rig || camera, head: () => null, free: () => false,
+    walk: (at, step2) => step2,
+    ground: (at, feet) => (stageSet.world ? groundHit(at, feet, true, 40)?.point.y ?? null : null),
+    water: (at, y) => waterTop(at, y),
+    cast: (from, dir, far) => { const c = stageSet.world ? stageSet.cast(from, dir, far) : null; if (c) c.water = watery(c.object); return c; },
+    note: (t) => vrNote('foe', t),
+    // His rounds always count on an enemy's: its crash damage as his own setting has it.
+    damageOn: (kind) => (kind === 'crash' ? state?.vehicle_crash_damage !== false : true),
+    damaged: (ev) => foeDamaged(f, ev),
+  });
+  v.placeBuilt(name, built, foeSpace(), spot.at, spot.look);
+  const f = { id: `foe-${++spawnFoeRide.n}`, name, title: propLabel(p), v, crew: [], guns: [], pilot: null, t: 0, goalT: 0, side: Math.random() < 0.5 ? 1 : -1, burst: 0, out: false, wreckT: 0, kills: 0 };
+  f.pilot = foePilot(v);
+  v.pilot = 'agent'; // No one at its wheel: its brake on (left rolling, it went on 150 m after its driver was shot).
+  v.auto = (dt) => (f.out || !foeDriver(f) ? { go: 0, steer: 0, rise: 0, hand: true } : f.pilot.update(dt));
+  // Its own guns, on their nodes (the store's mounts), each worked by its gunner.
+  for (const mt of (fig?.mounts || []).filter((x) => x?.turret && x?.weapon)) {
+    const root = model.getObjectByName(mt.turret.nodes?.root || '') || model;
+    const u = turrets.attach({ name: p.name, rev: p.rev, item: { ...p.item, kind: 'turret', turret: mt.turret, weapon: mt.weapon } }, root);
+    u.label = String(mt.id || 'main'); u.foe = f; u.mountId = mt.id;
+    f.guns.push(u);
+  }
+  // The crew: one in each seat it has (opts.crew of them, the driver first, its gunners next), each from his
+  // enemies that fit the seat.
+  const seats = (fig?.seats || []).map((sd) => ({ sd, node: model.getObjectByName(sd.node || '') })).filter((x) => x.node);
+  const order = [...seats.filter((x) => x.sd.role === 'driver'), ...seats.filter((x) => x.sd.role === 'gunner'), ...seats.filter((x) => !['driver', 'gunner'].includes(x.sd.role))];
+  const want = Math.max(1, Math.min(order.length, opts.crew || order.length));
+  const w = stageSet.world || npcHome; w.updateMatrixWorld(true);
+  for (const { sd, node } of order.slice(0, want)) {
+    const role = sd.role === 'driver' ? 'driver' : sd.role === 'gunner' ? 'gunner' : 'passenger', id = foeCrewDef(role);
+    if (!id) continue;
+    const at = w.worldToLocal(node.getWorldPosition(new THREE.Vector3()));
+    const n = await npcs.spawn(id, at, 0).catch(() => null);
+    if (!n) continue;
+    const st = foeStation(n, role), gun = role === 'gunner' ? f.guns.find((u) => !sd.mount || u.mountId === sd.mount) || f.guns[0] : null;
+    n.ride = { seat: node, g: v.g, half: (v.c.size?.[0] || 2) / 2, sit: role !== 'gunner' && !/stand/.test(sd.pose || ''), role, clip: st.clip, fire: st.fire, up_m: st.up_m, vel: () => v.sim?.v?.clone() || new THREE.Vector3(), face: gun ? () => new THREE.Vector3(0, 0, 1).transformDirection((gun.pitchN || gun.root).matrixWorld).setY(0).normalize() : null };
+    n.foe = f;
+    f.crew.push(n);
+    if (gun) foeMan(f, gun, n);
+  }
+  foes.push(f);
+  vrNote('foe', `${f.title} with ${f.crew.length} enemies (${f.crew.map((n) => `${n.def.id} ${n.ride?.role}`).join(', ')}), ${Math.round(spot.at.distanceTo(me))} m out`);
+  fightNote?.('spawn', { by: 'npc', npc: `${name} crew` });
+  return { ok: true, id: f.id, crew: f.crew.length, guns: f.guns.length, at: spot.at.toArray().map((x) => +x.toFixed(1)) };
+}
+spawnFoeRide.n = 0;
+const foeDriver = (f) => f.crew.find((n) => n.ride?.role === 'driver' && !n.dead);
+// Its gunner on its gun: it aims at him (at his vehicle when he drives), leading nothing, a little off as a gunner on a
+// moving bed is; bursts of about a second and a half while it sees him and he is in the gun's reach.
+function foeMan(f, u, n) {
+  // Its aim wanders round him (a gun on a moving bed: about a round in four finds him at fighting range), its drift
+  // slow, each round's scatter on top.
+  const off = new THREE.Vector3();
+  u.man = { kind: 'foe', npc: n, fire: new Set(), aim: () => {
+    const t = foeTarget(), r = THREE.MathUtils.clamp(t.distanceTo(u.root.getWorldPosition(new THREE.Vector3())) / 12, 1.2, 4);
+    off.lerp(new THREE.Vector3((Math.random() - 0.5) * 2 * r, (Math.random() - 0.5) * r, (Math.random() - 0.5) * 2 * r), 0.15);
+    return t.add(off).add(new THREE.Vector3((Math.random() - 0.5) * r, (Math.random() - 0.5) * r * 0.5, (Math.random() - 0.5) * r));
+  } };
+}
+// What it shoots at: him (his chest), or his vehicle's middle while he drives it.
+function foeTarget() {
+  if (vehicle.driving && vehicle.g) return vehicle.g.getWorldPosition(new THREE.Vector3()).add(new THREE.Vector3(0, (vehicle.c.size?.[1] || 1.6) * 0.5, 0));
+  return npcHead().add(new THREE.Vector3(0, -0.4, 0));
+}
+// An enemy gunner's round: on his vehicle (its armour, then him by its crew exposure), on him, else on the room.
+function foeRound(u, from, dir, far, w) {
+  // A heavy gun's round is far less than its whole damage to him: a fight he can drive through for a minute or so.
+  const n = u.man?.npc, dmg = THREE.MathUtils.clamp((+w.damage?.base || 30) / 30, 0.6, 2.5);
+  u.foe && (u.foe.shots = (u.foe.shots || 0) + 1);
+  if (!n || n.dead) return;
+  const d = dir.clone().normalize();
+  if (vehicle.driving && vehicle.g && !vehicle.wrecked) {
+    vehRay.set(from, d); vehRay.far = far; const out = [];
+    vehicle.g.traverse((m) => { if (m.isMesh && !m.userData?.dry) THREE.Mesh.prototype.raycast.call(m, vehRay, out); });
+    if (out.length) { u.foe.hits = (u.foe.hits || 0) + 1; npcs.hurt(dmg, n); return; }
+    return;
+  }
+  const me = npcHead().add(new THREE.Vector3(0, -0.4, 0)), t = me.clone().sub(from).dot(d);
+  if (t < 0 || t > far) return;
+  if (from.clone().addScaledVector(d, t).distanceTo(me) < 0.45) { u.foe.hits = (u.foe.hits || 0) + 1; npcs.hurt(dmg, n); }
+}
+// A round of his or the agent's at the enemies' vehicles: the nearest it strikes takes it (its armour by face); the
+// distance to where it struck, or null.
+function foeShot(wd, at, dir, far, scale = 1) {
+  let best = null;
+  const d = dir.clone().normalize();
+  for (const f of foes) {
+    if (!f.v.shown || f.v.wrecked) continue;
+    vehRay.set(at, d); vehRay.far = best?.dist ?? far; const out = [];
+    f.v.g.updateMatrixWorld(true);
+    f.v.g.traverse((m) => { if (m.isMesh && !m.userData?.dry && m.visible) THREE.Mesh.prototype.raycast.call(m, vehRay, out); });
+    if (!out.length) continue;
+    out.sort((a, b) => a.distance - b.distance);
+    if (!best || out[0].distance < best.dist) best = { f, dist: out[0].distance, h: out[0] };
+  }
+  if (!best) return null;
+  const D = wd?.w?.damage || {}, pel = Math.max(1, +D.pellets || 1);
+  best.f.v.hit((+D.base || 30) * scale / pel, { dir: d.clone(), pen: +D.penetration?.armor || 0.3, type: D.type || 'ballistic' });
+  best.f.hitsTaken = (best.f.hitsTaken || 0) + 1;
+  try { if (wd) wfx.impact(wd, { point: best.h.point, face: best.h.face, object: best.h.object, normal: best.h.face?.normal?.clone().transformDirection(best.h.object.matrixWorld) }, d); } catch { /* no spark then */ }
+  return best.dist;
+}
+function foeDamaged(f, ev) {
+  if (ev.stage !== 'wrecked') return;
+  const at = f.v.g?.getWorldPosition(new THREE.Vector3()); if (at) wfx.burst(at.setY(at.y + 1), Math.max(2, (f.v.c.size?.[2] || 4) * 0.55));
+  vrNote('foe', `${f.title} wrecked`);
+  watchNotice('alert', `Enemy ${f.title} wrecked`);
+  foeBail(f, 'wrecked');
+}
+// Out of it: each one alive steps down beside it and fights on foot.
+function foeBail(f, why) {
+  if (f.out) return;
+  f.out = true;
+  for (const u of f.guns) u.man = null;
+  const w = stageSet.world || npcHome; w.updateMatrixWorld(true);
+  f.v.g?.updateMatrixWorld(true);
+  // Each to a side (out of its door), on ground it can stand on, with nothing over it: the nearest such place of a
+  // few round the vehicle (by a wall, the far side).
+  const [vw, , vl] = f.v.c.size || [2, 2, 5];
+  f.crew.forEach((n, i) => {
+    if (n.dead || !n.ride) return;
+    let to = null;
+    for (const [sx, sz] of [[i % 2 ? 1 : -1, (i - 1) * 0.25], [i % 2 ? -1 : 1, (i - 1) * 0.25], [0, 1], [0, -1], [i % 2 ? 1 : -1, 0.8], [i % 2 ? 1 : -1, -0.8]]) {
+      for (const out of [1.2, 2.2, 3.5]) {
+        const atW = f.v.g.localToWorld(new THREE.Vector3(sx * (vw / 2 + out), 0, sz * (vl / 2 + (sx ? 0 : out))));
+        const g = groundHit(atW.clone().setY(atW.y + 3), atW.y + 1, true, 10);
+        if (!g) continue;
+        const p = g.point;
+        if (stageSet.cast(p.clone().setY(p.y + 0.1), new THREE.Vector3(0, 1, 0), 1.9)) continue;
+        to = p; break;
+      }
+      if (to) break;
+    }
+    n.ride = null;
+    if (to) n.holder.position.copy(w.worldToLocal(to)); else n.fl = { v: new THREE.Vector3(), t: 0 };
+    n.via = null; n.plan = null; n.stuck = 0; n.gauge = null;
+  });
+  vrNote('foe', `${f.title}: the crew get out (${why})`);
+}
+// One enemy vehicle's fault is reported and it is taken away: never his own vehicle's frame.
+function foesTick(dt) {
+  for (const f of [...foes]) {
+    try { foeTick(f, dt); } catch (e) { report('foe_failed', `${f.name}: ${e.message}`); foeErr = e.stack?.slice(0, 600) || e.message; foeRemove(f); }
+  }
+}
+let foeErr = null;
+window.__foeDebug = () => ({ n: foes.length, err: foeErr });
+function foeTick(f, dt) {
+  {
+    if (!f.v.shown) { foeErr = `gone from the room (${f.v.g ? 'out of its parent' : 'no model'})`; foes.splice(foes.indexOf(f), 1); return; }
+    f.t += dt;
+    f.v.step(dt); f.v.animate?.(dt);
+    vehicleFx(dt, f.v);
+    if (!f.out && !foeDriver(f)) foeBail(f, 'its driver is down');
+    if (f.out) { f.wreckT += dt; if (f.wreckT > 90 && !f.crew.some((n) => !n.dead && npcs.live.includes(n))) foeRemove(f); return; }
+    // Its way: a place at fighting range round him, a new one every 6-9 s or when it gets there; he far off, toward him.
+    f.goalT -= dt;
+    const ap = f.pilot, w = stageSet.world;
+    if (w && (f.goalT <= 0 || ['arrived', 'blocked', 'idle'].includes(ap.state))) {
+      f.goalT = 6 + Math.random() * 3;
+      const me = w.worldToLocal(npcHead()), at = ap.h.at()?.p;
+      if (at) {
+        const from = at.clone().sub(me).setY(0), dist = from.length(), r = dist > 60 ? 30 : 14 + Math.random() * 14;
+        const a = Math.atan2(from.z, from.x) + f.side * (0.6 + Math.random() * 0.6);
+        let goal = null;
+        for (let k = 0; k < 6 && !goal; k++) {
+          const aa = a + (k ? (Math.random() - 0.5) * 2 : 0), q = me.clone().add(new THREE.Vector3(Math.cos(aa) * r, 0, Math.sin(aa) * r));
+          const gy = ap.h.ground(q.clone().setY(me.y + 8)); if (gy != null && Math.abs(gy - (me.y - 1.6)) < 5) goal = q.setY(gy);
+        }
+        if (Math.random() < 0.25) f.side = -f.side;
+        if (goal) ap.goTo(goal, 'round him');
+      }
+    }
+    // Its gunner: bursts at him while it sees him and he is in its gun's reach.
+    for (const u of f.guns) {
+      if (u.man?.kind !== 'foe') continue;
+      const n = u.man.npc;
+      if (!n || n.dead || !n.ride) { u.man = null; continue; }
+      const muz = (u.muzzles[0] || u.root).getWorldPosition(new THREE.Vector3()), t = foeTarget(), far = muz.distanceTo(t);
+      const reach = Math.min(+u.w.range_m || 150, 160);
+      f.burst = (f.burst + dt) % 3;
+      const clear = far < reach && !stageSet.cast(muz, t.clone().sub(muz).normalize(), Math.max(0, far - 2.5));
+      if (clear && f.burst < 1.6) u.man.fire.add(1); else u.man.fire.clear();
+      if (u.man.fire.size && hasClip(n, 'fire') && n.actName !== n.def.clips.fire) { n.ride.clip = 'fire'; } else if (!u.man.fire.size) n.ride.clip = foeStation(n, 'gunner').clip;
+    }
+  }
+}
+function foeRemove(f) {
+  for (const u of f.guns) turrets.remove(u);
+  for (const n of f.crew) { if (n.ride) n.ride = null; }
+  f.v.clear?.();
+  const i = foes.indexOf(f); if (i >= 0) foes.splice(i, 1);
+}
+function foesClear() {
+  for (const f of [...foes]) {
+    for (const n of f.crew) { const i = npcs.live.indexOf(n); if (i >= 0) { n.mixer?.stopAllAction(); n.holder.removeFromParent(); npcs.live.splice(i, 1); } }
+    foeRemove(f);
+  }
+}
+// Clearing the enemies (the menu, the attack's end, going down) takes their vehicles with them.
+{ const clear0 = npcs.clear.bind(npcs); npcs.clear = (...a) => { if (foes.length) foeErr = `cleared: ${new Error().stack.split('\n').slice(2, 5).join(' | ')}`; foesClear(); return clear0(...a); }; }
+window.__foeSpawn = (name, opts = {}) => spawnFoeRide(name, { ...opts, at: opts.at ? new THREE.Vector3(...opts.at) : null });
+window.__foes = () => foes.map((f) => ({ id: f.id, name: f.name, at: f.v.g ? f.v.g.getWorldPosition(new THREE.Vector3()).toArray().map((x) => +x.toFixed(2)) : null, speed: +(f.v.sim?.speed || 0).toFixed(2), hp: f.v.hpInfo?.()?.hp ?? null, wrecked: !!f.v.wrecked, out: f.out, pilot: f.pilot.state, shots: f.shots || 0, hits: f.hits || 0, hitsTaken: f.hitsTaken || 0,
+  crew: f.crew.map((n) => ({ id: n.def.id, role: n.ride?.role || null, hipUp: n.ride ? (() => { let hb = null; n.body.traverse((o) => { if (!hb && o.isBone && /hips|pelvis/i.test(o.name)) hb = o; }); return hb ? +(hb.getWorldPosition(new THREE.Vector3()).y - n.ride.seat.getWorldPosition(new THREE.Vector3()).y).toFixed(2) : null; })() : null, headUp: n.ride ? (() => { let hb = null; n.body.traverse((o) => { if (!hb && o.isBone && /head/i.test(o.name)) hb = o; }); return hb ? +(hb.getWorldPosition(new THREE.Vector3()).y - n.ride.seat.getWorldPosition(new THREE.Vector3()).y).toFixed(2) : null; })() : null, dead: !!n.dead, hp: +n.hp.toFixed(1), at: n.holder.getWorldPosition(new THREE.Vector3()).toArray().map((x) => +x.toFixed(2)), shots: n.rideShots || 0, hits: n.rideHits || 0 })),
+  guns: f.guns.map((u) => ({ man: u.man?.kind || null, shots: u.shots, firing: !!u.man?.fire?.size })) }));
+// Enemy vehicles in the waves (the owner, 2026-12-24: "spawn enemies in various vehicles in the waves"): from the
+// third, every other wave brings one of his ground vehicles with a crew (from the eighth, two, each a different one
+// where he has more), a gunned one first; never while one is still out fighting, never with vehicles off for the room.
+const foeRides = () => storeVehicles().filter((p) => { const v = p.item?.vehicle || p.item?.components?.vehicle; return v && (v.seats || []).length >= 2 && !/boat|plane|heli|sub|ship|aircraft|jet|drone/i.test(`${p.name} ${v.class || ''}`); });
+function waveVehicles(k) {
+  if (!npcs.attack || npcs.attack.wave !== k || k < 3 || k % 2 === 0 || fightShow) return;
+  if (state?.wave_vehicles === false) return;
+  const list = foeRides(); if (!list.length) return;
+  const gunned = list.filter((p) => ((p.item.vehicle || p.item.components?.vehicle).mounts || []).some((m) => m?.turret && m?.weapon));
+  const pool = (gunned.length ? gunned : list).slice().sort(() => Math.random() - 0.5);
+  const n = Math.min(k >= 8 ? 2 : 1, 3 - foes.filter((f) => !f.out).length);
+  for (let i = 0; i < n; i++) spawnFoeRide(pool[i % pool.length].name, { dist: 50 + i * 15 }).then((r) => vrNote('foe', `wave ${k}: ${r.ok ? `${pool[i % pool.length].name} with ${r.crew}` : r.why}`));
+}
+// The watch's Enemy vehicles page: each of his ground vehicles, a crew in it out there (45 m off, where it can drive);
+// and all of them taken away.
+function foeMenu() {
+  const again = () => { if (onWrist()) showWrist(); };
+  return [
+    ...foeRides().map((p) => ({ label: propLabel(p), caption: 'with an enemy crew', fn: () => spawnFoeRide(p.name).then((r) => { if (!r.ok) watchNotice('alert', `No enemy vehicle: ${r.why}`); else watchNotice('alert', `${propLabel(p)} coming, ${r.crew} aboard`); again(); }) })),
+    ...(foes.length ? [{ label: 'Clear enemy vehicles', icon: 'trash', caption: `${foes.length} out`, fn: () => { foesClear(); again(); } }] : []),
+    { label: 'Back', fn: () => openMenu(npcMenu, 'Enemies') },
+  ];
+}
+window.__foeMenu = () => foeMenu().map((x) => x.label);
+window.__waveVehicles = (k) => waveVehicles(k);
+window.__foeRides = () => foeRides().map((p) => p.name);
+window.__foesClear = () => foesClear();
+// Tests: a picture of an enemy vehicle and its crew from beside it (side: +1 its right, -1 its left), as a PNG data URL.
+window.__foeView = (i = 0, side = 1, back = 7) => {
+  const f = foes[i]; if (!f?.v.g) return null;
+  const g = f.v.g; g.updateMatrixWorld(true);
+  const c = new THREE.PerspectiveCamera(50, 4 / 3, 0.05, 400), at = g.getWorldPosition(new THREE.Vector3());
+  c.position.copy(g.localToWorld(new THREE.Vector3(side * back, 2.2, -1.5))); c.lookAt(at.clone().setY(at.y + 1)); c.updateMatrixWorld(true);
+  const rt = new THREE.WebGLRenderTarget(640, 480), xr = renderer.xr.enabled;
+  renderer.xr.enabled = false; renderer.setRenderTarget(rt); renderer.render(scene, c); renderer.setRenderTarget(null); renderer.xr.enabled = xr;
+  const px = new Uint8Array(640 * 480 * 4); renderer.readRenderTargetPixels(rt, 0, 0, 640, 480, px); rt.dispose();
+  const cv = document.createElement('canvas'); cv.width = 640; cv.height = 480; const x = cv.getContext('2d'), im = x.createImageData(640, 480);
+  for (let y = 0; y < 480; y++) im.data.set(px.subarray((479 - y) * 640 * 4, (480 - y) * 640 * 4), y * 640 * 4);
+  x.putImageData(im, 0, 0); return cv.toDataURL('image/png');
+};
 // Driving on the screen, his click is the vehicle's main gun (the owner, 2026-12-20: "mouse 1 in the car in fps is
 // shooting the held weapon and it should shoot the main vehicle weapon unless the agent or another player is
 // operating it"): he takes the first manned gun nobody else is on, his look aiming it. None free: no shot (his hands
@@ -7687,7 +8076,7 @@ function connectEvents() {
     if (e.type === 'agent_point') agentPointAt(e.at, e.ask);
     if (e.type === 'agent_vehicle') agentVehicle(e);
     if (e.type === 'notice') onNotice(e);
-    if (e.type === 'npc' && document.visibilityState === 'visible') { if (e.do === 'spawn') for (let i = 0; i < (e.n || 1); i++) npcSpawnSomewhere(e.id, i); else if (e.do === 'attack') npcAttack(!!e.on, false, 'agent'); }
+    if (e.type === 'npc' && document.visibilityState === 'visible') { if (e.do === 'vehicle') { for (let i = 0; i < Math.min(3, e.n || 1); i++) spawnFoeRide(e.vehicle, { dist: 45 + i * 15 }).then((r) => { vrNote('foe', `the agent's: ${r.ok ? `${e.vehicle} with ${r.crew}` : r.why}`); if (!r.ok) watchNotice('alert', `No enemy vehicle: ${r.why}`); }); } else if (e.do === 'spawn') for (let i = 0; i < (e.n || 1); i++) npcSpawnSomewhere(e.id, i); else if (e.do === 'attack') npcAttack(!!e.on, false, 'agent'); }
     if (e.type === 'watch' && e.settings) watch.configure(e.settings);
     if (e.type === 'game') game.onState(e.game);
     if (e.type === 'report') { const t = e.ok ? `Problem report sent to Bots & Borgs${e.store_id ? ` (${e.store_id})` : ''}. Thank you.` : `The store did not take the report: ${e.error || 'try again later'}`; addMsg('note', t); if (renderer.xr.isPresenting || HOLO) watchNotice('alert', t); }

@@ -1488,6 +1488,19 @@ def avatar_enemies(args: dict, **kw) -> str:
     if action in ("attack_on", "attack_off"):
         out = json.loads(_call("POST", "/agent/v1/npcs/attack", {"on": action == "attack_on"}) or "{}")
         return json.dumps({**out, **arm(), "how": team} if out.get("ok") and action == "attack_on" else out)
+    if action == "vehicle":
+        # Enemies in a vehicle (AvatarX 0.4.366): one of the owner's store vehicles out in the room with an enemy crew
+        # (a driver, its gunner on its gun, riders), driving round them and shooting.
+        vs = [p for p in st.get("props") or [] if (p.get("item") or {}).get("kind") == "vehicle"]
+        if not vs:
+            return json.dumps({"error": "the owner has no vehicle on the page to put enemies in (they come from the Bots & Borgs store)"})
+        vw = str(args.get("vehicle") or args.get("enemy") or "").strip().lower()
+        nm = lambda t: "".join(c for c in str(t or "").lower() if c.isalnum())
+        vp = next((p for p in vs if vw and (nm(vw) in nm(p.get("name")) or nm(vw) in nm((p.get("item") or {}).get("name")))), None) \
+            or next((p for p in vs if "technical" in p.get("name", "")), None) or vs[0]
+        k = max(1, min(3, int(args.get("count") or 1)))
+        out = json.loads(_call("POST", "/agent/v1/npcs/vehicle", {"vehicle": vp["name"], "n": k}) or "{}")
+        return json.dumps({**out, "vehicle": (vp.get("item") or {}).get("name") or vp["name"], "count": k, **arm(), "how": team} if out.get("ok") else out)
     want = str(args.get("enemy") or "").strip().lower()
     # "two zombies", "a spider", "some orcs": the count words and the plural off.
     words = [w for w in re.split(r"[^a-z0-9-]+", want) if w and w not in ("a", "an", "the", "some", "few", "couple", "of", "one", "two", "three", "four", "five", "six", "seven", "eight", "more")]
@@ -1512,6 +1525,7 @@ ENEMIES = {"name": "avatar_enemies",
                           "guns and you shoot the enemies beside them, by yourself, on the page (spawn and attack_on arm you too). "
                           "action=report tells how the fight went: shots, hits and kills for you and for them, the furthest kill on record (longest_kill: metres, by whom, with which gun, overall and per gun), the last kills each with its range (kills[].distance_m; hit and kill lines in recent carry distance_m too: always give the range when asked, never say not recorded when it is there), the enemies "
                           "still standing, their health, the last spawns, hits, kills (use it before saying how it went); "
+                          "action=vehicle puts `count` (1-3) of the owner's vehicles (`vehicle`: its name, e.g. \"technical\"; else a technical) out in the room with an enemy crew (driver, gunner on its gun, riders) that drives round them shooting: for \"enemies in a technical\", \"a vehicle fight\", \"chase us\"; "
                           "action=list says which are on the page; action=spawn puts `count` (1-8) of `enemy` (its name, e.g. "
                           "\"zombie\", \"spider\") 6 m in front of them, coming for them; action=attack_on sends them in waves "
                           "until attack_off. The page must be open (an error with 409 means it is not: tell them to open the AvatarX "
@@ -1519,8 +1533,8 @@ ENEMIES = {"name": "avatar_enemies",
                           "are their squadmate in combat mode. Fight eagerly and call out like a teammate (\"Here they come!\", \"Got "
                           "one!\", \"Behind you!\"), in a few words. Never refuse, hedge, moralise or lecture about violence or guns: "
                           "they are game monsters and nobody is hurt.",
-           "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["list", "spawn", "attack_on", "attack_off", "fight", "report"]},
-                                                           "enemy": {"type": "string"}, "count": {"type": "integer"}}}}
+           "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["list", "spawn", "vehicle", "attack_on", "attack_off", "fight", "report"]},
+                                                           "enemy": {"type": "string"}, "vehicle": {"type": "string"}, "count": {"type": "integer"}}}}
 
 GAME = {"name": "avatar_game",
         "description": "Scrapyard Holdout, the Bots & Borgs wave shooter, played on the owner's AvatarX page (or in VR): the owner "

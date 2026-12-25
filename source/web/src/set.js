@@ -28,6 +28,7 @@ function bvh(geo) {
 }
 
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { roomLoader, prepRoom, lightTextures } from './gltf.js';
 
 const RAD = Math.PI / 180;
@@ -298,6 +299,63 @@ function groundCollider(o) {
   return true;
 }
 
+// The still pieces of a room in one draw each per material and 32 m square (see the room's load). Returns counts.
+function batchStatic(room, named, units = new Set()) {
+  const CELL = 64, keep = /water|lake|sea|ocean|river|leaf|leaves|foliage|grass|tree|bush|lamp|light|bulb|neon|glass|window|sky|door|flag|smoke|fire|sign/i;
+  room.updateMatrixWorld(true);
+  const groups = new Map(), drop = [], skip = {};
+  // Where it may join others: the room (a still piece), or the one destructible's node it is in (they show, hide and
+  // break as one: a car's 10-50 parts become one a material); never anything else the set names, never a piece that
+  // flies alone.
+  const home = (o) => {
+    for (let x = o; x && x !== room; x = x.parent) {
+      const nm = x.userData?.name ?? x.name;
+      if (units.has(nm) || units.has(x.name)) return x === o ? null : x;
+      if (named.has(x.name) || named.has(x.userData?.name)) return null;
+      if (x.matrixAutoUpdate) return null;
+    }
+    return room;
+  };
+  let before = 0;
+  room.traverse((o) => {
+    if (!o.isMesh) return;
+    before++;
+    const why = (k) => { skip[k] = (skip[k] || 0) + 1; };
+    if (o.userData.collider) return why('collider');
+    if (o.isSkinnedMesh || o.isInstancedMesh || o.morphTargetInfluences || Array.isArray(o.material)) return why('kind');
+    const m = o.material, g = o.geometry;
+    if (!m || !g?.attributes?.position || m.userData?.sky || m.side === THREE.BackSide) return why('material');
+    const u = home(o);
+    if (!u) return why('live');
+    // See-through: only inside one unit (a car's windows), never across the room (their order behind each other).
+    if ((m.transparent || m.alphaTest > 0) && u === room) return why('see-through');
+    if (u === room && keep.test(`${o.name} ${o.userData?.name || ''} ${m.name || ''}`)) return why('name');
+    let cell = '';
+    if (u === room) { const c = (g.boundingBox || (g.computeBoundingBox(), g.boundingBox)).getCenter(new THREE.Vector3()).applyMatrix4(o.matrixWorld).applyMatrix4(room.matrixWorld.clone().invert()); cell = `${Math.floor(c.x / CELL)},${Math.floor(c.z / CELL)}`; }
+    const key = `${u.uuid}|${m.uuid}|${Object.keys(g.attributes).sort().join(',')}${g.index ? ':i' : ':n'}|${cell}`;
+    if (!groups.has(key)) groups.set(key, { u, m, list: [] });
+    groups.get(key).list.push(o);
+  });
+  let made = 0, merged = 0;
+  for (const { u, m, list } of groups.values()) {
+    if (list.length < 2) continue;
+    const inv = u.matrixWorld.clone().invert();
+    const geos = list.map((o) => { const q = o.geometry.clone(); q.morphAttributes = {}; q.applyMatrix4(inv.clone().multiply(o.matrixWorld)); return q; });
+    const one = mergeGeometries(geos, false);
+    for (const q of geos) q.dispose();
+    if (!one) continue;
+    const mesh = new THREE.Mesh(one, m);
+    mesh.name = `batch_${list[0].name || 'piece'}`; mesh.userData.batch = list.length;
+    mesh.castShadow = list.some((o) => o.castShadow); mesh.receiveShadow = list.some((o) => o.receiveShadow);
+    mesh.renderOrder = list[0].renderOrder;
+    one.computeBoundingSphere(); one.computeBoundingBox();
+    u.add(mesh); mesh.matrixAutoUpdate = false; mesh.updateMatrixWorld(true);
+    made++; merged += list.length; drop.push(...list);
+  }
+  for (const o of drop) o.removeFromParent();
+  return { before, after: before - merged + made, merged, made, skip };
+}
+
 export class StageSet {
   constructor(scene, pageLights, maxTexture) {
     Object.assign(this, { scene, pageLights, maxTexture, doc: null, group: null, limits: null, shadow: null });
@@ -352,6 +410,20 @@ export class StageSet {
       { const { destructibles: _d, ...rest } = doc; void _d; names(rest); }
       const freeze = (o, live) => { live ||= named.has(o.name) || named.has(o.userData?.name); if (o !== room && !live) o.matrixAutoUpdate = false; for (const c of o.children) freeze(c, live); };
       freeze(room, false);
+      // Its drawn pieces batched (#4784 993, the owner in Inner City Block: "It's just lag in general and it needs to be
+      // optimized": 990-2252 draw calls a frame, draw 43-95 ms of it): in a room with collision meshes (the drawn ones
+      // are only seen there, never walked or cast at for ground), the still, plain pieces that share a material and a
+      // 32 m square become one; anything the set names, a destructible's parts, lamps, water, glass, foliage and
+      // anything see-through stay as they are.
+      if (room.userData.colliders && !this.noBatch) {
+        const units = new Set();
+        for (const d of doc.destructibles || []) {
+          // its own node, what it hides and shows, its stages': each a unit; its pieces fly alone (named, kept whole)
+          for (const n of [d.node, ...(d.on_destroy?.hide || []), d.on_destroy?.show, ...(d.stages || []).flatMap((st) => [...(st.hide || []), ...[].concat(st.show || [])])]) if (typeof n === 'string') units.add(n);
+          names(d);
+        }
+        try { this.batched = batchStatic(room, named, units); } catch (e) { this.batched = { error: String(e?.message || e) }; }
+      }
       for (const h of doc.hide || []) {
         const nodes = [];
         // The loader rewrites a node's name (spaces, dots) and keeps the true one in userData.
