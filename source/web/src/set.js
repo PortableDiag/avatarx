@@ -5,6 +5,7 @@
 // - a soft patch of shadow keeps the feet on the floor.
 import * as THREE from 'three';
 import { litByTorch } from './torch.js';
+const moverC = new THREE.Vector3();
 import { computeBoundsTree, disposeBoundsTree, acceleratedRaycast } from 'three-mesh-bvh';
 // Rays against a room go through a tree of its triangles, not every one of them (#4784 589/591: Big Rock Lake is
 // 190,000 triangles; every body's walk casts eight rays a frame, and the enemies' too: the frame stalls were these).
@@ -993,7 +994,16 @@ export class StageSet {
       if (!o.userData.collider) for (let a = o; a; a = a.parent) if (!a.visible || a.userData?.npc) return false;
       return true;
     });
-    const movers = body?.noMovers ? [] : (this.movers?.() || []);
+    // Only the moving things' meshes near enough to be met this step (each ray was cast at every mesh of every
+    // vehicle in the room, its matrix inverted for each: a quarter of the page's time with a few enemies afoot).
+    const reach = 2.2 * step.length() + 1.6 + half;
+    const movers = body?.noMovers ? [] : (this.movers?.() || []).filter((o) => {
+      const g = o.geometry; if (!g) return false;
+      if (!g.boundingSphere) g.computeBoundingSphere();
+      const c = moverC.copy(g.boundingSphere.center).applyMatrix4(o.matrixWorld);
+      const r = g.boundingSphere.radius * o.matrixWorld.getMaxScaleOnAxis();
+      return c.distanceTo(at) <= r + reach + 3;
+    });
     let hit = null, ground = null;
     const free = (v) => {
       const len = v.length();

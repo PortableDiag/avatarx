@@ -38,7 +38,7 @@ export class Blood {
   spray(p, dir, col, k = 1) {
     const R = this.root();
     if (col == null || !p || !R) return;
-    this.made++; R.updateMatrixWorld();
+    this.made++; R.updateWorldMatrix(true, false);
     const inv = new THREE.Matrix4().copy(R.matrixWorld).invert();
     const back = (dir ? dir.clone() : new THREE.Vector3(0, 0, 1)).setY(0).normalize().transformDirection(inv);
     const n = Math.round(Math.min(14, 5 + 5 * k));
@@ -63,7 +63,9 @@ export class Blood {
   step(dt) {
     const R = this.root();
     if (!(dt > 0) || !R) return;
-    R.updateMatrixWorld();
+    // (The room's own matrix only: its whole update walked all its parts, some 6000, every frame.)
+    if (!this.drops.length && !this.splats.length) return;
+    R.updateWorldMatrix(true, false);
     const sc = R.getWorldScale(new THREE.Vector3()).x || 1;
     for (let i = this.drops.length - 1; i >= 0; i--) {
       const d = this.drops[i]; d.t += dt; d.v.y -= 9.8 * dt;

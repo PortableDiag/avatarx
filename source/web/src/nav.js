@@ -102,13 +102,18 @@ export class Planner {
       if (this.phase === 'search') return (this.result = null);
     }
     // Pulled straight: from each point kept, the furthest later point the body can walk to directly.
+    // (Its time looked at between the lines tried, not only between points kept: up to 40 lines of up to 40 steps
+    // each went by unchecked, frames of a quarter to half a second with an enemy looking for its way.)
     while (this.pullAt < this.way.length - 1) {
       if (over()) return 'busy';
+      this.pullJ ??= Math.min(this.way.length - 1, this.pullAt + 40);
       let best = this.pullAt + 1;
-      for (let j = Math.min(this.way.length - 1, this.pullAt + 40); j > this.pullAt + 1; j--) {
-        if (this.walkLine(this.way[this.pullAt], this.way[j]) != null) { best = j; break; }
+      while (this.pullJ > this.pullAt + 1) {
+        if (this.walkLine(this.way[this.pullAt], this.way[this.pullJ]) != null) { best = this.pullJ; break; }
+        this.pullJ--;
+        if (over()) return 'busy';
       }
-      this.pulled.push(this.way[best]); this.pullAt = best;
+      this.pulled.push(this.way[best]); this.pullAt = best; this.pullJ = undefined;
     }
     return (this.result = this.pulled.slice(1));
   }

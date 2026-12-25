@@ -15,8 +15,16 @@ export function faceShot(renderer, scene, vrm, size = 128, layers = 1) {
   const rt = new THREE.WebGLRenderTarget(size, size, { samples: 4 });
   const xr = renderer.xr.enabled, was = renderer.getRenderTarget();
   renderer.xr.enabled = false;
+  // Only its body (and the lights) drawn: a target of its own has every material in it built a second shader (three
+  // builds them for linear colour there), so with the room behind it each enemy's and each prop's were built again.
+  let top = vrm.scene; while (top.parent && top.parent !== scene) top = top.parent;
+  const hid = [];
+  for (const o of scene.children) if (o !== top && !o.isLight && o.visible) { o.visible = false; hid.push(o); }
+  // (Inside its group, the room's things beside it too: each child off the way down to the body is hidden.)
+  const keep = [];
+  for (let o = vrm.scene; o && o !== top; o = o.parent) for (const c of o.parent?.children || []) if (c !== o && c.visible && !c.isLight) { c.visible = false; keep.push(c); }
   try { renderer.setRenderTarget(rt); renderer.clear(); renderer.render(scene, cam); }
-  finally { renderer.setRenderTarget(was); renderer.xr.enabled = xr; }
+  finally { renderer.setRenderTarget(was); renderer.xr.enabled = xr; for (const o of hid) o.visible = true; for (const o of keep) o.visible = true; }
   const px = new Uint8Array(size * size * 4);
   renderer.readRenderTargetPixels(rt, 0, 0, size, size, px);
   rt.dispose();

@@ -98,18 +98,23 @@ export class Npcs {
     }
     // Scale 1: the store sizes each to its real height (#4784 572). One that flies is kept off the floor: its model's
     // own height when it has one, else 2.7 m.
-    const box = new THREE.Box3().setFromObject(body), holder = new THREE.Group();
-    if (def.flies && box.min.y < 0.5) body.position.y = 2.7 - Math.max(0, box.min.y);
+    // (Measured once a model, its first spawn: the skinned measure, vertex by vertex through its bones, was a few
+    // hundred ms each time one came, in the middle of a fight.)
+    const holder = new THREE.Group(), kept = gltf.box0;
+    const box = kept ? kept.box.clone() : new THREE.Box3().setFromObject(body);
+    if (kept) body.position.y = kept.lift;
+    else if (def.flies && box.min.y < 0.5) body.position.y = 2.7 - Math.max(0, box.min.y);
     // One that walks stands on the ground: a model whose mesh hangs below its own origin (#4784 825, the Orc Brute:
     // "it starts below the ground and never lands on the ground, only its head pokes above") is lifted by that much.
     // Its first frame's pose, not its bind pose: an imported rig's mesh can sit anywhere until its bones move it.
-    else if (!def.flies) {
+    else if (!def.flies && !kept) {
       const clip0 = gltf.animations.find((c) => c.name === (def.clips?.idle || def.idle)) || gltf.animations[0];
       if (clip0) { const m0 = new THREE.AnimationMixer(body); m0.clipAction(clip0).play(); m0.update(0); body.updateMatrixWorld(true); m0.stopAllAction(); m0.uncacheRoot(body); }
       body.traverse((o) => { if (o.isSkinnedMesh) { o.skeleton.update(); o.computeBoundingBox?.(); } });
       box.setFromObject(body, true);
       if (box.min.y < -0.05 || box.min.y > 0.3) body.position.y = -box.min.y;
     }
+    if (!kept) gltf.box0 = { box: box.clone(), lift: body.position.y };
     // Where it was put too (#4784 829: "it went under the map" provable from the log): the room's point and what is under it.
     const g = this.h.cast?.(world.localToWorld(p.clone().setY(p.y + 60)), new THREE.Vector3(0, -1, 0), 400);
     const gy = g ? world.worldToLocal(g.point.clone()).y : null;
@@ -570,15 +575,30 @@ export class Npcs {
     if (!w) { if (this.live.length) this.clear(); return; }
     w.updateWorldMatrix(true, false);   // the room's own frame only (for inv): its parts are kept by the renderer's pass, and walking its 6000 each frame here cost 8 ms in VR
     const head0 = this.h.owner(), inv = new THREE.Matrix4().copy(w.matrixWorld).invert();
+    if (this.onMe) this.onMeTick(dt);
     const a = this.attack;
     { const head = head0, me = head0.clone().applyMatrix4(inv);
     if (a && (a.waves === 0 || a.wave <= a.waves)) {
       a.next -= dt;
-      const alive = this.slotsUp(), anyUp = this.live.some((n) => !n.dead);
+      // A straggler (a wave all out and one left, stuck behind something or far off): 40 s on, any over 35 m from him
+      // comes again at a spawn point near him; 60 s on, a crew still riding off somewhere no longer holds the next
+      // wave (a drive-and-fight sat at wave 1 two minutes for one).
+      if (a.made >= a.per) a.over = (a.over || 0) + dt; else a.over = 0;
+      if (a.over > 40 && !a.pulled) {
+        a.pulled = true;
+        for (const n of this.live) {
+          if (n.dead || n.ride || n.school) continue;
+          if (n.holder.position.distanceTo(me) < 35) continue;
+          const at = this.habitatPoint(habitatOf(n.def), head);
+          if (at) { n.holder.position.copy(at); n.fl = null; n.jp = null; this.pulledBack = (this.pulledBack || 0) + 1; }
+        }
+      }
+      if (a.over <= 40) a.pulled = false;
+      const alive = this.slotsUp(), anyUp = this.live.some((n) => !n.dead && !(a.over > 60 && n.ride));
       // The wave all made and all down: the next one, in 6 s, told on his wrist (#4784 878: "the attack only has one
       // wave": the test was made - dead >= per, never true once all were down, so it sat at wave 1 all night).
       if (a.made >= a.per && !anyUp) {
-        a.wave++; a.made = a.dead = 0; a.next = a.gap || 6;
+        a.wave++; a.made = a.dead = 0; a.next = a.gap || 6; a.over = 0; a.pulled = false;
         a.per = Math.min(30, a.per0 + 2 * (a.wave - 1)); a.max = Math.min(12, a.max0 + Math.floor((a.wave - 1) / 2));
         this.h.report('npc', `wave ${a.wave}`);
         if (a.waves === 0 || a.wave <= a.waves) this.h.wave?.(a.wave, a.next, a.waves); else this.h.wave?.(0, 0, a.waves);
@@ -636,8 +656,11 @@ export class Npcs {
         if (n.fl) this.fallTick(n, dt, w, inv, head, w.getWorldScale(new THREE.Vector3()).x || 1);   // shot off a wall: it comes down
         if (n.fall) { n.fall.t = Math.min(1, n.fall.t + dt / 0.6); const e = n.fall.t * n.fall.t; n.body.quaternion.setFromAxisAngle(n.fall.axis, e * Math.PI / 2).multiply(n.fall.q0); }
         if (n.dead > LIE_S) {
+          // It sinks into the ground and is gone (it faded, its materials made see-through: each enemy kind's first
+          // death built new shaders, three for a two-sided one, in the middle of the fight: seconds of freeze in VR).
           const o = Math.max(0, 1 - (n.dead - LIE_S) / FADE_S);
-          n.body.traverse((x) => { if (x.isMesh) for (const m of [].concat(x.material)) { m.transparent = true; m.opacity = o; } });
+          n.sink0 ??= n.body.position.y;
+          n.body.position.y = n.sink0 - (1 - o) * Math.max(0.6, n.height || 1.8) / Math.max(0.01, H.scale.y || 1);
           if (o === 0) { n.mixer.stopAllAction(); H.removeFromParent(); this.live.splice(this.live.indexOf(n), 1); }
         }
         continue;
@@ -701,9 +724,11 @@ export class Npcs {
           if (!lands && clipT >= dur * 0.5) lands = dist <= range + 0.3;
           if (lands) {
             n.swung = true; n.swings = (n.swings || 0) + 1;
+            // Its fx by name where it struck from (spores: a cloud at its chest), if the page has one by that name.
+            { const fxn = typeof att.fx === 'string' ? att.fx : att.fx?.name; if (fxn) this.h.npcFx?.(fxn, n.holder.localToWorld(new THREE.Vector3(0, num(n.def.height_m, 1.8) * 0.5, 0.3)), n); }
             if (n.def.self_destruct) { this.selfDestruct(n, att, dist, head); continue; }
             // A shot from afar misses more the further off he is: 70% near, 25% at its range.
-            if (!ranged || Math.random() < 0.7 - 0.45 * Math.min(1, dist / Math.max(1, range))) this.hurt(num(att.damage, 10), n);
+            if (!ranged || Math.random() < 0.7 - 0.45 * Math.min(1, dist / Math.max(1, range))) { const h0 = this.health; this.hurt(num(att.damage, 10), n); if (this.health < h0) this.onHit(att.on_hit, n); }
             if (ranged) this.h.tracer?.(n.holder.localToWorld(new THREE.Vector3(0, num(n.def.height_m, 1.8) * 0.6 + n.body.position.y, 0.3)), head);
           }
         }
@@ -1065,6 +1090,23 @@ export class Npcs {
   }
 
 
+  // An attack's on_hit (bnb-npc/1, #3910 10582): poison {dps, duration_s} that goes on hurting him, slow {factor,
+  // duration_s} that holds his pace down. A second of the same takes the longer and the stronger, never stacks.
+  onHit(o, n) {
+    if (!o || typeof o !== 'object') return;
+    const t = this.clock, fx = (this.onMe ||= {});
+    if (o.poison) { const dps = Math.max(0, Math.min(50, num(o.poison.dps, 0))), until = t + Math.max(0, Math.min(30, num(o.poison.duration_s, 0))); if (dps > 0) fx.poison = { dps: Math.max(dps, fx.poison?.until > t ? fx.poison.dps : 0), until: Math.max(until, fx.poison?.until || 0), by: n }; }
+    if (o.slow) { const f = Math.max(0.1, Math.min(1, num(o.slow.factor, 1))), until = t + Math.max(0, Math.min(30, num(o.slow.duration_s, 0))); if (f < 1) fx.slow = { factor: Math.min(f, fx.slow?.until > t ? fx.slow.factor : 1), until: Math.max(until, fx.slow?.until || 0) }; }
+    this.h.report?.('npc', `on hit: ${Object.keys(o).join(', ')}`);
+  }
+  // His pace now (1, or less while slowed).
+  paceNow() { const s = this.onMe?.slow; return s && s.until > this.clock ? s.factor : 1; }
+  onMeTick(dt) {
+    const p = this.onMe?.poison;
+    if (p && p.until > this.clock) this.hurt(p.dps * dt, null);
+    else if (p) this.onMe.poison = null;
+    if (this.onMe?.slow && this.onMe.slow.until <= this.clock) this.onMe.slow = null;
+  }
   hurt(damage, n) {
     // It went for a friend (a shared game): the friend's page takes the hit.
     if (n?.target && n.target !== 'me') { this.h.hurtFriend?.(n.target, damage, n); return; }
@@ -1079,7 +1121,7 @@ export class Npcs {
       this.clear();
       this.h.down?.();
       if (a) { a.made = a.dead = 0; a.wave = 1; a.next = 5; }
-      this.health = OWNER_HEALTH;
+      this.health = OWNER_HEALTH; this.onMe = null;
     }
   }
 

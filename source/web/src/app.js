@@ -736,11 +736,42 @@ function gunOfLabel(w) {
   return null;
 }
 const blood = new Blood(() => stageSet.world || scene, { cast: (from, dir, far) => (stageSet.world ? stageSet.cast(from, dir, far) : null) });
+// An enemy attack's fx by name (bnb-npc/1 attack fx, #3910 10582): "spores", a drifting cloud of pale cyan and violet
+// motes from where it struck, rising and fanning out over about 1.5 s. One pool of points made here and drawn from
+// the first frame (an empty draw), so its shader is never built in the middle of a fight.
+const npcFxPool = (() => {
+  const N = 160, pos = new Float32Array(N * 3), col = new Float32Array(N * 3), geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3)); geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  const mat = new THREE.PointsMaterial({ size: 0.07, vertexColors: true, transparent: true, opacity: 0.8, depthWrite: false, blending: THREE.AdditiveBlending, sizeAttenuation: true });
+  const pts = new THREE.Points(geo, mat); pts.frustumCulled = false; pts.userData.ui = true; pts.raycast = () => {};
+  geo.setDrawRange(0, 0); scene.add(pts);
+  const ps = [];   // {i, v, t, life} in world space (the cloud is the scene's: it drifts where it was let go)
+  return {
+    pts, ps,
+    spores(at) {
+      const n = 40;
+      for (let k = 0; k < n; k++) {
+        if (ps.length >= N) ps.shift();
+        const v = new THREE.Vector3((Math.random() - 0.5) * 1.6, 0.4 + Math.random() * 0.9, (Math.random() - 0.5) * 1.6);
+        const c = Math.random() < 0.5 ? [0.55, 0.95, 1.0] : [0.8, 0.6, 1.0];
+        ps.push({ p: at.clone().add(new THREE.Vector3((Math.random() - 0.5) * 0.4, Math.random() * 0.3, (Math.random() - 0.5) * 0.4)), v, t: 0, life: 1.1 + Math.random() * 0.6, c });
+      }
+    },
+    step(dt) {
+      if (!ps.length && geo.drawRange.count === 0) return;
+      for (let k = ps.length - 1; k >= 0; k--) { const q = ps[k]; q.t += dt; if (q.t > q.life) { ps.splice(k, 1); continue; } q.v.multiplyScalar(1 - 1.2 * dt); q.v.y += 0.15 * dt; q.p.addScaledVector(q.v, dt); }
+      ps.forEach((q, k) => { pos.set([q.p.x, q.p.y, q.p.z], k * 3); const f = 1 - q.t / q.life; col.set([q.c[0] * f, q.c[1] * f, q.c[2] * f], k * 3); });
+      geo.setDrawRange(0, ps.length); geo.attributes.position.needsUpdate = true; geo.attributes.color.needsUpdate = true;
+    },
+  };
+})();
+window.__npcFx = () => ({ motes: npcFxPool.ps.length });
 window.__blood = () => blood.info();
 window.__bloodColor = (id) => { const d = npcs.defs.get(id); return d ? bloodColor(d) : undefined; };
 const npcs = new Npcs({
   bleed: (n, at, dir, k) => blood.spray(at, dir, bloodColor(n.def), k),
   // One that goes off on its attack (self_destruct, the drift mine): the blast seen and heard; its damage is npcs' own.
+  npcFx: (name, at) => { if (name === 'spores') npcFxPool.spores(at); },
   selfDestruct: (at, rad) => { try { wfx.explode({ w: { explosive: { blast_radius_m: rad } }, prop: '', item: {}, root: null }, at, null, true); } catch { /* the damage stands */ } madeSound('boom'); },
   world: () => stageSet.world || npcHome,
   seaLevel: () => seaLevel(),
@@ -940,7 +971,7 @@ function npcTick(dt) {
   }
   pm('npc-fight-note');
   npcs.update(dt);
-  blood.step(dt);
+  blood.step(dt); npcFxPool.step(dt);
   shieldMarksTick();
   pm('npcs');
   try { npcAudio.update(dt, npcs.live); } catch (e) { if (!npcAudio.fault) { npcAudio.fault = true; report('npc_sound', `failed: ${e.message}`); } }
@@ -3369,7 +3400,14 @@ renderer.xr.addEventListener('sessionstart', () => {
 // own parts between marks, summed over the minute, the draw last; with the draw calls and triangles of the last frame.
 const perfParts = {};
 let perfLast = 0;
-const pm = (name) => { const t = performance.now(); perfParts[name] = (perfParts[name] || 0) + (t - perfLast); perfLast = t; };
+const pm = (name) => { const t = performance.now(), d = t - perfLast; perfParts[name] = (perfParts[name] || 0) + d; if (d > 200) { const w = window.__bigParts ||= []; w.push([name, Math.round(d), Math.round(t / 1000)]); if (w.length > 40) w.shift(); } perfLast = t; };
+// (Tests: the long frames' gaps between frames: what ran outside the frame, a GLB's parse or a pause.)
+{ let lastF = performance.now(); const tick = () => { const t = performance.now(); if (t - lastF > 800) { const w = window.__bigGaps ||= []; w.push([Math.round(t - lastF), Math.round(t / 1000)]); if (w.length > 40) w.shift(); } lastF = t; requestAnimationFrame(tick); }; requestAnimationFrame(tick); }
+// The shader programs built (tests): each one's material type and its key's first part, to find what built new ones.
+window.__transmissive = () => { const out = []; scene.traverse((o) => { for (const m of [].concat(o.material || [])) if (m?.transmission > 0 && o.visible) { let top = o; while (top.parent && top.parent !== scene && !top.userData?.npc) top = top.parent; out.push(`${m.name}@${o.name}<${top.name || top.type}`); } }); return [...new Set(out)]; };
+// (Tests: who draws into a target of its own, by caller, while __rtLog is on.)
+{ const set0 = renderer.setRenderTarget.bind(renderer); window.__rtCalls = {}; renderer.setRenderTarget = (t, ...r) => { if (window.__rtLog && t && !t.isXRRenderTarget) { const k = (new Error().stack || '').split('\n').slice(2, 4).map((x) => x.trim().replace(/\(.*\/app\.js/, '(app.js')).join(' < '); window.__rtCalls[k] = (window.__rtCalls[k] || 0) + 1; } return set0(t, ...r); }; }
+window.__programKeys = () => (renderer.info.programs || []).map((p) => `${p.name}|${String(p.cacheKey || '')}`);
 window.__perfParts = () => ({ ...Object.fromEntries(Object.entries(perfParts).map(([k, v]) => [k, Math.round(v)])), calls: renderer.info.render.calls, triangles: renderer.info.render.triangles, programs: (renderer.info.programs || []).length });
 function perfTick(ms) {
   if (!renderer.xr.isPresenting) { perf.at = 0; return; }
@@ -3598,6 +3636,8 @@ function animate() {
       faceSig = sig;
     }
   }
+  // (Never in a fight or at the wheel: it waits for a quiet moment.)
+  if (faceDue && performance.now() > faceDue.at && vrm && (npcs.attack || vehicle.driving || npcs.live.some((n) => !n.dead))) faceDue.at = performance.now() + 3000;
   if (faceDue && performance.now() > faceDue.at && vrm) {
     const id = faceDue.id; faceDue = null;
     if (vrmId === id) try { agentFace = faceShot(renderer, scene, vrm, 128, camera.layers.mask); if (agentFace) { agentFace.dataset.id = id; agentFace.dataset.n = String(++faceN); } } catch (e) { report('face_failed', e.message); }
@@ -5488,10 +5528,10 @@ function heliPilot(v) {
       const wantY = Math.max(gy + 25, me.y + 18), above = at.p.y - gy;
       out.rise = THREE.MathUtils.clamp((wantY - at.p.y) / 6, -1, 1);
       if (above < 6) { out.rise = 1; return out; }   // off the ground first, straight up
-      // Gone too far from him (over 150 m): back toward him first.
+      // Gone too far from him (over 110 m; at its speed it ran on 50 m more before it came round): back toward him.
       const fromMe = at.p.clone().sub(me).setY(0).length();
-      const tgt = fromMe > 150 ? me : pi.goal || me, d = tgt.clone().sub(at.p).setY(0), dist = d.length();
-      const near = (dist < 18 || !pi.goal) && fromMe <= 150;
+      const tgt = fromMe > 110 ? me : pi.goal || me, d = tgt.clone().sub(at.p).setY(0), dist = d.length();
+      const near = (dist < 18 || !pi.goal) && fromMe <= 110;
       // Near its point: nose round to him (its gun), slow; else to the point, faster the further.
       const aim = near ? me.clone().sub(at.p).setY(0) : d;
       const right = new THREE.Vector3(-at.fwd.z, 0, at.fwd.x), ang = Math.atan2(aim.dot(right), aim.dot(at.fwd));
@@ -5617,6 +5657,10 @@ async function spawnFoeRide(name, opts = {}) {
   // a new truck was drawn).
   await warmUp(built.g);
   v.placeBuilt(name, built, foeSpace(), spot.at, spot.look);
+  // Its shaders again as it now is (its glass made see-through as it was placed), and its crew's bodies, before any
+  // of them is drawn: built mid-fight they were seconds of freeze in VR.
+  await warmUp(v.g);
+  await npcs.warmUp([...new Set(['driver', 'gunner', 'passenger'].map((r) => foeCrewDef(r)).filter(Boolean))]);
   const f = { id: `foe-${++spawnFoeRide.n}`, name, title: propLabel(p), v, crew: [], guns: [], pilot: null, t: 0, goalT: 0, side: Math.random() < 0.5 ? 1 : -1, burst: 0, out: false, wreckT: 0, kills: 0 };
   f.air = air;
   f.pilot = air ? heliPilot(v) : foePilot(v);
@@ -9706,7 +9750,7 @@ vr = new VR({
   // Standing or talking it turns; in a move, on a chair, the floor or the pole it stays as the clip has it.
   // Never with a vehicle out (#4784 831/833, the owner: "the vehicle moves just by looking around"): turning her to
   // him swings the whole room round her, and the vehicle and his seat in it with the room.
-  pace: () => fps?.pace || 1,
+  pace: () => (fps?.pace || 1) * npcs.paceNow(),   // (slowed by an enemy's on_hit: npcs.js)
   noWatchRay: () => !!(fps && !fps.menu),
   mayTurn: () => !vehicle.shown && !walking && !meeting.on && !game.on && !!motion && !motion.clip && !motion.gesture && !/sit|seat|chair|floor|kneel|lie|lying|prone|pole/.test(`${motion.idleName || ''} ${motion.talking ? motion.talkName || '' : ''}`),
   body: () => {
@@ -10514,6 +10558,8 @@ window.__ownerGait = () => ownerBody.gaitNow();
 // A body nobody has seen yet has its textures sent to the graphics chip and its shaders built on the first frame it
 // is drawn: for a big body that froze the page for seconds on Enter VR ("page not responding", 2026-12-03). Done
 // here ahead of time, the shaders without blocking the page where the browser can.
+const warmKeys = new Set();
+window.__warmKeys = () => [...warmKeys];
 async function warmUp(obj) {
   if (!obj) return;
   const was = obj.visible;
@@ -10524,6 +10570,8 @@ async function warmUp(obj) {
     obj.traverse((o) => { for (const m of [].concat(o.material || [])) for (const v of Object.values(m)) if (v?.isTexture) tex.add(v); });
     for (const t of tex) { renderer.initTexture(t); await new Promise((ok) => setTimeout(ok, 0)); }
     await renderer.compileAsync(obj, camera, scene);
+    // (Tests: what a warm-up built, off the frame, against what a frame had to build in it.)
+    for (const p of renderer.info.programs || []) warmKeys.add(`${p.name}|${String(p.cacheKey || '')}`);
   } catch { /* drawing it will do the same, only later */ }
   obj.visible = was;
 }
