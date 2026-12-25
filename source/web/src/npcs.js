@@ -581,7 +581,11 @@ export class Npcs {
       // it): its points are walked to in turn; a new way when he has gone 4 m from where it led.
       if (n.via && (!n.via.length || n.viaFor.distanceTo(me) > 4)) n.via = null;
       while (n.via?.length && Math.hypot(n.via[0].x - H.position.x, n.via[0].z - H.position.z) < 0.45) n.via.shift();
-      const stop = ranged ? (n.stuck > 0.3 || n.stuckT > 0 ? range : Math.min(range, 12)) : range;
+      // A shooter that sees him in its range fires from there (#4784 987, a Field Sniper behind a car, 40 m range:
+      // "it could see us, but it wasn't even shooting at us"); one that does not comes on to 12 m, or fires from
+      // where it is held up.
+      const sees = ranged && dist <= range && dist > 12 && this.sees(n, w, head, tall);
+      const stop = ranged ? (sees || n.stuck > 0.3 || n.stuckT > 0 ? range : Math.min(range, 12)) : range;
       const aim = n.via?.length && dist > stop && n.state !== 'attack' ? new THREE.Vector3(n.via[0].x - H.position.x, 0, n.via[0].z - H.position.z) : to;
       // Turn to him, or to the way.
       const want = Math.atan2(aim.x, aim.z), dr = Math.atan2(Math.sin(want - H.rotation.y), Math.cos(want - H.rotation.y));
@@ -642,6 +646,10 @@ export class Npcs {
         }
       }
       if (n.stuck > STUCK_S) { n.stuckT = (n.stuckT || 0) + dt; if (n.stuckT < 2) { this.play(n, 'idle'); continue; } n.stuck = 0; n.stuckT = 0; }
+      // Against what holds it while its way round is looked for (a big one's search runs some seconds), it stands and
+      // waits rather than walking on the spot into the wall (#4784 986, the owner: "a lot of the enemies will try to
+      // walk through the wall, like see this Calibur").
+      if (n.plan && n.stalled) { n.state = 'idle'; this.play(n, 'idle'); continue; }
       const run = dist < 10, speed = run ? num(n.def.speed_mps?.run, 2.4) : num(n.def.speed_mps?.walk, 0.9);
       n.state = run ? 'run' : 'walk'; this.play(n, n.state);
       if (Math.abs(dr) > 0.8) continue;
@@ -735,6 +743,17 @@ export class Npcs {
   // and clips (vault, jump_up, drop_down; their takeoff and landing times in the clip's extras, root motion off): it
   // holds on the floor until takeoff, flies one arc, and holds on what it landed on after.
   moves(n) { const m = n.def.movement || n.def.behavior?.movement || {}; return { vault: num(m.vault_m, 0), up: num(m.leap_up_m, 0), gap: num(m.leap_gap_m, 0) }; }
+  // A clear line from its eyes to his head through the room (checked every 0.3 s, the last answer kept between).
+  sees(n, w, head, tall) {
+    if (this.clock - (n.seenAt ?? -9) < 0.3) return !!n.seen;
+    n.seenAt = this.clock;
+    const sc = w.getWorldScale(new THREE.Vector3()).x || 1, eye = n.holder.getWorldPosition(new THREE.Vector3());
+    eye.y += tall * 0.9 * sc;
+    const d = head.clone().sub(eye), far = d.length();
+    n.seen = far > 0.01 && !this.h.cast?.(eye, d.normalize(), Math.max(0, far - 0.4));
+    return n.seen;
+  }
+
   leaps(n) { if (n.def.flies || !this.h.cast) return false; const m = this.moves(n); return (m.up > 0.3 || m.vault > 0.3) && !!(this.clipFor(n, 'jump_up') || this.clipFor(n, 'vault')); }
   // Where it would land along dir (world, level): the nearest top it can reach that brings it nearer him, or null.
   landing(n, atW, dir, head, size, sc, tall) {
@@ -924,6 +943,6 @@ export class Npcs {
   }
 
   view() {
-    return { live: this.live.map((n) => ({ id: n.def.id, state: n.state, clip: n.actName, climbed: n.climbed || 0, leapt: n.leapt || 0, jumps: n.jumps || 0, drops: n.drops || 0, tops: n.tops || 0, on: n.cl?.on ?? null, up: new THREE.Vector3(0, 1, 0).applyQuaternion(n.holder.quaternion).toArray().map((v) => +v.toFixed(2)), swings: n.swings || 0, attacks: n.attacks || 0, clipT: +(n.act?.time || 0).toFixed(2), dur: +(n.act?.getClip().duration || 0).toFixed(2), stuck: +(n.stuck || 0).toFixed(2), cool: +(n.cool || 0).toFixed(2), hp: +n.hp.toFixed(2), dead: !!n.dead, at: n.holder.position.toArray().map((x) => +x.toFixed(2)), from: n.from.toArray().map((x) => +x.toFixed(2)), lift: +n.body.position.y.toFixed(2), boxes: n.hit.map((b) => { const v = b.o.getWorldPosition(new THREE.Vector3()); if (b.up) v.y += b.up; return v.toArray(); }) })), health: this.health, kills: this.kills, attack: this.attack ? { wave: this.attack.wave, made: this.attack.made } : null };
+    return { live: this.live.map((n) => ({ id: n.def.id, state: n.state, clip: n.actName, climbed: n.climbed || 0, leapt: n.leapt || 0, jumps: n.jumps || 0, sees: !!n.seen, via: n.via?.length ?? null, planning: !!n.plan, noWay: !!n.noWay, stalled: !!n.stalled, drops: n.drops || 0, tops: n.tops || 0, on: n.cl?.on ?? null, up: new THREE.Vector3(0, 1, 0).applyQuaternion(n.holder.quaternion).toArray().map((v) => +v.toFixed(2)), swings: n.swings || 0, attacks: n.attacks || 0, clipT: +(n.act?.time || 0).toFixed(2), dur: +(n.act?.getClip().duration || 0).toFixed(2), stuck: +(n.stuck || 0).toFixed(2), cool: +(n.cool || 0).toFixed(2), hp: +n.hp.toFixed(2), dead: !!n.dead, at: n.holder.position.toArray().map((x) => +x.toFixed(2)), from: n.from.toArray().map((x) => +x.toFixed(2)), lift: +n.body.position.y.toFixed(2), boxes: n.hit.map((b) => { const v = b.o.getWorldPosition(new THREE.Vector3()); if (b.up) v.y += b.up; return v.toArray(); }) })), health: this.health, kills: this.kills, attack: this.attack ? { wave: this.attack.wave, made: this.attack.made } : null };
   }
 }

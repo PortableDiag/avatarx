@@ -64,6 +64,7 @@ import { wearLook, closeOpenShells } from './look.js';
 import { Fps, fpsWanted, installFps, setFps } from './fps.js';
 import { isTouchOnly, TouchPlay } from './touch.js';
 import { Play } from './mp.js';
+import { Weather, KINDS as WEATHERS, LABEL as WEATHER_LABEL } from './weather.js';
 // First person on the screen (fps.js): the headset emulator goes in before anything asks the browser for VR.
 const fpsDevice = fpsWanted() ? await installFps().catch((e) => { console.error(`first person: ${e.message}`); return null; }) : null;
 let fps = null, touchPlay = null;
@@ -1242,6 +1243,30 @@ window.__fpsRadar = () => ({ shown: !!flatR.el && !flatR.el.hidden, range_m: fla
 // wrist"): a small copy of the agent over the watch, turning, in the pose and face the full-size one has now. A copy
 // of the scene's nodes that shares its meshes and materials; every node's place and every mesh's face are read from
 // the real one each frame (so its clips, its hair's sway and what it holds show too). Off until turned on.
+// Weather round the agent (#4784 984): snow, rain, a storm or embers, his choice from the watch, kept between visits.
+// The full-size body has its column, the small copy over the watch its own.
+const weather = new Weather(), miniWeather = new Weather();
+const weatherKind = () => { try { const k = localStorage.getItem('avatarx.weather'); return WEATHERS.includes(k) ? k : 'off'; } catch { return 'off'; } };
+function setWeather(k) {
+  try { localStorage.setItem('avatarx.weather', k); } catch { /* private mode: for this visit only */ }
+  report('watch_hud', `weather ${k}`);
+}
+function nextWeather() { setWeather(WEATHERS[(WEATHERS.indexOf(weatherKind()) + 1) % WEATHERS.length]); }
+const weatherItem = () => ({ label: 'Weather', icon: 'gear', caption: WEATHER_LABEL[weatherKind()], on: weatherKind() !== 'off', fn: nextWeather });
+function weatherTick(dt) {
+  const k = weatherKind();
+  if (!weather.group.parent) scene.add(weather.group);
+  weather.set(k); miniWeather.set(k);
+  const body = vrm?.scene, shown = !!body && body.visible && body.parent != null;
+  const at = shown ? body.getWorldPosition(new THREE.Vector3()) : null, sc = shown ? body.getWorldScale(new THREE.Vector3()).y : 1;
+  weather.step(dt, at, sc * ((sizedRest?.v === vrm && sizedRest.h) || 1.6) / 1.6, shown);
+  if (mini && miniWeather.group.parent !== mini.root) mini.root.add(miniWeather.group);
+  miniWeather.step(dt, null, ((sizedRest?.v === vrm && sizedRest.h) || 1.6) / 1.6, !!mini?.root.visible);
+}
+window.__homeWeather = () => homeItems('wrist').find((x) => x.label === 'Weather');
+window.__weatherGroup = () => weather.group;
+window.__agentFeet = () => (vrm?.scene ? vrm.scene.getWorldPosition(new THREE.Vector3()).toArray() : null);
+window.__weather = (k) => { if (k) setWeather(k); weatherTick(0); return { kind: weatherKind(), main: weather.snapshot(), mini: miniWeather.snapshot() }; };
 let mini = null;
 const miniOn = () => { try { return localStorage.getItem('avatarx.holo') === '1'; } catch { return false; } };
 function miniTick(dt) {
@@ -6071,6 +6096,7 @@ function stepWatch(dt) {
   placedTick();
   radarTick(dt || 0);
   // A fault in the small copy turns it off and says so: it never stops the frame (and so the whole picture) again.
+  try { weatherTick(dt || 0); } catch (e) { report('weather_failed', e.message); setWeather('off'); }
   try { miniTick(dt || 0); } catch (e) {
     try { localStorage.setItem('avatarx.holo', '0'); } catch { /* private mode */ }
     mini?.root.removeFromParent(); mini = null;
@@ -6329,6 +6355,7 @@ function homeItems(where) {
     ...(!HOLO && renderer.xr.isPresenting ? [{ label: 'Holo', icon: 'holo', on: miniOn(), caption: miniOn() ? 'the agent, small, over your watch; tap to hide' : 'the agent, small, over your watch',
       fn: () => { try { localStorage.setItem('avatarx.holo', miniOn() ? '0' : '1'); } catch { /* private mode: off */ } report('watch_hud', `holo ${miniOn() ? 'on' : 'off'}`); if (miniOn()) watchMenuTo(null); else if (onWrist()) showWrist(); } }] : []),
     ...(where === 'wrist' ? [{ label: 'Style', icon: 'gear', caption: styleCaption(), fn: nextStyle }] : []),
+    ...(where === 'wrist' ? [weatherItem()] : []),
     ...(where === 'wrist' ? [{ label: 'Alerts', icon: 'bell', caption: watch.unread ? `${watch.unread} new` : 'all read', badge: watch.unread ? 'new' : '', fn: HOLO ? () => { noticeOpen = null; noticePage = 0; showNotices(); } : toggleNotices }] : []),
     roomOnly({ label: 'Things', icon: 'hand', caption: 'into your hand', fn: () => openMenu(() => thingsMenu(0), 'Things') }),
     ...(turretProps().length ? [roomOnly({ label: 'Turrets', icon: 'sword', caption: turrets.list.some((u) => !u.mounted) ? `${turrets.list.filter((u) => !u.mounted).length} down` : `${turretProps().length} to put down`, fn: () => openMenu(turretsMenu, 'Turrets') })] : []),
@@ -6866,6 +6893,7 @@ function watchSettingsMenu() {
     { label: 'Trim', caption: { chrome: 'chrome', black: 'black', lime: 'lime green', color: 'your colour' }[st.trim || 'chrome'], fn: () => { const k = ['chrome', 'black', 'lime', 'color']; set({ trim: k[(k.indexOf(st.trim || 'chrome') + 1) % k.length] }); } },
     { label: 'Color', caption: st.color, fn: () => set({ color: WATCH_COLORS[(WATCH_COLORS.indexOf(st.color) + 1) % WATCH_COLORS.length] }) },
     { label: 'Style', caption: styleCaption(), fn: nextStyle },
+    weatherItem(),
     { label: 'Back', fn: () => openMenu(() => homeItems('wrist')) },
   ];
 }
