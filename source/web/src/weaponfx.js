@@ -104,7 +104,9 @@ export class WeaponFx {
     this.layer.name = 'avatarx-weapon-fx';
     this.layer.userData.fx = true;
     h.scene.add(this.layer);
-    this.lights = Array.from({ length: 4 }, () => { const L = new THREE.PointLight(0xffffff, 0, 10, 2); L.userData.fx = true; this.layer.add(L); return { L, until: 0 }; });
+    // Two flash lights, shared: every light, lit or not, is worked out for each lit pixel in both eyes (four idle ones
+    // were a fair part of his graphics card's frame, 2026-12-25).
+    this.lights = Array.from({ length: 2 }, () => { const L = new THREE.PointLight(0xffffff, 0, 10, 2); L.userData.fx = true; this.layer.add(L); return { L, until: 0 }; });
     this.models = new Map();   // "prop/sha" -> Promise<Object3D|null>
     this.state = new WeakMap();  // held object -> its weapon state
     this.live = []; this.fireFx = new Flames();            // short-lived things: { obj, t, life, v?, spin?, grow?, fade?, onEnd? }
@@ -177,9 +179,21 @@ export class WeaponFx {
   // A blast's light, from a pool of four kept in the scene at all times and dark when idle (the owner, 2026-12-24: "when
   // a truck exploded it really lagged": a light added for a blast and taken away after it changed the scene's light
   // count twice, and every material in the room was rebuilt each time, a 21 s freeze on his VR PC).
+  // A light held at `at` (a saucer's headlights on the ground ahead) until at is null: the first shared light, kept
+  // from blasts while it is held (they take the other).
+  holdLight(at) {
+    if (!this.lights) return;
+    const s = this.lights[0];
+    if (!at) { if (s.held) { s.held = false; s.until = 0; s.L.intensity = 0; } return; }
+    s.held = true; s.until = Infinity; s.L.position.copy(at); s.L.color.setHex(0xfff4d6); s.L.intensity = 30; s.L.distance = 22;
+  }
+  // A lightning flash: one of the shared lights, lit for life s.
+  flashAt(at, life = 0.18, color = 0xdfe8ff, intensity = 6, distance = 30) {
+    this.live.push({ obj: this.blastLight(color, intensity, distance, at), t: 0, life, light: intensity, keep: true });
+  }
   blastLight(color, intensity, distance, at) {
     if (!this.lights) {
-      this.lights = Array.from({ length: 4 }, () => { const L = new THREE.PointLight(0xffffff, 0, 10, 2); L.userData.fx = true; this.layer.add(L); return { L, until: 0 }; });
+      this.lights = Array.from({ length: 2 }, () => { const L = new THREE.PointLight(0xffffff, 0, 10, 2); L.userData.fx = true; this.layer.add(L); return { L, until: 0 }; });
     }
     const now = performance.now(), slot = this.lights.reduce((a, b) => (b.until < a.until ? b : a));
     slot.L.color.set(color); slot.L.distance = distance; slot.L.intensity = intensity; slot.L.position.copy(at); slot.until = now + 600;
@@ -574,7 +588,21 @@ export class WeaponFx {
       const g = this.spawn(wd, fx.glb, null); g.position.copy(at); g.scale.setScalar(0.2);
       this.live.push({ obj: g, t: 0, life: num(fx.duration_s, 0.8), grow: 1.3, fade: true });
     }
-    const nFire = Math.min(10, 6 + Math.round(R));
+    // A grenade is a flash, a burst of dust and earth and a pall of smoke, little fire (#4784 1018, the owner: "grenade
+    // explosions, especially incendiary ones, are sloppy ... should look realistic without lagging everything to
+    // hell"): fewer fire puffs (each is noise worked out on every pixel it covers, in both eyes), dust in their place.
+    // An incendiary: a white-hot spray, then a patch that burns where it landed.
+    const inc = !!e.incendiary;
+    if (inc) { this.burnPatch(at, Math.max(1.2, R * 0.7), num(e.burn_s, 9)); }
+    const dusty = !inc && !!e.grenade;
+    if (dusty) for (let i = 0; i < 6; i++) {
+      const off = new THREE.Vector3(Math.random() - 0.5, Math.random() * 0.3, Math.random() - 0.5).multiplyScalar(R * 0.6);
+      const f = this.spawn(wd, null, () => this.fireFx.puff({ r: R * (0.18 + Math.random() * 0.08), heat: 0.08, alpha: 0.85, rise: 0.2, smoke: [0x6b5a45, 0x7a6a55, 0x5a4c3c][i % 3], soft: 1.2 }));
+      f.position.copy(at).add(off);
+      this.live.push({ obj: f, t: -Math.random() * 0.04, wait: true, life: 1.6 + Math.random() * 1.2, grow: 2.2 + Math.random(), fire: f.children[0], cool: 1, fadeIn: 0.04,
+        v: off.clone().setY(0).normalize().multiplyScalar(R * 2.2).add(new THREE.Vector3(0, R * (0.8 + Math.random()), 0)), drag: 3.2 });
+    }
+    const nFire = dusty || inc ? 3 : Math.min(10, 6 + Math.round(R));
     for (let i = 0; i < nFire; i++) {
       const off = new THREE.Vector3(Math.random() - 0.5, Math.random() * 0.7, Math.random() - 0.5).multiplyScalar(R * 0.7);
       const f = this.spawn(wd, null, () => this.fireFx.puff({ r: R * (0.16 + Math.random() * 0.1), heat: 1.5 + Math.random() * 0.3, rise: 0.9 + Math.random() * 0.6 }));
@@ -583,20 +611,22 @@ export class WeaponFx {
         v: off.clone().normalize().multiplyScalar(R * 1.1).add(new THREE.Vector3(0, R * 0.5, 0)), drag: 2.6 });
     }
     this.live.push({ obj: this.blastLight(0xffa040, 40 * R, R * 12, at), t: 0, life: 0.35, light: 40 * R, keep: true });
+    if (!dusty && !inc) {
     const ring = new THREE.Mesh(new THREE.RingGeometry(0.8, 1, 48), this.glow(0xffd9a0, 0.6));
     ring.material.side = THREE.DoubleSide; ring.material.blending = THREE.AdditiveBlending; ring.rotation.x = -Math.PI / 2; ring.userData.fx = true;
     const rg = new THREE.Group(); rg.add(ring); rg.position.copy(at).add(new THREE.Vector3(0, 0.1, 0)); rg.scale.setScalar(R * 0.3); rg.userData.fx = true; this.layer.add(rg);
     this.live.push({ obj: rg, t: 0, life: 0.4, grow: R * 2.2, fade: true });
+    }
     for (let i = 0; i < Math.min(18 + Math.round(R * 4), 40); i++) {
       const hot = i % 3 !== 0; this.blastSparks = (this.blastSparks || 0) + 1;
-      const sp = this.spawn(wd, null, () => this.ball(hot ? 0xffcf70 : 0x3a3228, hot ? 0.03 : 0.05, 1, hot));
+      const sp = this.spawn(wd, null, () => this.ball(inc ? 0xfff1c8 : hot ? 0xffcf70 : 0x3a3228, hot || inc ? 0.025 : 0.05, 1, hot || inc));
       sp.position.copy(at);
       const d = new THREE.Vector3(Math.random() - 0.5, Math.random() * 0.9 + 0.1, Math.random() - 0.5).normalize();
       this.live.push({ obj: sp, t: 0, life: 0.6 + Math.random() * 0.9, v: d.multiplyScalar((6 + Math.random() * 10) * Math.sqrt(R)), fall: true, fade: hot });
     }
     // The smoke it leaves: soot-dark rising into grey, swelling, hanging a few seconds (the store's smoke model when it
     // has one).
-    const nSmoke = Math.min(num(fx.smoke_count, 8), 10);
+    const nSmoke = Math.min(num(fx.smoke_count, dusty ? 5 : inc ? 2 : 8), 10);
     for (let i = 0; i < nSmoke; i++) {
       const sm = this.spawn(wd, fx.use_model ? fx.smoke_glb : null, () => this.fireFx.puff({ r: R * (0.14 + Math.random() * 0.1), heat: 0.06, alpha: 0.8, rise: 0.35, smoke: [0x56524e, 0x6e6964, 0x8a847c][i % 3], soft: 1.1 }), Math.max(1, R * 0.5));
       sm.position.copy(at).add(new THREE.Vector3(Math.random() - 0.5, 0.2 + Math.random() * 0.6, Math.random() - 0.5).multiplyScalar(R * 0.8));
@@ -606,6 +636,23 @@ export class WeaponFx {
     }
     this.h.items.play(wd.prop, [e.sound_action || 'explosion', 'impact_stone'], 0, null, { at: at.clone(), ref_m: 6 });   // heard from the blast
     if (!quiet) this.h.onExplode?.(at, rad, tok, e, wd);
+  }
+
+  // Where an incendiary landed: flames licking up across a patch r m round it for secs, a smoke column over them,
+  // dying down at the end. A puff every 0.12 s at most (a few dozen up at once).
+  burnPatch(at, r, secs) {
+    const g = new THREE.Group(); g.userData.fx = true; this.layer.add(g);
+    let acc = 0;
+    this.live.push({ obj: g, t: 0, life: secs, every: (dt, x) => {
+      acc += dt; const left = 1 - x.t / secs;
+      while (acc > 0.12) {
+        acc -= 0.12;
+        const a = Math.random() * Math.PI * 2, d = Math.sqrt(Math.random()) * r * (0.5 + 0.5 * left);
+        const p = at.clone().add(new THREE.Vector3(Math.cos(a) * d, 0.05, Math.sin(a) * d));
+        this.emitFire(p, { r: (0.25 + Math.random() * 0.2) * (0.5 + left), heat: 1.25 + Math.random() * 0.3, life: 0.9 + Math.random() * 0.5, rise: 1.1 });
+        if (Math.random() < 0.25) this.emitFire(p.clone().add(new THREE.Vector3(0, 0.8, 0)), { r: 0.5 + Math.random() * 0.3, smoke: 0x3a3734, life: 2.5, rise: 0.8, alpha: 0.6 });
+      }
+    } });
   }
 
   // Fire where something burns (a damaged or wrecked vehicle, BnB health.on_destroy): one puff of flame or smoke,
@@ -798,6 +845,7 @@ export class WeaponFx {
       x.t += x.beam ? Math.min(dt, 0.05) : dt;
       const k = Math.min(1, Math.max(0, x.t) / x.life);
       if (x.wait) { x.obj.visible = x.t >= 0; if (x.t < 0) continue; }
+      if (x.every) x.every(dt, x);
       if (x.fire) Flames.tick(x.fire, dt, k, x.cool ?? 1, x.fadeIn ?? 0.08);
       if (x.follow) { x.follow.getWorldPosition(x.obj.position); }
       if (x.beam) { const f = k < 0.35 ? 1 : (1 - (k - 0.35) / 0.65) ** 1.5; x.beam[0].material.opacity = f; x.beam[1].material.opacity = 0.45 * f; x.beam[2].opacity = 0.5 * f; x.beam[1].scale.x = x.beam[1].scale.y = 1 + 2 * k; }

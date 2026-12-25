@@ -26,7 +26,10 @@ function dot() {
 }
 
 export class Weather {
-  constructor() {
+  // flash(at, life): a lightning flash lit at `at` for life s, by a light the page already has (a light added or taken
+  // away rebuilds every material in the room: storm weather froze his headset 8.8 s, 2026-12-25).
+  constructor(flash = null) {
+    this.flash = flash;
     this.group = new THREE.Group(); this.group.name = 'weather'; this.kind = 'off'; this.fx = null; this.t = 0;
   }
 
@@ -44,8 +47,7 @@ export class Weather {
       : new THREE.Points(geo, new THREE.PointsMaterial({ ...common, size: s.size, map: dot(), sizeAttenuation: true }));
     obj.frustumCulled = false; obj.renderOrder = 2; obj.raycast = () => {};   // never hit by a ray (shots, picks)
     this.group.add(obj);
-    let light = null;
-    if (s.flash) { light = new THREE.PointLight(0xdfe8ff, 0, 6, 1.5); light.position.set(0.6, TOP, 0.4); this.group.add(light); }
+    const light = !!(s.flash && this.flash);
     this.fx = { s, obj, pos, drops, light, next: 2 + Math.random() * 5, flashT: 0 };
     this.step(0);
   }
@@ -80,9 +82,7 @@ export class Weather {
     f.obj.geometry.attributes.position.needsUpdate = true;
     if (f.light) {
       f.next -= dt;
-      if (f.next <= 0) { f.flashT = 0.18; f.next = 3 + Math.random() * 7; }
-      f.flashT = Math.max(0, f.flashT - dt);
-      f.light.intensity = f.flashT > 0 ? (f.flashT > 0.1 || f.flashT < 0.05 ? 6 : 0.5) : 0;
+      if (f.next <= 0 && visible) { f.next = 3 + Math.random() * 7; this.flash(this.group.localToWorld(new THREE.Vector3(0.6, TOP, 0.4)), 0.18); }
     }
   }
 

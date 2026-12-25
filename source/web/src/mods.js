@@ -68,6 +68,14 @@ export function modReflex(root, item) {
   return null;
 }
 
+// A red dot or holo built into the gun (the store's weapon.sight.type): its eye node, the lens there too.
+function builtInReflex(wd) {
+  const st = wd.w?.sight?.type;
+  if (!st || !/red.?dot|reflex|holo/i.test(st)) return null;
+  const eye = (wd.w.sight.eye_node && wd.root.getObjectByName(wd.w.sight.eye_node)) || wd.root.getObjectByName('sight');
+  return eye ? { eye, lens: eye, def: st } : null;
+}
+
 // The lights and lasers of the guns in hands, each frame.
 export class Mods {
   // h: { wfx, room() -> what a laser meets, picks() -> the page's part picks, scene }
@@ -106,6 +114,54 @@ export class Mods {
       }
     }
     for (const [k, r] of this.rigs) if (!seen.has(k)) { this.drop(r); this.rigs.delete(k); }
+    this.reflexStep(objs);
+  }
+
+  // A red dot or a holo's reticle as the real ones are: seen out along the bore, where the rounds go (#4784 1019, the
+  // owner: "smg with a holo sight all lined up on a target still doesn't hit it": the sight's glass was all there was,
+  // and lined up through it his eye was on no line the rounds took). The dot is a real point 40 m down the barrel's
+  // line, so both eyes see it out there; it shows only while his eye looks through the sight's glass at it.
+  reflexStep(objs) {
+    const eye = this.h.eye?.();
+    const used = new Set();
+    if (eye) for (const obj of objs) {
+      if (!obj?.parent) continue;
+      const wd = this.h.wfx.of(obj);
+      const rf = wd && (modReflex(wd.root, wd.item) || builtInReflex(wd));
+      if (!rf) continue;
+      const muzzle = this.h.wfx.socket(wd, 'muzzle') || muzzleOf(wd.root);
+      if (!muzzle) continue;
+      const key = wd.root.uuid; used.add(key);
+      let d = this.dots?.get(key);
+      if (!d) { (this.dots ||= new Map()).set(key, d = this.reticle(/holo|eotech/i.test(`${rf.def || ''} ${wd.w?.sight?.type || ''}`))); }
+      const M = muzzle.getWorldPosition(new THREE.Vector3()), D = aimOf(muzzle, wd.root).normalize();
+      const T = M.clone().addScaledVector(D, 40);
+      const L = rf.lens.getWorldPosition(new THREE.Vector3());
+      // His eye's line to the dot through the glass: within the glass's round, the glass between them, near his eye.
+      // (Either eye: he sights with one.)
+      let off = 9, along = 0;
+      for (const e of eye) {
+        const n = T.clone().sub(e).normalize(), a = L.clone().sub(e).dot(n), o = L.clone().sub(e).addScaledVector(n, -a).length();
+        if (o < off) { off = o; along = a; }
+      }
+      d.visible = along > 0.02 && along < 0.6 && off < (rf.r || 0.022);
+      d.position.copy(T);
+      this.count.dots = (this.count.dots || 0) + (d.visible ? 1 : 0);
+      this.lastDot = { visible: d.visible, off: +off.toFixed(4), along: +along.toFixed(3) };
+    }
+    for (const [k, d] of this.dots || []) if (!used.has(k)) { d.parent?.remove(d); d.material.map?.dispose(); d.material.dispose(); this.dots.delete(k); }
+  }
+  reticle(holo) {
+    const c = document.createElement('canvas'); c.width = c.height = 128; const x = c.getContext('2d');
+    x.fillStyle = x.strokeStyle = '#ff3324'; x.shadowColor = '#ff3324'; x.shadowBlur = 6;
+    x.beginPath(); x.arc(64, 64, holo ? 5 : 9, 0, Math.PI * 2); x.fill();
+    if (holo) { x.lineWidth = 4; x.beginPath(); x.arc(64, 64, 52, 0, Math.PI * 2); x.stroke(); }
+    const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+    const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, depthWrite: false, transparent: true, blending: THREE.AdditiveBlending, toneMapped: false }));
+    // 40 m off: the dot about 3 MOA, a holo's ring about 65 MOA across.
+    sp.scale.setScalar(holo ? 0.9 : 0.14); sp.renderOrder = 9990; sp.userData.ui = true; sp.raycast = () => {}; sp.frustumCulled = false; sp.visible = false;
+    this.h.scene.add(sp);
+    return sp;
   }
 
   light(e) {
@@ -167,6 +223,7 @@ export class Mods {
   clear() { for (const r of this.rigs.values()) this.drop(r); this.rigs.clear(); }
 
   snapshot() {
+    if (this.lastDot) this.count.lastDot = this.lastDot;
     return [...this.rigs.entries()].map(([k, r]) => ({ key: k.split(':')[1], color: r.beam ? '#' + r.beam.material.color.getHexString() : undefined, light: r.spot ? +r.spot.intensity.toFixed(1) : undefined, laser: r.beam ? (r.dot.visible || r.beam.visible) : undefined, hit: r.hit || null }));
   }
 }

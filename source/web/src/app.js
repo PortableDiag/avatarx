@@ -50,7 +50,7 @@ import { popSound } from './propphys.js';
 import { Destructibles } from './destruct.js';
 import { ChatPad } from './chatpad.js';
 import { stowed as stowedOf, HairGuard } from './backpack.js';
-import { coverFor, freeModel, loadModel, modelForPicture, mountOn, partEffects, partNode, partSocket, Props, setFrameSpan, weaponTalk as propWeaponTalk } from './props.js';
+import { coverFor, freeModel, loadModel, setModelWarm, modelForPicture, mountOn, partEffects, partNode, partSocket, Props, setFrameSpan, weaponTalk as propWeaponTalk } from './props.js';
 import { setPicks, partsOf, switchable, partOn, partClip, showParts } from './parts.js';
 import { Shooter } from './capture.js';
 import { Watch } from './watch.js';
@@ -211,9 +211,10 @@ const canvas = $('stage');
 // Alpha so AR can show the room behind the agents; the page always draws a background of its own otherwise.
 // Logarithmic depth (BnB #4784 563): rooms reach out 4 km, and the headset's 24-bit depth from a 5 cm near plane
 // cannot keep a far city's layers apart (they flickered, as Big Rock Lake's bridge did). Read once, at the start.
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: !RENDER, alpha: !RENDER, preserveDrawingBuffer: !!RENDER, logarithmicDepthBuffer: true });
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: !RENDER, alpha: !RENDER, preserveDrawingBuffer: !!RENDER, logarithmicDepthBuffer: !/[?&]depth=std/.test(location.search) && localStorage.getItem('avatarx.depth') !== 'std' });
 useRenderer(renderer);
 renderer.xr.enabled = true;
+window.__depthMode = () => (renderer.capabilities.logarithmicDepthBuffer ? 'log' : 'plain');
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 const scene = new THREE.Scene();
@@ -1294,7 +1295,11 @@ function npcPick(why, then) {
     // No floor where he pointed: nothing comes (it came anyway, in front of him at his own height: off a ledge, in
     // the air). The menu is back for another try.
     if (!p) { vrNote('npc', 'no floor where pointed: nothing spawned'); watchNotice('alert', 'No floor where you pointed: nothing spawned, try again'); openMenu(npcMenu, 'Enemies'); return; }
-    then(p);
+    // Said at once, with how far (#4784 1010: "cant even spawn a single enemy on the arena maps": the bear came 95 m
+    // off where he pointed, 24 s later, and nothing said it was on its way).
+    const far = p.distanceTo(npcHead());
+    watchNotice('info', `${why.replace(/ comes from$/, '')} coming, ${far.toFixed(0)} m away…`); vr?.flashText?.(`${why.replace(/ comes from$/, '')}: ${far.toFixed(0)} m`);
+    Promise.resolve(then(p)).then((n) => { if (n) watchNotice('alert', `${n.def?.title || n.def?.id || 'It'} is here, ${far.toFixed(0)} m away`); }).catch(() => {});
     openMenu(npcMenu, 'Enemies');
   };
   vr.pickHint = `${why}: point anywhere, pull the trigger`;
@@ -1391,7 +1396,7 @@ window.__fpsRadar = () => ({ shown: !!flatR.el && !flatR.el.hidden, range_m: fla
 // the real one each frame (so its clips, its hair's sway and what it holds show too). Off until turned on.
 // Weather round the agent (#4784 984): snow, rain, a storm or embers, his choice from the watch, kept between visits.
 // The full-size body has its column, the small copy over the watch its own.
-const weather = new Weather(), miniWeather = new Weather();
+const weather = new Weather((at, life) => wfx.flashAt(at, life)), miniWeather = new Weather();
 const weatherKind = () => { try { const k = localStorage.getItem('avatarx.weather'); return WEATHERS.includes(k) ? k : 'off'; } catch { return 'off'; } };
 function setWeather(k) {
   try { localStorage.setItem('avatarx.weather', k); } catch { /* private mode: for this visit only */ }
@@ -1425,6 +1430,7 @@ function miniTick(dt) {
   const proxy = (o) => o.type === 'VRMLookAtQuaternionProxy' || 'vrmLookAt' in o;
   let n = 0; vrm.scene.traverse((o) => { if (!proxy(o)) n++; });
   if (!mini || mini.src !== vrm.scene || mini.n !== n) {
+    mini?.root.traverse((o) => { for (const m of [].concat(o.material || [])) if (m.userData?.miniCopy) m.dispose(); });
     mini?.root.removeFromParent();
     const out = []; vrm.scene.traverse((o) => { if (proxy(o) && o.parent) out.push([o, o.parent]); });
     for (const [o] of out) o.removeFromParent();
@@ -1435,6 +1441,13 @@ function miniTick(dt) {
     for (let i = 0; i < b.length; i++) {
       const o = b[i]; o.userData = { ...o.userData, ui: true }; o.raycast = () => {}; o.frustumCulled = false; o.castShadow = false;
       if (o.isMesh && a[i]?.morphTargetInfluences) o.morphTargetInfluences = a[i].morphTargetInfluences;
+      // Cut-out cloth (alpha tested at 0.5) at a tenth of its size reads its texture's small, blurred levels, where the
+      // cloth's edge pixels average under the cut and go: the skin under it showed through (#4784 1013, the owner:
+      // "skin's showing through outfit so it looks weird"). Its own copy, cut at 0.2.
+      if (o.isMesh) {
+        const fix = (m) => { if (!m || !(m.alphaTest > 0.2)) return m; const c = m.clone(); c.alphaTest = 0.2; c.userData.miniCopy = true; return c; };
+        o.material = Array.isArray(o.material) ? o.material.map(fix) : fix(o.material);
+      }
     }
     root.add(copy); scene.add(root);
     mini = { src: vrm.scene, n, root, pairs: a.map((x, i) => [x, b[i]]).slice(1).filter(([x, y]) => x && y), turn: mini?.turn || 0 };
@@ -2237,6 +2250,8 @@ window.__vehicleMesh = () => vehicle?.g || null;
 window.__meshCast = (o, ray, out) => THREE.Mesh.prototype.raycast.call(o, ray, out);
 window.__mantled = () => stageSet.mantled || null;
 function groundHit(head, feet, solid = false, below = 1200) {
+  // No room up yet (still loading, or between rooms): no ground (getting out then threw, and he stayed in).
+  if (!stageSet.world) return null;
   const from = Math.max(head.y, feet + 1.2);
   groundRay.set(new THREE.Vector3(head.x, from, head.z), new THREE.Vector3(0, -1, 0)); groundRay.far = Math.min(1200, from - feet + below);
   // The first solid thing under him (not leaves, grass or a mask cut-out: stageSet.leafy), and only if it faces up
@@ -3424,6 +3439,19 @@ function applyMood() {
 // off, the dashboard up: the session not visible), and the note says which (#4784 905: 29 s frames, cause unknown).
 const perf = { n: 0, worst: 0, slow: 0, at: 0, task: 0, hidden: 0, hidAt: 0 };
 try { new PerformanceObserver((l) => { for (const e of l.getEntries()) perf.task = Math.max(perf.task, e.duration); }).observe({ type: 'longtask' }); } catch { /* not in this browser */ }
+// What held the page (the owner's page busy 2-3 s at a time with nothing out, 2026-12-25, cause unknown): the
+// browser's own account of each long frame over 300 ms, its scripts by what started them and where; the longest of
+// each minute go in its report.
+try {
+  new PerformanceObserver((l) => {
+    for (const e of l.getEntries()) {
+      if (e.duration < 300) continue;
+      const sc = [...(e.scripts || [])].sort((a, b) => b.duration - a.duration).slice(0, 2)
+        .map((x) => `${x.invoker || x.invokerType || '?'} ${(x.sourceFunctionName || '').slice(0, 40)}@${String(x.sourceURL || '').split('/').pop()}:${x.sourceCharPosition ?? ''} ${x.duration | 0}ms`).join(' + ');
+      (perf.held ||= []).push([e.duration | 0, sc || `no script (render ${Math.max(0, (e.renderStart ? e.startTime + e.duration - e.renderStart : 0)) | 0} ms, style ${(e.styleAndLayoutStart ? e.startTime + e.duration - e.styleAndLayoutStart : 0) | 0} ms)`]);
+    }
+  }).observe({ type: 'long-animation-frame', buffered: false });
+} catch { /* not in this browser */ }
 renderer.xr.addEventListener('sessionstart', () => {
   const se = renderer.xr.getSession();
   se?.addEventListener('visibilitychange', () => {
@@ -3456,6 +3484,7 @@ function perfTick(ms) {
   vrNote('vr_parts', `ms a frame: ${parts}; ${renderer.info.render.calls} draws, ${Math.round(renderer.info.render.triangles / 1000)}k triangles`);
   for (const k in perfParts) delete perfParts[k];
   vrNote('vr_frames', `${(perf.n / secs).toFixed(0)} fps over ${secs.toFixed(0)} s, longest ${perf.worst.toFixed(0)} ms, ${perf.slow} over 50 ms; enemies ${live}, room ${stageSet.doc?.id || stageSet.id || 'none'}${game.on ? ', game on' : ''}; page busy at most ${perf.task.toFixed(0)} ms at once, headset paused ${((perf.hidden + (perf.hidAt ? now - perf.hidAt : 0)) / 1000).toFixed(1)} s`);
+  if (perf.held?.length) { vrNote('vr_held', perf.held.sort((a, b) => b[0] - a[0]).slice(0, 4).map(([d, w]) => `${d} ms: ${w}`).join(' | ')); perf.held = []; }
   Object.assign(perf, { n: 0, worst: 0, slow: 0, at: now, task: 0, hidden: 0, hidAt: perf.hidAt ? now : 0 });
 }
 let lastFrameDt = 0;
@@ -3643,7 +3672,13 @@ function animate() {
     pm('agent-motion');
     puppet?.update(dt);  // the agent's live pose: after the clip and the page's own face, before the VRM update
     hairGuard.step();  // the backpack's hair collider where the chest is now, before the springs move
-    vrm.update(dt);
+    // Its hair and cloth springs (239 joints, 88 colliders: a fifth of the page's own frame) every frame only while it
+    // is seen near: out of view or over 10 m off, at 12 a second, the time between given to them at once.
+    const sb = vrm.springBoneManager, seen = springSeen();
+    springDt += dt;
+    if (sb && !seen && springDt < 1 / 12) { vrm.springBoneManager = undefined; try { vrm.update(dt); } finally { vrm.springBoneManager = sb; } }
+    else if (sb && !seen) { vrm.springBoneManager = undefined; try { vrm.update(dt); } finally { vrm.springBoneManager = sb; } sb.update(Math.min(springDt, 0.1)); springDt = 0; }
+    else { vrm.update(dt); springDt = 0; }
     window.__onFrame?.(dt);   // tests: the agent's pose as it is drawn this frame
     wornLook?.apply(vrm);  // the look's shape keys, again after the expressions
   }
@@ -4119,6 +4154,7 @@ function nextLaserColor(gun, a) {
   try { localStorage.setItem('laser-colors', JSON.stringify(laserPicks)); } catch { /* kept for this visit */ }
 }
 const mods = new Mods({ wfx, scene, room: () => stageSet.group || null, picks: () => state?.parts || {},
+  eye: () => { if (!renderer.xr.isPresenting) return null; const cx = renderer.xr.getCamera(); const cs = cx.cameras?.length ? cx.cameras : [cx]; return cs.map((c) => new THREE.Vector3().setFromMatrixPosition(c.matrixWorld)); },
   // His pick, else the part's own colour (null: its own).
   laserColor: (gun, a) => (laserPicks[laserKey(gun, a)] ? LASER_COLORS.find(([n]) => n === laserPicks[laserKey(gun, a)])?.[1] ?? null : null) });
 window.__laserColor = (gun, set) => { const g = (state?.props || []).find((x) => x.name === gun); const a = g && modsOf(g.item).find((x) => x.effects.laser); if (!a) return null; if (set) { laserPicks[laserKey(gun, a)] = set; } return laserColorName(gun, a); };
@@ -4726,6 +4762,35 @@ function vehicleBlast(at, rad, wd) {
   vehicle.hit(base * (1 + (1 - d / rad)) / 2, { dir: c.clone().sub(at), pen: +D.penetration?.armor || 0.6, type });
 }
 // A short made sound where the store sends none for it yet (a grenade's pin, its spoon, its blast).
+// A blast as heard from where it went off (big: 1 a grenade): a sharp crack, a body of noise darkening as it dies, a
+// low thump and a rumble rolling off for seconds, with the slap of its echo. Made here: no take to fetch.
+function blastSound(at, big = 1) {
+  const ctx = sound.ctx; if (!ctx || !sound.start()) return;
+  const out = sound.spot(at, { for_s: 5, ref_m: 8 }), t = ctx.currentTime + 0.005, sr = ctx.sampleRate;
+  const noise = (secs, tau) => { const b = ctx.createBuffer(1, Math.ceil(sr * secs), sr), d = b.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.exp(-i / (sr * tau)); const n = ctx.createBufferSource(); n.buffer = b; return n; };
+  const bus = ctx.createGain(); bus.gain.value = big; bus.connect(out);
+  // The echo: two slaps off what is round it, darker each time.
+  const dl = ctx.createDelay(1.5); dl.delayTime.value = 0.32; const fb = ctx.createGain(); fb.gain.value = 0.32; const dlp = ctx.createBiquadFilter(); dlp.type = 'lowpass'; dlp.frequency.value = 900;
+  bus.connect(dl); dl.connect(dlp).connect(fb).connect(dl); dlp.connect(out);
+  const crack = noise(0.06, 0.012), hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 1400; const cg = ctx.createGain(); cg.gain.value = 1.1; crack.connect(hp).connect(cg).connect(bus); crack.start(t);
+  const body = noise(1.6, 0.32), lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.setValueAtTime(3200, t); lp.frequency.exponentialRampToValueAtTime(110, t + 1.4); const bg = ctx.createGain(); bg.gain.value = 1.0; body.connect(lp).connect(bg).connect(bus); body.start(t);
+  const o = ctx.createOscillator(); o.frequency.setValueAtTime(75, t); o.frequency.exponentialRampToValueAtTime(26, t + 0.9); const og = ctx.createGain(); og.gain.setValueAtTime(1.0, t); og.gain.exponentialRampToValueAtTime(0.001, t + 1.0); o.connect(og).connect(bus); o.start(t); o.stop(t + 1.05);
+  const rum = noise(3.6, 1.0), rl = ctx.createBiquadFilter(); rl.type = 'lowpass'; rl.frequency.value = 170; const rg = ctx.createGain(); rg.gain.setValueAtTime(0.0001, t); rg.gain.exponentialRampToValueAtTime(0.9, t + 0.12); rum.connect(rl).connect(rg).connect(bus); rum.start(t + 0.03);
+}
+window.__blastSound = (x, y, z, big) => blastSound(new THREE.Vector3(x, y, z), big);
+// Is the agent seen near: its head within 10 m of the eye and in front of it (in VR the headset's view).
+let springDt = 0;
+const springFrustum = new THREE.Frustum(), springM = new THREE.Matrix4(), springS = new THREE.Sphere();
+function springSeen() {
+  const head = vrm?.humanoid?.getRawBoneNode('head'); if (!head) return true;
+  const cam = renderer.xr.isPresenting ? renderer.xr.getCamera() : viewCamera();
+  head.getWorldPosition(springS.center); springS.radius = 1.2;
+  const eye = new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld);
+  if (eye.distanceTo(springS.center) > 10) return false;
+  springM.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse); springFrustum.setFromProjectionMatrix(springM);
+  return springFrustum.intersectsSphere(springS);
+}
+window.__springSeen = () => springSeen();
 function madeSound(kind) {
   const out = sound.sfx(), ctx = sound.ctx;
   if (!out || !ctx) return;
@@ -4753,11 +4818,16 @@ const grenades = new Grenades({
   block: (node, name) => { const it = (state?.props || []).find((q) => q.name === name)?.item; return it?.explosive || it?.weapon?.explosive || null; },
   sound: (kind, at, name) => { if (!itemSounds.play(name, grenadeSounds[kind], 0, null, at ? { at: at.clone() } : {})) madeSound(kind); },
   explode: (at, rad, block, node, name, agent = false) => {
-    const had = itemSounds.play(name, grenadeSounds.boom, 0, null, { at: at.clone(), ref_m: 6 });
+    // Heard as a blast is (#4784 1018: "the sound is like someone hit a drum once with a drumstick"): the store's take
+    // brought up (it is mastered 16 dB under a rifle shot) over a crack, a body, a thump and a rumble rolling off; an
+    // incendiary pops and then roars and crackles where it burns (its area_start, then its area_loop).
+    const it = itemSounds.itemOf(name), inc = /incendi|molotov|thermite|napalm|fire/i.test(`${name} ${it?.name || ''}`) || (!!it?.sounds?.area_loop && !it?.sounds?.explosion);
+    const had = inc ? itemSounds.play(name, ['area_start'], 0, null, { at: at.clone(), ref_m: 6 }) : itemSounds.play(name, grenadeSounds.boom, 0, null, { at: at.clone(), ref_m: 6, gain: 3 });
+    blastSound(at, inc ? 0.3 : 1);
+    if (inc && it?.sounds?.area_loop) for (let k = 0; k < 3; k++) setTimeout(() => itemSounds.play(name, ['area_loop'], 0, null, { at: at.clone(), ref_m: 5, gain: 1 - k * 0.25 }), 600 + k * 2900);
     if (agent) npcs.by = 'agent';
-    blastBy = `${name} ${itemSounds.itemOf(name)?.name || ''}`.trim();
-    try { wfx.explode({ w: { explosive: { ...(block || {}), blast_radius_m: rad, sound_action: had ? '-' : block?.sound_action } }, prop: name, item: itemSounds.itemOf(name) || {}, root: node }, at); } finally { npcs.by = 'owner'; blastBy = ''; }
-    if (!had && !itemSounds.itemOf?.(name)?.sounds?.[block?.sound_action || 'explosion']?.length) madeSound('boom');
+    blastBy = `${name} ${it?.name || ''}`.trim();
+    try { wfx.explode({ w: { explosive: { ...(block || {}), blast_radius_m: rad, grenade: true, incendiary: inc, sound_action: '-' } }, prop: name, item: it || {}, root: node }, at); } finally { npcs.by = 'owner'; blastBy = ''; }
     if (!agent) hands.gone(node);
   },
 });
@@ -4899,6 +4969,9 @@ window.__opticsWhy = () => { const x = hands.held.get(vr.gripOf(1)); const o = x
 // The first vehicle (vehicle.js, #4784 796): a clear cube with a chair, driven with the sticks.
 let vehicleFault = '';
 const vehicle = new Vehicle({
+  // (Its textures and shaders made off the frame before it is first seen: the saucer cold froze his page 10 s, 2026-12-25.)
+  headlamp: (at) => wfx.holdLight(at),
+  warm: (o) => warmUp(o),
   // Thrown off a motorcycle or a quad (vehsim crashed): hurt by how fast it was going (from 4 m/s, 4 hp a m/s, 60 at
   // most), told how, and how to pick it up.
   thrown: (why, v) => {
@@ -4934,7 +5007,7 @@ const vehicle = new Vehicle({
   ground: (at, feet) => (stageSet.world ? groundHit(at, feet, true, 40)?.point.y ?? null : null),
   water: (at, y) => waterTop(at, y),
   // A lake's sheet is marked (its wheels and hull pass it: Water mode floats it on its top).
-  cast: (from, dir, far) => { const c = stageSet.world ? stageSet.cast(from, dir, far) : null; if (c) c.water = watery(c.object); return c; },
+  cast: (from, dir, far, only) => { const c = stageSet.world ? stageSet.cast(from, dir, far, only) : null; if (c) c.water = watery(c.object); return c; }, touches: (box, m) => (stageSet.world ? stageSet.touches(box, m) : true),
   // His own body in the driver's seat: seated (the page's seated idle: a vehicle has no clip of its own for him; with
   // none his body stood there in its rest pose, arms out, the owner 2026-12-20: "the chase view ... in a T pose").
   // A hatch, door or windshield moved: the store's recorded sound for it (its audio action, else a hatch's).
@@ -5156,7 +5229,9 @@ window.__groundAt = (at, y) => (stageSet.world ? groundHit(new THREE.Vector3(...
 // The comfort ring (#4784 838/840, the owner: "it's nauseating", "I feel seasick now"): in a vehicle, while it turns,
 // speeds up or slows, climbs or dives, the edges of his view go dark, closing in with how hard it moves; steady, they
 // open again. A soft-edged hole in a dark sheet just before his eyes. Off on the Vehicle page if he would rather.
-let ring = null, ringOn = (() => { try { return localStorage.getItem('avatarx.vehicle.comfort') !== '0'; } catch { return true; } })(), ringAt = 0;
+// Off unless he turns it on (2026-12-25: "that keyhole or narrowing viewport effect when driving fast in VR and turning
+// ... makes it hard to drive"): a new key, so the old default-on is not kept.
+let ring = null, ringOn = (() => { try { return localStorage.getItem('avatarx.vehicle.comfort2') === '1'; } catch { return false; } })(), ringAt = 0;
 function comfortRing(dt) {
   // A headset's aid only: on a screen (FPS) it closed his view to a keyhole for nothing (the owner, 2026-12-20).
   const want = renderer.xr.isPresenting && vehicle.driving && ringOn && !fps ? vehicle.motion : 0;
@@ -5221,7 +5296,7 @@ function vrGauge() {
 }
 window.__vrGauge = () => (gauge ? { shown: gauge.m.visible, text: gauge.text } : null);
 window.__comfortRing = () => ({ on: ringOn, at: +ringAt.toFixed(2), shown: !!ring?.visible });
-function setComfortRing(on) { ringOn = !!on; try { localStorage.setItem('avatarx.vehicle.comfort', ringOn ? '1' : '0'); } catch { /* private window */ } vrNote('vehicle', `comfort ring ${ringOn ? 'on' : 'off'}`); return ringOn; }
+function setComfortRing(on) { ringOn = !!on; try { localStorage.setItem('avatarx.vehicle.comfort2', ringOn ? '1' : '0'); } catch { /* private window */ } vrNote('vehicle', `comfort ring ${ringOn ? 'on' : 'off'}`); return ringOn; }
 // The room moved by -off (world) round the agent's body, as its walking moves it: by the room's own frame
 // (stageSet.world), so where it stands in the room goes with it, and his rig and the vehicle carried along. Moving
 // the outer groups instead left its place in the room where it got in: out of the jeep 83 m on, its follow found it
@@ -5513,6 +5588,9 @@ async function spawnStoreVehicle(name, ahead = 4.5) {
     // Its own guns (the store's mounts: the Opel Blitz's Flak 38), on their nodes of its model: put on as it comes out.
     const fig = item.vehicle || item.components?.vehicle || vehicle.storeFig;
     storeMounts = { model, p, mounts: (fig?.mounts || []).filter((mt) => mt?.turret && mt?.weapon) };
+    // Its textures and shaders made before it is shown (the owner, 2026-12-25: the page froze 1.5 s the frame a
+    // tractor unit came out, in VR).
+    await warmUp(built.g || model);
     return vehicle.spawn(name, ahead, built);
   } catch (e) { report('vehicle', `${name}: ${e.message}`); return false; }
 }
@@ -5697,7 +5775,7 @@ async function spawnFoeRide(name, opts = {}) {
     walk: (at, step2) => step2,
     ground: (at, feet) => (stageSet.world ? groundHit(at, feet, true, 40)?.point.y ?? null : null),
     water: (at, y) => waterTop(at, y),
-    cast: (from, dir, far) => { const c = stageSet.world ? stageSet.cast(from, dir, far) : null; if (c) c.water = watery(c.object); return c; },
+    cast: (from, dir, far, only) => { const c = stageSet.world ? stageSet.cast(from, dir, far, only) : null; if (c) c.water = watery(c.object); return c; }, touches: (box, m) => (stageSet.world ? stageSet.touches(box, m) : true),
     note: (t) => vrNote('foe', t),
     // His rounds always count on an enemy's: its crash damage as his own setting has it.
     damageOn: (kind) => (kind === 'crash' ? state?.vehicle_crash_damage !== false : true),
@@ -6302,6 +6380,8 @@ window.__bowling = () => bowling.snapshot();
 window.__bowl = (lane, aim, speed) => bowling.bowl(lane, aim, speed);
 window.__camPut = (p, t) => { camera.position.set(...p); if (controls) { controls.target.set(...t); controls.update(); } else camera.lookAt(...t); orbited = true; };
 const hands = new Hands({
+  // The vehicle he sits in (its model): what he lets go in it lands on its seat or floor and rides along.
+  ride: () => (vehicle.driving && vehicle.g?.parent ? vehicle.g : null),
   set: stageSet,
   scene,
   note: (t) => vrNote('drop', t),
@@ -7037,7 +7117,10 @@ function openMenu(items, title = '') {
     if (wr()) wr().wPage = 0;
     return showWrist();
   }
-  vrMenu = { items: asBuild(items)() }; if (vr) { vr.lastDrawn = ''; if (vr.panelHidden) vr.setPanelShown(true); }
+  // His panel put away: the page comes up on the watch, and the panel stays away (#4784 1017: "spawning an enemy
+  // shouldn't make the UI pop up if it's been hidden": the Enemies page, back after he pointed, raised it).
+  if (vr && vr.panelHidden) { menuSurface = 'wrist'; return watchMenuTo(items); }
+  vrMenu = { items: asBuild(items)() }; if (vr) vr.lastDrawn = '';
 }
 // The watch's page, made again from its builder (a switch shows its new state).
 // Every tile on the watch has an icon: its own, else one its name calls for.
@@ -7672,11 +7755,30 @@ function roomTitle(id = state?.background) {
   return GENERATED.includes(id) ? `${{ dungeon: 'Dungeon', starship: 'Starship', forest: 'Forest', 'haunted-house': 'Haunted House', safari: 'Safari ride' }[id]} (new each time)` : id === 'nebula' ? 'Nebula' : (state?.sets || []).find((x) => x.id === id)?.title || stageSet.doc?.title || id || 'none';
 }
 // Every room, the one he is in first.
+// One room asked for at a time, and the last asked for wins (the owner, 2026-12-25: on a stalled page fifty taps on
+// rooms each went through in turn afterwards, one room after another every two seconds, each load stalling it more).
+let roomWant = null, roomGoing = false;
+async function roomTo(id) {
+  // Seen at once, on the watch and in front of him: the tap took (he tapped one room 14 times, 2026-12-25).
+  if (roomWant !== id) { watchNotice('info', `Going to ${roomTitle(id)}…`); vr?.flashText?.(`Loading ${roomTitle(id)}…`); }
+  roomWant = id;
+  if (roomGoing) return;
+  roomGoing = true;
+  try {
+    await new Promise((ok) => setTimeout(ok, 400));
+    while (roomWant && roomWant !== state?.background) {
+      const w = roomWant;
+      await patch({ background: w }).catch((e) => addMsg('error', e.message));
+      if (roomWant === w) break;
+    }
+  } finally { roomGoing = false; roomWant = null; }
+}
+window.__roomTo = roomTo;
 function roomsPage() {
   const ids = [...(state?.sets || []).map((x) => x.id), ...GENERATED.filter((id) => id !== 'safari' || (state?.kits || []).some((k) => kitTheme(k) === 'safari')), 'nebula'], here = state?.background;
   return [here, ...ids.filter((x) => x !== here).sort(byName((id) => roomTitle(id)))].filter(Boolean).map((id) => ({ label: id === here && GENERATED.includes(id) ? `New ${id.replace('-', ' ')}` : roomTitle(id), icon: 'room', on: id === here,
     // In a made one, pressing it again makes a new one.
-    caption: id === here ? (GENERATED.includes(id) ? 'you are here; press for a new one' : 'you are here') : '', fn: () => { if (id !== state.background || GENERATED.includes(id)) { vrNote('room_by_watch', `${roomTitle(id)} -> ${id}`); patch({ background: id }).catch((e) => addMsg('error', e.message)); } } }));
+    caption: id === here ? (GENERATED.includes(id) ? 'you are here; press for a new one' : 'you are here') : '', fn: () => { if (id !== state.background || GENERATED.includes(id)) { vrNote('room_by_watch', `${roomTitle(id)} -> ${id}`); roomTo(id); } } }));
 }
 // The places in this room to go to: every mark with a name (a seat, a deck, a lobby, a floor), by its label.
 function ownerPlaces() {
@@ -8003,15 +8105,38 @@ function menuThumb(key, load, view = 'three') {
     im.src = kept;
     return cv;
   }
-  menuThumbQueue = menuThumbQueue.then(() => new Promise((r) => setTimeout(r, 120))).then(load).then((obj) => {
-    if (!obj) return;
-    drawThumb(cv, obj, view);
-    if (obj.userData.loose) freeModel(obj);   // read for the picture only (props.js modelForPicture)
-    try { localStorage.setItem(thumbStore(key), cv.toDataURL('image/webp', 0.8)); } catch { /* full: drawn again next time */ }
-    thumbsChanged();
-  }).catch((e) => report('thumb', `${key}: ${e.message}`));
+  // Kept on the page's server (drawn once, by any browser, out of VR), else drawn here: never in VR, where loading
+  // each model to draw it froze his headset every time he opened Vehicles or Enemies (#4784 1014/1015, up to 4.6 s at
+  // once). In VR a missing picture waits, its row shown by name, and is drawn once he is out.
+  const show = (src, keep) => {
+    const im = new Image();
+    im.onload = () => { cv.width = im.width; cv.height = im.height; cv.getContext('2d').drawImage(im, 0, 0); thumbsChanged(); if (keep) URL.revokeObjectURL(src); };
+    im.src = src;
+  };
+  fetch(`/api/thumbs/${encodeURIComponent(key)}`).then((r) => (r.ok ? r.blob() : null)).then((b) => {
+    if (b) { show(URL.createObjectURL(b), true); return; }
+    drawLater(key, cv, load, view);
+  }).catch(() => drawLater(key, cv, load, view));
   return cv;
 }
+const thumbsWaiting = new Map();
+function drawLater(key, cv, load, view) {
+  if (renderer.xr.isPresenting) { thumbsWaiting.set(key, [cv, load, view]); return; }
+  menuThumbQueue = menuThumbQueue.then(() => new Promise((r) => setTimeout(r, 250))).then(() => {
+    if (renderer.xr.isPresenting) { thumbsWaiting.set(key, [cv, load, view]); return null; }
+    return load();
+  }).then((obj) => {
+    if (!obj) return;
+    drawThumb(cv, obj, view); window.__thumbDraws = (window.__thumbDraws || 0) + 1;
+    if (obj.userData.loose) freeModel(obj);   // read for the picture only (props.js modelForPicture)
+    const url = cv.toDataURL('image/webp', 0.8);
+    try { localStorage.setItem(thumbStore(key), url); } catch { /* full: the server keeps it */ }
+    fetch(url).then((r) => r.blob()).then((b) => fetch(`/api/thumbs/${encodeURIComponent(key)}`, { method: 'PUT', body: b, headers: { 'Content-Type': 'image/webp' } })).catch(() => {});
+    thumbsChanged();
+  }).catch((e) => report('thumb', `${key}: ${e.message}`));
+}
+// Out of VR: the pictures that waited are drawn now, one by one.
+renderer.xr.addEventListener('sessionend', () => { const w = [...thumbsWaiting]; thumbsWaiting.clear(); for (const [k, [cv, load, view]] of w) drawLater(k, cv, load, view); });
 function drawThumb(cv, obj, view) {
   const W = 320, H = 200, sc = new THREE.Scene();
   sc.add(obj); obj.updateMatrixWorld(true);
@@ -10742,6 +10867,7 @@ async function loadOwnerBody() {
 }
 window.__loadOwnerBody = () => loadOwnerBody();
 window.__warmUp = warmUp;
+setModelWarm(warmUp);
 stageSet.warm = warmUp;
 let meetGuests = [];
 const meeting = new Meeting({
@@ -11010,7 +11136,38 @@ $('problem-send')?.addEventListener('click', async () => { if (await reportProbl
 $('problem-text')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('problem-send').click(); } });
 for (const b of document.querySelectorAll('.problem-pick')) b.addEventListener('click', () => reportProblem(b.textContent));
 fillVroidLinks();
-renderer.setAnimationLoop(animate);
+// The headset's picture drawn at fewer pixels when its frames come slow and the page's own work is not why (the
+// graphics chip is: the owner's GTX 1070 drew 1.9 M triangles twice over at his Index's full size, 16 fps with the
+// page busy 27 ms of each 62 ms frame, 2026-12-25: "UNPLAYABLE"). Down a tenth a second while under 30 fps, to 60%;
+// back up a twentieth while over 42. Smooth first, then sharp. (Browsers without viewport scaling: as before.)
+let xrScale = 1, xrWin = { t: 0, n: 0, work: 0 };
+window.__xrEyes = () => renderer.xr.getCamera().cameras.map((x) => x.viewport.toArray());
+window.__xrScale = (v) => { if (v != null) xrScale = Math.min(1, Math.max(0.5, +v)); return xrScale; };
+if (typeof XRWebGLLayer !== 'undefined' && typeof XRView !== 'undefined' && XRView.prototype.requestViewportScale) {
+  const gv = XRWebGLLayer.prototype.getViewport;
+  XRWebGLLayer.prototype.getViewport = function (view) { try { view.requestViewportScale?.(xrScale); } catch { /* not this view */ } return gv.call(this, view); };
+}
+if (typeof XRWebGLBinding !== 'undefined' && typeof XRView !== 'undefined' && XRView.prototype.requestViewportScale && XRWebGLBinding.prototype.getViewSubImage) {
+  const gs = XRWebGLBinding.prototype.getViewSubImage;
+  XRWebGLBinding.prototype.getViewSubImage = function (layer, view) { try { view.requestViewportScale?.(xrScale); } catch { /* not this view */ } return gs.call(this, layer, view); };
+}
+function animateTimed(t, frame) {
+  const t0 = performance.now();
+  animate(t, frame);
+  if (!renderer.xr.isPresenting) { xrWin = { t: 0, n: 0, work: 0 }; return; }
+  const t1 = performance.now();
+  if (!xrWin.t) xrWin.t = t1;
+  xrWin.n++; xrWin.work += t1 - t0;
+  const span = t1 - xrWin.t;
+  if (span < 1000) return;
+  const fps = (xrWin.n * 1000) / span, busy = xrWin.work / span;
+  const was = xrScale;
+  if (fps < 30 && busy < 0.6) xrScale = Math.max(0.6, +(xrScale - 0.1).toFixed(2));
+  else if (fps > 42 && xrScale < 1) xrScale = Math.min(1, +(xrScale + 0.05).toFixed(2));
+  if (xrScale !== was && (xrScale <= 0.6 || was === 1 || xrScale === 1)) vrNote('vr_scale', `${Math.round(fps)} fps, page busy ${Math.round(busy * 100)}%: drawn at ${Math.round(xrScale * 100)}% (was ${Math.round(was * 100)}%), eye ${renderer.xr.getCamera().cameras[0]?.viewport.z | 0} px wide`);
+  xrWin = { t: t1, n: 0, work: 0 };
+}
+renderer.setAnimationLoop(animateTimed);
 start().catch((err) => { document.body.append(err.message); });
 window.__vrUi = () => ({ ui: vr?.uiScale, wrist: vr?.wpanel.scale.x, sides: (vr?.sides || []).map((sd) => sd.mesh.scale.x) });
 window.__setUi = (s) => setUiScale(s);

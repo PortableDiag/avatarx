@@ -213,7 +213,7 @@ export function drawWatch(g, W, H, m) {
   const style = PER[m.style] ? m.style : 'tiles', color = m.color || '#7fe3ff', nav = m.nav || {}, all = m.items || [];
   const per = PER[style], pages = Math.max(1, Math.ceil(all.length / per)), page = Math.min(Math.max(0, m.page || 0), pages - 1);
   const acts = all.slice(page * per, page * per + per), buttons = [];
-  const lit = (b) => m.hover === b.label;
+  const lit = (b) => m.hover === b.label || m.pressed === b.label;
   cutShort = new Set();
   const key = (b, name, opt = {}) => { buttons.push(b); hudKey(g, b, name, color, opt.lit || lit(b)); };
   const flip = (d) => () => m.turn?.((page + d + pages) % pages);

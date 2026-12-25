@@ -384,6 +384,10 @@ export class Hands {
     }
     // A thing with a game of its own where it was let go (a bowling ball over a lane) is that game's from here.
     if (this.h.thrown?.(node, p, v)) return true;
+    // In a vehicle (#4784, the owner: "i cant set things down in vehicles, they fall through"): let go short of a throw,
+    // it lands on the seat or floor under it (within 1.5 m) and rides along.
+    const ride = this.h.ride?.();
+    if (ride && v.length() < 3 && this.setDown(node, g, ride)) return true;
     if (v.length() < SLOW && this.setDown(node, g)) return true;
     this.room().attach(node);
     const s = new THREE.Box3().setFromObject(node).getSize(new THREE.Vector3());
@@ -440,21 +444,23 @@ export class Hands {
   // Set down (#4784 181): let go slowly over a top (a table, a seat, a counter, the floor) within SET below it, and
   // it stands on that top under where it was, upright: a room's own thing as it stood at home, any other with only
   // its heading kept. It stays where it was put (no going home).
-  setDown(node, g) {
-    const room = this.h.set.group || this.h.scene;
+  setDown(node, g, ride = null) {
+    const room = ride || this.h.set.group || this.h.scene;
     if (!room) return false;
     const box = new THREE.Box3().setFromObject(node), c = box.getCenter(new THREE.Vector3());
     this.ray.set(c, new THREE.Vector3(0, -1, 0));
-    this.ray.far = c.y - box.min.y + SET;
+    this.ray.far = c.y - box.min.y + (ride ? 1.5 : SET);
+    const up = ride ? 0.5 : 0.7;   // a seat's cushion slopes
     const hit = this.ray.intersectObject(room, true).find((h) => !inside(h.object, node) && seen(h.object) && h.face && !h.object.userData.beam
-      && h.face.normal.clone().transformDirection(h.object.matrixWorld).y > 0.7);
+      && !h.object.isSkinnedMesh && h.face.normal.clone().transformDirection(h.object.matrixWorld).y > up);
     if (!hit) return false;
     const want = new THREE.Quaternion();
     const home = node.userData.home;
     if (home && !g.loose) want.copy(home.parent.getWorldQuaternion(new THREE.Quaternion()).multiply(home.quat));
     else { const e = new THREE.Euler().setFromQuaternion(node.getWorldQuaternion(new THREE.Quaternion()), 'YXZ'); want.setFromEuler(new THREE.Euler(0, e.y, 0, 'YXZ')); }
-    const host = this.room();
+    const host = ride || this.room();
     host.attach(node);
+    if (ride) (this.rideSet ||= new Map()).set(node, { ride, g });
     host.updateMatrixWorld(true);
     node.quaternion.copy(host.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(want));
     node.updateMatrixWorld(true);
@@ -553,6 +559,17 @@ export class Hands {
 
   step(dt) {
     const now = performance.now() / 1000;
+    // Things set down in a vehicle that has gone (put away, wrecked): left on the ground where it was, not gone with it.
+    if (this.rideSet?.size && now - (this.rideT || 0) > 0.5) {
+      this.rideT = now;
+      for (const [node, { ride, g }] of this.rideSet) {
+        if (node.parent !== ride) { this.rideSet.delete(node); continue; }
+        let o = ride; while (o.parent) o = o.parent;
+        if (o === this.h.scene && ride.visible) continue;
+        this.rideSet.delete(node); this.room().attach(node);
+        this.flying.push({ g, node, v: new THREE.Vector3(), spin: new THREE.Vector3(), r: 0.05, rest: 0, t: 0, k: kindOf(g.label) });
+      }
+    }
     for (const [grip, x] of this.held) {
       x.samples.push([now, grip.getWorldPosition(new THREE.Vector3())]);
       while (x.samples.length > 2 && now - x.samples[0][0] > 0.25) x.samples.shift();

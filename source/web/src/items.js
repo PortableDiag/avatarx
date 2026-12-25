@@ -9,6 +9,17 @@ import { modSounds, modsOf } from './mods.js';
 
 const SWING = { owner: 4.0, agent: 5.0, gap: 0.45 };   // tip speed (m/s) that makes a swing, and the least gap (s)
 
+// A take's loudness: the RMS of its loud part (the top tenth of its 10 ms windows), so a shot's quiet tail and the
+// silence round it do not count.
+function loudness(buf) {
+  const d = buf.getChannelData(0), n = Math.max(1, Math.round(buf.sampleRate / 100)), w = [];
+  for (let i = 0; i + n <= d.length; i += n) { let q = 0; for (let j = i; j < i + n; j++) q += d[j] * d[j]; w.push(q / n); }
+  if (!w.length) return 0;
+  w.sort((a, b) => b - a);
+  const top = w.slice(0, Math.max(1, Math.ceil(w.length / 10)));
+  return Math.sqrt(top.reduce((a, b) => a + b, 0) / top.length);
+}
+
 export class ItemSounds {
   constructor(sound, report = () => {}) {
     this.sound = sound;
@@ -17,6 +28,7 @@ export class ItemSounds {
     this.buffers = new Map(); // "prop/ogg" -> Promise<AudioBuffer>
     this.played = [];         // [{prop, action, at}] the last 50, for tests and the log
     this.swings = new Map();  // object -> {last position, last swing time}
+    this.rms = new Map();     // "prop/ogg" -> its loudness (the loud part's RMS)
   }
 
   // A new state brings each item afresh, without the parts on its gun (worn_parts: his fitted, the agent's worn): kept
@@ -42,6 +54,7 @@ export class ItemSounds {
       this.buffers.set(key, fetch(`/api/props/${encodeURIComponent(prop)}/sound?file=${encodeURIComponent(ogg)}`)
         .then((r) => { if (!r.ok) throw new Error(`the server answered ${r.status}`); return r.arrayBuffer(); })
         .then((b) => this.sound.ctx.decodeAudioData(b))
+        .then((buf) => { this.rms.set(key, loudness(buf)); return buf; })
         .catch((e) => { this.buffers.delete(key); throw e; }));
     }
     return this.buffers.get(key);
@@ -124,7 +137,18 @@ export class ItemSounds {
     const roar = item.weapon?.projectile?.kind === 'flame_stream' && /^(fire|ignite|flame)/.test(action) ? 0.4 : 1;
     // (Its own suppressed take is already that: only the open one is muffled here.)
     const muffle = db < 0;
-    const gain = roar * (take.gain ?? 1) * 10 ** (Math.max(-60, Math.min(30, db)) / 20) * (opts.gain ?? 1);
+    // A suppressed take as loud as a suppressor is: about 10 dB under this gun's own open shot, by the takes' own
+    // loudness (#4784 1016, the owner: "it made the existing suppressor sound even more quiet, which is unrealistic":
+    // the store's pistol suppressor take sits 20 dB under a plain 9mm, its rifle one 11 dB under the AKM).
+    let level = 1;
+    if (sup && /^(fire|shot|shoot)/.test(action)) {
+      const open = (gun?.sounds?.fire || gun?.sounds?.shot || []).map((t) => `${gunProp}/${t.ogg}`);
+      for (const k of open) if (!this.rms.has(k) && this.sound.ctx) this.buffer(gunProp, k.slice(gunProp.length + 1)).catch(() => {});
+      const o = open.map((k) => this.rms.get(k)).filter((x) => x > 0), me = this.rms.get(`${prop}/${take.ogg}`);
+      if (o.length && me > 0) level = Math.max(0.5, Math.min(8, (o.reduce((x, y) => x + y, 0) / o.length) / me * 0.316));
+      this.lastLevel = level;
+    }
+    const gain = roar * level * (take.gain ?? 1) * 10 ** (Math.max(-60, Math.min(30, db)) / 20) * (opts.gain ?? 1);
     // A video records every sound at its frame and mixes them into its soundtrack (the render page is muted).
     this.onPlay?.({ prop, action, ogg: take.ogg, gain, delay, muffle });
     if (!this.sound.start()) return true;

@@ -47,6 +47,8 @@ export function clearGlass(root) {
   return n;
 }
 
+let warmModel = null;
+export function setModelWarm(f) { warmModel = f; }
 export function loadModel(name, rev, file = null) {
   const key = `${name}~${file || ''}@${rev}`;
   const q = file ? `?file=${encodeURIComponent(file)}` : '';
@@ -60,6 +62,9 @@ export function loadModel(name, rev, file = null) {
       clearGlass(root);
       root.userData.prop = name;  // which prop a clone of it is (an item's sounds, items.js)
       if (!file && looks.has(name)) await dress(name, root, looks.get(name)).catch((e) => console.warn(`${name}: its parts or skin: ${e.message}`));
+      // Its textures and shaders made before anyone draws it (the owner, 2026-12-25: the page froze 2-3 s each time a
+      // pistol went into his hand in VR, its first frame building them).
+      if (warmModel) await warmModel(root).catch(() => {});
       return { root, animations: g.animations || [] };
     }).catch((err) => { cache.delete(key); throw err; }));
   }
@@ -707,6 +712,13 @@ export class Props {
     if (this.wornCache.has(key)) return this.wornCache.get(key);
     const strip = (x) => { if (!x) return null; const { show, when, prop_anim, put_on, take_off, broad, ...rest } = x; return rest; };
     let at = null;
+    // The store says it does not fit this very body (the plain Santa hat on Spacer Black: "the hat does not sit securely
+    // on this hairstyle", #4784 1011): not shown worn, rather than another body's copy hanging oversize over the head.
+    const nofit = this.hash && p.fits?.[this.hash]?.unsupported;
+    if (nofit && !nofit.clips?.length) {
+      this.report('prop_unfit', `${p.name}: does not fit this body (${nofit.reason || 'the store says so'})`);
+      this.wornCache.set(key, null); return null;
+    }
     // Furniture is not worn (a chair stands where its clip has it, never at the hand): a saved worn chair shows nothing.
     if (!p.keep_on && (p.stand_in || /^(chair|stool|seat|desk|table|bench|sofa)$/.test(p.name))) { this.wornCache.set(key, null); return null; }
     if (p.keep_on?.placement) {

@@ -519,11 +519,15 @@ export class StageSet {
     // rest are left to the room's baked pools. A light pool, its lights moved to the lamps nearest him.
     const lamps = (doc.lights || []).filter((l) => l.type === 'point').slice(0, 256).map((l) => {
       let node = null;
-      if (l.node) room.traverse((o) => { if (!node && ((o.userData?.name ?? o.name) === l.node || o.name === String(l.node).replace(/[.\s]/g, '_'))) node = o; });
+      // (In the room's world, which holds its model: `room` is the model branch's own, and out here it threw, so a
+      // room with lamps on its nodes never came up at all, 2026-12-25.)
+      if (l.node) world.traverse((o) => { if (!node && ((o.userData?.name ?? o.name) === l.node || o.name === String(l.node).replace(/[.\s]/g, '_'))) node = o; });
       const at = Array.isArray(l.from) && l.from.length === 3 ? new THREE.Vector3(...l.from.map(Number)) : null;
       return (node || at) ? { l, node, at, color: new THREE.Color(l.color || '#ffd9a0'), intensity: Math.max(0, Math.min(50, +l.intensity || 4)), range: Math.max(1, Math.min(60, +l.range_m || 12)) } : null;
     }).filter(Boolean);
-    const lampPool = lamps.length ? Array.from({ length: Math.min(8, lamps.length) }, () => { const p = new THREE.PointLight(0xffffff, 0, 10, 2); world.add(p); return p; }) : [];
+    // (Four at most, the same count everywhere: a light at 0 still costs every lit pixel in both eyes, and a count that
+    // changes rebuilds every shader in the room. Eight, four of them dark in VR, were half his card's lighting work.)
+    const lampPool = lamps.length ? Array.from({ length: Math.min(4, lamps.length) }, () => { const p = new THREE.PointLight(0xffffff, 0, 10, 2); world.add(p); return p; }) : [];
     const lights = (doc.lights || []).filter((l) => l.type !== 'point').map((l) => {
       const o = l.type === 'ambient' ? new THREE.AmbientLight(l.color, l.intensity) : new THREE.DirectionalLight(l.color, l.intensity);
       if (l.type === 'directional') {
@@ -551,7 +555,7 @@ export class StageSet {
     // The ray index, once the room is up and drawn (a big room's takes a moment: not in the frame it appears in).
     this.phase = 'shown, its ray index next';
     setTimeout(() => { if (this.doc === doc) try { this.index(); this.phase = 'up'; } catch { /* left to the first step */ } }, 400);
-    this.pageLights.forEach((l, i) => { l.intensity = lights.length ? 0 : this.usual[i]; });
+    this.pageLights.forEach((l, i) => { l.intensity = lights.length ? 0 : this.usual[i]; l.visible = !lights.length; });
     this.scene.add(group);
     this.setFog(doc, world);
     return true;
@@ -725,7 +729,7 @@ export class StageSet {
     if (this.lampT > 0) return;
     this.lampT = 0.4;
     const eye = this.world.worldToLocal(camera.getWorldPosition(new THREE.Vector3()));
-    const n = this.renderer?.xr?.isPresenting ? 4 : this.lampPool.length;
+    const n = this.lampPool.length;
     const pos = (x) => (x.node ? this.world.worldToLocal(x.node.getWorldPosition(new THREE.Vector3())) : x.at.clone());
     const out = (x) => !!(this.lampDown?.(x.l.destructible ? String(x.l.destructible) : null, x.l.node ? String(x.l.node) : null));
     const near = this.lamps.filter((x) => !out(x)).map((x) => ({ x, p: pos(x) })).map((o) => ({ ...o, d: o.p.distanceToSquared(eye) })).sort((a, b) => a.d - b.d).slice(0, n);
@@ -746,7 +750,7 @@ export class StageSet {
     this.drop(this.group);
     dropShaders(this.shaders);
     Object.assign(this, { doc: null, group: null, hide: [], loops: [], shaders: [], shaderNotes: [], limits: null, shadow: null });
-    this.pageLights.forEach((l, i) => { l.intensity = this.usual[i]; });
+    this.pageLights.forEach((l, i) => { l.intensity = this.usual[i]; l.visible = true; });
   }
 
   /** A live surface's picture, as big as its node shows on screen now (its box's corners, projected). */
@@ -880,6 +884,11 @@ export class StageSet {
   /** Leaves are walked through: a cut-out card (alphaTest) of a plant, by its material's or its node's name. Sapling
    *  boughs were walls (#4784 768: enemies that came in among saplings never took a step, and "are they still here?");
    *  a cut-out that is not a plant (a chain-link fence, a grille) still stops. */
+  // All of a piece is leaves (one material, and that a leafy one): never met by a cast, so never cast at (the Forest
+  // Arena's grass, ferns and canopy each spread over the whole map: every ray went through all their triangles and
+  // its hits were thrown away after).
+  leafObj(o) { return !Array.isArray(o.material) && this.leafy({ object: o, face: null }); }
+
   leafy(h) {
     const m = [].concat(h.object.material)[h.face?.materialIndex || 0];
     if (!m || !(m.alphaTest > 0)) return false;
@@ -1228,13 +1237,14 @@ export class StageSet {
   /** The room's first surface along a line (world): {point, normal, name} or null. For a body that crawls on things
    *  (npcs.js, #4784 773): the normal is the face's, in the world, turned to face the line's start. Leaves are no
    *  surface, nor is a body or anything hidden. */
-  cast(from, dir, far) {
+  cast(from, dir, far, only = null) {
     if (!this.group || this.doc.kind === 'equirect') return null;
     this.index();
     const sc = this.world.getWorldScale(new THREE.Vector3()).x || 1;
     const P = from.clone().applyMatrix4(this.world.matrixWorld.clone().invert()), R = far / sc + 0.5;
-    const shown = this.solid.filter((o, i) => {
-      if (o.isSkinnedMesh) return false;
+    // (only: the pieces a touches() found, already sorted out: cast at them alone.)
+    const shown = only || this.solid.filter((o, i) => {
+      if (o.isSkinnedMesh || this.leafObj(o)) return false;
       const b = this.solidBox?.[i];
       if (b && !b.isEmpty() && b.distanceToPoint(P) > R) return false;
       if (!o.userData.collider) for (let q = o; q; q = q.parent) if (!q.visible || q.userData?.npc) return false;
@@ -1245,6 +1255,26 @@ export class StageSet {
     const normal = h.face.normal.clone().transformDirection(h.object.matrixWorld);
     if (normal.dot(dir) > 0) normal.negate();
     return { point: h.point.clone(), normal, distance: h.distance, name: h.object.name || h.object.parent?.name || '', object: h.object };
+  }
+
+  /** Does anything solid of the room meet this box (box in its own frame; m: that frame to the world)? By each piece's
+   *  bounds tree, triangle against box, the pieces far from it passed over by their boxes. Unsure: yes. */
+  touches(box, m) {
+    if (!this.group || this.doc.kind === 'equirect') return [];
+    this.index();
+    const met = [];
+    const lb = box.clone().applyMatrix4(this.world.matrixWorld.clone().invert().multiply(m)), toMesh = new THREE.Matrix4();
+    for (let i = 0; i < this.solid.length; i++) {
+      const o = this.solid[i];
+      if (o.isSkinnedMesh || this.leafObj(o)) continue;
+      const b = this.solidBox?.[i];
+      if (b && !b.isEmpty() && !b.intersectsBox(lb)) continue;
+      if (!o.userData.collider) { let hid = false; for (let q = o; q; q = q.parent) if (!q.visible || q.userData?.npc) { hid = true; break; } if (hid) continue; }
+      const bt = o.geometry?.boundsTree;
+      if (!bt || o.isInstancedMesh) return true;
+      if (bt.intersectsBox(box, toMesh.copy(o.matrixWorld).invert().multiply(m))) met.push(o);
+    }
+    return met;
   }
 
   /** Is the air clear for a step (something that flies): rays at these heights over `at`, the body's width. */

@@ -294,13 +294,24 @@ export class VehSim {
     // The hull: from its centre out to each point, as far as it may get this frame and a little more.
     this.planes = [];
     const c = this.p.clone();
-    for (const b of s.hull) {
+    // Nothing of the room inside the space its hull may sweep this frame (its points' box, grown by how far the fastest
+    // of them moves): no ray from its centre to a point can meet anything, and none is cast. A truck's 200 points cast
+    // at the whole room every frame were 20 ms of each frame in the forest standing still (the owner, 2026-12-25: a
+    // tractor unit at 10-13 fps).
+    if (this.hullOf !== s.hull) { this.hullOf = s.hull; this.hullBox = new THREE.Box3().setFromPoints(s.hull.map((b) => b.clone().sub(s.com))); this.hullR = Math.max(0, ...s.hull.map((b) => b.distanceTo(s.com))); }
+    // (Grown along its own axes by its speed along each: driving on, it does not reach down into the ground it rides on.)
+    const lv = this.v.clone().applyQuaternion(this.q.clone().invert()), spin = this.av.length() * this.hullR * ahead + 0.12;
+    const sweepBox = this.hullBox.clone().expandByVector(new THREE.Vector3(Math.abs(lv.x), Math.abs(lv.y), Math.abs(lv.z)).multiplyScalar(ahead).addScalar(spin));
+    const met = !s.hull.length || !this.w.touches ? true : this.w.touches(sweepBox, this.p, this.q);
+    const only = Array.isArray(met) ? met : null;
+    this.hullMet = only ? only.length : -1;
+    if (met === true || only.length) for (const b of s.hull) {
       const at = this.toWorld(b), r = at.clone().sub(c);
       const vp = this.v.clone().add(this.av.clone().cross(r));
       const to = at.clone().addScaledVector(vp, ahead).addScaledVector(r.clone().normalize(), 0.08);
       const d = to.clone().sub(c), far = d.length();
       if (far < 1e-6) continue;
-      const hit = this.w.ray(c, d.divideScalar(far), far);
+      const hit = this.w.ray(c, d.divideScalar(far), far, only);
       if (!hit) continue;
       if (this.planes.some((q) => q.n.dot(hit.normal) > 0.98 && Math.abs(q.n.dot(hit.point) - q.n.dot(q.p)) < 0.03)) continue;
       this.planes.push({ p: hit.point.clone(), n: hit.normal.clone() });

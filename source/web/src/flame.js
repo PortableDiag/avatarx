@@ -39,6 +39,7 @@ void main() {
   #include <logdepthbuf_fragment>
   vec2 p = vUv * 2.0 - 1.0;
   float r = length(p);
+  if (r > 0.97) discard;   // the quad's corners: out before any noise is worked out
   vec3 q = vec3(p * 1.7, uSeed) + vec3(0.0, -uTime * uRise, uTime * 0.4);
   float n = fbm(q * 1.9);
   float edge = 1.0 - smoothstep(0.25, 1.0, r + (n - 0.5) * uSoft);

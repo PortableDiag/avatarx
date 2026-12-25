@@ -396,7 +396,16 @@ export class VR {
       }
     }
     const b = this.hit(con);
-    if (b) { const wrist = this.wbuttons.includes(b) || this.pbuttons.includes(b) || this.sides.some((sd) => sd.buttons.includes(b)); if (wrist) this.onWristPress?.(b.label); this.onSurface?.(wrist ? 'wrist' : 'panel'); b.fn(); this.lastDrawn = ''; return; }
+    // The key lit the moment it is pressed, and what it does run only after that frame is shown: a press that showed
+    // nothing until a slow action ended read as not taken, and he pressed again ten times (the owner, 2026-12-25).
+    if (b) {
+      const wrist = this.wbuttons.includes(b) || this.pbuttons.includes(b) || this.sides.some((sd) => sd.buttons.includes(b));
+      if (wrist) this.onWristPress?.(b.label); this.onSurface?.(wrist ? 'wrist' : 'panel');
+      this.pressed = { label: b.label, until: now + 350 }; this.wDrawn = ''; this.lastDrawn = '';
+      const run = () => { b.fn(); this.lastDrawn = ''; this.wDrawn = ''; };
+      if (!this.renderer.xr.isPresenting) run(); else (this.afterFrame ||= []).push({ run, at: this.vframe || 0 });
+      return;
+    }
     // Move armed (the panel's Move): the trigger on a floor takes you there (#4784 233).
     // A place being picked (where enemies come from): the floor the ray meets, to whoever asked.
     if (this.picking) {
@@ -499,7 +508,14 @@ export class VR {
     // watch to turn Move off (#4784 774: "the click goes through the watch and just moves me").
     const onWatch = () => {
       if (this.raycaster.intersectObject(this.watchTarget, false).length) return true;
-      if (this.watchRoot?.visible && this.raycaster.intersectObject(this.watchRoot, true).length) return true;
+      // Its whole model by its bounds (a box round it, in its own space), not triangle by triangle: that was 8% of the
+      // page's time with the watch on (both hands, every frame: the owner, 2026-12-25, "using it another 5 fps").
+      if (this.watchRoot?.visible) {
+        const W = this.watchRoot;
+        if (!W.userData.box) { W.updateWorldMatrix(true, true); const inv = W.matrixWorld.clone().invert(), bx = new THREE.Box3(); W.traverse((o) => { if (o.isMesh && o.geometry) { o.geometry.boundingBox || o.geometry.computeBoundingBox(); bx.union(o.geometry.boundingBox.clone().applyMatrix4(inv.clone().multiply(o.matrixWorld))); } }); W.userData.box = bx; }
+        const lr = this.raycaster.ray.clone().applyMatrix4(W.matrixWorld.clone().invert());
+        if (!W.userData.box.isEmpty() && lr.intersectsBox(W.userData.box)) return true;
+      }
       const c = this.watchTarget.getWorldPosition(new THREE.Vector3()), r = this.raycaster.ray, along = c.clone().sub(r.origin).dot(r.direction);
       return along > 0 && along < 1.2 && r.distanceToPoint(c) < 0.09;
     };
@@ -883,7 +899,7 @@ export class VR {
     const stamp = JSON.stringify([m.items.map((a) => [a.label, a.caption, a.badge, a.on, a.icon, !!(a.image && (a.image.tagName === 'CANVAS' ? a.image.width : a.image.complete && a.image.naturalWidth))]), m.title, sd.page, !!sd.nav?.back, this.hover?.label, this.wristColor, style]);
     if (stamp === sd.drawn) return;
     sd.drawn = stamp;
-    const out = drawWatch(sd.ctx, WPX, WPY, { noGrip: true, style, items: m.items, nav: sd.nav || {}, title: m.title, time: this.wristTitle?.() || '', page: sd.page, color: this.wristColor || '#7fe3ff', hover: this.hover?.label, turn: (p) => { sd.page = p; sd.drawn = ''; this.drawSide(sd); } });
+    const out = drawWatch(sd.ctx, WPX, WPY, { noGrip: true, style, items: m.items, nav: sd.nav || {}, title: m.title, time: this.wristTitle?.() || '', page: sd.page, color: this.wristColor || '#7fe3ff', hover: this.hover?.label, pressed: this.pressed && performance.now() < this.pressed.until ? this.pressed.label : null, turn: (p) => { sd.page = p; sd.drawn = ''; this.drawSide(sd); } });
     sd.buttons = out.buttons; sd.page = out.page;
     sd.tex.needsUpdate = true;
   }
@@ -1088,7 +1104,7 @@ export class VR {
     const stamp = JSON.stringify([all.map((a) => [a.label, a.caption, a.badge, a.on, a.icon, !!(a.image && (a.image.tagName === 'CANVAS' ? a.image.width : a.image.complete && a.image.naturalWidth))]), title, time, this.wPage, !!nav.back, nav.panelShown, this.hover?.label, this.wristColor, this.wristStyle, this.wristAgent]);
     if (stamp === this.wDrawn) return;
     this.wDrawn = stamp;
-    const out = drawWatch(this.wctx, WPX, WPY, { style: this.wristStyle, items: all, nav, title, time, page: this.wPage, color: this.wristColor || '#7fe3ff', hover: this.hover?.label,
+    const out = drawWatch(this.wctx, WPX, WPY, { style: this.wristStyle, items: all, nav, title, time, page: this.wPage, color: this.wristColor || '#7fe3ff', hover: this.hover?.label, pressed: this.pressed && performance.now() < this.pressed.until ? this.pressed.label : null,
       agent: this.wristAgent, turn: (p) => { this.wPage = p; this.wDrawn = ''; } });
     this.wbuttons = out.buttons; this.wPage = out.page;
     this.wtex.needsUpdate = true;
@@ -1272,6 +1288,13 @@ export class VR {
   }
 
   update(dt) {
+    // A press's action, once the frame showing its key lit has been drawn (two updates on).
+    this.vframe = (this.vframe || 0) + 1;
+    if (this.afterFrame?.length) {
+      const due = this.afterFrame.filter((x) => !this.renderer.xr.isPresenting || this.vframe >= x.at + 2);
+      if (due.length) { this.afterFrame = this.afterFrame.filter((x) => !due.includes(x)); for (const x of due) { try { x.run(); } catch (e) { console.error(e); } } }
+    }
+    if (this.pressed && performance.now() > this.pressed.until) { this.pressed = null; this.wDrawn = ''; this.lastDrawn = ''; }
     if (!this.renderer.xr.isPresenting) return null;
     this.frames++;
     this.move(dt);

@@ -46,13 +46,23 @@ export const CRAFT_GUN = {
 // A vehicle's windows drawn see-through (the owner, 2026-12-24: "some vehicles I can't see through the windshield"):
 // store models name them glass/window/windshield/canopy, and some are opaque (BRDM-2), blended at full opacity
 // (M-ATV) or drawn by transmission (P6 ATAV, cloudy from inside). Lights' and screens' glass is left as it is.
-const WINDOW = /glass|window|wind.?shield|wind.?screen|canopy|visor/i, NOT_WINDOW = /light|lamp|head|tail|mirror|mfd|display|gauge|dial|lens/i;
+const WINDOW = /glass|window|prozor|fenster|vetro|vidrio|wind.?shield|wind.?screen|canopy|visor/i, NOT_WINDOW = /light|lamp|head|tail|mirror|mfd|display|gauge|dial|lens/i;
 export function clearWindows(model) {
-  const seen = new Set();
+  const seen = new Set(), named = new Set();
+  // A window is known by its material's name, or by its mesh's: some models name the material by a texture hash
+  // ("f0a7f92f.dds", the GAZ-66: every window black, he drove with the door open, 2026-12-25) and the mesh glass_LOD0.
+  // Off a mesh's name, only its one material or its blended ones (a door's glass, never the door's paint).
+  model.traverse((o) => {
+    if (!o.isMesh) return;
+    const nm = `${o.name || ''} ${o.parent?.name || ''}`;
+    if (!WINDOW.test(nm) || NOT_WINDOW.test(nm) || /frame|wiper|trim|seal|rubber|wipe/i.test(nm)) return;
+    const mats = (Array.isArray(o.material) ? o.material : [o.material]).filter(Boolean);
+    for (const m of mats) if ((mats.length === 1 || m.transparent) && !/paint|metal|body|frame/i.test(m.name || '')) named.add(m);
+  });
   model.traverse((o) => {
     if (!o.isMesh) return;
     for (const m of Array.isArray(o.material) ? o.material : [o.material]) {
-      if (!m || seen.has(m) || !WINDOW.test(m.name || '') || NOT_WINDOW.test(m.name || '')) continue;
+      if (!m || seen.has(m) || NOT_WINDOW.test(m.name || '') || !(WINDOW.test(m.name || '') || named.has(m))) continue;
       seen.add(m);
       if (m.transparent && m.opacity <= 0.45 && !m.transmission) continue;   // already see-through
       m.transparent = true; m.opacity = Math.min(m.transparent && m.opacity < 1 ? m.opacity : 1, 0.28);
@@ -64,6 +74,64 @@ export function clearWindows(model) {
     }
   });
 }
+
+// A steering wheel turns about its column, through its middle (the owner, 2026-12-25: "when steering some steering
+// wheels instead of rotating they pivot and flip all weird"). Most store wheels say +Y, but many models' wheel lies
+// across another of its node's axes, or tilted in the mesh itself. A round wheel's column is found from its own shape:
+// the way its points spread least (its rim spreads two ways alike), signed as the store's axis, about the middle of
+// its points. A handlebar (a bar, not round) keeps the store's axis about its node.
+function rimOf(o, given, ratio) {
+  const pts = [], v = new THREE.Vector3();
+  o.updateWorldMatrix(true, true);
+  const inv = new THREE.Matrix4().copy(o.matrixWorld).invert(), k = new THREE.Matrix4();
+  o.traverse((m) => {
+    const pos = m.isMesh && m.geometry?.attributes?.position;
+    if (!pos) return;
+    k.multiplyMatrices(inv, m.matrixWorld);
+    const step = Math.max(1, Math.floor(pos.count / 4000));
+    for (let i = 0; i < pos.count; i += step) pts.push(v.fromBufferAttribute(pos, i).applyMatrix4(k).clone());
+  });
+  const out = { o, baseQ: o.quaternion.clone(), base: o.position.clone(), axis: given.clone().normalize(), ratio, pivot: null };
+  if (pts.length < 12) return out;
+  const c = pts.reduce((a, p) => a.add(p), new THREE.Vector3()).divideScalar(pts.length);
+  const C = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+  for (const p of pts) { const d = [p.x - c.x, p.y - c.y, p.z - c.z]; for (let r = 0; r < 3; r++) for (let q = 0; q < 3; q++) C[r][q] += d[r] * d[q]; }
+  const { vals, vecs } = eigen3(C);
+  const ord = [0, 1, 2].sort((a, b) => vals[b] - vals[a]), [l1, l2, l3] = ord.map((i) => vals[i]);
+  // Round (a rim, its spokes and hub: its two widest spreads alike, flat across them), or flat (a yoke). A handlebar
+  // (a bar: its least spread is not the way it turns) keeps the store's axis.
+  if (/handle|bar\b/i.test(o.name)) return out;
+  if (!(l1 > 0 && ((l2 / l1 > 0.55 && l3 / l2 < 0.6) || (l2 / l1 > 0.14 && l3 / l2 < 0.3)))) return out;
+  const ax = new THREE.Vector3(...vecs[ord[2]]).normalize();
+  if (ax.dot(out.axis) < 0) ax.negate();
+  // Its middle: halfway across its rim each way in its own plane (the points' mean leans to the spokes and hub).
+  const mid = c.clone();
+  for (const i of [ord[0], ord[1]]) {
+    const e = new THREE.Vector3(...vecs[i]).normalize();
+    let lo = Infinity, hi = -Infinity;
+    for (const p of pts) { const t = v.copy(p).sub(c).dot(e); if (t < lo) lo = t; if (t > hi) hi = t; }
+    mid.addScaledVector(e, (lo + hi) / 2);
+  }
+  out.axis = ax; out.pivot = mid;
+  return out;
+}
+// The eigenvalues and eigenvectors (columns, as rows here) of a symmetric 3x3 (Jacobi).
+function eigen3(A) {
+  const a = A.map((r) => r.slice()), V = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  for (let sweep = 0; sweep < 24; sweep++) {
+    let off = 0; for (let p = 0; p < 3; p++) for (let q = p + 1; q < 3; q++) off += a[p][q] * a[p][q];
+    if (off < 1e-18) break;
+    for (let p = 0; p < 3; p++) for (let q = p + 1; q < 3; q++) {
+      if (Math.abs(a[p][q]) < 1e-15) continue;
+      const th = (a[q][q] - a[p][p]) / (2 * a[p][q]), t = Math.sign(th || 1) / (Math.abs(th) + Math.sqrt(th * th + 1)), cs = 1 / Math.sqrt(t * t + 1), sn = t * cs;
+      for (let r = 0; r < 3; r++) { const x = a[r][p], y = a[r][q]; a[r][p] = cs * x - sn * y; a[r][q] = sn * x + cs * y; }
+      for (let r = 0; r < 3; r++) { const x = a[p][r], y = a[q][r]; a[p][r] = cs * x - sn * y; a[q][r] = sn * x + cs * y; }
+      for (let r = 0; r < 3; r++) { const x = V[r][p], y = V[r][q]; V[r][p] = cs * x - sn * y; V[r][q] = sn * x + cs * y; }
+    }
+  }
+  return { vals: [a[0][0], a[1][1], a[2][2]], vecs: [0, 1, 2].map((i) => [V[0][i], V[1][i], V[2][i]]) };
+}
+
 export function buildStore(item, model, label, clips = []) {
   const v = item?.vehicle || item?.components?.vehicle;
   if (!v || !model) return null;
@@ -215,7 +283,7 @@ export function buildStore(item, model, label, clips = []) {
     if (!mats.flat().length) return null;
     return { name: String(L.name || `light${k}`), mode: ['steady', 'strobe', 'alternate'].includes(L.mode) ? L.mode : 'steady', hz: Math.max(0.2, Math.min(15, +L.hz || 2)), action: String(L.action || 'lights'), glow: Math.max(0.5, Math.min(20, +L.intensity || 4)), mats, lit: null };
   }).filter(Boolean);
-  const parts = { lights: lightsL, g, wheels, grips, hatches, implements: implementsL, links, stand, rotors, props: propsL, planes: planesL, gear: gearL, surfaces, rudder, helm, dry, rim: sw ? { o: sw, baseQ: sw.quaternion.clone(), axis: new THREE.Vector3(...axis(v.steering?.wheel_axis || '+Y')), ratio: v.steering?.ratio || 15 } : null, rest: phys.rest_m };
+  const parts = { lights: lightsL, g, wheels, grips, hatches, implements: implementsL, links, stand, rotors, props: propsL, planes: planesL, gear: gearL, surfaces, rudder, helm, dry, rim: sw ? rimOf(sw, new THREE.Vector3(...axis(v.steering?.wheel_axis || '+Y')), v.steering?.ratio || 15) : null, rest: phys.rest_m };
   // A walker's legs (a store mech): its own walk and idle clips, the walk at the speed it goes over the pace it was made
   // for (forward or back), so its planted feet stay where they are on the ground; idle standing.
   if (phys.walk && clips.length) {
@@ -288,9 +356,10 @@ export function buildCraft(c) {
     const lamp = new THREE.Mesh(new THREE.CircleGeometry(0.09, 20), glow(0xfff4d6)); lamp.position.set(x, 0.3, -R + 0.08); lamp.lookAt(x, 0.22, -R - 1);
     headL.add(lamp);
   }
-  const beam = new THREE.SpotLight(0xfff4d6, 40, 40, 0.45, 0.5, 1.2); beam.position.set(0, 0.35, -R + 0.1);
-  const beamAt = new THREE.Object3D(); beamAt.position.set(0, -0.6, -R - 8); beam.target = beamAt;
-  headL.add(beam, beamAt);
+  // No lights of its own (a light added, taken away, shown or hidden rebuilds every material in the room: the saucer
+  // froze his headset as it came and at each mode change, 2026-12-25): its headlights borrow a light the page already
+  // has, lit on the ground ahead (beamAt, Vehicle.step), and its glows are its glowing parts.
+  const beam = null, beamAt = new THREE.Object3D(); beamAt.position.set(0, -0.6, -R - 6); headL.add(beamAt);
   body.add(headL);
   // Fly: red to its left, green to its right, a white strobe at its back, a blue glow under it.
   const flyL = new THREE.Group();
@@ -298,8 +367,8 @@ export function buildCraft(c) {
   const strobe = nav(0xffffff, 0, R - 0.02);
   const under = new THREE.Mesh(new THREE.RingGeometry(0.6, 1.1, 48), new THREE.MeshBasicMaterial({ color: 0x4fa8ff, transparent: true, opacity: 0.55, side: THREE.DoubleSide, depthWrite: false }));
   under.rotation.x = Math.PI / 2; under.position.y = -0.01;
-  const underLight = new THREE.PointLight(0x4fa8ff, 6, 8, 1.5); underLight.position.y = -0.4;
-  flyL.add(nav(0xff2a2a, -R + 0.02, 0), nav(0x2aff5a, R - 0.02, 0), strobe, under, underLight);
+  const underLight = null;
+  flyL.add(nav(0xff2a2a, -R + 0.02, 0), nav(0x2aff5a, R - 0.02, 0), strobe, under);
   body.add(flyL);
   // Water: four pods that come out from under its rim on the diagonals, each with a lit nose and a turning screw.
   const pods = [];
@@ -315,7 +384,7 @@ export function buildCraft(c) {
     arm.userData = { out, screw, home: new THREE.Vector3(x * 0.8, 0.14, z * 0.8), far: new THREE.Vector3(x * 1.45, 0.14, z * 1.45) };
     body.add(arm); pods.push(arm);
   }
-  const podLight = new THREE.PointLight(0x3fe0ff, 5, 10, 1.5); podLight.position.y = 0.1; body.add(podLight);
+  const podLight = { visible: false };   // (no light: its noses glow)
   // Its plasma gun (the owner: "saucer needs a primary laser/plasma gun"): a ball turret on the front of its rim,
   // turned and tipped by the driver's look; its nodes as a store turret's (CRAFT_GUN below drives it).
   const gun = new THREE.Group(); gun.name = 'plasma_mount'; gun.position.set(0, 0.3, -(R + 0.02)); gun.rotation.y = Math.PI;
@@ -331,7 +400,7 @@ export function buildCraft(c) {
   g.traverse((o) => { o.frustumCulled = false; });
   // The dome lowers into the rim (the owner: "a lower top button for the saucer"): its top, a hatch shut when up.
   const top = { id: 'top', kind: 'canopy', dome, ring: domeRing, k: 0, want: 0, s: 1.4 };
-  return { g, body, wheels, headL, beam, flyL, strobe, under, underLight, pods, podLight, rim, domeRing, field: { mesh: field, mat: fieldMat, on: false, k: 0, flash: 0, t: 0 }, hatches: [top], dash: { cv, tex: dashTex } };
+  return { g, body, wheels, headL, beam, beamAt, flyL, strobe, under, underLight, pods, podLight, rim, domeRing, field: { mesh: field, mat: fieldMat, on: false, k: 0, flash: 0, t: 0 }, hatches: [top], dash: { cv, tex: dashTex } };
 }
 
 const num = (x, d) => (Number.isFinite(+x) && x !== null && x !== '' ? +x : d);
@@ -395,7 +464,7 @@ export class Vehicle {
   world() {
     const sp = () => this.g?.parent || this.h.space?.();
     return {
-      ray: (from, dir, far) => {
+      ray: (from, dir, far, only) => {
         const s = sp(); if (!s || !this.h.cast) return null;
         // Its own matrix and its parents', never the tree under it: in VR the space is the pivot that holds the whole
         // room, and updateMatrixWorld(true) on it for each of a frame's rays was most of a 6 fps frame on rock-hill
@@ -404,13 +473,20 @@ export class Vehicle {
         let o = s.localToWorld(from.clone()), left = far;
         const d = dir.clone().transformDirection(s.matrixWorld);
         for (let k = 0; k < 3; k++) {
-          const hit = this.h.cast(o, d, left);
+          const hit = this.h.cast(o, d, left, only);
           if (!hit) return null;
           if (hit.water) { o = hit.point.clone().addScaledVector(d, 0.03); left -= hit.distance + 0.03; continue; }
           const qi = s.getWorldQuaternion(new THREE.Quaternion()).invert();
           return { point: s.worldToLocal(hit.point.clone()), normal: hit.normal.clone().applyQuaternion(qi), distance: far - left + hit.distance };
         }
         return null;
+      },
+      // Anything of the room inside a box of its own frame (box: about its centre of mass, at p turned by q, in the space
+      // it lives in). Unsure (no room, no answer from it): yes.
+      touches: (box, p, q) => {
+        const s = sp(); if (!s || !this.h.touches) return true;
+        s.updateWorldMatrix(true, false);
+        return this.h.touches(box, new THREE.Matrix4().compose(p, q, new THREE.Vector3(1, 1, 1)).premultiply(s.matrixWorld));
       },
       water: (at) => {
         const s = sp(); if (!s || !this.h.water) return null;
@@ -510,6 +586,9 @@ export class Vehicle {
     this.hpReset();
     this.sync();
     this.show();
+    // Built here (the saucer): hidden until the graphics chip has its textures and shaders, then shown. (A store one
+    // comes warmed already.)
+    if (!built && this.h.warm) { const g = this.g; g.visible = false; this.h.warm(g).catch(() => {}).finally(() => { if (this.g === g) g.visible = true; }); }
     this.h.note?.(`${this.c.title}: put ${ahead} m in front of him`);
     return true;
   }
@@ -752,6 +831,9 @@ export class Vehicle {
 
   step(dt) {
     this.lightsTick(dt);
+    // The saucer's headlights: a light the page has, held on the ground ahead while they are on.
+    const P0 = this.parts, lit = !!(this.shown && P0?.beamAt && P0.headL?.visible && this.g?.visible);
+    this.h.headlamp?.(lit ? P0.beamAt.getWorldPosition(new THREE.Vector3()) : null);
     if (!this.shown || !this.sim) return;
     this.clock += dt;
     if (this.wrecked) { this.wreckTick(dt); if (!this.shown || !this.sim) return; }
@@ -1064,7 +1146,9 @@ export class Vehicle {
     }
     if (P.rim) {
       const a = sim.wheels.find((w, i) => sim.s.wheels[i].steer && sim.s.wheels[i].front)?.angle || 0;
-      P.rim.o.quaternion.copy(P.rim.baseQ).multiply(Q.setFromAxisAngle(P.rim.axis, a * P.rim.ratio));
+      const R = P.rim; R.o.quaternion.copy(R.baseQ).multiply(Q.setFromAxisAngle(R.axis, a * R.ratio));
+      // About its own middle: its node moved so that point stays put (its node's origin may be off the wheel).
+      if (R.pivot) { const sc = R.pivot.clone().multiply(R.o.scale); R.o.position.copy(sc).sub(sc.clone().applyQuaternion(Q)).applyQuaternion(R.baseQ).add(R.base); }
     }
   }
 

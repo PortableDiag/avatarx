@@ -81,7 +81,11 @@ export class Npcs {
   async spawn(id, p, rad = 0) {
     const def = this.defs.get(id);
     if (!def) throw new Error(`no npc ${id} on this page`);
-    const gltf = await this.model(def), world = this.h.world();
+    const gltf = await this.model(def);
+    // Never seen before (one spawned from his menu, not by a fight that warmed its kinds): its textures and shaders made
+    // first, off the frame. Drawn cold, a grizzly froze his page 5.3 s the frame it came (2026-12-25).
+    if (!this.warmed?.has(`${id}:${def.rev}`)) { await this.warmUp([id]).catch(() => {}); }
+    const world = this.h.world();
     if (!world) throw new Error('no room up');
     const body = cloneSkinned(gltf.scene);
     // Its loadout (bnb-npc/1 loadout {nodes, pick: random|first}, #3910 10572): one glb carries a few hand weapons as

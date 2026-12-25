@@ -784,6 +784,26 @@ fn handle(app: &App, req: tiny_http::Request) {
         // The patch the agent chose for what it wears (#4784 806): POST the image, DELETE takes it off.
         ("POST" | "DELETE", "/agent/v1/patch") => face_set(app, req, true),
         ("GET", p) if p.starts_with("/api/pictures/") => picture_file(app, req, p, session_id.as_deref()),
+        // A menu picture (a store item's, drawn once by a page out of VR and kept here for every browser and every
+        // session: drawn in VR they froze his headset each time he opened a menu, #4784 1014/1015).
+        ("GET", p) if p.starts_with("/api/thumbs/") => match thumb_path(&app.data, &p["/api/thumbs/".len()..]) {
+            Some(f) => match std::fs::read(&f) { Ok(b) => send_bytes(req, 200, b, "image/webp"), Err(_) => err(req, 404, "no picture") },
+            None => err(req, 400, "bad key"),
+        },
+        ("PUT", p) if p.starts_with("/api/thumbs/") => match thumb_path(&app.data, &p["/api/thumbs/".len()..]) {
+            Some(f) => {
+                let mut req = req;
+                let mut buf = Vec::new();
+                if req.as_reader().take(MAX_THUMB + 1).read_to_end(&mut buf).is_err() || buf.len() as u64 > MAX_THUMB || buf.len() < 12 || &buf[0..4] != b"RIFF" || &buf[8..12] != b"WEBP" {
+                    err(req, 400, "a webp under 256 KB")
+                } else {
+                    let _ = std::fs::create_dir_all(f.parent().unwrap());
+                    let tmp = f.with_extension("tmp");
+                    match std::fs::write(&tmp, &buf).and_then(|_| std::fs::rename(&tmp, &f)) { Ok(_) => send(req, 200, json!({ "ok": true })), Err(e) => err(req, 500, &e.to_string()) }
+                }
+            }
+            None => err(req, 400, "bad key"),
+        },
         ("GET", "/api/captures") | ("GET", "/agent/v1/captures") => send(req, 200, json!({ "captures": crate::captures::list(&app.data) })),
         ("POST", "/agent/v1/capture") => capture_ask(app, req),
         ("GET", p) if p.starts_with("/api/captures/") || p.starts_with("/agent/v1/captures/") => {
@@ -2666,6 +2686,13 @@ fn agent_vehicle(app: &App, mut req: tiny_http::Request) {
         }
     }
     send(req, 200, json!({ "ok": false, "error": "the page did not answer in 8 s" }))
+}
+
+const MAX_THUMB: u64 = 256 * 1024;
+// A menu picture's file: its key is the page's (prop.<name>.<rev>, vehicle.craft.1, ...), letters, digits, - _ . only.
+fn thumb_path(data: &std::path::Path, key: &str) -> Option<std::path::PathBuf> {
+    if key.is_empty() || key.len() > 160 || key.starts_with('.') || key.contains("..") || !key.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) { return None; }
+    Some(data.join("thumbs").join(format!("{key}.webp")))
 }
 
 fn spot_add(app: &App, mut req: tiny_http::Request) {
