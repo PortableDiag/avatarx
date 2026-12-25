@@ -58,12 +58,14 @@ import { Npcs, OWNER_HEALTH } from './npcs.js';
 import { Blood, bloodColor } from './blood.js';
 import { cast as dungeonCast, doc as dungeonDoc } from './dungeon.js';
 import { doc as forestDoc } from './forest.js';
+import { doc as safariDoc, ride as safariRide } from './safari.js';
 // The rooms made new from a seed each time they are put up (dungeon.js, forest.js).
-const GENERATED = ['dungeon', 'starship', 'haunted-house', 'forest'];
+const GENERATED = ['dungeon', 'starship', 'haunted-house', 'forest', 'safari'];
 import { wearLook, closeOpenShells } from './look.js';
 import { Fps, fpsWanted, installFps, setFps } from './fps.js';
 import { isTouchOnly, TouchPlay } from './touch.js';
 import { Play } from './mp.js';
+import { Course, fmt as courseFmt } from './course.js';
 import { Weather, KINDS as WEATHERS, LABEL as WEATHER_LABEL } from './weather.js';
 // First person on the screen (fps.js): the headset emulator goes in before anything asks the browser for VR.
 const fpsDevice = fpsWanted() ? await installFps().catch((e) => { console.error(`first person: ${e.message}`); return null; }) : null;
@@ -852,6 +854,8 @@ function fightWords() {
     parts.push(`enemies up: ${[...byName].map(([n, ds]) => `${n}${ds.length > 1 ? ` ×${ds.length}` : ''} (${ds.join(', ')} m)`).join(', ')}`);
   } else parts.push('no enemies up now');
   if (npcs.attack) parts.push(`attack mode wave ${npcs.attack.wave}`);
+  const cs = course.state();
+  if (cs) parts.push(cs.type === 'race' ? `the owner is racing: ${cs.phase === 'go' ? `checkpoint ${cs.checkpoint} of ${cs.of}, ${courseFmt(cs.t)}` : 'on his way to the start'}` : `the owner is exploring: ${cs.found} of ${cs.of} found, ${courseFmt(cs.t)}`);
   if (npcs.health != null && npcs.health < OWNER_HEALTH) parts.push(`the owner's health ${Math.round(npcs.health)} of ${OWNER_HEALTH}`);
   return `(The fight now: ${parts.join('; ')}.) `;
 }
@@ -886,7 +890,7 @@ function fightNote(kind, k = {}) {
   if (kind === 'kill' && call?.dc?.readyState === 'open') voiceSay(call, { type: 'message', role: 'system', content: [{ type: 'input_text', text: `Fight: ${k.by === 'agent' ? 'you' : 'the owner'} just killed ${npcTitle(k.npc)}${k.headshot ? ' with a headshot' : ''}${k.distance_m != null ? ` at ${Math.round(k.distance_m)} m` : ''}.` }] });
   if (kind === 'hit') { if (now - fightHitAt < 250) return; fightHitAt = now; }
   const live = npcs.live.filter((n) => !n.dead).map((n) => ({ id: n.def.id, title: n.def.title || n.def.id, hp: +Math.max(0, n.hp).toFixed(2), at: n.holder.position.toArray().map((x) => +x.toFixed(1)) }));
-  api('POST', '/api/npcs/event', { kind, by: k.by, npc: k.npc, weapon: k.weapon, hp: k.hp, headshot: k.headshot, distance_m: k.distance_m, elev_m: k.elev_m, shooter_elev_m: k.shooter_elev_m, rel_elev_m: k.rel_elev_m, tally: fightTally, live, health: npcs.health, attack: npcs.attack ? { wave: npcs.attack.wave, made: npcs.attack.made } : null }).catch(() => {});
+  api('POST', '/api/npcs/event', { kind, by: k.by, time_s: k.time_s, npc: k.npc, weapon: k.weapon, hp: k.hp, headshot: k.headshot, distance_m: k.distance_m, elev_m: k.elev_m, shooter_elev_m: k.shooter_elev_m, rel_elev_m: k.rel_elev_m, tally: fightTally, live, health: npcs.health, attack: npcs.attack ? { wave: npcs.attack.wave, made: npcs.attack.made } : null }).catch(() => {});
 }
 window.__fightTally = () => fightTally;
 // How far the room is open from here this way (walls, the tank's glass), at waist height; NPCs and the agent left out.
@@ -1579,11 +1583,27 @@ $('show')?.addEventListener('click', () => setFightShow(!fightShow));
 // survival (no end, each wave harder, an intermission between, the best wave kept). The store's catalogue (synced by
 // its plugin to /api/experiences) adds names, rules and the modes a room's experiences block supports; a type the page
 // cannot run yet shows as coming, never as a broken button.
-const PAGE_MODES = ['attack', 'survival'];
+const PAGE_MODES = ['attack', 'survival', 'race', 'explore'];
+const COURSE_MODES = ['race', 'explore'];
 const MODE_NAMES = { attack: 'Attack', survival: 'Survival', tower_defense: 'Tower defense', escape: 'Escape', capture: 'Capture', race: 'Race', explore: 'Explore', media: 'Media' };
 let expCatalog = { types: [] };
 function loadExperiences() { fetch('/api/experiences').then((r) => (r.ok ? r.json() : null)).then((v) => { if (v && Array.isArray(v.types)) expCatalog = v; }).catch(() => {}); }
 loadExperiences();
+const bestKey = (t) => `avatarx.${t}.best.${stageSet.doc?.id || 'room'}`;
+const course = new Course({
+  scene,
+  world: () => stageSet.world || null,
+  // (His head from the headset camera's matrix as drawn: getWorldPosition would rebuild it without the headset's pose.)
+  me: () => (vehicle?.driving && vehicle.g ? vehicle.g.getWorldPosition(new THREE.Vector3()) : renderer.xr.isPresenting ? new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld) : null),
+  note: (k, t) => vrNote(k, t),
+  toast: (t, ms) => { fps?.toast(t, ms); vr?.flashText?.(t); watchNotice('alert', t); },
+  best: (t) => { try { return +localStorage.getItem(bestKey(t)) || 0; } catch { return 0; } },
+  setBest: (t, v) => { try { localStorage.setItem(bestKey(t), String(v)); } catch { /* private mode */ } },
+  warm: (o) => warmUp(o),
+  done: (t, how, s) => fightNote(`${t}_${how}`, { by: 'owner', time_s: s }),
+});
+window.__course = () => course.state();
+window.__coursePlan = (t) => Course.plan(stageSet.doc, t);
 const modeKey = () => `avatarx.mode.${stageSet.doc?.id || 'room'}`;
 function gameMode() { let m = null; try { m = localStorage.getItem(modeKey()); } catch { /* */ } return PAGE_MODES.includes(m) ? m : 'attack'; }
 const modeRules = (t) => ({ ...(expCatalog.types.find((x) => x.type === t)?.rules || {}), ...((stageSet.doc?.experiences?.supports || []).find((x) => x.type === t)?.overrides || {}) });
@@ -1594,10 +1614,22 @@ function survivalBest() { try { return +localStorage.getItem(survivalKey()) || 0
 function modesHere() {
   const can = npcSpawnPoints().length > 0 || !!stageSet.doc?.attack_mode || npcs.defs.size > 0;
   const named = (stageSet.doc?.experiences?.supports || []).map((x) => x.type).filter((t) => !PAGE_MODES.includes(t));
-  return [...(can ? PAGE_MODES : []).map((t) => ({ type: t, ready: true })), ...[...new Set(named)].map((t) => ({ type: t, ready: false }))];
+  const fights = PAGE_MODES.filter((t) => !COURSE_MODES.includes(t)), courses = COURSE_MODES.filter((t) => Course.plan(stageSet.doc, t));
+  return [...(can ? fights : []).map((t) => ({ type: t, ready: true })), ...courses.map((t) => ({ type: t, ready: true })), ...[...new Set(named)].map((t) => ({ type: t, ready: false }))];
 }
 function setPlayMode(t, start = false, by = 'owner') {
   if (!PAGE_MODES.includes(t)) return { ok: false, why: `${MODE_NAMES[t] || t} is not on this page yet` };
+  // A race or explore: its course from the map (none: not on this map), begun now; the fight stops for it.
+  if (COURSE_MODES.includes(t)) {
+    const plan = Course.plan(stageSet.doc, t);
+    if (!plan) return { ok: false, why: `this map has no ${MODE_NAMES[t]} course` };
+    try { localStorage.setItem(modeKey(), t); } catch { /* */ }
+    if (npcs.attack) npcAttack(false, true, by);
+    course.begin({ ...plan, room: stageSet.doc?.id }, modeRules(t));
+    vrNote('npc', `mode ${t}${by === 'agent' ? ' (the agent)' : ''}`);
+    return { ok: true };
+  }
+  if (course.on) course.end(null);
   const was = gameMode(), running = !!npcs.attack;
   try { localStorage.setItem(modeKey(), t); } catch { /* */ }
   vrNote('npc', `mode ${t}${by === 'agent' ? ' (the agent)' : ''}`);
@@ -1607,9 +1639,11 @@ function setPlayMode(t, start = false, by = 'owner') {
 }
 function modeMenu() {
   const again = () => { if (onWrist()) showWrist(); }, cur = gameMode();
-  const about = { attack: 'waves come for you, then it ends', survival: `no end: each wave harder, a pause between${survivalBest() ? ` · best ${survivalBest()} waves` : ''}` };
+  const cb = (t) => { const b = course.h.best(t); return b ? ` · best ${courseFmt(b)}` : ''; };
+  const about = { race: `its checkpoints in order, timed${cb('race')}`, explore: `find every place on the map, timed${cb('explore')}`, attack: 'waves come for you, then it ends', survival: `no end: each wave harder, a pause between${survivalBest() ? ` · best ${survivalBest()} waves` : ''}` };
   return modesHere().map((m) => ({ label: MODE_NAMES[m.type] || m.type, icon: 'sword', on: m.ready && m.type === cur, caption: m.ready ? (m.type === cur ? `on: ${about[m.type]}` : about[m.type]) : 'this map has it; coming to the page',
-    fn: () => { if (!m.ready) { watchNotice('alert', `${MODE_NAMES[m.type] || m.type} is coming`); return; } setPlayMode(m.type); again(); } }));
+    fn: () => { if (!m.ready) { watchNotice('alert', `${MODE_NAMES[m.type] || m.type} is coming`); return; } setPlayMode(m.type); again(); } }))
+    .concat(course.on ? [{ label: `Stop ${MODE_NAMES[course.on.type]}`, icon: 'close', on: true, caption: 'ends it here, no time kept', fn: () => { course.end(null); again(); } }] : []);
 }
 window.__modes = () => modesHere();
 window.__gameMode = () => gameMode();
@@ -2965,6 +2999,7 @@ function showSet(doc) {
     stageSet.lampDown = (id, node) => destruct.list.some((e) => e.dead && ((id && e.id === id) || (node && (e.def.node === node || [].concat(e.def.hit_nodes || []).includes(node)))));
     adventure.start(doc);  // an escape room starts in its start state
     if (doc.kind === 'dungeon') setTimeout(() => { if (stageSet.doc === doc) fillDungeon(doc).catch((e) => report('dungeon', e.message)); }, 1500);
+    if (doc.theme === 'safari') setTimeout(() => { if (stageSet.doc === doc) startSafari(doc).catch((e) => report('safari', e.message)); }, 1500);
     setSndLoad(doc);
     bowling.load();
     if (bowling.on) addMsg('note', 'Bowling: in VR pick a ball up and roll it down the lane. On a screen, double-click the lane where you aim.');
@@ -3505,18 +3540,18 @@ function animate() {
   try { play.step(dt); } catch (e) { if (!play.fault) { play.fault = true; report('play', `the shared game's step failed: ${e.message}`); } }
   try { dryWater(); } catch (e) { if (!dryWater.fault) { dryWater.fault = true; report('vehicle', `dry volumes: ${e.message}`); } }
   // (Each its own mark: together they were 40-60 ms of a 6 fps frame on rock-hill, 2026-12-23, and named as one.)
-  try { destruct.step(dt); pm('destruct'); vehicleCrush(); pm('vehicle-crush'); driveHands(); liveGuns(); pm('vehicle-guns'); foesTick(dt); pm('foes'); vehicle.step(dt); pm('vehicle-sim'); if (vehicle.sim && vehicle.c?.store) vehAudio.update(dt, vehicle.sim); } catch (e) {
+  try { destruct.step(dt); pm('destruct'); vehicleCrush(); pm('vehicle-crush'); driveHands(); liveGuns(); pm('vehicle-guns'); foesTick(dt); pm('foes'); safariTick(dt); pm('safari'); if (course.on) { if (course.on.room !== stageSet.doc?.id) course.end(null); else course.tick(dt); } vehicle.step(dt); pm('vehicle-sim'); if (vehicle.sim && vehicle.c?.store) vehAudio.update(dt, vehicle.sim); } catch (e) {
     const m = String(e?.message || e);
     if (vehicleFault !== m) { vehicleFault = m; report('vehicle', `vehicle step failed: ${m}`); }
   }
-  carryAgent();
-  comfortRing(dt);
-  vrGauge();
-  underwaterView(dt);
-  groundOwner(dt);
-  fallOwner(dt);
-  // Driving, his body's hands are on the wheel (the screen's hands are wherever the view keeps them).
   pm('vehicle-rest');
+  carryAgent(); pm('carry-agent');
+  comfortRing(dt);
+  vrGauge(); pm('gauge');
+  underwaterView(dt); pm('underwater');
+  groundOwner(dt); pm('ground-owner');
+  fallOwner(dt); pm('fall-owner');
+  // Driving, his body's hands are on the wheel (the screen's hands are wherever the view keeps them).
   ownerBody.update(dt, renderer.xr.isPresenting && !vr.ar ? renderer.xr.getCamera() : null, ownerHands());
   pm('owner-body');
   vehicleFx(dt); vehicleWaterFx(dt);
@@ -4042,6 +4077,10 @@ const itemSounds = new ItemSounds(sound, report);
 // A store vehicle's own sound (vehaudio.js): its engine, shifts, tyres, bumps; on while he is in it.
 const vehAudio = new VehAudio(sound, itemSounds, report);
 window.__vehAudio = () => vehAudio.state();
+window.__vehAudioObj = () => ({ played: vehAudio.played.slice(-20), siren: !!vehAudio.sirenH });
+window.__vehLights = () => vehicle.lights();
+window.__vehSiren = (on) => vehicle.setSiren(on);
+window.__vehLightsOn = (on) => vehicle.setLights(on);
 // Weapons v2: a store weapon whose definition has its fire control and effects fires as that says (weaponfx.js): the
 // owner's trigger in VR, and the agent's clip's fire events, both come here.
 const wfx = new WeaponFx({ noise: (at, k) => npcs.noise(at, k), scene, fx, items: itemSounds, report, groundBelow: casingGround, buzz: (o) => { const i = [0, 1].find((k) => hands.held.get(vr?.gripOf(k))?.node === o); if (i !== undefined) vr?.buzz?.(i, 0.5, 25); } });
@@ -4878,8 +4917,9 @@ const vehicle = new Vehicle({
     setTimeout(() => join(0), 400);
     const p = vehicle.c?.store ? (state?.props || []).find((x) => x.name === vehicle.storeName) : null;
     const v = p?.item?.vehicle || p?.item?.components?.vehicle || vehicle.storeFig;
-    if (p) vehAudio.start(p.name, p.item, v?.audio);
+    if (p) { vehAudio.start(p.name, p.item, v?.audio); if (vehicle.sirenOn) vehAudio.siren(true); }
   },
+  siren: (on) => vehAudio.siren(on),
   // On a screen (FPS) he may drive off a drop as a driver can: the stop short of edges is for the headset.
   free: () => !!fps,
   space: () => (renderer.xr.isPresenting ? vr?.pivot || null : null),
@@ -5408,7 +5448,7 @@ function driveTarget(to) {
 function agentVehicle(e) {
   const answer = (b) => pointAnswer(e.ask, b);
   const status = () => ({ vehicle: vehicle.shown ? vehicle.c.title : null, he_is_in: !!vehicle.driving, pilot: vehicle.shown ? vehicle.pilot : null, agent_aboard: !!riding,
-    gun: liveGuns()[0] ? (liveGuns()[0].man?.kind === 'agent' ? 'you' : liveGuns()[0].man ? 'him' : 'free') : 'none', mode: vehicle.shown ? vehicle.mode : null, hatches: vehicle.hatches(), implements: vehicle.implementsList(), drive: driveStatus(), autopilot: autopilot.snapshot() });
+    gun: liveGuns()[0] ? (liveGuns()[0].man?.kind === 'agent' ? 'you' : liveGuns()[0].man ? 'him' : 'free') : 'none', mode: vehicle.shown ? vehicle.mode : null, lights: vehicle.lights(), siren: !!vehicle.sirenOn, hatches: vehicle.hatches(), implements: vehicle.implementsList(), drive: driveStatus(), autopilot: autopilot.snapshot() });
   const a = String(e.action || 'status');
   if (a === 'status') return answer({ ...status() });
   if (a === 'drive') {
@@ -5419,6 +5459,15 @@ function agentVehicle(e) {
   }
   if (a === 'stop') { if (vehicle.pilot === 'agent') autopilot.stop('asked to stop'); return answer({ ok: true, ...status() }); }
   if (a === 'wheel') { const r = agentDrive(false); return answer({ ...r, ...status() }); }
+  // Its siren and lights (#3910 10592), by the agent: a police car's bar and siren, its headlights.
+  if (a === 'siren_on' || a === 'siren_off' || a === 'lights_on' || a === 'lights_off') {
+    if (!vehicle.shown) return answer({ ok: false, error: 'no vehicle is out' });
+    const siren = a.startsWith('siren'), on = a.endsWith('_on');
+    if (siren && !vehicle.hasLight('siren') && !vehAudio.hasSiren()) return answer({ ok: false, error: 'it has no siren' });
+    if (!siren && !vehicle.hasLight('lights')) return answer({ ok: false, error: 'it has no lights to turn on' });
+    if (siren) vehicle.setSiren(on); else vehicle.setLights(on);
+    return answer({ ok: true, [siren ? 'siren' : 'lights']: on, ...status() });
+  }
   if (a === 'hatch_open' || a === 'hatch_close') {
     const hs = vehicle.hatches(), id = String(e.hatch || '').trim() || (hs.length === 1 ? hs[0].id : '');
     if (!vehicle.shown) return answer({ ok: false, error: 'no vehicle is out' });
@@ -6015,7 +6064,7 @@ function vehiclePage() {
   const how = { drive: 'left stick drives, either stick steers', fly: 'left stick flies, right stick up and down climbs and dives', water: 'left stick goes, right stick up and down dives and comes up' }[vehicle.mode] || 'left stick drives, either stick steers';
   if (vehicle.wrecked) return vehicleDamageItems(again).concat([{ label: 'Bring a new one', caption: 'in front of me', fn: () => { if (vehicle.storeName) spawnStoreVehicle(vehicle.storeName).then(again); else { vehicle.spawn(vehicle.cls); again(); } } }, { label: 'Put it away', fn: () => { vehicle.away(); again(); } }]);
   return [
-    vehicle.driving ? { label: 'Get out', icon: 'exit', caption: 'it stays where it is', fn: () => { vehicle.leave(); again(); } }
+    vehicle.driving ? (safariHolds() ? { label: 'End the safari', icon: 'exit', caption: 'you stay in to the lodge; this ends the ride here', fn: () => { safariEnd(null); again(); } } : { label: 'Get out', icon: 'exit', caption: 'it stays where it is', fn: () => { vehicle.leave(); again(); } })
       : { label: 'Get in', icon: 'move', caption: how, fn: () => { vehicle.board(); again(); } },
     // Drive, Fly, Water (the saucer): the one it is in lit; B on a controller steps to the next while he drives.
     ...(vehicle.craft ? Object.entries(VEHICLE_MODES).map(([m, label]) => ({ label, icon: 'move', on: vehicle.mode === m, caption: vehicle.mode === m ? `on: ${how}` : { drive: 'wheels out, headlights', fly: 'flying lights, wheels away', water: 'four pods out, floats and dives' }[m], fn: () => { vehicleMode(m); again(); } })) : []),
@@ -6041,6 +6090,9 @@ function vehiclePage() {
     // Its blade, plow, bucket or ripper: up to carry it, down to its edge on the ground.
     ...vehicle.implementsList().map((x) => ({ label: `${x.kind[0].toUpperCase()}${x.kind.slice(1)} ${x.raised ? 'down' : 'up'}`, icon: 'move', on: !x.raised, caption: `${x.raised ? 'carried' : x.lowered ? 'on the ground' : `at ${x.angle_deg} deg`}: tap to ${x.raised ? 'lower' : 'raise'} it (driving: Space up, Control down, held)`, fn: () => { vehicle.implement(x.id, x.raised ? 'lower' : 'raise'); again(); } })),
     ...(vehicle.parts?.field ? [{ label: 'Force field', icon: 'gear', on: vehicle.fieldOn, caption: vehicle.fieldOn ? 'on: shots, blasts and enemies stop on it' : 'off', fn: () => { vehicle.setField(); again(); } }] : []),
+    // Its siren and its lights (a police car's light bar, its headlights), when it has them.
+    ...((vehAudio.hasSiren() || vehicle.hasLight('siren')) && vehicle.driving ? [{ label: vehicle.sirenOn ? 'Siren off' : 'Siren', icon: 'sound', on: !!vehicle.sirenOn, caption: vehicle.sirenOn ? 'on: tap again to stop it (each time on, the next of its tones)' : 'off', fn: () => { vehicle.setSiren(); again(); } }] : []),
+    ...(vehicle.hasLight('lights') ? [{ label: vehicle.lightsOn ? 'Lights off' : 'Lights', icon: 'gear', on: !!vehicle.lightsOn, caption: vehicle.lightsOn ? 'on' : 'off', fn: () => { vehicle.setLights(); again(); } }] : []),
     ...vehicle.hatches().map((x) => ({ label: hatchLabel(x), icon: 'move', on: x.open, caption: x.id === 'windshield' ? (x.open ? 'folded flat on the hood: tap to raise it' : 'up: tap to fold it flat') : x.id === 'top' ? (x.open ? 'down in the rim, open to the sky: tap to raise the dome' : 'the dome up: tap to lower it into the rim') : x.open ? 'open: tap to shut it' : 'shut: tap to open it', fn: () => { vehicle.hatch(x.id); again(); } })),
     ...(fps ? [] : [{ label: 'Comfort ring', icon: 'gear', on: ringOn, caption: ringOn ? 'on: your view narrows while it turns and speeds up' : 'off', fn: () => { setComfortRing(!ringOn); again(); } }]),
     { label: 'Head steer', icon: 'move', on: vehicle.headSteer, caption: vehicle.headSteer ? 'on: where you look turns it' : 'off: the sticks only', fn: () => { vehicle.setHeadSteer(!vehicle.headSteer); again(); } },
@@ -7467,16 +7519,18 @@ function moveItem() {
 const kitTheme = (k) => k.theme || (k.layout?.type === 'open' ? 'forest' : /ship|space|star/i.test(k.id || '') ? 'ship' : /haunt|house|manor|mansion/i.test(k.id || '') ? 'haunted' : 'dungeon');
 const made = {};
 function dungeonSet(name = 'dungeon') {
-  const seed = window.__playGuestSeed || state?.dungeon_seed || 1, theme = { starship: 'ship', forest: 'forest', 'haunted-house': 'haunted' }[name] || 'dungeon';
+  const seed = window.__playGuestSeed || state?.dungeon_seed || 1, theme = { starship: 'ship', forest: 'forest', 'haunted-house': 'haunted', safari: 'safari' }[name] || 'dungeon';
   const kit = theme === 'forest' ? null : (state?.kits || []).find((k) => k.format === 'bnb-kit/1' && kitTheme(k) === theme) || null;
+  // (The safari only from its kit: there is no stand-in for it.)
+  if (theme === 'safari' && !kit) return null;
   const was = made[name];
-  if (was?.seed !== seed || was?.kit_id !== (kit?.id || null)) made[name] = theme === 'forest' ? forestDoc(seed) : dungeonDoc(seed, { kit, theme });
+  if (was?.seed !== seed || was?.kit_id !== (kit?.id || null)) made[name] = theme === 'forest' ? forestDoc(seed) : theme === 'safari' ? safariDoc(seed, kit) : dungeonDoc(seed, { kit, theme });
   return made[name];
 }
 // Its enemies, waiting in its rooms (a crawl, not waves): one at each of its spots, up to 14, of this run's three to
 // five kinds; the boss room's boss. Each stands guard until he comes within 12 m (the boss 16 m) or it is hit.
 async function fillDungeon(doc) {
-  if (doc?.kind !== 'dungeon' || !npcs) return;
+  if (doc?.kind !== 'dungeon' || doc.theme === 'safari' || !npcs) return;
   await npcs.ready?.();
   const all = [...npcs.defs.values()].filter((d) => d.kind !== 'target' && !d.flies);
   // The kit's own enemies when it names them and they are here; else any on the page.
@@ -7507,13 +7561,118 @@ async function fillDungeon(doc) {
   watchNotice?.('info', `A new dungeon: ${made} enemies waiting, a ${dungeonRun.boss.replace(/-/g, ' ')} at the end`);
 }
 let dungeonRun = null;
+// The safari ride (#3910 10457/10600): the jeep at the camp, he at its wheel and the agent beside him on its gun, the
+// two kept in it to the end (his Get out is held; a wreck still throws them out). Along the track, each ambush springs
+// as the jeep comes level with it: enemies of its kind (out of the grass, off the rocks, out of the water, from the
+// air) come for the jeep. At the lodge its boss, round the loop until it is down: the ride won, the time kept.
+let safariRun = null;
+const SAFARI_BEST = 'avatarx.safari.best';
+async function startSafari(doc) {
+  const kit = stageSet.kitOf?.(doc.kit_id), plan = kit && safariRide(doc.seed, kit);
+  if (!plan || stageSet.doc !== doc) return;
+  safariRun = { doc, plan, k: 0, t: 0, sprung: new Set(), live: new Set(), boss: null, phase: 'boarding', next: 0, kills: 0, queue: [], busy: false };
+  await npcs.ready?.();
+  npcs.clear();
+  const name = doc.safari?.vehicle || 'vehicle-quarter-ton-4x4';
+  for (let i = 0; i < 40 && !renderer.xr.isPresenting; i++) await new Promise((r) => setTimeout(r, 500));
+  if (stageSet.doc !== doc || safariRun?.doc !== doc) return;
+  if (!(state?.props || []).some((x) => x.name === name)) { report('safari', `no ${name} on this page`); watchNotice('alert', 'The safari needs the jeep from the store'); safariRun = null; return; }
+  if (!vehicle.shown) await spawnStoreVehicle(name, 4.5);
+  if (!vehicle.shown) { report('safari', 'no room for the jeep at the camp'); safariRun = null; return; }
+  // On the camp's own spot, facing down the track (its place ahead of him is only near it).
+  const sv = doc.safari, w = stageSet.world, sp = vehicle.g?.parent;
+  if (sv && w && sp) {
+    const f = THREE.MathUtils.degToRad(sv.facing_deg || 0), A = w.localToWorld(new THREE.Vector3(sv.at[0], sv.at[1] + 0.3, sv.at[2])), B = w.localToWorld(new THREE.Vector3(sv.at[0] + Math.sin(f) * 5, sv.at[1] + 0.3, sv.at[2] + Math.cos(f) * 5));
+    const a = sp.worldToLocal(A.clone()), b = sp.worldToLocal(B.clone());
+    vehicle.putAt(A, Math.atan2(-(b.x - a.x), -(b.z - a.z)));
+  }
+  if (!vehicle.driving) vehicle.board(0);
+  setTimeout(() => { if (safariRun?.doc === doc) { const g = agentGun(true); if (!g.ok) rideAlong(true); } }, 1200);
+  // (The enemies of every ambush kind, ready before the first comes.)
+  const ids = [...new Set(Object.values(plan.kinds).flatMap((k) => k.npcs || []))].filter((id) => npcs.defs.has(id));
+  // (Ready before the first comes: a model first drawn mid-ride froze it a second.) Up to 25 s, he told meanwhile.
+  fps?.toast('Safari: getting the bush ready…', 4000);
+  await Promise.race([npcs.warmUp(ids).catch(() => {}), new Promise((r) => setTimeout(r, 25000))]);
+  if (safariRun?.doc !== doc) return;
+  safariRun.phase = 'ride'; safariRun.t = 0;
+  fps?.toast('Safari: drive the track to the old lodge. Things will come up: shoot them.', 6000);
+  watchNotice('alert', 'Safari: to the old lodge');
+  vrNote('safari', `seed ${doc.seed}: ${plan.spans.length} pieces, ${plan.ambushes.length} ambushes`);
+}
+// Who comes from an ambush of this kind: the kit's list for it that is on this page, else any enemy here that fits it
+// (fliers from the air, swimmers from the water, the rest over the ground).
+function safariCast(kind) {
+  const all = [...npcs.defs.values()].filter((d) => d.kind !== 'target' && !d.boss && !(d.height_m > 4));
+  const K = safariRun.plan.kinds, named = ((K[kind] || (kind === 'air' ? K.flyers || K.air : null))?.npcs || []).filter((id) => npcs.defs.has(id));
+  if (named.length) return named;
+  const air = kind === 'air' || kind === 'flyers', fits = all.filter((d) => (air ? d.flies : kind === 'water' ? d.habitat === 'water' || d.habitat === 'amphibious' : !d.flies && d.habitat !== 'water'));
+  return (fits.length ? fits : all.filter((d) => !d.flies)).map((d) => d.id);
+}
+async function safariSpring(a) {
+  const ids = safariCast(a.kind); if (!ids.length) return;
+  const n = Math.min(a.max, Math.max(1, 8 - [...safariRun.live].filter((x) => !x.dead).length));
+  for (let i = 0; i < n; i++) {
+    const id = ids[Math.floor(Math.random() * ids.length)], ang = Math.random() * Math.PI * 2, d = Math.random() * a.spread;
+    const at = new THREE.Vector3(a.at[0] + Math.cos(ang) * d, a.at[1] + (a.kind === 'air' || a.kind === 'flyers' ? 8 : 0), a.at[2] + Math.sin(ang) * d);
+    try { const nn = await npcs.spawn(id, at, THREE.MathUtils.degToRad(a.facing_deg)); if (nn && safariRun) { nn.safari = a.id; safariRun.live.add(nn); } } catch (e) { report('safari', `${id}: ${e.message}`); }
+  }
+}
+async function safariBoss() {
+  const r = safariRun, P = r.plan.path, bs = r.doc.boss_spawns?.[0] || { position: P[P.length - 1] };
+  const kit = stageSet.kitOf?.(r.doc.kit_id), named = (kit?.attack_mode?.bosses || []).filter((id) => npcs.defs.has(id));
+  const pool = named.length ? named : [...npcs.defs.values()].filter((d) => d.boss && !d.flies).map((d) => d.id);
+  const id = pool.length ? pool[Math.floor(Math.random() * pool.length)] : safariCast('ground_rush')[0];
+  if (!id) { r.boss = { dead: true }; return; }
+  try { const n = await npcs.spawn(id, new THREE.Vector3(...bs.position), 0); if (n) { n.safariBoss = true; r.boss = n; watchNotice('alert', `At the lodge: ${npcTitle(id)}`); fps?.toast(`The lodge: ${npcTitle(id)}! Circle and shoot it down`, 5000); } } catch (e) { report('safari', `boss ${id}: ${e.message}`); r.boss = { dead: true }; }
+}
+function safariEnd(how) {
+  const r = safariRun; if (!r) return; safariRun = null;
+  const s = +r.t.toFixed(1);
+  if (how === 'won') {
+    let best = 0; try { best = +localStorage.getItem(SAFARI_BEST) || 0; } catch { /* */ }
+    const better = !best || s < best; if (better) try { localStorage.setItem(SAFARI_BEST, String(s)); } catch { /* */ }
+    const t = `Safari done: ${courseFmt(s)}, ${r.kills} down${better ? (best ? ` · new best (was ${courseFmt(best)})` : ' · best') : ` · best ${courseFmt(best)}`}`;
+    fps?.toast(t, 8000); watchNotice('alert', t); vrNote('safari', t);
+  } else if (how === 'lost') { const t = 'Safari over: the jeep is done for'; fps?.toast(t, 6000); watchNotice('alert', t); vrNote('safari', t); }
+  if (how) fightNote(`safari_${how}`, { by: 'owner', time_s: s });
+}
+function safariTick(dt) {
+  const r = safariRun; if (!r) return;
+  if (stageSet.doc !== r.doc) { safariRun = null; return; }
+  if (r.phase !== 'ride') return;
+  r.t += dt;
+  for (const n of r.live) if (n.dead || !npcs.live.includes(n)) { r.live.delete(n); if (n.dead) r.kills++; }
+  if (vehicle.wrecked || (npcs.health != null && npcs.health <= 0)) { safariEnd('lost'); return; }
+  r.next -= dt; if (r.next > 0 || !vehicle.shown || !stageSet.world) return;
+  r.next = 0.25;
+  // How far along: the nearest point of the path a little behind to well ahead of the last.
+  const at = stageSet.world.worldToLocal(vehicle.g.getWorldPosition(new THREE.Vector3())), P = r.plan.path;
+  let bestK = r.k, bestD = Infinity;
+  for (let k = Math.max(0, r.k - 6); k < Math.min(P.length, r.k + 60); k++) { const d = (P[k][0] - at.x) ** 2 + (P[k][2] - at.z) ** 2; if (d < bestD) { bestD = d; bestK = k; } }
+  if (bestD < 30 * 30) r.k = Math.max(r.k, bestK);
+  for (const a of r.plan.ambushes) if (!r.sprung.has(a.id) && r.k >= a.spring - 4) { r.sprung.add(a.id); r.queue.push(a); }
+  // One ambush at a time, while fewer than 8 are up; one he has left well behind is let go.
+  if (!r.busy && r.queue.length) {
+    while (r.queue.length && r.queue[0].spring < r.k - 40) r.queue.shift();
+    const up = [...r.live].filter((n) => !n.dead).length, a = r.queue[0];
+    if (a && up < 8) { r.queue.shift(); r.busy = true; safariSpring(a).finally(() => { if (safariRun === r) r.busy = false; }); }
+  }
+  if (!r.boss && r.k >= r.plan.bossFrom && !r.busy) { r.boss = { pending: true }; r.busy = true; safariBoss().finally(() => { if (safariRun === r) r.busy = false; }); }
+  if (r.boss && !r.boss.pending && (r.boss.dead || (r.boss.def && !npcs.live.includes(r.boss)))) safariEnd('won');
+}
+const safariHolds = () => !!safariRun && safariRun.phase === 'ride' && !vehicle.wrecked;
+window.__safari = () => (safariRun ? { phase: safariRun.phase, k: safariRun.k, of: safariRun.plan.path.length, t: +safariRun.t.toFixed(1), sprung: safariRun.sprung.size, ambushes: safariRun.plan.ambushes.length, live: [...safariRun.live].filter((n) => !n.dead).length, kills: safariRun.kills, boss: safariRun.boss ? (safariRun.boss.def?.id || (safariRun.boss.pending ? 'coming' : 'none')) : null, bossFrom: safariRun.plan.bossFrom } : null);
+window.__safariPlan = () => (safariRun ? safariRun.plan : null);
+window.__safariEnd = (how) => safariEnd(how);
+window.__roomDoc = (n) => { try { const d = dungeonSet(n); return d ? { id: d.id, pieces: d.pieces } : null; } catch (e) { return { error: String(e?.stack || e).slice(0, 600) }; } };
+window.__safariJump = (k) => { if (safariRun) safariRun.k = k; };
 window.__dungeon = () => ({ run: dungeonRun, doc: stageSet.doc?.kind === 'dungeon' ? { seed: stageSet.doc.seed, pieces: stageSet.doc.pieces, spawns: stageSet.doc.spawns.length, boss: stageSet.doc.boss_spawns } : null });
 function roomTitle(id = state?.background) {
-  return GENERATED.includes(id) ? `${{ dungeon: 'Dungeon', starship: 'Starship', forest: 'Forest', 'haunted-house': 'Haunted House' }[id]} (new each time)` : id === 'nebula' ? 'Nebula' : (state?.sets || []).find((x) => x.id === id)?.title || stageSet.doc?.title || id || 'none';
+  return GENERATED.includes(id) ? `${{ dungeon: 'Dungeon', starship: 'Starship', forest: 'Forest', 'haunted-house': 'Haunted House', safari: 'Safari ride' }[id]} (new each time)` : id === 'nebula' ? 'Nebula' : (state?.sets || []).find((x) => x.id === id)?.title || stageSet.doc?.title || id || 'none';
 }
 // Every room, the one he is in first.
 function roomsPage() {
-  const ids = [...(state?.sets || []).map((x) => x.id), ...GENERATED, 'nebula'], here = state?.background;
+  const ids = [...(state?.sets || []).map((x) => x.id), ...GENERATED.filter((id) => id !== 'safari' || (state?.kits || []).some((k) => kitTheme(k) === 'safari')), 'nebula'], here = state?.background;
   return [here, ...ids.filter((x) => x !== here).sort(byName((id) => roomTitle(id)))].filter(Boolean).map((id) => ({ label: id === here && GENERATED.includes(id) ? `New ${id.replace('-', ' ')}` : roomTitle(id), icon: 'room', on: id === here,
     // In a made one, pressing it again makes a new one.
     caption: id === here ? (GENERATED.includes(id) ? 'you are here; press for a new one' : 'you are here') : '', fn: () => { if (id !== state.background || GENERATED.includes(id)) { vrNote('room_by_watch', `${roomTitle(id)} -> ${id}`); patch({ background: id }).catch((e) => addMsg('error', e.message)); } } }));
@@ -10181,7 +10340,7 @@ if (fpsDevice) {
       use: () => {
         const s = fpsRide();
         if (!s) return null;
-        if (s.in) { vehicle.leave(); return { in: false, title: s.title }; }
+        if (s.in) { if (safariHolds()) { fps?.toast('On the safari you stay in the jeep to the lodge (the menu can end it)', 2500); return { in: true, title: s.title }; } vehicle.leave(); return { in: false, title: s.title }; }
         if (s.near) { vehicle.board(s.seat ?? 0); return vehicle.driving ? { in: true, title: s.title, role: vehicle.role(vehicle.ownerSeat) } : null; }
         return null;
       },

@@ -1459,7 +1459,7 @@ pub fn new_seed(last: u32) -> u32 {
 
 /// Rooms the page makes itself, new from a seed each time (the dungeon; the starship, the haunted house and the forest,
 /// 2026-12-23).
-pub const GENERATED: &[&str] = &["dungeon", "starship", "haunted-house", "forest"];
+pub const GENERATED: &[&str] = &["dungeon", "starship", "haunted-house", "forest", "safari"];
 
 pub fn background_name(dir: &std::path::Path, asked: &str) -> Option<String> {
     let a = asked.trim().to_ascii_lowercase();
@@ -1468,6 +1468,7 @@ pub fn background_name(dir: &std::path::Path, asked: &str) -> Option<String> {
         "dungeon" => return Some("dungeon".into()),
         "starship" | "spaceship" | "space ship" | "ship" => return Some("starship".into()),
         "forest" | "woods" => return Some("forest".into()),
+        "safari" | "safari ride" | "the safari" | "jeep safari" | "a safari" => return Some("safari".into()),
         "haunted-house" | "haunted house" | "haunted mansion" | "haunted manor" | "haunted" => return Some("haunted-house".into()),
         _ => {}
     }
@@ -3896,7 +3897,7 @@ pub fn add_npc_event(dir: &std::path::Path, v: &serde_json::Value) -> Result<u64
     let mut all: Vec<serde_json::Value> = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let seq = all.last().and_then(|x| x["seq"].as_u64()).unwrap_or(0) + 1;
     let s = |k: &str| v[k].as_str().map(|x| x.chars().filter(|c| !c.is_control()).take(80).collect::<String>());
-    let kind = s("kind").filter(|k| ["spawn", "hit", "kill", "hurt", "down", "clear", "attack_on", "attack_off", "now"].contains(&k.as_str())).ok_or("kind is one of spawn, hit, kill, hurt, down, clear, attack_on, attack_off")?;
+    let kind = s("kind").filter(|k| ["spawn", "hit", "kill", "hurt", "down", "clear", "attack_on", "attack_off", "now", "race_won", "race_lost", "explore_won", "explore_lost", "safari_won", "safari_lost"].contains(&k.as_str())).ok_or("kind is one of spawn, hit, kill, hurt, down, clear, attack_on, attack_off, race_won, race_lost, explore_won, explore_lost, safari_won, safari_lost")?;
     let by = s("by").filter(|b| ["owner", "agent", "npc"].contains(&b.as_str()));
     // "now": the page's state every few seconds of a fight (#4784 652: the list stood still while an enemy did), kept
     // as the state only, not a line of the fight.
@@ -3905,7 +3906,7 @@ pub fn add_npc_event(dir: &std::path::Path, v: &serde_json::Value) -> Result<u64
         // Its range on a hit or a kill (#4784 830, the owner: "kills should have range associated with them"), metres.
         let dist = v["distance_m"].as_f64().filter(|d| d.is_finite() && *d >= 0.0 && *d <= 100_000.0).map(|d| (d * 10.0).round() / 10.0);
         let el = |k: &str| v[k].as_f64().filter(|e| e.is_finite() && e.abs() < 100_000.0).map(|e| (e * 10.0).round() / 10.0);
-        all.push(serde_json::json!({ "seq": seq, "kind": kind, "by": by, "npc": s("npc"), "weapon": s("weapon"), "hp": v["hp"].as_f64(), "n": v["n"].as_u64(), "headshot": v["headshot"].as_bool(), "distance_m": dist, "elev_m": el("elev_m"), "shooter_elev_m": el("shooter_elev_m"), "rel_elev_m": el("rel_elev_m"), "at": at }));
+        all.push(serde_json::json!({ "seq": seq, "kind": kind, "time_s": v["time_s"].as_f64().filter(|t| t.is_finite() && *t >= 0.0), "by": by, "npc": s("npc"), "weapon": s("weapon"), "hp": v["hp"].as_f64(), "n": v["n"].as_u64(), "headshot": v["headshot"].as_bool(), "distance_m": dist, "elev_m": el("elev_m"), "shooter_elev_m": el("shooter_elev_m"), "rel_elev_m": el("rel_elev_m"), "at": at }));
         let n = all.len().saturating_sub(500);
         all.drain(..n);
         std::fs::write(&p, serde_json::to_vec(&all).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;

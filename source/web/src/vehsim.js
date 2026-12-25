@@ -389,7 +389,7 @@ export class VehSim {
       if (v > 0.15 || this.s.ride === 'bike') { this.throttle = 0; this.brake = -go; } else { this.reverse = true; this.throttle = -go; this.brake = v > -1 ? 1 : 0; this.hill = v > -1 ? -1 : 0; }
     } else {
       this.throttle = 0;
-      // Let go: an electric drive slows itself on its motor (one-pedal driving, about 0.3 g, more going downhill so it
+      // Let go: an electric drive slows itself on its motor (one-pedal driving, about 0.09 g, more going downhill so it
       // never runs away) and holds at a stop; an engine coasts on its engine braking and holds only at a crawl.
       const down = Math.max(0, -this.v.clone().normalize().y);
       // (Its pull by what it slows, not a share of its brakes: a third of the H500's 9,000 Nm on eight wheels was 0.46 g,

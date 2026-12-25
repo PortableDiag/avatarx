@@ -240,6 +240,7 @@ export function audioGain(audio, bands) {
 }
 
 import { build as buildDungeon, buildKit, kitPieces, layout as dungeonLayout } from './dungeon.js';
+import { build as buildSafari } from './safari.js';
 import { build as buildForest, layout as forestLayout } from './forest.js';
 
 // A room's frame that recomputes all its parts only when it has itself moved, and is walked by forced calls once a frame (the owner, 2026-12-23: the
@@ -369,10 +370,15 @@ export class StageSet {
     const url = `/api/sets/${encodeURIComponent(doc.id)}/file?v=${doc.sha256.slice(0, 12)}`;
     const mark = mainMark(doc), group = new THREE.Group(), world = new THREE.Group(), hide = [], loops = [], shaders = [], shaderNotes = [], turnNodes = [];
     steadyWorld(world);
-    if (doc.kind === 'dungeon' && doc.theme === 'forest') {
+    if (doc.kind === 'dungeon' && doc.theme === 'safari') {
+      // The safari of this seed (safari.js), joined from its kit: its col_* nodes alone are met and walked.
+      const kit = doc.kit_id && this.kitOf?.(doc.kit_id), loader = new GLTFLoader();
+      const made = await buildSafari(doc.seed, kit, (file) => loader.loadAsync(`/api/kits/${encodeURIComponent(kit.id)}/${encodeURIComponent(file)}`));
+      world.add(made.group); world.userData.colliders = true; this.dungeonStep = made.step; this.safari = made;
+    } else if (doc.kind === 'dungeon' && doc.theme === 'forest') {
       // A forest from its seed (forest.js): its ground, trunks, rocks and logs are its collision.
       const made = buildForest(forestLayout(doc.seed));
-      world.add(made.group); world.userData.colliders = true; this.dungeonStep = made.step;
+      world.add(made.group); world.userData.colliders = true; this.dungeonStep = made.step; this.safari = null;
     } else if (doc.kind === 'dungeon') {
       // Made here from its seed (dungeon.js): the same seed, the same dungeon; of the kit's own pieces when it is here.
       const kit = doc.kit_id && this.kitOf?.(doc.kit_id), pieces = kitPieces(kit);
@@ -382,6 +388,7 @@ export class StageSet {
         world.add(made.group); this.dungeonStep = made.step;
       } else { const b = buildDungeon(dungeonLayout(doc.seed), doc.theme); world.add(b); this.dungeonStep = b.userData.step || null; }
     } else if (doc.kind === 'equirect') {
+      this.dungeonStep = null; this.safari = null;
       const tex = await new THREE.TextureLoader().loadAsync(url);
       tex.colorSpace = THREE.SRGBColorSpace;
       tex.anisotropy = 4;  // the ground is seen at a slant
@@ -392,6 +399,7 @@ export class StageSet {
       world.add(sky);
     } else {
       // (Where its loading is, for a phone's log: the owner's phone died loading the Proving Ground, 2026-12-23.)
+      this.dungeonStep = null; this.safari = null;
       const t0 = performance.now(), sec = () => `${((performance.now() - t0) / 1000).toFixed(1)} s`;
       this.phase = 'fetching';
       const gltf = await roomLoader().loadAsync(url, (e) => { this.phase = e.total && e.loaded >= e.total ? `parsing since ${sec()}` : `fetching ${Math.round(e.loaded / 1e6)}${e.total ? ` of ${Math.round(e.total / 1e6)}` : ''} MB, ${sec()}`; }), room = gltf.scene;

@@ -79,6 +79,7 @@ export class VehAudio {
     for (const h of [...on.engine, on.roll, on.skid, on.rattle, on.whine].filter(Boolean)) {
       try { h.g.gain.setTargetAtTime(0, ctx.currentTime, now ? 0.01 : 0.12); h.src?.stop(end + 0.3); } catch { /* not started */ }
     }
+    this.siren(false);
     const bus = on.bus;
     setTimeout(() => { try { bus.disconnect(); } catch { /* gone */ } }, now ? 100 : 2500);
     this.on = null;
@@ -138,5 +139,20 @@ export class VehAudio {
   }
 
   horn() { return this.once('horn'); }
+  // Its siren (the store's alarm layers, a police car's wail and yelp loops): on, the next of them each time it is
+  // put on (wail, then yelp...); off, it stops. False: it has none.
+  siren(on) {
+    const h0 = this.sirenH; this.sirenH = null;
+    if (h0) { try { const ctx = this.sound.ctx; h0.g.gain.setTargetAtTime(0, ctx.currentTime, 0.05); h0.src?.stop(ctx.currentTime + 0.4); } catch { /* not started */ } }
+    if (!on || !this.on) return false;
+    const ls = [...this.layers('alarm'), ...this.layers('siren')];
+    if (!ls.length) return false;
+    const l = ls[(this.sirenN = ((this.sirenN ?? -1) + 1)) % ls.length], h = this.loop(l, this.on.bus);
+    if (!h) return false;
+    h.g.gain.value = h.base * (l.gain ?? 1); this.sirenH = h;
+    this.played.push({ action: l.action, at: Date.now() });
+    return l.action;
+  }
+  hasSiren() { return !!(this.layers('alarm').length || this.layers('siren').length); }
   state() { return this.on ? { prop: this.on.prop, layers: this.on.engine.length, playing: this.on.engine.filter((h) => h.src).length, played: this.played.slice(-10).map((x) => x.action) } : null; }
 }

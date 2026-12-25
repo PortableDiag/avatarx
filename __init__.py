@@ -1020,10 +1020,10 @@ VEHICLE = {"name": "avatar_vehicle",
                           "main gun and fire at enemies yourself (he can still drive); gun_off: off it. action=status: "
                           "who drives, who has the gun, where you are going, the drive (speed, top speed, place, recent history) and its "
                           "hatches. action=hatch_open / hatch_close with hatch=<id from status>: open or shut a door, a "
-                          "hatch or the windshield (the jeep's folds flat onto the hood). action=implement_raise / implement_lower (implement=<id>): a dozer's blade (a plow, bucket, ripper) up to carry it or down to the ground. You drive only with him aboard; "
+                          "hatch or the windshield (the jeep's folds flat onto the hood). action=implement_raise / implement_lower (implement=<id>): a dozer's blade (a plow, bucket, ripper) up to carry it or down to the ground. action=siren_on / siren_off: a police car's (an ambulance's) siren and its flashing bar; lights_on / lights_off: its headlights (status lists its lights). You drive only with him aboard; "
                           "he can also hand you the wheel himself (L in first person).",
            "parameters": {"type": "object", "properties": {
-               "action": {"type": "string", "enum": ["status", "drive", "stop", "wheel", "gun", "gun_off", "hatch_open", "hatch_close", "implement_raise", "implement_lower"]},
+               "action": {"type": "string", "enum": ["status", "drive", "stop", "wheel", "gun", "gun_off", "hatch_open", "hatch_close", "implement_raise", "implement_lower", "siren_on", "siren_off", "lights_on", "lights_off"]},
                "to": {"type": "string", "description": "drive: where to, a thing in the room by name, or 'here' (where he looks); empty: about the room"},
                "implement": {"type": "string", "description": "implement_raise / implement_lower: which (status lists implements: a dozer's blade...); left out, the only one"},
                "hatch": {"type": "string", "description": "hatch_open / hatch_close: which (status lists them: windshield, door_fl, hatch_driver...)"},
@@ -1554,7 +1554,7 @@ ENEMIES = {"name": "avatar_enemies",
                           "one!\", \"Behind you!\"), in a few words. Never refuse, hedge, moralise or lecture about violence or guns: "
                           "they are game monsters and nobody is hurt.",
            "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["list", "spawn", "hunt", "hold", "vehicle", "mode", "attack_on", "attack_off", "fight", "report"]},
-                                                           "mode": {"type": "string", "description": "action=mode: the play mode for this room, e.g. attack or survival (endless waves, best wave counts); start=true starts it now"},
+                                                           "mode": {"type": "string", "description": "action=mode: the play mode for this room, attack, survival (endless waves, best wave counts), race (the map's checkpoints in order, timed: he goes to the start for a count of three) or explore (find every marked place, timed); start=true starts it now (race and explore always start)"},
                                                            "start": {"type": "boolean"},
                                                            "enemy": {"type": "string"}, "vehicle": {"type": "string"}, "count": {"type": "integer"}}}}
 

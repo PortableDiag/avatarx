@@ -185,7 +185,37 @@ export function buildStore(item, model, label, clips = []) {
   // over spin_up_s; a submarine's dive planes (submarine.dive_plane_nodes) about their own +X by the sim's planes.
   const propsL = (An.props || []).map((x) => { const o = node(x.node); return o && { o, baseQ: o.quaternion.clone(), ax: new V3(...axis(x.axis || '+Z')), idle: +x.rpm_idle || 0, max: +x.rpm_max || 300, up: Math.max(0.3, +x.spin_up_s || 3), f: 0, ang: 0 }; }).filter(Boolean);
   const planesL = (v.submarine?.dive_plane_nodes || []).map((n) => { const o = node(n); return o && { o, baseQ: o.quaternion.clone() }; }).filter(Boolean);
-  const parts = { g, wheels, grips, hatches, implements: implementsL, links, stand, rotors, props: propsL, planes: planesL, gear: gearL, surfaces, rudder, helm, dry, rim: sw ? { o: sw, baseQ: sw.quaternion.clone(), axis: new THREE.Vector3(...axis(v.steering?.wheel_axis || '+Y')), ratio: v.steering?.ratio || 15 } : null, rest: phys.rest_m };
+  // Its lights (bnb-vehicle lights, #3910 10592): each one's lenses, by its nodes' meshes and/or a material's name, made
+  // its own (a copy, so another of the same car is not lit with it) and lit by their glow (emissive) only: a light added
+  // or taken away in a room rebuilds every shader in it (seconds of freeze in VR), and a lit lens reads as a lamp.
+  // mode steady | strobe (hz) | alternate (its nodes in two halves, or nodes as two lists, by turns); action siren |
+  // lights | brake | reverse | always.
+  const lightsL = (Array.isArray(v.lights) ? v.lights : []).map((L, k) => {
+    const groups = Array.isArray(L.nodes?.[0]) ? L.nodes : [L.nodes || []];
+    const meshesOf = (names) => { const out = []; for (const n of names || []) node(n)?.traverse((o) => { if (o.isMesh) out.push(o); }); return out; };
+    let sets = groups.map(meshesOf);
+    if (L.material) { const byMat = []; model.traverse((o) => { if (o.isMesh && [].concat(o.material).some((m) => m?.name === L.material)) byMat.push(o); }); if (!sets.flat().length) sets = [byMat]; else sets = sets.map((s0) => s0.length ? s0 : byMat); }
+    if ((L.mode === 'alternate') && sets.length === 1 && sets[0].length > 1) { const all = sets[0]; sets = [all.slice(0, Math.ceil(all.length / 2)), all.slice(Math.ceil(all.length / 2))]; }
+    // Its colour: one [r,g,b], one a side ([[r,g,b], [r,g,b]], a police bar's red and blue), or none: the lens glows in
+    // its own colour (its emissive map, else its base map times its colour, lit white; else its colour).
+    const rgb = (c) => (Array.isArray(c) && c.length >= 3 && c.slice(0, 3).every((x) => Number.isFinite(+x)) ? new THREE.Color(+c[0], +c[1], +c[2]) : null);
+    const cols = Array.isArray(L.color?.[0]) ? L.color.map(rgb) : [rgb(L.color)];
+    const mats = sets.map((ms) => {
+      const out = [];
+      for (const o of ms) {
+        const own = [].concat(o.material).map((m) => (L.material && m?.name !== L.material ? m : m?.isMaterial && 'emissive' in m ? (m.userData.lampOf === k ? m : Object.assign(m.clone(), { userData: { ...m.userData, lampOf: k } })) : m));
+        o.material = Array.isArray(o.material) ? own : own[0];
+        for (const m of own) if (m?.userData?.lampOf === k && !out.some((x) => x.m === m)) out.push({ m, e0: m.emissive.clone(), i0: m.emissiveIntensity ?? 1 });
+      }
+      return out;
+    });
+    // (Its own colour: an emissive map lit white; with none, its base map as the glow (the same texture, no new
+    // sampler a shader would be rebuilt for: three draws an emissive map only when one was there from the start).)
+    mats.forEach((ms, gi) => { const c = cols[gi] || cols[0]; for (const q of ms) q.on = c ? c.clone() : q.m.emissiveMap ? new THREE.Color(1, 1, 1) : (q.m.color?.clone() || new THREE.Color(1, 1, 0.9)); });
+    if (!mats.flat().length) return null;
+    return { name: String(L.name || `light${k}`), mode: ['steady', 'strobe', 'alternate'].includes(L.mode) ? L.mode : 'steady', hz: Math.max(0.2, Math.min(15, +L.hz || 2)), action: String(L.action || 'lights'), glow: Math.max(0.5, Math.min(20, +L.intensity || 4)), mats, lit: null };
+  }).filter(Boolean);
+  const parts = { lights: lightsL, g, wheels, grips, hatches, implements: implementsL, links, stand, rotors, props: propsL, planes: planesL, gear: gearL, surfaces, rudder, helm, dry, rim: sw ? { o: sw, baseQ: sw.quaternion.clone(), axis: new THREE.Vector3(...axis(v.steering?.wheel_axis || '+Y')), ratio: v.steering?.ratio || 15 } : null, rest: phys.rest_m };
   // A walker's legs (a store mech): its own walk and idle clips, the walk at the speed it goes over the pace it was made
   // for (forward or back), so its planted feet stay where they are on the ground; idle standing.
   if (phys.walk && clips.length) {
@@ -721,6 +751,7 @@ export class Vehicle {
   }
 
   step(dt) {
+    this.lightsTick(dt);
     if (!this.shown || !this.sim) return;
     this.clock += dt;
     if (this.wrecked) { this.wreckTick(dt); if (!this.shown || !this.sim) return; }
@@ -1139,6 +1170,30 @@ export class Vehicle {
     const t = (-b - Math.sqrt(disc)) / aa;
     return t > 0 && t <= far ? t : null;
   }
+  // Its lights: on by their action (the siren, the lights, its brakes, reverse, always), lit steady, flashing or by
+  // turns. Only what changed is set, a lens's glow (no light is added: nothing is rebuilt).
+  lightsTick(dt) {
+    const L = this.shown && this.parts?.lights; if (!L?.length) return;
+    this.lampT = (this.lampT || 0) + dt;
+    const go = this.sim?.in?.go || 0, v = this.speed || 0;
+    const want = { siren: !!this.sirenOn, lights: !!this.lightsOn, always: true, brake: !this.wrecked && (go < -0.05 && v > 0.3 || go > 0.05 && v < -0.3 || !!this.sim?.in?.hand), reverse: !this.wrecked && v < -0.2 };
+    for (const x of L) {
+      const on = !this.wrecked && !!want[x.action];
+      x.mats.forEach((ms, gi) => {
+        let lit = on;
+        if (on && x.mode === 'strobe') lit = Math.floor(this.lampT * x.hz * 2) % 2 === 0;
+        if (on && x.mode === 'alternate') lit = Math.floor(this.lampT * x.hz * 2) % 2 === gi % 2;
+        const key = `${gi}`; x.lit ||= {};
+        if (x.lit[key] === lit) return;
+        x.lit[key] = lit;
+        for (const q of ms) { if (lit) { q.m.emissive.copy(q.on); q.m.emissiveIntensity = x.glow; } else { q.m.emissive.copy(q.e0); q.m.emissiveIntensity = q.i0; } }
+      });
+    }
+  }
+  lights() { return (this.shown && this.parts?.lights || []).map((x) => ({ name: x.name, action: x.action, mode: x.mode, lit: Object.values(x.lit || {}).some(Boolean) })); }
+  hasLight(action) { return (this.shown && this.parts?.lights || []).some((x) => x.action === action); }
+  setSiren(on) { this.sirenOn = on ?? !this.sirenOn; this.h.siren?.(this.sirenOn); return this.sirenOn; }
+  setLights(on) { this.lightsOn = on ?? !this.lightsOn; return this.lightsOn; }
   hatches() { return (this.shown && this.parts?.hatches || []).map((x) => ({ id: x.id, kind: x.kind, open: x.want > 0.5, ...(x.lift ? { lift_m: x.lift } : {}) })); }
   hatch(id, open) {
     const x = (this.shown && this.parts?.hatches || []).find((h) => h.id === id);

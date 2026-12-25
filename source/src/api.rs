@@ -2642,8 +2642,8 @@ fn agent_point(app: &App, mut req: tiny_http::Request) {
 fn agent_vehicle(app: &App, mut req: tiny_http::Request) {
     let v = read_json(&mut req).unwrap_or_default();
     let action = v["action"].as_str().unwrap_or("status").trim().to_lowercase();
-    if !["status", "drive", "stop", "wheel", "gun", "gun_off", "hatch_open", "hatch_close", "implement_raise", "implement_lower"].contains(&action.as_str()) {
-        return err(req, 400, "action: status, drive, stop, wheel, gun, gun_off, hatch_open, hatch_close, implement_raise or implement_lower");
+    if !["status", "drive", "stop", "wheel", "gun", "gun_off", "hatch_open", "hatch_close", "implement_raise", "implement_lower", "siren_on", "siren_off", "lights_on", "lights_off"].contains(&action.as_str()) {
+        return err(req, 400, "action: status, drive, stop, wheel, gun, gun_off, hatch_open, hatch_close, implement_raise, implement_lower, siren_on, siren_off, lights_on or lights_off");
     }
     let to = v["to"].as_str().unwrap_or("").trim().chars().take(120).collect::<String>();
     let hatch = v["hatch"].as_str().unwrap_or("").trim().chars().take(60).collect::<String>();
